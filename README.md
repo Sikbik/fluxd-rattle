@@ -73,7 +73,7 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
   bazel-bin/chainreplay/chainreplay_runner --check-readonly "$scratch/archive" 114
 ```
 
-The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command groups contiguous bodies, checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
+The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command checks eligible groups of up to 32 contiguous bodies using up to four workers for transaction context and shielded authorization. The writer checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
 
 ## Outbound mainnet modes
 

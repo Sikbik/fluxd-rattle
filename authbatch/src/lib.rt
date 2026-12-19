@@ -1,0 +1,441 @@
+//! Block-local cryptographic pre-authorization over bounded slices of already
+//! available block bodies prior to ordered chain connection.
+//!
+//! Reference baseline:
+//! - Primary engineering baseline: pinned `fluxd-rust` `d8c2e40`
+//!   (`crates/chainstate/src/state/connect_windows.rs`,
+//!   `crates/shielded/src/verify.rs`, and `crates/node/src/main.rs`
+//!   `verify_shielded_block` and preverify pipeline).
+//! - Independent consensus cross-check: Flux C++ v9.1.0 (`src/main.cpp`:
+//!   `CheckBlock`, `ContextualCheckBlock`, `ContextualCheckTransaction`,
+//!   `IsFinalTx`).
+//! - Historical PHGR parity: both modern references skip pre-Acadia PHGR
+//!   proofs (`fluxd-rust` `verify.rs:316-319`, C++ `transaction.cpp:100-111`),
+//!   while this crate strictly verifies every `tx.has_shielded()` transaction
+//!   including historical PHGR via `shieldedverify::Verifier::verify_serial`
+//!   (matching historical Flux `d49ad6279f`).
+//!
+//! What `Authorized<'a>` certifies:
+//! - Batch count (`1..=MAX_BLOCKS`), aggregate raw bytes (`<= MAX_BYTES`),
+//!   non-zero `first_height`, and checked end-height (`<= u32::MAX`) passed
+//!   before spawning any job.
+//! - Each block passed `block::decode` over exact borrowed bytes (header,
+//!   canonical CompactSize, exact byte consumption, transaction decoding,
+//!   structure, Merkle root and mutation check, intra-block uniqueness),
+//!   `view.check_transaction_context(height)` (BIP 34 coinbase height,
+//!   contextual version, expiry, locktime finality), and
+//!   `verifier.verify_serial(view.raw(), tx, height)` on every transaction
+//!   with `tx.has_shielded()` (including historical PHGR), with no nested
+//!   proof worker fanout.
+//! - Parallel execution uses `std::thread::join` at binary split depth <= 2
+//!   (at most 4 total threads), fallible allocations, ordered outputs, and
+//!   deterministic first-in-block-order error reporting identical to
+//!   `prepare_serial`.
+//!
+//! Explicit scope limits (holding `Authorized<'a>` NEVER confers full block
+//! validity, chain admission, or publication):
+//! - Does NOT certify PoW (Equihash, target, retarget, chainwork) or PoN
+//!   (eligibility, signatures, slots).
+//! - Does NOT certify parent linkage, timestamps, UTXOs, transparent scripts,
+//!   sighashes, commitment trees, anchors, nullifier uniqueness, value pools,
+//!   FluxNode signatures or registry state, or coinbase rewards/payouts.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use block::Block;
+use outcome::Error;
+use shieldedverify::Verifier;
+
+/// Maximum blocks accepted in one pre-authorization batch.
+pub const MAX_BLOCKS: usize = 32;
+
+/// Maximum aggregate raw block bytes accepted across one batch (32 MiB).
+pub const MAX_BYTES: usize = 33_554_432;
+
+const MAX_U32: u32 = 4_294_967_295;
+const PARALLEL_THRESHOLD: usize = 2;
+const MAX_SPLIT_DEPTH: u8 = 2;
+const MAX_TOTAL_THREADS: usize = 4;
+
+/// Opaque, move-only record proving one borrowed block body passed block-local
+/// decoding, transaction contextual checks, and strict serial shielded
+/// verification at `height`.
+///
+/// No public constructor or unchecked construction path exists. Does not
+/// certify PoW, PoN, parents, UTXOs, scripts, commitment trees, nullifiers,
+/// rewards, or publication.
+#[derive(Drop)]
+pub struct Authorized<'a> {
+    view: Block<'a>,
+    height: u32,
+    ghost positive_height: { 0 < height },
+}
+
+impl<'a> Authorized<'a> {
+    /// Borrow the decoded block view backed by the exact input bytes.
+    #[inline]
+    #[total]
+    pub fn view(&self) -> &Block<'a> {
+        &self.view
+    }
+
+    /// Return the checked non-zero height bound to this block view.
+    #[inline]
+    #[total]
+    pub fn height(&self) -> u32
+        ensures { (result ≡ self.now.height) × (0 < result) }
+    {
+        self.height
+    }
+}
+
+#[derive(Drop)]
+struct BatchOutcome<'a> {
+    result: Result<Vec<Authorized<'a>>, Error>,
+    spawned: usize,
+}
+
+// ---- Pure proved batch bounds, split depth, and error ordering helpers
+
+#[inline]
+#[total]
+fn add_batch_bytes(total: usize, next_len: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.add_batch_bytes total next_len }
+    ensures bounded {
+        elim result [
+            | Ok next ↦ (next ≡ total + next_len) × (next ≤ specs.max_bytes)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if total > MAX_BYTES {
+        return Err(Error::Limit);
+    }
+    if next_len > MAX_BYTES - total {
+        return Err(Error::Limit);
+    }
+    Ok(total + next_len)
+}
+
+#[total]
+fn check_batch_bounds(
+    first_height: u32,
+    count: usize,
+    total_bytes: usize,
+) -> Result<u32, Error>
+    ensures exact { result ≡ specs.check_batch_bounds first_height count total_bytes }
+    ensures accepted {
+        elim result [
+            | Ok end_height ↦
+                (0 < first_height)
+                × (1 ≤ count)
+                × (count ≤ specs.max_blocks)
+                × (total_bytes ≤ specs.max_bytes)
+                × (end_height ≡ first_height + (count - 1))
+                × (end_height ≤ specs.max_u32)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if count == 0 || count > MAX_BLOCKS {
+        return Err(Error::Limit);
+    }
+    if first_height == 0 {
+        return Err(Error::Unsupported);
+    }
+    let last_offset = (count - 1) as u32;
+    let room = MAX_U32 - first_height;
+    if last_offset > room {
+        return Err(Error::Unsupported);
+    }
+    if total_bytes > MAX_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(first_height + last_offset)
+}
+
+#[inline]
+#[total]
+fn effective_split_depth(requested: u8) -> u8
+    ensures {
+        (result ≡ specs.effective_split_depth requested)
+        × (result ≤ specs.max_split_depth)
+    }
+{
+    if requested > MAX_SPLIT_DEPTH {
+        MAX_SPLIT_DEPTH
+    } else {
+        requested
+    }
+}
+
+#[inline]
+#[total]
+fn can_split(len: usize, depth: u8) -> bool
+    ensures { result ≡ specs.can_split len depth }
+{
+    depth > 0 && len >= PARALLEL_THRESHOLD
+}
+
+#[inline]
+#[total]
+fn split_mid(len: usize) -> Option<usize>
+    ensures {
+        elim result [
+            | Some mid ↦ (0 < mid) × (mid < len) × (mid ≡ specs.split_mid len)
+            | None ↦ len ≤ 1
+        ]
+    }
+{
+    if len <= 1 {
+        return None;
+    }
+    Some(len / 2)
+}
+
+#[inline]
+#[total]
+fn max_total_threads_for_depth(depth: u8) -> usize
+    ensures {
+        (result ≡ specs.max_total_threads depth)
+        × (1 ≤ result)
+        × (result ≤ specs.max_total_threads_cap)
+    }
+{
+    let capped = effective_split_depth(depth);
+    if capped == 0 {
+        return 1;
+    }
+    if capped == 1 {
+        return 2;
+    }
+    MAX_TOTAL_THREADS
+}
+
+#[inline]
+#[total]
+fn combine_ordered_status(left: Result<(), Error>, right: Result<(), Error>) -> Result<(), Error>
+    ensures { result ≡ specs.combine_ordered left right }
+{
+    match left {
+        Err(err) => Err(err),
+        Ok(()) => right,
+    }
+}
+
+// ---- Pre-job slice checks, per-block authorization, and bounded parallel join
+
+fn sum_batch_bytes(bodies: &[Vec<u8>]) -> Result<usize, Error> {
+    let mut total: usize = 0;
+    for body in bodies.iter() {
+        total = add_batch_bytes(total, body.len())?;
+    }
+    Ok(total)
+}
+
+fn check_batch_slice(first_height: u32, bodies: &[Vec<u8>]) -> Result<u32, Error> {
+    let _ = check_batch_bounds(first_height, bodies.len(), 0)?;
+    let total_bytes = sum_batch_bytes(bodies)?;
+    check_batch_bounds(first_height, bodies.len(), total_bytes)
+}
+
+fn authorize_one<'a>(
+    verifier: &Verifier,
+    raw: &'a [u8],
+    height: u32,
+) -> Result<Authorized<'a>, Error> {
+    if height == 0 {
+        return Err(Error::Unsupported);
+    }
+    let view = block::decode(raw)?;
+    view.check_transaction_context(height)?;
+    for tx in view.transactions().iter() {
+        if tx.has_shielded() {
+            verifier.verify_serial(view.raw(), tx, height)?;
+        }
+    }
+    Ok(Authorized { view, height })
+}
+
+fn authorize_serial<'a>(
+    verifier: &Verifier,
+    bodies: &[&'a [u8]],
+    first_height: u32,
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let mut out: Vec<Authorized<'a>> = Vec::new();
+    if out.try_reserve_exact(bodies.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for idx in 0usize..bodies.len() {
+        let Some(body) = bodies.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let Ok(offset) = u32::try_from(idx) else {
+            return Err(Error::Limit);
+        };
+        let Some(height) = first_height.checked_add(offset) else {
+            return Err(Error::Unsupported);
+        };
+        let item = authorize_one(verifier, *body, height)?;
+        if out.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(out)
+}
+
+fn merge_ordered<'a>(
+    left: Result<Vec<Authorized<'a>>, Error>,
+    right: Result<Vec<Authorized<'a>>, Error>,
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let mut left_items = match left {
+        Ok(items) => items,
+        Err(err) => return Err(err),
+    };
+    let right_items = match right {
+        Ok(items) => items,
+        Err(err) => return Err(err),
+    };
+    if left_items.try_reserve_exact(right_items.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for item in right_items {
+        if left_items.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(left_items)
+}
+
+fn authorize_range<'a>(
+    verifier: &Verifier,
+    bodies: &[&'a [u8]],
+    first_height: u32,
+    depth: u8,
+) -> BatchOutcome<'a> {
+    let capped = effective_split_depth(depth);
+    if !can_split(bodies.len(), capped) {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    }
+    let Some(next_depth) = capped.checked_sub(1) else {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    };
+    let Some(mid) = split_mid(bodies.len()) else {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    };
+    let Ok(mid_u32) = u32::try_from(mid) else {
+        return BatchOutcome {
+            result: Err(Error::Limit),
+            spawned: 0,
+        };
+    };
+    let Some(right_height) = first_height.checked_add(mid_u32) else {
+        return BatchOutcome {
+            result: Err(Error::Unsupported),
+            spawned: 0,
+        };
+    };
+    let Some((left_bodies, right_bodies)) = bodies.split_at_checked(mid) else {
+        return BatchOutcome {
+            result: Err(Error::Corrupt),
+            spawned: 0,
+        };
+    };
+    let (left_out, right_out) = std::thread::join(
+        || authorize_range(verifier, left_bodies, first_height, next_depth),
+        || authorize_range(verifier, right_bodies, right_height, next_depth),
+    );
+    let BatchOutcome {
+        result: left_res,
+        spawned: left_spawned,
+    } = left_out;
+    let BatchOutcome {
+        result: right_res,
+        spawned: right_spawned,
+    } = right_out;
+    let spawned = 1usize
+        .saturating_add(left_spawned)
+        .saturating_add(right_spawned);
+    BatchOutcome {
+        result: merge_ordered(left_res, right_res),
+        spawned,
+    }
+}
+
+fn prepare_with_depth<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    depth: u8,
+) -> BatchOutcome<'a> {
+    if let Err(err) = check_batch_slice(first_height, bodies) {
+        return BatchOutcome {
+            result: Err(err),
+            spawned: 0,
+        };
+    }
+    let mut slices = Vec::new();
+    if slices.try_reserve_exact(bodies.len()).is_err() {
+        return BatchOutcome { result: Err(Error::Temporary), spawned: 0 };
+    }
+    for body in bodies { slices.push(body.as_slice()); }
+    authorize_range(verifier, slices.as_slice(), first_height, depth)
+}
+
+/// Authorize a set of immutable queue entries without copying block payloads.
+/// Each returned view borrows the original bytes, independent of the index.
+pub fn prepare_slices<'a>(
+    verifier: &Verifier, first_height: u32, bodies: &[&'a [u8]],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let _ = check_batch_bounds(first_height, bodies.len(), 0)?;
+    let mut total = 0usize;
+    for body in bodies { total = add_batch_bytes(total, body.len())?; }
+    let _ = check_batch_bounds(first_height, bodies.len(), total)?;
+    authorize_range(verifier, bodies, first_height, MAX_SPLIT_DEPTH).result
+}
+
+/// Authorize a bounded slice of already available block bodies using bounded
+/// binary-split parallelism (`std::thread::join` at depth <= 2, up to 4 total
+/// threads) with strictly serial per-transaction shielded verification.
+///
+/// Rejects empty slices, block count over `MAX_BLOCKS`, aggregate bytes over
+/// `MAX_BYTES` (or addition overflow), `first_height == 0`, and end-height
+/// overflow before spawning any job. Returns ordered `Authorized<'a>` views
+/// borrowing the exact input slices, or the deterministic first-in-block-order
+/// error. Does not certify PoW, PoN, parents, UTXOs, scripts, commitment
+/// trees, nullifiers, rewards, or publication.
+pub fn prepare<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_with_depth(verifier, first_height, bodies, MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Strictly single-threaded equivalent of `prepare` (spawns zero helper
+/// threads), enforcing identical bounds, checks, ordering, and error priority
+/// for differential verification and constrained execution.
+pub fn prepare_serial<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_with_depth(verifier, first_height, bodies, 0);
+    result
+}
+
+#[cfg(test)]
+mod tests;
