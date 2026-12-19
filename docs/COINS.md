@@ -12,7 +12,9 @@ At 16 runs, the next flush merges at least two neighboring runs before adding th
 
 New deltas and small merges target 16 KiB pages. Once the selected input pages total at least 512 MiB, the writer targets 64 KiB pages to limit index growth. The page budget can lower that target. This changes the size of output pages without increasing the index limits. If a run still exceeds its limits, publication stops.
 
-Successful merges retire replaced files only in the private workspace. A failed cleanup stops that writer with a temporary storage error. The archive remains available for independent recovery. For recovery, choose a new workspace and replay the durable archive. After the process exits, the remaining workspace files can be discarded.
+The writer never reuses a run ID once it has reserved it, even if the write fails. After a successful merge, it switches to the new runs before removing replaced files from the private workspace. If cleanup fails, the scratch layer count and flush counters may already have changed. The logical ledger stays at the same tip and generation. The writer reports a temporary storage error before staging another block or planning a rewind.
+
+To recover, choose a new workspace and replay the durable archive. After the process exits, the remaining workspace files can be discarded.
 
 The disk writer keeps an optional [transaction ID filter](../coinfilter/src/lib.rt) for each immutable run. It reads the whole run, including spent markers, checks the page and entry totals, and records each transaction ID regardless of output number. Only a definite absence skips that run. Every possible hit takes the ordinary ordered lookup path. An unchanged run can carry its filter across a flush if its file names, receipt and generation range match. A failed bitmap allocation leaves that run on the exact path. A failed disk check still stops the operation.
 
