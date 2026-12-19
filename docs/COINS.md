@@ -14,6 +14,12 @@ The authoritative table is still built by full archive replay. These packages ex
 * `coincompact` chooses a contiguous merge window by input bytes and generation order. Standalone compaction verifies totals on a full walk before creating output. The default cursor budget is 16 MiB. `compact_if_needed_with_page_budget` accepts up to 32 MiB for larger input sets. The writer also caps each output page at the budget used for readback. The incremental path accepts an open parent and checks every output entry, including deletions, against the selected input layers. It reads one extra output page, keeps the original files and leaves verification of unrelated pages to their next read.
 * `coinstore` exports the verified table into a fresh, private directory. It syncs the pages, index and manifest and installs them with Linux `RENAME_NOREPLACE`. A filesystem lacking this operation returns an error. Opening the export requires the matching archive receipt, generation, totals and an ordered comparison of every coin. An interrupted export is disposable. It does not change the archive.
 
+## Private scratch file lifetime
+
+Ordinary `Layers::flush` preserves all files. For a private workspace with a single writer, `flush_scratch` pins descriptors for each replaced run before switching the visible stack. It returns handles only after a successful switch. The owner first advances its group and releases old readers, then calls `reclaim`. Dropping the handles leaves the files alone.
+
+Each removal checks the private directory, canonical file names, device, inode, size and link count against the open descriptors. It removes only the selected index and pages and syncs the parent directory. Linux cannot combine the identity check and unlink into one operation. Exclusive ownership of this scratch directory is required. If cleanup stops partway through, an index may already be gone. Stop the writer and start again with a fresh workspace. The authoritative archive is separate.
+
 ## Reproduce a comparison
 
 Use a disposable archive created by the [replay procedure](REPLAY.md) and a fresh absolute output path. The output directory must not already exist.

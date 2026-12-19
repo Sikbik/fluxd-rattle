@@ -12,7 +12,8 @@
 //!   owned as `PathBuf`, pinned by open directory descriptor and `(dev, ino)`,
 //!   and rejects swapped, unlinked, symlinked, or archive-marker paths.
 //! - Allocates strictly increasing fresh run IDs starting at 1, consumes
-//!   allocated IDs even on failed writes, and never overwrites or deletes files.
+//!   allocated IDs even on failed writes. A flush preserves the old files.
+//!   Only explicit reclamation after a successful swap removes retired files.
 //! - Atomically replaces visible `manifest`, `snapshot`, and `stats` only after
 //!   all writes, reopens, and binding checks succeed.
 //! - Never mutates caller `coindelta::Group`, never performs full scans on
@@ -28,7 +29,7 @@ use std::path::{PathBuf, RefPath};
 
 use coincompact::{Compacted, compact_snapshot};
 use coindelta::Group;
-use coinfile::{RunPaths, classify_write_io_error};
+use coinfile::{RetiredRun, RunPaths, classify_write_io_error};
 use coinflush::{
     Flushed, check_flush_steps, check_group_before_compaction, check_next_run_id,
     check_parent_group_base, flush,
@@ -404,7 +405,69 @@ pub struct Layers {
     stats: Stats,
 }
 
+/// These are the exact old runs replaced by one successful scratch merge.
+/// Their parent and both files remain pinned. Dropping the handles leaves
+/// the files in place. Only the exclusive scratch owner may reclaim them.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Retirements {
+    runs: Vec<RetiredRun>,
+}
+
+impl Retirements {
+    pub fn len(&self) -> usize { self.runs.len() }
+
+    #[unconfined]
+    pub fn reclaim(self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for run in self.runs { run.remove()?; }
+        Ok(())
+    }
+}
+
+#[total]
+fn retirement_count(old: usize, new: usize, retired: usize) -> bool
+    ensures { result ≡ specs.retirement_count old new retired }
+{
+    new >= 2 && new <= old && old <= 256 && retired == old - new + 2
+}
+
 impl Layers {
+    // Compare the two verified run lists while the old descriptors are
+    // still held. Run IDs strictly increase and the paths are canonical.
+    #[unconfined]
+    fn pin_replaced(&self, next: &LayerManifest) -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let old = self.manifest.layers.as_slice();
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(old.len()).map_err(|_| Error::Temporary)?;
+        for (slot, layer) in old.iter().enumerate() {
+            let mut retained = false;
+            for entry in next.layers.iter() {
+                if entry.run_id() == layer.run_id() {
+                    if entry.paths != layer.paths || entry.receipt != layer.receipt
+                        || entry.base_generation != layer.base_generation {
+                        return Err(Error::Corrupt);
+                    }
+                    retained = true;
+                    break;
+                }
+                if entry.paths == layer.paths { return Err(Error::Corrupt); }
+            }
+            if retained { continue; }
+            let run = self.snapshot.run_at(slot).ok_or(Error::Corrupt)?;
+            let pinned = run.pin_retirement(&layer.paths)?;
+            runs.try_push(pinned).map_err(|_| Error::Temporary)?;
+        }
+        if !retirement_count(old.len(), next.layers.len(), runs.len()) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Retirements { runs })
+    }
+
     /// Initialize a new replay-only layer manager starting at verified empty
     /// mainnet genesis (zero totals, generation 0, zero layers; no external
     /// snapshot import) inside the already-created private directory `dir`.
@@ -546,12 +609,41 @@ impl Layers {
     pub fn flush(&mut self, group: &Group, next_tip: [u8; 32]) -> Result<(), Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
     {
+        let _ = self.flush_inner(group, next_tip, false)?;
+        Ok(())
+    }
+
+    /// Exclusive private scratch only. Return pinned handles after swapping
+    /// the visible stack. The owner must finish advancing its group before
+    /// reclamation and halt on any subsequent cleanup failure.
+    #[unconfined]
+    pub fn flush_scratch(&mut self, group: &Group, next_tip: [u8; 32])
+        -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.flush_inner(group, next_tip, true)
+    }
+
+    #[unconfined]
+    fn flush_inner(&mut self, group: &Group, next_tip: [u8; 32], retire: bool)
+        -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
         verify_root_dir(
             &self.root_dir,
             self.dir.as_path(),
             self.root_dev,
             self.root_ino,
         )?;
+        if retire {
+            // Check before taking a run ID or writing a compacted layer.
+            // The pins check the parent again before any unlink.
+            let meta = match self.root_dir.metadata() {
+                Ok(m) => m,
+                Err(err) => return Err(classify_write_io_error(&err)),
+            };
+            coinfile::check_retire_dir_metadata(meta.is_dir(), meta.mode())?;
+        }
         if next_tip == [0u8; 32] {
             return Err(Error::Malformed);
         }
@@ -682,7 +774,13 @@ impl Layers {
             self.root_ino,
         )?;
 
-        // Atomic visible state replacement: no fallible operations remain.
+        let removed = if retire && needs_compaction {
+            self.pin_replaced(&flushed.manifest)?
+        } else {
+            Retirements { runs: Vec::new() }
+        };
+
+        // No fallible operations remain before the new stack is visible.
         self.manifest = flushed.manifest;
         self.snapshot = flushed.snapshot;
         self.stats = Stats {
@@ -690,6 +788,6 @@ impl Layers {
             compactions: next_compactions,
             file_bytes_written: next_bytes,
         };
-        Ok(())
+        Ok(removed)
     }
 }
