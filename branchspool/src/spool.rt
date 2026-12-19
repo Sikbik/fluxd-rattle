@@ -1,8 +1,9 @@
 //! Anonymous / immediately-unlinked temporary branch block spool and
 //! `archive::BlockSource` implementation.
 //!
-//! Stages untrusted raw candidate blocks sequentially on disk while holding only
-//! a fixed-size per-slot descriptor table in memory. Does not verify consensus
+//! Stages untrusted raw candidate blocks or already-decoded immutable
+//! `block::OwnedBlock` bodies sequentially on disk while holding only a
+//! fixed-size per-slot descriptor table in memory. Does not verify consensus
 //! rules beyond `block::decode` structural/Merkle parsing and pinned slot
 //! identity/parent linkage, and never grants publication permission.
 
@@ -23,9 +24,91 @@ use crate::rules::{
     PRIVATE_FILE_MODE, SessionPin, SlotReceipt, SpoolConfig, SpoolStats, check_append_budget,
     check_block_len, check_branch_heights, check_created_private_metadata,
     check_file_identity_stable, check_generation, check_scratch_dir_path, check_slot_read_extent,
-    check_unlinked_private_metadata, checked_add_usize, checked_sub_usize, classify_disk_io_error,
-    format_spool_filename, is_tmpfile_unsupported_io_error, resize_bytes, slot_height_checked,
+    check_unlinked_private_metadata, check_verified_header_bounds, checked_add_usize,
+    checked_sub_usize, classify_disk_io_error, format_spool_filename,
+    is_tmpfile_unsupported_io_error, resize_bytes, slot_height_checked,
 };
+
+#[derive(Clone, Copy)]
+struct StageSlotPlan {
+    index: usize,
+    height: u32,
+    expected_id: [u8; 32],
+    expected_prev: [u8; 32],
+    raw_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedCandidate<'a> {
+    raw: &'a [u8],
+    id: [u8; 32],
+    prev: [u8; 32],
+    is_pon: bool,
+}
+
+fn read_owned_header(body: &block::OwnedBlock) -> Result<header::Header, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw = body.raw();
+    if body.retained_metadata_bytes() > 0 {
+        let (hdr, view_len) = {
+            let view = match body.view() {
+                Ok(view) => view,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            (*view.header(), view.raw().len())
+        };
+        if view_len != raw.len() {
+            return Err(Error::Corrupt);
+        }
+        return Ok(hdr);
+    }
+    let mut pos: usize = 0;
+    match header::decode(raw, &mut pos) {
+        Ok(hdr) => Ok(hdr),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+impl<'a> VerifiedCandidate<'a> {
+    fn decode_raw(raw: &'a [u8]) -> Result<VerifiedCandidate<'a>, Error> {
+        let hdr = {
+            let decoded = block::decode(raw)?;
+            *decoded.header()
+        };
+        check_verified_header_bounds(hdr.start, hdr.end, raw.len())?;
+        Ok(VerifiedCandidate {
+            raw,
+            id: hdr.id,
+            prev: hdr.prev,
+            is_pon: hdr.is_pon(),
+        })
+    }
+
+    fn from_owned(
+        body: &'a block::OwnedBlock,
+        expected_id: [u8; 32],
+    ) -> Result<VerifiedCandidate<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let sealed_id = body.id();
+        if sealed_id != expected_id {
+            return Err(Error::Stale);
+        }
+        let raw = body.raw();
+        let hdr = read_owned_header(body)?;
+        if hdr.id != sealed_id {
+            return Err(Error::Corrupt);
+        }
+        check_verified_header_bounds(hdr.start, hdr.end, raw.len())?;
+        Ok(VerifiedCandidate {
+            raw,
+            id: hdr.id,
+            prev: hdr.prev,
+            is_pon: hdr.is_pon(),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StoredSlot {
@@ -631,22 +714,15 @@ impl BranchSpool {
         verify_backing_file(&self.file, self.file_dev, self.file_ino, self.written_bytes)
     }
 
-    /// Stage one candidate raw block into slot `index` (out-of-order delivery allowed).
-    ///
-    /// Checks generation, slot bounds, duplicate occupancy, 2,000,000-byte limit,
-    /// full `block::decode` exact wire/Merkle parsing, exact `id`/`prev` linkage,
-    /// and local byte budget strictly before appending sequentially to disk.
-    ///
-    /// Input, identity, duplicate, and budget rejections leave the spool healthy
-    /// and write zero bytes. Disk I/O or backing-file faults latch `is_failed()`
-    /// and report `Corrupt` or `Temporary`, never `Invalid`.
-    #[unconfined]
-    pub fn stage_block(
-        &mut self,
+    #[total]
+    fn prepare_stage_slot(
+        &self,
         generation: u64,
         index: usize,
-        raw: &[u8],
-    ) -> Result<SlotReceipt, Error> {
+        raw_len: usize,
+    ) -> Result<StageSlotPlan, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
         if self.failed {
             return Err(Error::Temporary);
         }
@@ -667,40 +743,58 @@ impl BranchSpool {
             None => return Err(Error::Malformed),
         }
 
-        let raw_len_u32 = check_block_len(raw.len())?;
-        let (hdr_id, hdr_prev, is_pon) = {
-            let decoded = block::decode(raw)?;
-            let hdr = decoded.header();
-            (hdr.id, hdr.prev, hdr.is_pon())
-        };
-        if hdr_id != expected_id || hdr_prev != expected_prev {
+        let raw_len_u32 = check_block_len(raw_len)?;
+        Ok(StageSlotPlan {
+            index,
+            height,
+            expected_id,
+            expected_prev,
+            raw_len: raw_len_u32,
+        })
+    }
+
+    #[unconfined]
+    fn commit_stage_slot(
+        &mut self,
+        plan: StageSlotPlan,
+        candidate: VerifiedCandidate<'_>,
+    ) -> Result<SlotReceipt, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if candidate.raw.len() != (plan.raw_len as usize) {
+            return Err(Error::Corrupt);
+        }
+        if candidate.id != plan.expected_id || candidate.prev != plan.expected_prev {
             return Err(Error::Stale);
         }
 
         let offset = self.written_bytes;
-        let next_written = check_append_budget(offset, raw_len_u32, self.max_bytes)?;
+        let next_written = check_append_budget(offset, plan.raw_len, self.max_bytes)?;
         let next_staged = checked_add_usize(self.staged_count, 1, Error::Limit)?;
         if next_staged > self.slots.len() {
             return Err(Error::Corrupt);
         }
 
-        let raw_digest = digest::sha256d(raw);
-        if let Err(err) = self.check_backing_file() {
-            self.failed = true;
-            return Err(err);
+        let raw_digest = digest::sha256d(candidate.raw);
+        match self.check_backing_file() {
+            Ok(()) => {}
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
         }
 
         self.failed = true;
-        write_all_at_checked(&self.file, raw, offset)?;
+        write_all_at_checked(&self.file, candidate.raw, offset)?;
         verify_backing_file(&self.file, self.file_dev, self.file_ino, next_written)?;
-        let Some(slot) = self.slots.as_mut_slice().get_mut(index) else {
+        let Some(slot) = self.slots.as_mut_slice().get_mut(plan.index) else {
             return Err(Error::Corrupt);
         };
         slot.stored = Some(StoredSlot {
             offset,
-            byte_len: raw_len_u32,
+            byte_len: plan.raw_len,
             raw_digest,
-            is_pon,
+            is_pon: candidate.is_pon,
         });
         self.written_bytes = next_written;
         self.staged_count = next_staged;
@@ -708,15 +802,60 @@ impl BranchSpool {
 
         Ok(SlotReceipt {
             generation: self.generation,
-            index,
-            height,
-            id: expected_id,
-            prev: expected_prev,
+            index: plan.index,
+            height: plan.height,
+            id: plan.expected_id,
+            prev: plan.expected_prev,
             offset,
-            byte_len: raw_len_u32,
+            byte_len: plan.raw_len,
             raw_digest,
-            is_pon,
+            is_pon: candidate.is_pon,
         })
+    }
+
+    /// Stage one candidate raw block into slot `index` (out-of-order delivery allowed).
+    ///
+    /// Checks generation, slot bounds, duplicate occupancy, 2,000,000-byte limit,
+    /// full `block::decode` exact wire/Merkle parsing, exact `id`/`prev` linkage,
+    /// and local byte budget strictly before appending sequentially to disk.
+    ///
+    /// Input, identity, duplicate, and budget rejections leave the spool healthy
+    /// and write zero bytes. Disk I/O or backing-file faults latch `is_failed()`
+    /// and report `Corrupt` or `Temporary`, never `Invalid`.
+    #[unconfined]
+    pub fn stage_block(
+        &mut self,
+        generation: u64,
+        index: usize,
+        raw: &[u8],
+    ) -> Result<SlotReceipt, Error> {
+        let plan = self.prepare_stage_slot(generation, index, raw.len())?;
+        let candidate = VerifiedCandidate::decode_raw(raw)?;
+        self.commit_stage_slot(plan, candidate)
+    }
+
+    /// Stage one already-decoded immutable `block::OwnedBlock` into slot `index`
+    /// without repeating full `block::decode` transaction/Merkle parsing.
+    ///
+    /// Uses the retained header via `body.view()` when metadata was retained within
+    /// budget, or decodes only the header prefix of `body.raw()` and cross-checks
+    /// `body.id()` when metadata was not retained. Enforces the exact same session
+    /// generation, retirement, slot bounds, duplicate occupancy, 2,000,000-byte cap,
+    /// `id`/`prev` linkage, local byte budget, full-byte `sha256d` digest, backing-file
+    /// verification, and readback checks as `stage_block`, and confers no consensus
+    /// validation verdict or publication permission.
+    #[unconfined]
+    pub fn stage_owned(
+        &mut self,
+        generation: u64,
+        index: usize,
+        body: &block::OwnedBlock,
+    ) -> Result<SlotReceipt, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let plan = self.prepare_stage_slot(generation, index, body.raw().len())?;
+        let candidate = VerifiedCandidate::from_owned(body, plan.expected_id)?;
+        self.commit_stage_slot(plan, candidate)
     }
 
     /// Read back exact staged raw bytes for slot `index` under pinned `generation`,
