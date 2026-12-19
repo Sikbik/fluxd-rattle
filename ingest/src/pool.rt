@@ -1,0 +1,492 @@
+//! Fair bounded polling of independent outbound peers. No message can extend
+//! the progress clock except a durable, fully checked archive publication.
+use crate::{Download, Link, Progress, archive_config, reject_response};
+use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
+                    epoch, local_link, progress_deadline};
+use archive::Archive;
+use manifest::Receipt;
+use outcome::Error;
+use std::fs;
+use std::path::RefPath;
+use std::time::{Duration, Instant};
+
+pub const MAX_LINKS: usize = 16;
+const PUBLICATION_BLOCKS: usize = 32;
+const PUBLICATION_BYTES: usize = 16_777_216;
+const POLL_MS: u32 = 25;
+const READ_SLICE_MS: u64 = 40;
+const HEADER_WAIT_MS: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncReport {
+    pub tip: Receipt,
+    pub peers: usize,
+    pub disconnected: usize,
+    pub header_requests: u64,
+    pub block_requests: u64,
+    pub requested_blocks: u64,
+    pub publications: u64,
+    pub max_publication: usize,
+    pub requeued: u64,
+    pub hedges: u64,
+    pub hedges_won: u64,
+    pub peak_reserved_bytes: usize,
+}
+
+impl SyncReport {
+    fn new(tip: Receipt, peers: usize) -> SyncReport {
+        SyncReport {
+            tip, peers, disconnected: 0, header_requests: 0, block_requests: 0,
+            requested_blocks: 0, publications: 0, max_publication: 0,
+            requeued: 0, hedges: 0, hedges_won: 0, peak_reserved_bytes: 0,
+        }
+    }
+}
+
+#[total]
+fn pool_size(count: usize) -> bool
+    ensures { result ≡ specs.pool_size count }
+{
+    count > 0 && count <= MAX_LINKS
+}
+
+#[total]
+fn group_full(blocks: usize, bytes: usize) -> bool
+    ensures { result ≡ specs.group_full blocks bytes }
+{
+    blocks >= PUBLICATION_BLOCKS || bytes >= PUBLICATION_BYTES
+}
+
+#[total]
+fn refill_window(outstanding: usize, window: usize, idle: bool) -> bool
+    ensures { result ≡ specs.refill_window outstanding window idle }
+{
+    idle || outstanding <= window / 2
+}
+
+/// Wait for a useful request instead of sending a single hash each time
+/// another frame lands. Never delay a missing parent or an available hedge.
+#[total]
+fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bool) -> bool
+    ensures { result ≡ specs.chunk_ready slots pending idle frontier }
+{
+    idle || frontier || pending <= slots || slots >= 8
+}
+
+#[derive(Drop)]
+struct Pool {
+    peers: Vec<Link>,
+    waiting: Option<(u64, u64)>,
+    cursor: usize,
+    started: Instant,
+    local_ms: u64,
+    last_progress: u64,
+    report: SyncReport,
+    last_error: Error,
+}
+
+impl Pool {
+    #[unconfined]
+    fn ticks(&self) -> Result<u64, Error> {
+        Ok(active_elapsed(elapsed_ms(self.started)?, self.local_ms))
+    }
+
+    #[unconfined]
+    fn account_local(&mut self, start: Instant) -> Result<(), Error> {
+        self.local_ms = self.local_ms.saturating_add(elapsed_ms(start)?);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn remove(&mut self, download: &mut Download, index: usize, error: Error) -> Result<(), Error> {
+        let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+        if matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
+            self.waiting = None;
+        }
+        let before = download.stats().pending_blocks;
+        let _ = download.detach(link);
+        self.count_returns(download, before);
+        let _ = self.peers.swap_remove(index);
+        self.report.disconnected = self.report.disconnected.saturating_add(1);
+        self.last_error = error;
+        Ok(())
+    }
+
+    fn count_returns(&mut self, download: &Download, before: usize) {
+        let returned = download.stats().pending_blocks.saturating_sub(before);
+        self.report.requeued = self.report.requeued.saturating_add(returned as u64);
+    }
+
+    #[unconfined]
+    fn ask_headers(&mut self, download: &mut Download, store: &Archive, now: u64)
+        -> Result<(), Error>
+    {
+        if let Some((peer, when)) = self.waiting {
+            if now.saturating_sub(when) < HEADER_WAIT_MS { return Ok(()); }
+            self.waiting = None;
+            for i in 0..self.peers.len() {
+                if self.peers.get(i).ok_or(Error::Corrupt)?.id() == peer {
+                    self.remove(download, i, Error::Temporary)?;
+                    break;
+                }
+            }
+        }
+        if self.peers.is_empty() { return Err(self.last_error); }
+        let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
+        let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+        let id = link.id();
+        let end = transport::deadline(Duration::from_millis(HEADER_WAIT_MS))?;
+        match download.request_headers(store, link, end) {
+            Ok(()) => {
+                self.waiting = Some((id, now));
+                self.report.header_requests = self.report.header_requests.saturating_add(1);
+            }
+            Err(err) => {
+                if !link.failed() { return Err(err); }
+                self.remove(download, index, err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A valid large frame may be waiting for space. Prefer publishing a
+    /// ready prefix, then return distant lookahead to the request queue.
+    fn pressure(&self, download: &Download, now: u64) -> bool {
+        let stats = download.stats();
+        let free = download.queue.config().max_total_bytes.saturating_sub(stats.total_reserved_bytes);
+        if free < params::MAX_BLOCK_BYTES && download.queue.frontier_hedge_due(now) {
+            return true;
+        }
+        for link in self.peers.as_slice() {
+            if link.retained_bytes() != 0 && !download.frame_fits(link) { return true; }
+        }
+        false
+    }
+
+    fn relieve(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+        let count = download.stats().buffered_blocks;
+        for _ in 0..count {
+            if !self.pressure(download, now) || !download.release_lookahead()? { break; }
+            self.report.requeued = self.report.requeued.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// If no supplier can fetch a competing root, temporarily set its
+    /// uncommitted subtree aside. Never suppress an active-chain ancestor.
+    fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
+        let Some(root) = download.graph.best_branch_root()? else { return Ok(false); };
+        if root.header.prev == download.connected().header.id { return Ok(false); }
+        download.graph.abandon_branch(&root.header.id, now, HEADER_WAIT_MS)?;
+        let next = download.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        download.reset_to(next)?;
+        download.follow_best()?;
+        self.waiting = None;
+        Ok(true)
+    }
+
+    /// Request useful chunks instead of topping up a nearly full window on
+    /// every reply. When the tail stalls an idle peer can take a timed hedge.
+    #[unconfined]
+    fn schedule(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+        let count = self.peers.len();
+        for offset in 0..count {
+            if self.peers.is_empty() { break; }
+            let index = self.cursor.wrapping_add(offset).checked_rem(self.peers.len())
+                .ok_or(Error::Corrupt)?;
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            let peer = download.queue.peer_snapshot(link.id()).ok_or(Error::Stale)?;
+            let stats = download.stats();
+            let idle = stats.in_flight_blocks == 0;
+            let cfg = download.queue.config();
+            let window = peer.window_blocks.min(cfg.max_in_flight_per_peer_bytes / params::MAX_BLOCK_BYTES);
+            let hedge = download.queue.frontier_hedge_due(now);
+            if !hedge && !refill_window(peer.in_flight_blocks, window, idle) { continue; }
+            let slots = cfg.max_total_bytes.saturating_sub(stats.total_reserved_bytes)
+                / params::MAX_BLOCK_BYTES;
+            let frontier = matches!(download.queue.block_snapshot(stats.next_connect_height),
+                Some(ticket) if ticket.state == scheduler::BlockState::Pending);
+            if !hedge && !chunk_ready(slots, stats.pending_blocks, idle, frontier) { continue; }
+            if hedge {
+                let first = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
+                let entry = download.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
+                if entry.assigned_peer == Some(link.id()) { continue; }
+            }
+            let end = transport::deadline(Duration::from_millis(1_000))?;
+            match download.request_blocks(link, now, peer.window_blocks, end) {
+                Ok(0) => {}
+                Ok(items) => {
+                    self.report.block_requests = self.report.block_requests.saturating_add(1);
+                    self.report.requested_blocks = self.report.requested_blocks.saturating_add(items as u64);
+                }
+                Err(err) => {
+                    if !link.failed() && download.queue.peer_snapshot(link.id()).is_some() {
+                        return Err(err);
+                    }
+                    self.remove(download, index, err)?;
+                }
+            }
+        }
+        self.cursor = self.cursor.wrapping_add(1);
+        let stats = download.stats();
+        self.report.peak_reserved_bytes = self.report.peak_reserved_bytes.max(stats.total_reserved_bytes);
+        Ok(())
+    }
+
+    /// Accept at most one complete frame per ready link per round. Attempt
+    /// removals in descending order so a swapped-in link was already served.
+    #[unconfined]
+    fn read_round(&mut self, download: &mut Download) -> Result<usize, Error> {
+        let ready = {
+            let first = self.peers.first().ok_or(self.last_error)?;
+            let mut streams = [first.stream(); MAX_LINKS];
+            let mut indices = [0usize; MAX_LINKS];
+            let mut n = 0usize;
+            for (i, link) in self.peers.iter().enumerate() {
+                if !download.frame_fits(link) { continue; }
+                *streams.get_mut(n).ok_or(Error::Corrupt)? = link.stream();
+                *indices.get_mut(n).ok_or(Error::Corrupt)? = i;
+                n = n.checked_add(1).ok_or(Error::Corrupt)?;
+            }
+            if n == 0 { return Err(Error::Limit); }
+            let active = streams.get(..n).ok_or(Error::Corrupt)?;
+            let mask = transport::readable_mask(active, POLL_MS)?;
+            let mut ready = 0u32;
+            for slot in 0..n {
+                if mask & transport::poll_slot_bit(slot) != 0 {
+                    ready |= transport::poll_slot_bit(*indices.get(slot).ok_or(Error::Corrupt)?);
+                }
+            }
+            ready
+        };
+        if ready == 0 { return Ok(0); }
+        let mut frames = 0usize;
+        for index in (0..self.peers.len()).rev() {
+            if ready & transport::poll_slot_bit(index) == 0 { continue; }
+            let now = self.ticks()?;
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            let id = link.id();
+            let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+            let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
+            let pending = download.stats().pending_blocks;
+            let event = download.receive_at(link, now, epoch()?, end, Some(start), None);
+            match event {
+                Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
+                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                        self.waiting = None;
+                        if n == 0 && download.stats().tracked_blocks == 0 {
+                            self.remove(download, index, Error::Incomplete)?;
+                        }
+                    }
+                }
+                Ok(Progress::UnknownParent) => {
+                    // An unsolicited header can arrive ahead of its parent.
+                    // Ask again from a checked locator, keeping the link.
+                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                        self.waiting = None;
+                        self.cursor = self.cursor.wrapping_add(1);
+                    }
+                }
+                Ok(Progress::Requeued(n)) => {
+                    self.report.requeued = self.report.requeued.saturating_add(n as u64);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let gone = link.failed() || download.queue.peer_snapshot(id).is_none();
+                    if !gone && matches!(err, Error::Stale | Error::Temporary) {
+                        continue;
+                    }
+                    if err == Error::Limit && !gone && !download.frame_fits(link) {
+                        continue;
+                    }
+                    if err == Error::Corrupt || (err == Error::Limit && !gone) {
+                        return Err(err);
+                    }
+                    self.count_returns(download, pending);
+                    self.remove(download, index, err)?;
+                }
+            }
+            frames = frames.saturating_add(1);
+        }
+        Ok(frames)
+    }
+
+    #[unconfined]
+    fn flush(&mut self, download: &mut Download, store: &mut Archive, force: bool)
+        -> Result<bool, Error>
+    {
+        let stats = download.stats();
+        let ready = match download.queue.earliest_missing_height() {
+            Some(height) => height.saturating_sub(stats.next_connect_height) as usize,
+            None => stats.buffered_blocks,
+        };
+        if ready == 0 || (!force && !group_full(ready, stats.buffered_bytes)) {
+            return Ok(false);
+        }
+        let next = stats.next_connect_height;
+        let replace = next <= self.report.tip.height;
+        // A branch switch cannot expose an intermediate losing suffix.
+        let (blocks, bytes) = if replace {
+            (archive::MAX_BATCH_BLOCKS, download.queue.config().max_buffered_bytes)
+        } else {
+            (PUBLICATION_BLOCKS, PUBLICATION_BYTES)
+        };
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let result = download.commit_batch(store, blocks, bytes);
+        self.account_local(start)?;
+        match result {
+            Ok(Some(tip)) => {
+                let size = tip.height.checked_sub(next).ok_or(Error::Corrupt)?;
+                self.report.max_publication = self.report.max_publication.max((size as usize).saturating_add(1));
+                self.report.tip = tip;
+                self.report.publications = self.report.publications.saturating_add(1);
+                self.last_progress = self.ticks()?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                if !reject_response(err) { return Err(err); }
+                download.require_anchor(store)?;
+                self.last_error = err;
+                self.report.requeued = self.report.requeued.saturating_add(1);
+                Ok(false)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn drive(&mut self, store: &mut Archive, target: u32) -> Result<SyncReport, Error> {
+        let mut download = Download::resume(store, archive_config())?;
+        download.target = target;
+        for link in self.peers.as_slice() { download.attach(link)?; }
+        let mut frames = 0usize;
+        let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
+            .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT);
+        self.last_progress = self.ticks()?;
+        for _ in 0..steps {
+            if self.report.tip.height == target {
+                store.check_snapshot()?;
+                download.require_anchor(store)?;
+                let hedge = download.hedge_stats();
+                self.report.hedges = hedge.hedges_scheduled;
+                self.report.hedges_won = hedge.hedges_won;
+                return Ok(self.report);
+            }
+            if self.report.tip.height > target { return Err(Error::Corrupt); }
+            let now = self.ticks()?;
+            let expired = download.expire(now);
+            self.report.requeued = self.report.requeued.saturating_add(expired as u64);
+            let stats = download.stats();
+            let idle = stats.in_flight_blocks == 0 && stats.pending_blocks == 0;
+            let pressure = self.pressure(&download, now);
+            if self.flush(&mut download, store, idle || pressure || self.peers.is_empty())? {
+                frames = 0;
+                continue;
+            }
+            if self.peers.is_empty() { return Err(self.last_error); }
+            if now.saturating_sub(self.last_progress) >= PROGRESS_MS { return Err(Error::Temporary); }
+            if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
+            if pressure { self.relieve(&mut download, now)?; }
+            if download.stats().tracked_blocks == 0 {
+                self.ask_headers(&mut download, store, now)?;
+            } else {
+                self.schedule(&mut download, now)?;
+                if download.stats().in_flight_blocks == 0 {
+                    if self.flush(&mut download, store, true)? {
+                        frames = 0;
+                        continue;
+                    }
+                    // A timeout is retryable. While all eligible suppliers
+                    // cool down, continue polling and enforce progress time.
+                    if download.queue.frontier_retry_at(now).is_none() {
+                        if self.try_alternate(&mut download, now)? { continue; }
+                        return Err(self.last_error);
+                    }
+                }
+            }
+            if !self.peers.is_empty() {
+                frames = frames.saturating_add(self.read_round(&mut download)?);
+            }
+        }
+        Err(Error::Limit)
+    }
+}
+
+/// Connect only to explicitly listed 127.0.0.1 ports. No peer message can
+/// initiate a dial. An empty or duplicate entry fails before any connection.
+#[unconfined]
+pub fn sync_peers_loopback(
+    path: RefPath<'_>, ports: &[u16], target: u32,
+) -> Result<SyncReport, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    if !pool_size(ports.len()) { return Err(Error::Limit); }
+    for (i, port) in ports.iter().enumerate() {
+        if *port == 0 || ports.get(..i).ok_or(Error::Corrupt)?.contains(port) {
+            return Err(Error::Malformed);
+        }
+    }
+    let mut height = 0u32;
+    let mut existing = None;
+    if fs::exists(path).map_err(|_| Error::Temporary)? {
+        let store = Archive::recover(path)?;
+        let head = store.head()?;
+        if head.height > target { return Err(Error::Stale); }
+        if head.height == target { return Ok(SyncReport::new(head, 0)); }
+        height = head.height;
+        existing = Some(store);
+    }
+    let mut peers = Vec::new();
+    peers.try_reserve_exact(ports.len()).map_err(|_| Error::Temporary)?;
+    let mut last_error = Error::Incomplete;
+    for (i, &port) in ports.iter().enumerate() {
+        match local_link((i as u64).saturating_add(1), port, height) {
+            Ok(link) => peers.push(link),
+            Err(err) => last_error = err,
+        }
+    }
+    if peers.is_empty() { return Err(last_error); }
+    let count = peers.len();
+    // Never create an archive before independently validating genesis.
+    if existing.is_none() {
+        for _ in 0..count {
+            let link = peers.first_mut().ok_or(last_error)?;
+            let result = link.fetch_genesis_bytes(progress_deadline()?);
+            match result {
+                Err(err) => last_error = err,
+                Ok(raw) => match connect::origin(&raw) {
+                    Ok(ready) => {
+                        existing = Some(Archive::create(path, &ready)?);
+                        break;
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+            let _ = peers.swap_remove(0);
+        }
+    }
+    let mut store = existing.ok_or(last_error)?;
+    let mut report = SyncReport::new(store.head()?, count);
+    report.disconnected = count.saturating_sub(peers.len());
+    if report.tip.height == target { return Ok(report); }
+    let mut pool = Pool {
+        peers, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
+        last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
+    };
+    pool.drive(&mut store, target)
+}
+
+#[test]
+fn refill_waits_for_room_except_at_a_gap_or_tail() {
+    assert!(!chunk_ready(7, 32, false, false));
+    assert!(chunk_ready(8, 32, false, false));
+    assert!(chunk_ready(3, 3, false, false));
+    assert!(chunk_ready(0, 0, false, false));
+    assert!(chunk_ready(0, 9, false, true));
+    assert!(chunk_ready(0, 9, true, false));
+    assert!(refill_window(8, 16, false));
+    assert!(!refill_window(9, 16, false));
+    assert!(refill_window(9, 16, true));
+    assert!(!group_full(31, 16_777_215));
+    assert!(group_full(32, 0));
+    assert!(group_full(1, 16_777_216));
+}

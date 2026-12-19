@@ -2,9 +2,9 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Offline development checkpoint.** The archive now verifies and connects blocks from genesis. A replay through Flux mainnet height 5,500 checked 5,501 blocks and 11,141 transactions against 147 reference states. It verified historical Sprout proofs starting at height 110. The [replay procedure](docs/REPLAY.md) includes a four-block rollback and recovery exercise. This early prefix does not cover Acadia, FluxNode activation or PoN. The daemon CLI still only inspects mainnet rules in this checkpoint.
+**Loopback development checkpoint.** The CLI validates genesis, syncs from explicitly configured loopback peers and verifies committed history on restart. The [offline replay](docs/REPLAY.md) through Flux mainnet height 5,500 checked 5,501 blocks and 11,141 transactions against 147 reference states. Historical Sprout proofs begin at height 110. This prefix stops before Acadia, FluxNode activation and PoN. Public discovery, sustained mainnet operation and explorer serving are still in development.
 
-We use fluxd-rust for engineering and performance comparisons. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
+We use [fluxd-rust as the engineering and performance baseline](docs/FEATURES.md). Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
 
 [Implementation plan](docs/PLAN.md) · [Performance protocol](docs/BENCHMARKS.md) · [Fixture manifest](testdata/fluxd-rust.sha256)
 
@@ -36,6 +36,29 @@ bazel-bin/fluxd_rattle rules 2020000
 The last command should print `mainnet height=2020000 consensus=PoN reorg_limit=5000`. The limit is a rejection threshold based on the active tip. An unsigned decimal height is required.
 
 While the compiler builds, `bazel build --nobuild //:fluxd_rattle //:cli_test //params:params_test` checks target analysis only. Passing analysis says nothing about compilation, proofs or runtime behavior.
+
+## Run a loopback sync
+
+Start one or more copies of the [fixture peer](fixturepeer/src/main.rt) in separate terminals with the pinned [replay corpus](docs/REPLAY.md). Each server accepts one client. Port zero selects a free IPv4 loopback port.
+
+```sh
+bazel build //:fluxd_rattle //fixturepeer:fixturepeer_runner //chainreplay:chainreplay_runner
+bazel-bin/fixturepeer/fixturepeer_runner 0 114 reversed-ping < "$corpus/blocks.dat"
+```
+
+Set `ports` to one printed port or to a comma-separated list of up to 16 distinct ports. For a retry exercise, start a peer in `bad-body:5` mode first and a second peer in `default` mode. Put the first port first.
+
+```sh
+scratch="$(mktemp -d)"
+bazel-bin/fluxd_rattle sync-peers "$scratch/archive" "$ports" 114
+bazel-bin/fluxd_rattle recover "$scratch/archive"
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/chainreplay/chainreplay_runner --check-readonly "$scratch/archive" 114
+```
+
+The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command groups contiguous bodies, checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
+
+For offline maintenance, `genesis` checks the embedded block, `init NEW_DIR` creates an archive at genesis and `append DIR` takes one raw block on standard input. Use absolute paths in a disposable directory. `recover DIR` replays committed history under the writer lock before it repairs any uncommitted tail.
 
 ## Check the reference inputs
 

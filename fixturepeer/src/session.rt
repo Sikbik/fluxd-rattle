@@ -11,8 +11,8 @@ use peer::{EncodedMessage, NetAddr, VersionPayload};
 use std::collections::BTreeMap;
 
 use super::{
-    Corpus, PeerConfig, PeerMode, ServerPhase, SessionStats, config_valid, sanitize_outcome,
-    server_phase_allows,
+    CloseReason, Corpus, FaultKind, MAX_TRACKED_UNKNOWN_HASHES, PeerConfig, PeerMode, ServerPhase,
+    SessionStats, config_valid, sanitize_outcome, server_phase_allows,
 };
 
 /// Subversion string advertised by the local loopback fixture peer.
@@ -30,6 +30,10 @@ pub const DEFAULT_FEEFILTER_RATE: u64 = 1_000;
 pub enum Reply {
     Message(EncodedMessage),
     BlockHeight(u32),
+    BadBlockHeight(u32),
+    PartialBlockHeight { height: u32, pause_ms: u64 },
+    TruncatedBlockHeight(u32),
+    DelayMs(u64),
 }
 
 /// Builds a 9-byte BIP 152 `sendcmpct` control message (`announce`, `version`).
@@ -84,6 +88,14 @@ pub struct PeerSession {
     client_prefers_headers: bool,
     pending_ping: Option<u64>,
     handshake_frames: usize,
+    block_requests: BTreeMap<u32, usize>,
+    delivered_blocks: BTreeMap<u32, usize>,
+    unknown_requests: BTreeMap<[u8; 32], usize>,
+    bad_body_sent: bool,
+    last_headers_count: usize,
+    last_notfound_count: usize,
+    last_notfound_fault_count: usize,
+    last_healthy_after_fault: Option<u32>,
     stats: SessionStats,
 }
 
@@ -110,6 +122,14 @@ impl PeerSession {
             client_prefers_headers: false,
             pending_ping: None,
             handshake_frames: 0,
+            block_requests: BTreeMap::new(),
+            delivered_blocks: BTreeMap::new(),
+            unknown_requests: BTreeMap::new(),
+            bad_body_sent: false,
+            last_headers_count: 0,
+            last_notfound_count: 0,
+            last_notfound_fault_count: 0,
+            last_healthy_after_fault: None,
             stats: SessionStats::empty(),
         })
     }
@@ -120,6 +140,10 @@ impl PeerSession {
 
     pub fn is_ready(&self) -> bool {
         matches!(self.phase, ServerPhase::Ready)
+    }
+
+    pub fn is_fault_done(&self) -> bool {
+        matches!(self.phase, ServerPhase::FaultDone)
     }
 
     pub fn client_wants_addrv2(&self) -> bool {
@@ -156,6 +180,24 @@ impl PeerSession {
         Ok(())
     }
 
+    pub(crate) fn note_partial_wire_sent(&mut self, wire_bytes: usize) {
+        self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(wire_bytes as u64);
+    }
+
+    pub(crate) fn note_truncated_wire_sent(&mut self, wire_bytes: usize) -> Result<(), Error> {
+        let Some(next) = self.stats.bytes_sent.checked_add(wire_bytes as u64) else {
+            self.phase = ServerPhase::Rejected;
+            return Err(Error::Limit);
+        };
+        if next > self.config.max_outbound_bytes {
+            self.phase = ServerPhase::Rejected;
+            return Err(Error::Limit);
+        }
+        self.stats.bytes_sent = next;
+        self.stats.truncated_bytes = self.stats.truncated_bytes.saturating_add(wire_bytes);
+        Ok(())
+    }
+
     pub(crate) fn check_outbound_budget(&self, next_wire_bytes: usize) -> Result<(), Error> {
         let Some(next) = self.stats.bytes_sent.checked_add(next_wire_bytes as u64) else {
             return Err(Error::Limit);
@@ -166,6 +208,110 @@ impl PeerSession {
         Ok(())
     }
 
+    fn record_healthy_delivery(&mut self, height: u32) -> Result<(), Error> {
+        let prev = match self.delivered_blocks.get(&height) {
+            Some(&n) => n,
+            None => 0,
+        };
+        if prev > 0 {
+            self.stats.duplicate_blocks_sent = self.stats.duplicate_blocks_sent.saturating_add(1);
+        }
+        if self
+            .delivered_blocks
+            .try_put(height, prev.saturating_add(1))
+            .is_err()
+        {
+            return Err(Error::Temporary);
+        }
+        self.stats.blocks_sent = self.stats.blocks_sent.saturating_add(1);
+        Ok(())
+    }
+
+    fn rollback_delivered_height(&mut self, height: u32) {
+        if let Some(count) = self.delivered_blocks.get_mut(&height) {
+            if *count > 1 {
+                self.stats.duplicate_blocks_sent =
+                    self.stats.duplicate_blocks_sent.saturating_sub(1);
+            }
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Reverts outbound response counters for replies that never completed on the wire
+    /// because the client closed the connection mid-batch or mid-delay.
+    pub fn rollback_unsent(&mut self, unsent: &[Reply]) {
+        for reply in unsent {
+            match reply {
+                Reply::DelayMs(_) => {
+                    self.stats.delayed_requests = self.stats.delayed_requests.saturating_sub(1);
+                    self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
+                }
+                Reply::BlockHeight(height) => {
+                    self.stats.blocks_sent = self.stats.blocks_sent.saturating_sub(1);
+                    self.rollback_delivered_height(*height);
+                    if self.last_healthy_after_fault == Some(*height) {
+                        self.stats.healthy_after_fault_sent =
+                            self.stats.healthy_after_fault_sent.saturating_sub(1);
+                        self.last_healthy_after_fault = None;
+                    }
+                }
+                Reply::BadBlockHeight(_) => {
+                    self.stats.bad_blocks_sent = self.stats.bad_blocks_sent.saturating_sub(1);
+                    self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
+                }
+                Reply::PartialBlockHeight { height, .. } => {
+                    self.stats.blocks_sent = self.stats.blocks_sent.saturating_sub(1);
+                    self.rollback_delivered_height(*height);
+                    self.stats.partial_frames_sent =
+                        self.stats.partial_frames_sent.saturating_sub(1);
+                    self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
+                }
+                Reply::TruncatedBlockHeight(_) => {
+                    self.stats.truncated_blocks = self.stats.truncated_blocks.saturating_sub(1);
+                    self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
+                }
+                Reply::Message(msg) => match msg.command {
+                    Command::Headers | Command::CmpHeaders => {
+                        self.stats.headers_sent = self
+                            .stats
+                            .headers_sent
+                            .saturating_sub(self.last_headers_count);
+                        self.last_headers_count = 0;
+                    }
+                    Command::NotFound => {
+                        self.stats.notfound_sent = self
+                            .stats
+                            .notfound_sent
+                            .saturating_sub(self.last_notfound_count);
+                        self.stats.fault_count = self
+                            .stats
+                            .fault_count
+                            .saturating_sub(self.last_notfound_fault_count);
+                        self.last_notfound_count = 0;
+                        self.last_notfound_fault_count = 0;
+                    }
+                    Command::Pong => {
+                        self.stats.pongs_sent = self.stats.pongs_sent.saturating_sub(1);
+                    }
+                    Command::Ping => {
+                        self.stats.pings_sent = self.stats.pings_sent.saturating_sub(1);
+                    }
+                    Command::SendAddrV2
+                    | Command::SendHeaders
+                    | Command::SendCmpct
+                    | Command::FeeFilter => {
+                        self.stats.control_frames_sent =
+                            self.stats.control_frames_sent.saturating_sub(1);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if self.stats.fault_count == 0 {
+            self.stats.fault_triggered = false;
+        }
+    }
+
     fn fail<T>(&mut self, err: Error) -> Result<T, Error> {
         self.phase = ServerPhase::Rejected;
         Err(sanitize_outcome(err))
@@ -174,9 +320,16 @@ impl PeerSession {
     /// Transitions cleanly on peer EOF at a frame boundary once handshake is complete.
     /// Closing before handshake completion fails with `Error::Incomplete`.
     pub fn on_clean_eof(&mut self) -> Result<(), Error> {
+        self.on_client_close(CloseReason::ClientEof)
+    }
+
+    /// Gracefully records a client-initiated close (clean EOF or TCP reset/broken pipe)
+    /// once the handshake has completed, e.g. when another concurrent peer wins.
+    pub fn on_client_close(&mut self, reason: CloseReason) -> Result<(), Error> {
         match self.phase {
-            ServerPhase::Ready => {
+            ServerPhase::Ready | ServerPhase::FaultDone => {
                 self.phase = ServerPhase::Closed;
+                self.stats.close_reason = reason;
                 Ok(())
             }
             ServerPhase::Closed => Ok(()),
@@ -197,7 +350,9 @@ impl PeerSession {
         payload: &[u8],
     ) -> Result<Vec<Reply>, Error> {
         match self.phase {
-            ServerPhase::Closed | ServerPhase::Rejected => return Err(Error::Stale),
+            ServerPhase::Closed | ServerPhase::FaultDone | ServerPhase::Rejected => {
+                return Err(Error::Stale);
+            }
             ServerPhase::AwaitingVersion | ServerPhase::AwaitingVerack | ServerPhase::Ready => {}
         }
         let Some(next_frames) = self.stats.frames_received.checked_add(1) else {
@@ -222,7 +377,9 @@ impl PeerSession {
             ServerPhase::AwaitingVersion => self.step_awaiting_version(corpus, payload),
             ServerPhase::AwaitingVerack => self.step_awaiting_verack(command, payload),
             ServerPhase::Ready => self.step_ready(corpus, command, payload),
-            ServerPhase::Closed | ServerPhase::Rejected => Err(Error::Stale),
+            ServerPhase::Closed | ServerPhase::FaultDone | ServerPhase::Rejected => {
+                Err(Error::Stale)
+            }
         }
     }
 
@@ -501,6 +658,14 @@ impl PeerSession {
         };
 
         let mut replies = Vec::new();
+        if matches!(self.config.fault.kind, FaultKind::DelayRequest) {
+            if let Err(err) = push_reply(&mut replies, Reply::DelayMs(self.config.fault.delay_ms)) {
+                return self.fail(err);
+            }
+            self.stats.delayed_requests = self.stats.delayed_requests.saturating_add(1);
+            self.stats.fault_triggered = true;
+            self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+        }
         let Some((start, end)) = range else {
             let empty = match peer::headers_message(&[]) {
                 Ok(m) => m,
@@ -509,6 +674,7 @@ impl PeerSession {
             if let Err(err) = push_reply(&mut replies, Reply::Message(empty)) {
                 return self.fail(err);
             }
+            self.last_headers_count = 0;
             return Ok(replies);
         };
 
@@ -564,6 +730,7 @@ impl PeerSession {
         if let Err(err) = push_reply(&mut replies, Reply::Message(msg)) {
             return self.fail(err);
         }
+        self.last_headers_count = count;
         self.stats.headers_sent = self.stats.headers_sent.saturating_add(count);
         Ok(replies)
     }
@@ -581,13 +748,23 @@ impl PeerSession {
             Err(err) => return self.fail(err),
         };
         self.stats.getdata_received = self.stats.getdata_received.saturating_add(1);
+        self.stats.getdata_items_received = self
+            .stats
+            .getdata_items_received
+            .saturating_add(hashes.len());
+        self.last_notfound_count = 0;
+        self.last_notfound_fault_count = 0;
+        self.last_healthy_after_fault = None;
 
         let mut seen: BTreeMap<[u8; 32], bool> = BTreeMap::new();
         let mut found_heights: Vec<u32> = Vec::new();
         let mut missing_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut fault_notfound_count: usize = 0;
 
         for hash in hashes.as_slice() {
             if seen.contains_key(hash) {
+                self.stats.duplicate_getdata_items =
+                    self.stats.duplicate_getdata_items.saturating_add(1);
                 continue;
             }
             if seen.try_put(*hash, true).is_err() {
@@ -595,11 +772,49 @@ impl PeerSession {
             }
             match corpus.height_of(hash) {
                 Some(height) => {
-                    if found_heights.try_push(height).is_err() {
+                    let prev_reqs = match self.block_requests.get(&height) {
+                        Some(&n) => n,
+                        None => 0,
+                    };
+                    if prev_reqs > 0 {
+                        self.stats.retried_block_requests =
+                            self.stats.retried_block_requests.saturating_add(1);
+                    }
+                    if self
+                        .block_requests
+                        .try_put(height, prev_reqs.saturating_add(1))
+                        .is_err()
+                    {
+                        return self.fail(Error::Temporary);
+                    }
+                    let force_notfound = match self.config.fault.kind {
+                        FaultKind::NotFoundAll => true,
+                        FaultKind::NotFoundHeight => height == self.config.fault.target_height,
+                        FaultKind::NoFault
+                        | FaultKind::BadBodyThenHealthy
+                        | FaultKind::DropMidBlock
+                        | FaultKind::DelayRequest
+                        | FaultKind::PartialFrameRetry => false,
+                    };
+                    if force_notfound {
+                        if missing_hashes.try_push(*hash).is_err() {
+                            return self.fail(Error::Temporary);
+                        }
+                        fault_notfound_count = fault_notfound_count.saturating_add(1);
+                    } else if found_heights.try_push(height).is_err() {
                         return self.fail(Error::Temporary);
                     }
                 }
                 None => {
+                    if let Some(count) = self.unknown_requests.get_mut(hash) {
+                        self.stats.retried_block_requests =
+                            self.stats.retried_block_requests.saturating_add(1);
+                        *count = count.saturating_add(1);
+                    } else if self.unknown_requests.len() < MAX_TRACKED_UNKNOWN_HASHES {
+                        if self.unknown_requests.try_put(*hash, 1).is_err() {
+                            return self.fail(Error::Temporary);
+                        }
+                    }
                     if missing_hashes.try_push(*hash).is_err() {
                         return self.fail(Error::Temporary);
                     }
@@ -607,31 +822,140 @@ impl PeerSession {
             }
         }
 
-        let Some(next_blocks) = self.stats.blocks_sent.checked_add(found_heights.len()) else {
+        if self.mode.reverses_getdata_batches() {
+            found_heights.reverse();
+        }
+
+        let mut drop_at: Option<(usize, u32)> = None;
+        if matches!(self.config.fault.kind, FaultKind::DropMidBlock) {
+            let mut idx: usize = 0;
+            for &height in found_heights.as_slice() {
+                if height == self.config.fault.target_height {
+                    drop_at = Some((idx, height));
+                    break;
+                }
+                let Some(next) = idx.checked_add(1) else {
+                    return self.fail(Error::Limit);
+                };
+                idx = next;
+            }
+        }
+
+        let deliver_slice = match drop_at {
+            Some((idx, _)) => match found_heights.as_slice().get(..idx) {
+                Some(slice) => slice,
+                None => return self.fail(Error::Corrupt),
+            },
+            None => found_heights.as_slice(),
+        };
+
+        let Some(sent_blocks) = self
+            .stats
+            .blocks_sent
+            .checked_add(self.stats.bad_blocks_sent)
+        else {
+            return self.fail(Error::Limit);
+        };
+        let Some(next_blocks) = sent_blocks.checked_add(deliver_slice.len()) else {
             return self.fail(Error::Limit);
         };
         if next_blocks > self.config.max_outbound_blocks {
             return self.fail(Error::Limit);
         }
 
-        if self.mode.reverses_getdata_batches() {
-            found_heights.reverse();
-        }
+        let delay_slots: usize = if matches!(self.config.fault.kind, FaultKind::DelayRequest) {
+            1
+        } else {
+            0
+        };
+        let tail_slots: usize = if drop_at.is_some() || !missing_hashes.is_empty() {
+            1
+        } else {
+            0
+        };
+        let Some(cap_mid) = deliver_slice.len().checked_add(delay_slots) else {
+            return self.fail(Error::Limit);
+        };
+        let Some(reply_cap) = cap_mid.checked_add(tail_slots) else {
+            return self.fail(Error::Limit);
+        };
 
-        let reply_cap = found_heights
-            .len()
-            .checked_add(if missing_hashes.is_empty() { 0 } else { 1 })
-            .ok_or(Error::Limit)?;
         let mut replies: Vec<Reply> = Vec::new();
         if replies.try_reserve_exact(reply_cap).is_err() {
             return self.fail(Error::Temporary);
         }
-        for &height in found_heights.as_slice() {
-            if let Err(err) = push_reply(&mut replies, Reply::BlockHeight(height)) {
+
+        if matches!(self.config.fault.kind, FaultKind::DelayRequest) {
+            if let Err(err) = push_reply(&mut replies, Reply::DelayMs(self.config.fault.delay_ms)) {
                 return self.fail(err);
             }
+            self.stats.delayed_requests = self.stats.delayed_requests.saturating_add(1);
+            self.stats.fault_triggered = true;
+            self.stats.fault_count = self.stats.fault_count.saturating_add(1);
         }
-        self.stats.blocks_sent = next_blocks;
+
+        for &height in deliver_slice {
+            if matches!(self.config.fault.kind, FaultKind::BadBodyThenHealthy)
+                && height == self.config.fault.target_height
+            {
+                if !self.bad_body_sent {
+                    self.bad_body_sent = true;
+                    if let Err(err) = push_reply(&mut replies, Reply::BadBlockHeight(height)) {
+                        return self.fail(err);
+                    }
+                    self.stats.bad_blocks_sent = self.stats.bad_blocks_sent.saturating_add(1);
+                    self.stats.fault_triggered = true;
+                    self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+                } else {
+                    if let Err(err) = self.record_healthy_delivery(height) {
+                        return self.fail(err);
+                    }
+                    self.stats.healthy_after_fault_sent =
+                        self.stats.healthy_after_fault_sent.saturating_add(1);
+                    self.last_healthy_after_fault = Some(height);
+                    if let Err(err) = push_reply(&mut replies, Reply::BlockHeight(height)) {
+                        return self.fail(err);
+                    }
+                }
+            } else if matches!(self.config.fault.kind, FaultKind::PartialFrameRetry)
+                && self.stats.partial_frames_sent == 0 && height == self.config.fault.target_height
+            {
+                if let Err(err) = self.record_healthy_delivery(height) {
+                    return self.fail(err);
+                }
+                self.stats.partial_frames_sent = self.stats.partial_frames_sent.saturating_add(1);
+                self.stats.fault_triggered = true;
+                self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+                if let Err(err) = push_reply(
+                    &mut replies,
+                    Reply::PartialBlockHeight {
+                        height,
+                        pause_ms: self.config.fault.delay_ms,
+                    },
+                ) {
+                    return self.fail(err);
+                }
+            } else {
+                if let Err(err) = self.record_healthy_delivery(height) {
+                    return self.fail(err);
+                }
+                if let Err(err) = push_reply(&mut replies, Reply::BlockHeight(height)) {
+                    return self.fail(err);
+                }
+            }
+        }
+
+        if let Some((_, drop_height)) = drop_at {
+            if let Err(err) = push_reply(&mut replies, Reply::TruncatedBlockHeight(drop_height)) {
+                return self.fail(err);
+            }
+            self.stats.truncated_blocks = self.stats.truncated_blocks.saturating_add(1);
+            self.stats.fault_triggered = true;
+            self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+            self.stats.close_reason = CloseReason::IntentionalDrop;
+            self.phase = ServerPhase::FaultDone;
+            return Ok(replies);
+        }
 
         if !missing_hashes.is_empty() {
             let nf = match peer::notfound_blocks_message(missing_hashes.as_slice()) {
@@ -645,6 +969,15 @@ impl PeerSession {
                 .stats
                 .notfound_sent
                 .saturating_add(missing_hashes.len());
+            self.last_notfound_count = missing_hashes.len();
+            self.last_notfound_fault_count = fault_notfound_count;
+            if fault_notfound_count > 0 {
+                self.stats.fault_triggered = true;
+                self.stats.fault_count = self
+                    .stats
+                    .fault_count
+                    .saturating_add(fault_notfound_count);
+            }
         }
         Ok(replies)
     }
