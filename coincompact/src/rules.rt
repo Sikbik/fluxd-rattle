@@ -37,7 +37,7 @@ pub struct CompactionPlan {
     pub input_runs: usize,
     /// Number of contiguous layers merged (`end_layer - start_layer >= 2`).
     pub merged_runs: usize,
-    /// Number of layers in the resulting manifest (`<= max_layers`).
+    /// Number of layers in the resulting manifest (<= target layer bound).
     pub output_runs: usize,
     /// Oldest base generation covered by the compacted layer.
     pub base_generation: u64,
@@ -131,6 +131,54 @@ pub fn check_policy_bounds(
     }
     let width = (layer_count - max_layers) + 1;
     Ok(Some(width))
+}
+
+/// Check `max_runs`, `high_water` (`2..=max_runs <= MAX_RUNS`) and `layer_count`
+/// against hard ceilings for 1:1 size-ratio compaction, returning `Ok(None)`
+/// when `layer_count < high_water` (no-op), `Ok(Some(high_water - 1))` as the
+/// maximum resulting layer bound when `layer_count == high_water`, and
+/// `Err(Error::Limit)` when `layer_count > high_water` or bounds are invalid.
+#[total]
+pub fn check_ratio_policy_bounds(
+    layer_count: usize,
+    max_runs: usize,
+    high_water: usize,
+) -> Result<Option<usize>, Error>
+    ensures exact { result ≡ specs.check_ratio_policy_bounds layer_count max_runs high_water }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_runs == 0 || max_runs > MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    if high_water < 2 || high_water > max_runs {
+        return Err(Error::Limit);
+    }
+    if layer_count > high_water {
+        return Err(Error::Limit);
+    }
+    if layer_count < high_water {
+        return Ok(None);
+    }
+    Ok(Some(high_water - 1))
+}
+
+/// Exact total stored bytes (`pages_file_bytes + index_file_bytes`) for one layer.
+#[total]
+pub fn stored_layer_bytes(pages_file_bytes: u64, index_file_bytes: u64) -> u128
+    ensures exact { result ≡ specs.stored_layer_bytes pages_file_bytes index_file_bytes }
+{
+    let pages = pages_file_bytes as u128;
+    let index = index_file_bytes as u128;
+    pages + index
+}
+
+/// Deterministic 1:1 size-ratio merge trigger: merge or extend when accumulated
+/// newer stored bytes are at least the next older layer's stored bytes.
+#[total]
+pub fn should_ratio_merge(accumulated_bytes: u128, next_bytes: u128) -> bool
+    ensures exact { result ≡ specs.should_ratio_merge accumulated_bytes next_bytes }
+{
+    accumulated_bytes >= next_bytes
 }
 
 /// Require `next_run_id` to be strictly greater than every existing manifest run ID
@@ -243,6 +291,21 @@ pub fn compute_target_page_bytes(max_page_bytes: usize) -> Result<usize, Error>
     } else {
         Ok(max_page_bytes)
     }
+}
+
+/// Compactions with at least 512 MiB of selected input pages can reduce
+/// sparse index growth by packing larger output pages. The original hard
+/// page limit still applies, including a tighter cursor budget.
+#[total]
+pub fn ratio_page_target(input_page_bytes: u64, max_page_bytes: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.ratio_page_target input_page_bytes max_page_bytes }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+        return Err(Error::Limit);
+    }
+    let target = if input_page_bytes < 536_870_912 { DEFAULT_TARGET_PAGE_BYTES } else { 65_536usize };
+    if target < max_page_bytes { Ok(target) } else { Ok(max_page_bytes) }
 }
 
 /// Compute `(output_max_index_bytes, max_pages)` for the compacted output run within
@@ -536,25 +599,12 @@ pub fn check_compact_dir_path(dir: RefPath<'_>) -> Result<(), Error>
     Ok(())
 }
 
-/// Pure deterministic compaction planner for an in-memory `LayerManifest`.
-///
-/// Validates `limits`, `max_layers` (`1..=limits.max_runs`), mainnet identity,
-/// nonzero branch, newest-first ordering, gap-free generation continuity,
-/// receipt consistency, aggregate index budget, stack coverage, and O(K) totals
-/// bounds. Returns `Ok(None)` when `manifest.layers.len() <= max_layers`, or
-/// `Ok(Some(plan))` selecting the order-compatible contiguous window of width
-/// `(manifest.layers.len() - max_layers) + 1` with minimum stored bytes
-/// (`pages_file_bytes + index_file_bytes`, breaking ties toward the newest window).
+// ---- Shared manifest validation, selection and checked plan finalization helpers
+
 #[total]
-pub fn plan_compaction(
-    manifest: &LayerManifest,
-    limits: LayerLimits,
-    max_layers: usize,
-) -> Result<Option<CompactionPlan>, Error>
+fn validate_manifest_layers(manifest: &LayerManifest, limits: LayerLimits) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
-    limits.validate()?;
-    let _ = check_policy_bounds(0, limits.max_runs, max_layers)?;
     check_manifest_binding(
         manifest.identity.is_mainnet(),
         true,
@@ -649,48 +699,75 @@ pub fn plan_compaction(
         max_live,
         min_live_value,
         max_live_value,
-    )?;
+    )
+}
 
-    let Some(merge_width) = check_policy_bounds(layers.len(), limits.max_runs, max_layers)? else {
-        return Ok(None);
+#[total]
+fn layer_stored_bytes_at(layers: &[LayerDescriptor], index: usize) -> Result<u128, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(desc) = layers.get(index) else {
+        return Err(Error::Corrupt);
     };
+    Ok(stored_layer_bytes(
+        desc.receipt.pages_file_bytes,
+        desc.receipt.index_file_bytes,
+    ))
+}
 
+#[total]
+fn layer_start_order_ok(layers: &[LayerDescriptor], start: usize) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(first) = layers.get(start) else {
+        return Err(Error::Corrupt);
+    };
+    let above_gen = if start == 0 {
+        0u64
+    } else {
+        let prev_idx = checked_sub_usize(start, 1, Error::Corrupt)?;
+        let Some(prev) = layers.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        prev.generation()
+    };
+    Ok(window_start_order_ok(start, above_gen, first.generation()))
+}
+
+#[total]
+fn sum_window_stored_bytes(
+    layers: &[LayerDescriptor],
+    start: usize,
+    width: usize,
+) -> Result<u128, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut window_bytes: u128 = 0;
+    for offset in 0..width {
+        let idx = checked_add_usize(start, offset, Error::Corrupt)?;
+        let layer_bytes = layer_stored_bytes_at(layers, idx)?;
+        window_bytes = checked_add_u128(window_bytes, layer_bytes, Error::Corrupt)?;
+    }
+    Ok(window_bytes)
+}
+
+#[total]
+fn pick_min_window(layers: &[LayerDescriptor], width: usize) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
     let n = layers.len();
-    let max_start = checked_sub_usize(n, merge_width, Error::Corrupt)?;
+    if width < 2 || n < width {
+        return Err(Error::Corrupt);
+    }
+    let max_start = checked_sub_usize(n, width, Error::Corrupt)?;
     let candidate_count = checked_add_usize(max_start, 1, Error::Corrupt)?;
     let mut best: Option<(usize, u128)> = None;
 
     for start in 0..candidate_count {
-        let Some(first) = layers.get(start) else {
-            return Err(Error::Corrupt);
-        };
-        let above_gen = if start == 0 {
-            0u64
-        } else {
-            let prev_idx = checked_sub_usize(start, 1, Error::Corrupt)?;
-            let Some(prev) = layers.get(prev_idx) else {
-                return Err(Error::Corrupt);
-            };
-            prev.generation()
-        };
-        if !window_start_order_ok(start, above_gen, first.generation()) {
+        if !layer_start_order_ok(layers, start)? {
             continue;
         }
-
-        let mut window_bytes: u128 = 0;
-        for offset in 0..merge_width {
-            let idx = checked_add_usize(start, offset, Error::Corrupt)?;
-            let Some(desc) = layers.get(idx) else {
-                return Err(Error::Corrupt);
-            };
-            let layer_bytes = checked_add_u128(
-                desc.receipt.pages_file_bytes as u128,
-                desc.receipt.index_file_bytes as u128,
-                Error::Corrupt,
-            )?;
-            window_bytes = checked_add_u128(window_bytes, layer_bytes, Error::Corrupt)?;
-        }
-
+        let window_bytes = sum_window_stored_bytes(layers, start, width)?;
         match best {
             None => {
                 best = Some((start, window_bytes));
@@ -706,7 +783,61 @@ pub fn plan_compaction(
     let Some((start_layer, _)) = best else {
         return Err(Error::Corrupt);
     };
-    let end_layer = checked_add_usize(start_layer, merge_width, Error::Corrupt)?;
+    let end_layer = checked_add_usize(start_layer, width, Error::Corrupt)?;
+    Ok((start_layer, end_layer))
+}
+
+#[total]
+fn select_ratio_window(layers: &[LayerDescriptor]) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = layers.len();
+    if n < 2 {
+        return Err(Error::Corrupt);
+    }
+    let pair_candidates = checked_sub_usize(n, 1, Error::Corrupt)?;
+    for start in 0..pair_candidates {
+        if !layer_start_order_ok(layers, start)? {
+            continue;
+        }
+        let next_idx = checked_add_usize(start, 1, Error::Corrupt)?;
+        let first_bytes = layer_stored_bytes_at(layers, start)?;
+        let second_bytes = layer_stored_bytes_at(layers, next_idx)?;
+        if !should_ratio_merge(first_bytes, second_bytes) {
+            continue;
+        }
+        let mut acc = checked_add_u128(first_bytes, second_bytes, Error::Corrupt)?;
+        let mut end = checked_add_usize(start, 2, Error::Corrupt)?;
+        for _ in 0..n {
+            if end >= n {
+                break;
+            }
+            let next_bytes = layer_stored_bytes_at(layers, end)?;
+            if !should_ratio_merge(acc, next_bytes) {
+                break;
+            }
+            acc = checked_add_u128(acc, next_bytes, Error::Corrupt)?;
+            end = checked_add_usize(end, 1, Error::Corrupt)?;
+        }
+        return Ok((start, end));
+    }
+    pick_min_window(layers, 2)
+}
+
+#[total]
+fn finalize_compaction_plan(
+    layers: &[LayerDescriptor],
+    start_layer: usize,
+    end_layer: usize,
+    max_output_layers: usize,
+) -> Result<CompactionPlan, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = layers.len();
+    if !layer_start_order_ok(layers, start_layer)? {
+        return Err(Error::Corrupt);
+    }
+    let merged_runs = checked_sub_usize(end_layer, start_layer, Error::Corrupt)?;
     let last_idx = checked_sub_usize(end_layer, 1, Error::Corrupt)?;
     let Some(newest) = layers.get(start_layer) else {
         return Err(Error::Corrupt);
@@ -719,7 +850,7 @@ pub fn plan_compaction(
         start_layer,
         end_layer,
         n,
-        max_layers,
+        max_output_layers,
         oldest.base_generation,
         drop_tombstones,
     )?;
@@ -767,17 +898,85 @@ pub fn plan_compaction(
         CompactionScope::PartialRetainTombstones
     };
     let full_stack = start_layer == 0 && end_layer == n;
-    Ok(Some(CompactionPlan {
+    Ok(CompactionPlan {
         start_layer,
         end_layer,
         input_runs: n,
-        merged_runs: merge_width,
+        merged_runs,
         output_runs,
         base_generation: oldest.base_generation,
         generation: newest.generation(),
         scope,
         full_stack,
-    }))
+    })
+}
+
+/// Pure deterministic compaction planner for an in-memory `LayerManifest`.
+///
+/// Validates `limits`, `max_layers` (`1..=limits.max_runs`), mainnet identity,
+/// nonzero branch, newest-first ordering, gap-free generation continuity,
+/// receipt consistency, aggregate index budget, stack coverage, and O(K) totals
+/// bounds. Returns `Ok(None)` when `manifest.layers.len() <= max_layers`, or
+/// `Ok(Some(plan))` selecting the order-compatible contiguous window of width
+/// `(manifest.layers.len() - max_layers) + 1` with minimum stored bytes
+/// (`pages_file_bytes + index_file_bytes`, breaking ties toward the newest window).
+#[total]
+pub fn plan_compaction(
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+    max_layers: usize,
+) -> Result<Option<CompactionPlan>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    let _ = check_policy_bounds(0, limits.max_runs, max_layers)?;
+    validate_manifest_layers(manifest, limits)?;
+
+    let layers = manifest.layers.as_slice();
+    let Some(merge_width) = check_policy_bounds(layers.len(), limits.max_runs, max_layers)? else {
+        return Ok(None);
+    };
+
+    let (start_layer, end_layer) = pick_min_window(layers, merge_width)?;
+    let plan = finalize_compaction_plan(layers, start_layer, end_layer, max_layers)?;
+    Ok(Some(plan))
+}
+
+/// Pure deterministic 1:1 size-ratio compaction planner for an in-memory
+/// `LayerManifest`.
+///
+/// Validates `limits`, `high_water` (`2..=limits.max_runs`), mainnet identity,
+/// nonzero branch, newest-first ordering, gap-free generation continuity,
+/// receipt consistency, aggregate index budget, stack coverage, and O(K) totals
+/// bounds. Returns `Ok(None)` when `manifest.layers.len() < high_water`,
+/// rejects `manifest.layers.len() > high_water` as `Error::Limit`, and at
+/// `manifest.layers.len() == high_water` selects the first order-compatible
+/// adjacent pair where newer stored bytes (`pages_file_bytes + index_file_bytes`)
+/// are at least the older layer's stored bytes and extends while accumulated
+/// stored bytes are at least the next older layer's stored bytes; otherwise
+/// selects the smallest order-compatible adjacent pair (minimum start on tie).
+#[total]
+pub fn plan_ratio_compaction(
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+    high_water: usize,
+) -> Result<Option<CompactionPlan>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    let _ = check_ratio_policy_bounds(0, limits.max_runs, high_water)?;
+    validate_manifest_layers(manifest, limits)?;
+
+    let layers = manifest.layers.as_slice();
+    let Some(max_output_layers) =
+        check_ratio_policy_bounds(layers.len(), limits.max_runs, high_water)?
+    else {
+        return Ok(None);
+    };
+
+    let (start_layer, end_layer) = select_ratio_window(layers)?;
+    let plan = finalize_compaction_plan(layers, start_layer, end_layer, max_output_layers)?;
+    Ok(Some(plan))
 }
 
 // ---- Internal path, checked arithmetic and allocation helpers

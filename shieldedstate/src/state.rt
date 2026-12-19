@@ -21,8 +21,12 @@
 //!   C++ `AbstractPushAnchor` (`coins.cpp:209-227`) and `fluxd-rust`
 //!   `state.rs:5215-5265`.
 //! - Explicit preimage capture (`replaced_sprout_anchor`, `sapling_anchor_existed`)
-//!   guarantees exact, zero-allocation atomic `disconnect` even under duplicate
-//!   committed roots.
+//!   guarantees exact atomic `disconnect` even under duplicate committed roots.
+//! - `disconnect` has one path, split in two. `prepare_disconnect` runs every
+//!   fallible check through `&self` and returns a move-only `PreparedDisconnect`
+//!   holding the exclusive borrow. `PreparedDisconnect::commit` is infallible and
+//!   requests no allocation. The pinned std B-tree may still allocate while it
+//!   rebalances after a removal and aborts if that fails.
 //! - `BlockStage::stage_tx` automatically rolls back to a `StageSavepoint` on
 //!   any error, and `ShieldedState::apply` uses two-phase validation plus OOM
 //!   rollback so no partial state is ever exposed.
@@ -41,9 +45,10 @@ use crate::FinalRootRule;
 use crate::rules::{
     INTERMEDIATE_ENTRY_BYTES, NULLIFIER_ENTRY_BYTES, PoolDeltas, SAPLING_ANCHOR_ENTRY_BYTES,
     SPROUT_ANCHOR_ENTRY_BYTES, StageLimits, StateLimits, ValuePools, apply_pool_delta,
-    check_tx_shielded_rules, checked_add_money, final_root_rule, joinsplit_pool_delta,
-    money_range, revert_pool_delta, sapling_pool_delta, value_balance_in_range,
-    within_stage_limits, within_state_limits,
+    check_tx_shielded_rules, checked_add_money, disconnect_state_bytes, final_root_rule,
+    joinsplit_pool_delta, money_range, next_disconnect_generation, released_anchor_bytes,
+    revert_pool_delta, sapling_pool_delta, value_balance_in_range, within_stage_limits,
+    within_state_limits,
 };
 
 // ---- Internal total comparison and conversion helpers
@@ -71,12 +76,82 @@ fn hash_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
     false
 }
 
+/// Budget of fallible frontier encodings a comparison may still request.
+///
+/// Comparing two frontiers allocates one bounded canonical encoding per side (at
+/// most `sprout::MAX_ENCODED_BYTES` or `saplingtree::MAX_ENCODED_BYTES`), and
+/// each one passes this gate first. Production paths use `unlimited`, which
+/// admits everything. Tests give a finite budget so every allocation failure
+/// point is reached without exhausting real memory.
+#[derive(Clone, Copy)]
+struct AllocGate {
+    remaining: Option<usize>,
+}
+
+impl AllocGate {
+    #[total]
+    const fn unlimited() -> AllocGate {
+        AllocGate { remaining: None }
+    }
+
+    #[cfg(test)]
+    #[total]
+    const fn with_limit(limit: usize) -> AllocGate {
+        AllocGate {
+            remaining: Some(limit),
+        }
+    }
+
+    /// Admits one allocation, or reports `Error::Temporary` once the budget is spent.
+    #[total]
+    fn admit(&mut self) -> Result<(), Error> {
+        match self.remaining {
+            None => Ok(()),
+            Some(n) => {
+                let Some(next) = n.checked_sub(1) else {
+                    return Err(Error::Temporary);
+                };
+                self.remaining = Some(next);
+                Ok(())
+            }
+        }
+    }
+}
+
 #[total]
-fn sprout_frontier_eq(a: &sprout::Frontier, b: &sprout::Frontier) -> Result<bool, Error> {
+fn sprout_frontier_eq_gated(
+    a: &sprout::Frontier,
+    b: &sprout::Frontier,
+    gate: &mut AllocGate,
+) -> Result<bool, Error> {
     if a.len() != b.len() || a.parents_len() != b.parents_len() {
         return Ok(false);
     }
+    gate.admit()?;
     let enc_a = a.encode()?;
+    gate.admit()?;
+    let enc_b = b.encode()?;
+    Ok(bytes_eq(enc_a.as_slice(), enc_b.as_slice()))
+}
+
+#[total]
+fn sprout_frontier_eq(a: &sprout::Frontier, b: &sprout::Frontier) -> Result<bool, Error> {
+    let mut gate = AllocGate::unlimited();
+    sprout_frontier_eq_gated(a, b, &mut gate)
+}
+
+#[total]
+fn sapling_frontier_eq_gated(
+    a: &saplingtree::Frontier,
+    b: &saplingtree::Frontier,
+    gate: &mut AllocGate,
+) -> Result<bool, Error> {
+    if a.len() != b.len() || a.parents_len() != b.parents_len() {
+        return Ok(false);
+    }
+    gate.admit()?;
+    let enc_a = a.encode()?;
+    gate.admit()?;
     let enc_b = b.encode()?;
     Ok(bytes_eq(enc_a.as_slice(), enc_b.as_slice()))
 }
@@ -86,12 +161,8 @@ fn sapling_frontier_eq(
     a: &saplingtree::Frontier,
     b: &saplingtree::Frontier,
 ) -> Result<bool, Error> {
-    if a.len() != b.len() || a.parents_len() != b.parents_len() {
-        return Ok(false);
-    }
-    let enc_a = a.encode()?;
-    let enc_b = b.encode()?;
-    Ok(bytes_eq(enc_a.as_slice(), enc_b.as_slice()))
+    let mut gate = AllocGate::unlimited();
+    sapling_frontier_eq_gated(a, b, &mut gate)
 }
 
 #[total]
@@ -958,6 +1029,48 @@ pub struct ShieldedState {
     used_bytes: usize,
 }
 
+/// An exclusive `ShieldedState` borrow held from disconnect preflight until commit
+/// or abandonment, modeled on `utxo::PreparedCoins` and `fluxnode::PreparedNodes`.
+///
+/// Holding it proves that `ShieldedState::prepare_disconnect` accepted the borrowed
+/// `BlockUndo` against this exact state and that nothing has touched the state
+/// since. Dropping it without `commit` leaves the state unchanged, so another
+/// ledger can still reject its part of the same block. Move-only: it is neither
+/// `Clone` nor `Copy`, and `commit` consumes it.
+///
+/// Never authorizes block publication on its own.
+#[derive(Drop)]
+pub struct PreparedDisconnect<'a> {
+    state: &'a mut ShieldedState,
+    undo: &'a BlockUndo,
+    next_bytes: usize,
+    next_gen: u64,
+}
+
+impl<'a> PreparedDisconnect<'a> {
+    /// Applies the checked reversal and advances `generation`.
+    ///
+    /// Infallible: no check remains, nothing returns an error, and no other
+    /// subsystem is called. This crate requests no allocation here. A replaced
+    /// Sprout anchor is overwritten in place, every other step removes a key that
+    /// the preflight saw, and the tip fields are fixed-size copies.
+    ///
+    /// One limit comes from the pinned std library, not from this crate:
+    /// `BTreeMap::remove` and `BTreeSet::remove` may allocate while rebalancing
+    /// nodes and abort the process if that fails. No fallible or reserving removal
+    /// exists there. An abort is a crash before any partial state is observable.
+    #[total]
+    pub fn commit(self) {
+        let PreparedDisconnect {
+            state,
+            undo,
+            next_bytes,
+            next_gen,
+        } = self;
+        state.reverse_block(undo, next_bytes, next_gen);
+    }
+}
+
 impl ShieldedState {
     /// Creates an empty genesis-prior shielded state with default mainnet limits.
     #[total]
@@ -1420,29 +1533,35 @@ impl ShieldedState {
         Ok(())
     }
 
-    /// Atomically reverses a committed block using its preimage-checked `BlockUndo`.
+    /// Read-only preflight for reversing one committed block.
     ///
-    /// Phase 1 verifies every tip frontier, root, pool balance, anchor post-image,
-    /// present nullifier, and byte count without mutating state (returning
-    /// `Error::Corrupt` on any mismatch). Phase 2 performs zero-allocation
-    /// reversal and advances `generation`.
+    /// Runs every disconnect check in its established order: generation headroom
+    /// (`Error::Limit`), then exact tip post-image, pool reversal arithmetic, Sprout
+    /// and Sapling preimages with their anchor post-images, strictly ascending
+    /// committed nullifiers, and exact byte release (`Error::Corrupt` on any
+    /// mismatch). Taking `&self` makes "no mutation" a borrow-checked fact rather
+    /// than a convention. The only allocations this module requests are the gated
+    /// frontier encodings: at most eight, each bounded and freed before this
+    /// returns. Returns the post-disconnect `(used_bytes, generation)`.
     #[total]
-    pub fn disconnect(&mut self, undo: &BlockUndo) -> Result<(), Error> {
-        let Some(next_gen) = self.generation.checked_add(1) else {
-            return Err(Error::Limit);
-        };
+    fn check_disconnect(
+        &self,
+        undo: &BlockUndo,
+        gate: &mut AllocGate,
+    ) -> Result<(usize, u64), Error> {
+        let next_gen = next_disconnect_generation(self.generation)?;
 
-        // Phase 1: verify exact post-image against committed tip.
+        // Verify exact post-image against committed tip.
         if self.pools != undo.next_pools
             || self.sprout_root != undo.next_sprout_root
             || self.sapling_root != undo.next_sapling_root
         {
             return Err(Error::Corrupt);
         }
-        if !sprout_frontier_eq(&self.sprout_frontier, &undo.next_sprout_frontier)? {
+        if !sprout_frontier_eq_gated(&self.sprout_frontier, &undo.next_sprout_frontier, gate)? {
             return Err(Error::Corrupt);
         }
-        if !sapling_frontier_eq(&self.sapling_frontier, &undo.next_sapling_frontier)? {
+        if !sapling_frontier_eq_gated(&self.sapling_frontier, &undo.next_sapling_frontier, gate)? {
             return Err(Error::Corrupt);
         }
 
@@ -1466,7 +1585,7 @@ impl ShieldedState {
             let Some(cur_entry) = self.sprout_anchors.get(&undo.next_sprout_root) else {
                 return Err(Error::Corrupt);
             };
-            if !sprout_frontier_eq(cur_entry, &undo.next_sprout_frontier)? {
+            if !sprout_frontier_eq_gated(cur_entry, &undo.next_sprout_frontier, gate)? {
                 return Err(Error::Corrupt);
             }
             if let Some(prev_entry) = undo.replaced_sprout_anchor.as_ref() {
@@ -1477,7 +1596,11 @@ impl ShieldedState {
         } else {
             if undo.prev_sprout_root != undo.next_sprout_root
                 || undo.replaced_sprout_anchor.is_some()
-                || !sprout_frontier_eq(&undo.prev_sprout_frontier, &undo.next_sprout_frontier)?
+                || !sprout_frontier_eq_gated(
+                    &undo.prev_sprout_frontier,
+                    &undo.next_sprout_frontier,
+                    gate,
+                )?
             {
                 return Err(Error::Corrupt);
             }
@@ -1498,7 +1621,11 @@ impl ShieldedState {
         } else {
             if undo.prev_sapling_root != undo.next_sapling_root
                 || undo.sapling_anchor_existed
-                || !sapling_frontier_eq(&undo.prev_sapling_frontier, &undo.next_sapling_frontier)?
+                || !sapling_frontier_eq_gated(
+                    &undo.prev_sapling_frontier,
+                    &undo.next_sapling_frontier,
+                    gate,
+                )?
             {
                 return Err(Error::Corrupt);
             }
@@ -1521,50 +1648,42 @@ impl ShieldedState {
             }
         }
 
-        // Verify exact byte subtraction without underflow.
-        let sub_sa_bytes: usize =
-            if undo.sprout_root_changed && undo.replaced_sprout_anchor.is_none() {
-                SPROUT_ANCHOR_ENTRY_BYTES
-            } else {
-                0
-            };
-        let sub_za_bytes: usize = if undo.sapling_root_changed && !undo.sapling_anchor_existed {
-            SAPLING_ANCHOR_ENTRY_BYTES
-        } else {
-            0
-        };
-        let Some(sub_snf_bytes) = undo
-            .sprout_nullifiers
-            .len()
-            .checked_mul(NULLIFIER_ENTRY_BYTES)
-        else {
-            return Err(Error::Corrupt);
-        };
-        let Some(sub_znf_bytes) = undo
-            .sapling_nullifiers
-            .len()
-            .checked_mul(NULLIFIER_ENTRY_BYTES)
-        else {
-            return Err(Error::Corrupt);
-        };
-        let Some(s1) = sub_sa_bytes.checked_add(sub_za_bytes) else {
-            return Err(Error::Corrupt);
-        };
-        let Some(s2) = s1.checked_add(sub_snf_bytes) else {
-            return Err(Error::Corrupt);
-        };
-        let Some(total_sub_bytes) = s2.checked_add(sub_znf_bytes) else {
-            return Err(Error::Corrupt);
-        };
-        let Some(next_bytes) = self.used_bytes.checked_sub(total_sub_bytes) else {
-            return Err(Error::Corrupt);
-        };
+        // Verify exact byte release without underflow.
+        let sprout_anchor_bytes = released_anchor_bytes(
+            undo.sprout_root_changed,
+            undo.replaced_sprout_anchor.is_some(),
+            SPROUT_ANCHOR_ENTRY_BYTES,
+        );
+        let sapling_anchor_bytes = released_anchor_bytes(
+            undo.sapling_root_changed,
+            undo.sapling_anchor_existed,
+            SAPLING_ANCHOR_ENTRY_BYTES,
+        );
+        let next_bytes = disconnect_state_bytes(
+            self.used_bytes,
+            sprout_anchor_bytes,
+            sapling_anchor_bytes,
+            undo.sprout_nullifiers.len(),
+            undo.sapling_nullifiers.len(),
+        )?;
 
-        // Phase 2: zero-allocation infallible reversal.
+        Ok((next_bytes, next_gen))
+    }
+
+    /// Applies a reversal that `check_disconnect` accepted under the same
+    /// exclusive borrow. No check, no `Result`, no call into another subsystem.
+    ///
+    /// A replaced Sprout anchor is overwritten in place through `get_mut`, so no
+    /// path here can create a key. Every other step removes a key the preflight
+    /// saw, or copies a fixed-size tip field.
+    #[total]
+    fn reverse_block(&mut self, undo: &BlockUndo, next_bytes: usize, next_gen: u64) {
         if undo.sprout_root_changed {
             match undo.replaced_sprout_anchor {
                 Some(prev) => {
-                    let _ = self.sprout_anchors.insert(undo.next_sprout_root, prev);
+                    if let Some(entry) = self.sprout_anchors.get_mut(&undo.next_sprout_root) {
+                        *entry = prev;
+                    }
                 }
                 None => {
                     let _ = self.sprout_anchors.remove(&undo.next_sprout_root);
@@ -1588,6 +1707,60 @@ impl ShieldedState {
         self.sapling_root = undo.prev_sapling_root;
         self.used_bytes = next_bytes;
         self.generation = next_gen;
+    }
+
+    #[total]
+    fn prepare_disconnect_gated<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+        mut gate: AllocGate,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        let (next_bytes, next_gen) = self.check_disconnect(undo, &mut gate)?;
+        Ok(PreparedDisconnect {
+            state: self,
+            undo,
+            next_bytes,
+            next_gen,
+        })
+    }
+
+    /// Checks one block reversal and locks this state for it.
+    ///
+    /// Every fallible step of `disconnect` happens here, in the same order and
+    /// with the same errors: `Error::Limit` when `generation` cannot advance,
+    /// `Error::Corrupt` when `undo` does not describe this exact committed tip, and
+    /// `Error::Temporary` when a bounded frontier encoding cannot be allocated.
+    /// A disconnect is never a consensus verdict: the scalar rules are proved not
+    /// to return `Error::Invalid`.
+    ///
+    /// The state is not changed by a failure, by a success, or by dropping the
+    /// returned token. Only `PreparedDisconnect::commit` applies the reversal.
+    /// The token borrows `undo` instead of cloning its nullifier lists.
+    #[total]
+    pub fn prepare_disconnect<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        self.prepare_disconnect_gated(undo, AllocGate::unlimited())
+    }
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn prepare_disconnect_with_alloc_limit<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+        alloc_limit: usize,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        self.prepare_disconnect_gated(undo, AllocGate::with_limit(alloc_limit))
+    }
+
+    /// Atomically reverses a committed block using its preimage-checked `BlockUndo`.
+    ///
+    /// Exactly `prepare_disconnect(undo)?.commit()`, so there is one disconnect
+    /// path. Any error leaves the state unchanged.
+    #[total]
+    pub fn disconnect(&mut self, undo: &BlockUndo) -> Result<(), Error> {
+        self.prepare_disconnect(undo)?.commit();
         Ok(())
     }
 

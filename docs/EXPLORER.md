@@ -13,6 +13,14 @@ For [disk-backed coins](COINS.md), insert `--disk FRESH_ABS_DIR` before `query`,
 
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
+By default one worker serves requests in arrival order. For independent clients, prefix any listener command with `--rpc-workers 2` or `--rpc-workers 3`. The same process-wide connection count includes all workers and rejected clients. The last admission closes the listener. Each worker finishes its own request before the command returns. A worker handles one batch at a time and preserves item order within that batch. Replies on separate connections can finish in either order.
+
+```sh
+bazel-bin/fluxd_rattle --rpc-workers 3 serve "$archive" 16124 100 < "$protected_header_file"
+```
+
+Each worker allows up to 64 MiB of response body and 4 KiB of headers. Three workers therefore allow up to 192 MiB and 12 KiB of response bytes in flight. Request decoding, temporary buffers, the archive and the chain state require additional memory. A request using a previous publication can also keep its ranking snapshot alive until it finishes.
+
 The server compares the complete authorization value, including the scheme, over 1,024 zero-padded byte positions and checks its length. A mismatch at any position fails authentication. The source uses a fixed iteration count. Machine-level timing has not been measured.
 
 ## Query a running sync
@@ -25,7 +33,7 @@ bazel-bin/fluxd_rattle sync-mainnet-serve "$archive" "$numeric_peers" "$height" 
 bazel-bin/fluxd_rattle sync-seeds-serve "$archive" fallback "$height" 16124 5000 < "$protected_header_file"
 ```
 
-The first command dials only loopback peers. The other two opt into public network access. RPC always stays on `127.0.0.1`. A zero RPC port asks the OS to choose a port. After genesis verification or recovery, read the bound port from the startup line. The final argument counts accepted connections including rejections, from 1 to 65,535. One request can be in service at a time. The reader stops at the limit or five seconds after the writer finishes. The writer still finishes if the reader reaches its limit first. New requests during that final five-second period share the same deadline. A request that was already in progress keeps its original deadlines.
+The first command dials only loopback peers. The other two opt into public network access. RPC always stays on `127.0.0.1`. A zero RPC port asks the OS to choose a port. After genesis verification or recovery, read the bound port from the startup line. The final argument counts accepted connections including rejections, from 1 to 65,535. The worker setting also applies here. The reader stops at the limit or five seconds after the writer finishes. The writer still finishes if the reader reaches its limit first. New requests during that final five-second period share the same deadline. A request that was already in progress keeps its original deadlines.
 
 A client can see a newer tip on its next batch. Within a batch every chain answer refers to one published tip. The process keeps a separate copy of the FluxNode rankings. If the required copy has yet to catch up, `listfluxnodes` reports temporary unavailability instead of returning another tip's rankings. The other methods remain usable.
 
@@ -96,6 +104,8 @@ In a second terminal, set `rpcport` to the reported port and `corpus` to the fix
 ```sh
 bazel-bin/liveprobe/liveprobe_runner "$rpcport" 5500 5000 25 < "$corpus/blocks.dat"
 ```
+
+To repeat the three-client run, add `--rpc-workers 3 --disk "$scratch/coins"` before `sync-serve`, use a connection limit of 15,000 and launch three copies of the probe concurrently. Check each exit status. One writer run served 3,663 batches across 172 publications. Every client reached the same target using raw block bytes, and all three archive files matched a run without live requests. The number of batches depends on scheduling and the polling gap.
 
 The last two numbers limit the batch count and set the gap in milliseconds. The probe checks ordered IDs, agreement between tip fields, exact raw blocks, future-height errors and peer status. The fixture is a straight chain, so the probe also requires monotonic heights. A genuine reorganization can reduce height. This test exercises the local HTTP client and server. It does not establish compatibility with an independently running indexer.
 

@@ -69,9 +69,14 @@ The run through 5,500 found 2,760 transactions with historical proofs in 1,811 b
 bazel test //authbench:authbench_test
 bazel build //authbench:authbench_runner
 bazel-bin/authbench/authbench_runner 1 5500 2 < "$corpus/blocks.dat"
+bazel-bin/authbench/authbench_runner --balanced 1 5500 6 < "$corpus/blocks.dat"
 ```
 
 The [window comparison](../authbench/src/lib.rt) groups consecutive bodies under 32-block and 32 MiB limits, reuses the same prepared verifying keys and alternates serial and parallel order. Both paths matched on 172 groups covering 11,140 non-genesis transactions and 2,903 JoinSplits. The check includes decoding, transaction context and shielded authorization. It excludes header work, transparent input checks, state transitions and storage. Use the [benchmark protocol](BENCHMARKS.md) for controlled timing comparisons.
+
+The second command compares the original four-worker block split with the scheduler used by both archive writers. The scheduler first checks the blocks and their transaction contexts. It then splits the shielded transactions into at most four contiguous jobs, using one unit per transaction plus one per spend, output and JoinSplit. The weight only determines where to split. Every transaction still receives its full checks. The workers return results in block and transaction order, so a failure in an earlier block takes precedence. The writer still verifies the parent, header, scripts, state transitions and undo in order.
+
+The comparison checks exact heights, block IDs, transaction views and raw byte spans before timing, alternates which scheduler runs first and checks the result digest each round. The fixture covers historical Sprout proofs. It cannot establish the relative cost of Sapling actions or the effect of a different network or storage workload.
 
 ## Observed result at height 5,500
 
@@ -91,4 +96,4 @@ A second three-peer run used `sync-compact` with `compact`, `compact-fallback` a
 | Sprout leaves | 5,806 |
 | Sprout root | `b65c3596ab75f8ac1a5ba81dacb25d741f24a87b2b11a4f59d17c76557a8b179` |
 
-The early prefix establishes agreement for these inputs only. It does not cover later activation boundaries, independent mainnet sync, arbitrary crash points or performance parity. The current archive keeps active state in memory and replays committed history on open. Unusually large combined undo sections can still hit the storage limit and stop publication. See the [measurement protocol](BENCHMARKS.md) before drawing throughput conclusions.
+The early prefix establishes agreement for these inputs only. It does not cover later activation boundaries, independent mainnet sync, arbitrary crash points or performance parity. Both backends replay committed history on open. The optional disk writer rebuilds the coin layers in a private workspace. The shielded and FluxNode tables remain in memory. Unusually large combined undo sections can still hit the storage limit and stop publication. See the [measurement protocol](BENCHMARKS.md) before drawing throughput conclusions.

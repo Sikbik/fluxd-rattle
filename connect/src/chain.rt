@@ -40,6 +40,67 @@ impl<'v, 'a> Candidate<'v, 'a> {
 
 #[test]
 #[unconfined]
+fn invalid_pool_postimage_does_not_flush_a_full_group_on_rewind() {
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    let base = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join("unmatched-disconnect-pool");
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    let raw = genesis::block().unwrap();
+    let origin = crate::origin(&raw).unwrap();
+    let mut source = undoref::VerifiedSnapshot::new();
+    source.push_block(0, raw.clone()).unwrap();
+    let mut disk = crate::DiskChain::new(&origin, dir.as_path(), 2, 1).unwrap();
+    let first = samples::first_block().unwrap();
+    let view = block::decode(&first).unwrap();
+    let first_plan = disk.stage(&view, 2_000_000_000).unwrap();
+    let undo = first_plan.undo().to_vec();
+
+    // A coherent undo record for a different post-state. Check the failure
+    // after record decoding, when comparing against the writer's actual pool.
+    let staged = shieldedstate::BlockStage::new(
+        &disk.core.shielded, 1, StageLimits::default_mainnet(),
+    ).unwrap();
+    let mut other = staged.finalize(
+        &disk.core.shielded, &disk.core.shielded.sapling_root(),
+    ).unwrap().into_undo();
+    other.next_pools.sprout = 1;
+    other.pool_deltas.sprout = 1;
+    let bad = reversal::encode(first_plan.delta(), 1, Some(&other), None).unwrap();
+    disk.apply(first_plan).unwrap();
+    disk.flush().unwrap();
+    for _ in 0..16 {
+        disk.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+        let next = disk.stage(&view, 2_000_000_000).unwrap();
+        disk.apply(next).unwrap();
+    }
+    assert_eq!(disk.pending(), 32);
+    let good_seal = disk.state();
+    let tip = disk.tip();
+    let totals = disk.totals();
+    let stats = disk.stats();
+    let marked = seal(&origin.state(), &origin.work(), None, tip, &disk.work(), &bad);
+    disk.core.state = marked;
+    assert!(disk.core.plan_rewind(&bad, &origin.state(), &origin.work(), &source).is_ok());
+    assert_eq!(disk.rewind(&bad, &origin.state(), &origin.work(), &source), Err(Error::Corrupt));
+    assert_eq!(disk.state(), marked);
+    assert_eq!(disk.tip().id, tip.id);
+    assert_eq!(disk.totals(), totals);
+    assert_eq!(disk.generation(), 33);
+    assert_eq!(disk.pending(), 32);
+    assert_eq!(disk.layer_count(), 1);
+    assert_eq!(disk.stats(), stats);
+    disk.core.state = good_seal;
+    disk.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+    assert_eq!(disk.pending(), 1);
+    assert_eq!(disk.layer_count(), 2);
+    assert_eq!(disk.generation(), 34);
+    assert_eq!(disk.state(), origin.state());
+}
+
+#[test]
+#[unconfined]
 fn stale_shielded_plan_does_not_flush_a_full_coin_group() {
     use std::fs::DirBuilder;
     use std::os::unix::fs::DirBuilderExt;
@@ -148,6 +209,34 @@ pub(crate) struct Restore {
     dropped: Option<Ancestor>,
     nodes: Option<fluxnode::BlockUndo>,
     shielded: Option<shieldedstate::BlockUndo>,
+}
+
+// Keep the three reversible components exclusively borrowed through any
+// pending group flush. Dropping this plan leaves the original tip in place.
+#[derive(Drop)]
+pub(crate) struct ReadyRestore<'a> {
+    tip: &'a mut Ancestor,
+    previous: &'a mut Vec<Ancestor>,
+    work: &'a mut [u8; 32],
+    seal: &'a mut [u8; 32],
+    target: &'a Restore,
+    nodes: Option<fluxnode::PreparedNodes<'a>>,
+    shielded: Option<shieldedstate::PreparedDisconnect<'a>>,
+}
+
+impl<'a> ReadyRestore<'a> {
+    pub(crate) fn commit(self, coins: Prepared<'_>) {
+        if let Some(change) = self.shielded { change.commit(); }
+        if let Some(change) = self.nodes { change.commit(); }
+        coins.commit();
+        // plan_rewind checked that the history has two or more rows.
+        // Removing one also makes room to restore the displaced row.
+        let _ = self.previous.remove(0);
+        if let Some(old) = self.target.dropped { self.previous.push(old); }
+        *self.tip = self.target.parent;
+        *self.work = self.target.parent_work;
+        *self.seal = self.target.parent_state;
+    }
 }
 
 #[derive(Drop)]
@@ -356,6 +445,7 @@ impl State {
     pub fn work(&self) -> [u8; 32] { self.work }
     pub fn state(&self) -> [u8; 32] { self.state }
     pub fn nodes(&self) -> &FluxnodeState { &self.nodes }
+    pub(crate) fn shielded(&self) -> &ShieldedState { &self.shielded }
     pub fn balances(&self, totals: UtxoTotals) -> Balances {
         let pools = self.shielded.pools();
         Balances {
@@ -392,13 +482,13 @@ impl State {
     pub fn authorize_window<'a>(&self, first: u32, bodies: &[&'a [u8]])
         -> Result<Vec<Authorized<'a>>, Error>
     {
-        authbatch::prepare_slices(self.verifier()?, first, bodies)
+        authbatch::prepare_slices_balanced(self.verifier()?, first, bodies)
     }
 
     pub fn authorize_owned<'a>(&self, first: u32, bodies: &[&'a block::OwnedBlock])
         -> Result<Vec<Authorized<'a>>, Error>
     {
-        authbatch::prepare_owned(self.verifier()?, first, bodies)
+        authbatch::prepare_owned_balanced(self.verifier()?, first, bodies)
     }
 
     fn stage_values(
@@ -540,22 +630,27 @@ impl State {
         Ok((state, reversal.coins))
     }
 
-    pub(crate) fn restore(&mut self, state: Restore, coins: Prepared<'_>) -> Result<(), Error> {
-        let nodes = match state.nodes {
+    pub(crate) fn prepare_restore<'a>(
+        &'a mut self, state: &'a mut Restore,
+    ) -> Result<ReadyRestore<'a>, Error> {
+        let nodes = match state.nodes.take() {
             None => None,
             Some(saved) => Some(self.nodes.prepare_disconnect(saved)
                 .map_err(undoref::classify_archive_error)?),
         };
-        if let Some(saved) = state.shielded.as_ref() {
-            self.shielded.disconnect(saved).map_err(undoref::classify_archive_error)?;
-        }
-        if let Some(change) = nodes { change.commit(); }
-        coins.commit();
-        let _ = self.previous.remove(0);
-        if let Some(old) = state.dropped { self.previous.push(old); }
-        self.tip = state.parent;
-        self.work = state.parent_work;
-        self.state = state.parent_state;
+        let shielded = match state.shielded.as_ref() {
+            None => None,
+            Some(saved) => Some(self.shielded.prepare_disconnect(saved)
+                .map_err(undoref::classify_archive_error)?),
+        };
+        Ok(ReadyRestore {
+            tip: &mut self.tip, previous: &mut self.previous, work: &mut self.work,
+            seal: &mut self.state, target: state, nodes, shielded,
+        })
+    }
+
+    pub(crate) fn restore(&mut self, mut state: Restore, coins: Prepared<'_>) -> Result<(), Error> {
+        self.prepare_restore(&mut state)?.commit(coins);
         Ok(())
     }
 

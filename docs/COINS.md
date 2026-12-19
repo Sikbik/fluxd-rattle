@@ -8,7 +8,15 @@ Each open creates an independent private directory with mode `0700` outside the 
 
 The group normally flushes after 32 changes of chain tip or before adding a transition that would take it over 32 MiB. A single larger transition can use up to the 512 MiB hard ceiling. A snapshot allows 32 MiB of encoded sparse indexes, 16 MiB per index, 64 KiB per page and 16 MiB across simultaneous input cursor pages. These limits apply to individual components. Compaction temporarily opens input and output runs together, and decoding, the block catalog, shielded state and FluxNode state all need additional memory.
 
-At 16 runs, the next flush merges seven contiguous runs into one before adding the next delta. The resulting stack has 11 runs. Successful merges retire replaced files only in the private workspace. A failed cleanup stops that writer with a temporary storage error. The archive remains available for independent recovery. For recovery, choose a new workspace and replay the durable archive. After the process exits, the remaining workspace files can be discarded.
+At 16 runs, the next flush merges at least two neighboring runs before adding the next delta. The [planner](../coincompact/src/rules.rt) looks from newest to oldest for a pair whose newer run is at least as large as its older neighbor, counting page and index bytes. It includes the next older run while the selected inputs together are at least as large. When no such pair exists, it takes the smallest eligible pair by combined bytes. All choices preserve generation order. A merge reaching the oldest generation may discard spent markers. Every other merge keeps them.
+
+New deltas and small merges target 16 KiB pages. Once the selected input pages total at least 512 MiB, the writer targets 64 KiB pages to limit index growth. The page budget can lower that target. This changes the size of output pages without increasing the index limits. If a run still exceeds its limits, publication stops.
+
+Successful merges retire replaced files only in the private workspace. A failed cleanup stops that writer with a temporary storage error. The archive remains available for independent recovery. For recovery, choose a new workspace and replay the durable archive. After the process exits, the remaining workspace files can be discarded.
+
+The disk writer keeps an optional [transaction ID filter](../coinfilter/src/lib.rt) for each immutable run. It reads the whole run, including spent markers, checks the page and entry totals, and records each transaction ID regardless of output number. Only a definite absence skips that run. Every possible hit takes the ordinary ordered lookup path. An unchanged run can carry its filter across a flush if its file names, receipt and generation range match. A failed bitmap allocation leaves that run on the exact path. A failed disk check still stops the operation.
+
+The writer enables filters only for stacks of up to 16 layers with enough room for two cursor pages. Each filter holds at most 512 KiB, or 8 MiB for the active stack. A compacting flush can temporarily hold two additional filters while the original stack is still pinned. The archive checks the private workspace before publication. A rewind checks coin postimages and prepares the FluxNode and shielded changes before flushing a full group.
 
 ### Compare both writers
 
@@ -22,13 +30,30 @@ for low in 8 10; do
   cat "$corpus"/{blocks.dat,strict-state.tsv} |
     bazel-bin/diskcases/diskcases_runner "$trial/runs-$low" 5500 32 16 "$low"
 done
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/diskcases/diskcases_runner --ratio "$trial/by-size" 5500 32 16
 ```
 
 The runner compares the proposed extensions and undo bytes, applied state, balances, roots, commitments, four disconnections and reconnection. For the 5,500-block prefix after genesis, both settings matched 147 reference rows. Before rollback, each had made 172 flushes. A low count of 8 wrote 81,935,939 bytes in run files and performed 20 merges. A low count of 10 wrote 43,925,094 bytes and performed 26 merges. These are encoded page and index bytes for this prefix. Device traffic, full-chain behavior and elapsed sync time require separate measurements.
 
+With size-based merges, the same 172 forward flushes required 12 compactions and wrote 39,153,823 bytes. The run matched the same 147 rows, disconnected four blocks and reconnected them. Its forward probes loaded 25,681 pages and the active filters reached 299,008 bytes. The fixture is too small to exercise the 512 MiB page-size transition.
+
 The `forward_probes` line counts coin lookups made while staging the forward blocks on disk. It excludes flush checks, commitment walks, rollback, reconnection and archive recovery. A page load includes reading and checking a run page, even if the OS already cached it. A reuse finds that page still held by the block's probe. Neither count measures device I/O.
 
-At group size 32 and layer counts 16 and 10, a transaction-ID-ordered pass over BIP30 and spend lookups loaded 154,281 pages, down from 170,295 in the two-pass implementation. Both versions returned 27,425 coins and 5,079 explicit absences and elided 39 same-block references. The checks above matched on both runs.
+At group size 32 and layer counts 16 and 10, a transaction-ID-ordered pass over BIP30 and spend lookups loaded 154,281 pages, down from 170,295 in the two-pass implementation. Both versions returned 27,425 coins and 5,079 explicit absences and elided 39 same-block references. The checks above matched on both runs. With the same grouping and the filter enabled, the forward pass loaded 27,922 pages and returned the same results. This count excludes the extra reads to build filters.
+
+### Exercise the page-size transition
+
+The [storage trial](../coincompact/trial.rt) writes real files with synthetic outpoints and 10,000-byte scripts. Use a fresh local directory with at least 3 GiB free for the wide case. The trial leaves its inputs and output there. It never opens an archive.
+
+```sh
+bazel build //coincompact:coincompact_trial
+trial="$(mktemp -d)"
+bazel-bin/coincompact/coincompact_trial small "$trial/small"
+bazel-bin/coincompact/coincompact_trial wide "$trial/wide"
+```
+
+The small trial fits 128 entries on 128 pages. The wide trial writes two inputs of 65,536 pages each. At the 16 KiB target, each script needs its own page and the index would exceed the 119,836-page limit. The trial requires that attempt to return `Limit` without leaving a temporary or final output. With larger pages it merges the same 1,337,720,832 input page bytes into 21,846 pages with a 3,058,544-byte index. It compares the merged rows with the two inputs and verifies exact totals on the original and resulting snapshots. This tests the storage policy with large synthetic scripts. It provides no estimate of the size of the mainnet UTXO set.
 
 ## Layout and checks
 

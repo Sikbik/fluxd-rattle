@@ -4,7 +4,7 @@ A standalone, read-only Flux archive node for explorers and other infrastructure
 
 **Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It supports both an in-memory coin table and [disk-backed UTXOs](docs/COINS.md). It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
-A three-peer run checked 1,126 authenticated explorer batches across 172 published tips. Its records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
+The loopback server accepts up to three workers with `--rpc-workers 3` and uses one by default. During a three-peer disk-backed sync, three simultaneous clients checked 3,663 authenticated batches across 172 publications. The records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
 
 The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
@@ -106,7 +106,7 @@ printf '%s' '{"id":1,"method":"getblockcount"}' |
   bazel-bin/fluxd_rattle --disk "$work/read" query "$work/archive"
 ```
 
-[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog and other chain state still use memory. The process reclaims superseded scratch runs after successful merges. Its last active files remain in the workspace after exit and are disposable once the process has stopped. Keep the archive.
+[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. It and the shielded and FluxNode tables still use memory. The process reclaims superseded scratch runs after successful merges. Its last active files remain in the workspace after exit and are disposable once the process has stopped. Keep the archive.
 
 ## Compare coin lookups and grouped writes
 
