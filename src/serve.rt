@@ -1,10 +1,14 @@
-//! A fixed generation is shared by a finite series of loopback requests.
-//! The archive reader holds a shared lock until this command exits.
+//! Authenticated loopback requests, either from a fixed archive or from
+//! a writer publishing verified generations in the same process.
 use archive::Archive;
 use http::ExpectedAuth;
 use outcome::Error;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
+use std::os::{fd::AsRawFd, linux};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use std::path::RefPath;
 
 #[total]
@@ -45,13 +49,142 @@ fn listen(
             Ok(_) | Err(Error::Incomplete) | Err(Error::Temporary) => (),
             Err(err) => return Err(err),
         }
+        let _ = store.head()?;
     }
     store.check_snapshot()
 }
 
+#[derive(Drop)]
+pub(super) enum Mode {
+    Fixed,
+    Local { ports: Vec<u16>, height: u32 },
+    Mainnet { source: ingest::PeerSource, height: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct Observer<'a> {
+    live: &'a explorer::Live,
+    failed: &'a AtomicBool,
+}
+
+impl<'a> ingest::Observer for Observer<'a> {
+    fn committed(&self, store: &Archive, peers: ingest::Connections) {
+        if self.live.refresh(store, peers.count, peers.ipv4, peers.ipv6).is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[unconfined]
+fn has_client(listener: &TcpListener) -> Result<bool, Error> {
+    let [a, b, c, d] = listener.as_raw_fd().to_le_bytes();
+    let mut entry = [a, b, c, d, 1, 0, 0, 0];
+    match linux::poll(&mut entry, 1, 100) {
+        0 | -4 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Temporary),
+    }
+}
+
+// Poll one nonblocking listener so peer failure can close even an unused
+// service. The five-second grace period starts when the writer finishes.
+// Neither an active caller nor a rejected request can restart that clock.
+#[unconfined]
+fn service(
+    listener: TcpListener, auth: &ExpectedAuth<'_>, limit: u32,
+    observer: Observer<'_>, stop_at: &RwLock<Option<Instant>>,
+) -> Result<u32, Error> {
+    let config = rpcserve::Config::default_explorer();
+    let mut served = 0u32;
+    while served < limit {
+        if observer.failed.load(Ordering::Acquire) { return Err(Error::Temporary); }
+        if let Some(end) = *stop_at.read() {
+            if Instant::try_now().map_err(|_| Error::Temporary)? >= end { break; }
+        }
+        if !has_client(&listener)? { continue; }
+        let socket = match listener.accept() {
+            Ok((socket, _)) => socket,
+            Err(err) => match err.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => continue,
+                _ => return Err(Error::Temporary),
+            },
+        };
+        socket.set_nonblocking(false).map_err(|_| Error::Temporary)?;
+        served = served.checked_add(1).ok_or(Error::Limit)?;
+        let deadline = *stop_at.read();
+        let result = match deadline {
+            Some(end) => rpcserve::serve_with_deadlines(observer.live, socket, auth, config, end, end),
+            None => rpcserve::serve_with(observer.live, socket, auth, config),
+        };
+        observer.live.check_health()?;
+        match result {
+            Ok(_) | Err(Error::Incomplete) | Err(Error::Temporary) => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(served)
+}
+
+#[unconfined]
+fn during(
+    path: RefPath<'_>, port: u16, count: u32, auth: &ExpectedAuth<'_>, mode: Mode,
+) -> Result<(), Error> {
+    // Refuse an unusable listener or bad authorization before dialing.
+    let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let listener = rpcserve::bind_loopback(address)?;
+    listener.set_nonblocking(true).map_err(|_| Error::Temporary)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?.port();
+    let (mut session, target, local) = match mode {
+        Mode::Local { ports, height } =>
+            (ingest::open_loopback(path, &ports, height, false)?, height, true),
+        Mode::Mainnet { source, height } =>
+            (ingest::open_mainnet(path, source, height)?, height, false),
+        Mode::Fixed => return Err(Error::Malformed),
+    };
+    let peers = session.connections();
+    let height = session.archive_mut().head()?.height;
+    let live = explorer::Live::open(session.archive_mut(), target)?;
+    live.refresh(session.archive_mut(), peers.count, peers.ipv4, peers.ipv6)?;
+    let failed = AtomicBool::new(false);
+    let stop_at = RwLock::new(None);
+    let observer = Observer { live: &live, failed: &failed };
+    println!("mainnet explorer=127.0.0.1:{bound} height={height} target={target} connections={count}");
+    io::stdout().flush().map_err(|_| Error::Temporary)?;
+    let (read, sync) = std::thread::join(
+        || {
+            let result = service(listener, auth, count, observer, &stop_at);
+            if result.is_err() { failed.store(true, Ordering::Release); }
+            result
+        },
+        || {
+            let result = session.run_controlled(&observer, &failed);
+            let end = Instant::try_now().ok().and_then(|t| t.checked_add(Duration::from_secs(5)));
+            if result.is_err() || end.is_none() { failed.store(true, Ordering::Release); }
+            *stop_at.write() = end;
+            result
+        },
+    );
+    live.check_health()?;
+    session.archive_mut().check_snapshot()?;
+    let report = sync?;
+    let requests = read?;
+    if failed.load(Ordering::Acquire) { return Err(Error::Temporary); }
+    crate::report_sync(report, local)?;
+    println!("explorer connections_handled={requests}");
+    Ok(())
+}
+
 #[unconfined]
 pub(super) fn run(path: RefPath<'_>, port: u16, count: u32) -> Result<(), Error> {
-    if port == 0 || !bounded_count(count) { return Err(Error::Limit); }
+    if port == 0 { return Err(Error::Limit); }
+    run_mode(path, port, count, Mode::Fixed)
+}
+
+#[unconfined]
+pub(super) fn run_mode(
+    path: RefPath<'_>, port: u16, count: u32, mode: Mode,
+) -> Result<(), Error> {
+    if !bounded_count(count) { return Err(Error::Limit); }
     // Reserve once for a maximum header, CRLF and one overflow indicator.
     // Wipe the owned buffer even on short reads, bad credentials or bind failure.
     let limit = http::MAX_AUTH_HEADER_BYTES.checked_add(3).ok_or(Error::Limit)?;
@@ -61,7 +194,10 @@ pub(super) fn run(path: RefPath<'_>, port: u16, count: u32) -> Result<(), Error>
         Err(_) => Err(Error::Temporary),
         Ok(_) => match authorization(&bytes) {
             Err(err) => Err(err),
-            Ok(auth) => listen(path, port, count, &auth),
+            Ok(auth) => match mode {
+                Mode::Fixed => listen(path, port, count, &auth),
+                source => during(path, port, count, &auth, source),
+            },
         },
     };
     for slot in bytes.as_mut_slice() { *slot = 0; }
@@ -93,4 +229,41 @@ fn accepts_only_one_authorization_value() {
     assert!(authorization(b"Basic one\nBasic two\n").is_err());
     assert!(authorization(b"Authorization: Basic test").is_err());
     assert!(authorization(&[b'X'; 1027]).is_err());
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn service_ends_at_the_cap_or_fixed_deadline_and_releases_the_listener() {
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = root.as_path().join("live-service");
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let mut store = Archive::create(path.as_path(), &origin).unwrap();
+    let live = explorer::Live::open(&mut store, 0).unwrap();
+    let failed = AtomicBool::new(false);
+    let observer = Observer { live: &live, failed: &failed };
+    let auth = authorization(b"Basic dGVzdDp0ZXN0").unwrap();
+    let timeout = Duration::from_secs(2);
+    for expired in [false, true] {
+        let listener = rpcserve::bind_loopback(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+        ).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect_timeout(&addr, timeout).unwrap();
+        client.set_write_timeout(Some(timeout)).unwrap();
+        client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let now = Instant::try_now().unwrap();
+        let end = if expired { now } else { now.checked_add(timeout).unwrap() };
+        let deadline = RwLock::new(Some(end));
+        let handled = service(listener, &auth, 1, observer, &deadline);
+        if expired { assert_eq!(handled, Ok(0)); } else { assert_eq!(handled, Ok(1)); }
+        drop(client);
+        assert!(TcpStream::connect_timeout(&addr, timeout).is_err());
+        assert!(!failed.load(Ordering::Acquire));
+        store.check_snapshot().unwrap();
+    }
 }

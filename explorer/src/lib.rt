@@ -1,7 +1,10 @@
-//! Ordered, bounded replies from one exclusively verified archive generation.
-//! A shared borrow lasts through encoding. The writer requires a mutable borrow.
+//! Ordered, bounded replies from one verified archive generation. Live reads
+//! retain immutable receipt marks for the requested blocks and their neighbors.
 #![targets("x86_64-linux")]
 
+mod live;
+pub use live::Live;
+use live::View;
 use archive::Archive;
 use blockjson::{BlockPools, ChainInfo, Meta};
 use outcome::Error;
@@ -45,29 +48,32 @@ fn push_json(
 }
 
 #[unconfined]
-fn info(store: &Archive, reply: &mut ReplyBuilder, id: RawId<'_>) -> Result<(), Error> {
-    let chain = store.chain()?;
-    let tip = chain.tip();
-    let row = store.at_height(tip.height)?;
-    if row.tip != tip.id || row.work != chain.work() || row.state != chain.state() {
-        return Err(Error::Corrupt);
-    }
-    let balances = chain.balances();
+fn info(store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>) -> Result<(), Error> {
+    let summary = store.summary()?;
+    let row = summary.head;
+    if store.at_height(row.height)? != row { return Err(Error::Corrupt); }
+    let balances = summary.balances;
     let details = ChainInfo {
-        height: tip.height, tip: tip.id, bits: tip.bits, median: store.median_time(tip.height)?,
+        height: row.height, tip: row.tip, bits: summary.bits, median: summary.median,
         work: row.work, transparent: balances.transparent, sprout: balances.sprout,
         sapling: balances.sapling,
     };
-    let result = blockjson::chain_info_with_counts(
-        &details, chain.sprout_leaves(), chain.sapling_leaves(),
-        store.committed_bytes()?, reply.remaining_result_bytes(id),
-    );
+    let budget = reply.remaining_result_bytes(id);
+    let result = match store.target() {
+        None => blockjson::chain_info_with_counts(
+            &details, summary.sprout_leaves, summary.sapling_leaves, summary.committed_bytes, budget,
+        ),
+        Some(target) => blockjson::sync_chain_info(
+            &details, summary.sprout_leaves, summary.sapling_leaves, summary.committed_bytes,
+            target, budget,
+        ),
+    };
     push_json(reply, id, result)
 }
 
 #[unconfined]
 fn metadata(
-    store: &Archive, view: &block::Block<'_>, data: &archive::PublishedBlock,
+    store: &View<'_>, view: &block::Block<'_>, data: &archive::PublishedBlock,
 ) -> Result<Meta, Error> {
     let row = data.receipt();
     let height = row.height;
@@ -85,7 +91,7 @@ fn metadata(
 }
 
 #[unconfined]
-fn resolve(store: &Archive, target: BlockTarget) -> Result<Option<u32>, Error> {
+fn resolve(store: &View<'_>, target: BlockTarget) -> Result<Option<u32>, Error> {
     match target {
         BlockTarget::ByHash(hash) => store.height_of(&hash),
         BlockTarget::ByHeight(height) => {
@@ -100,7 +106,7 @@ fn bad_height() -> RpcError {
 
 #[unconfined]
 fn read(
-    store: &Archive, reply: &mut ReplyBuilder, id: RawId<'_>, target: BlockTarget,
+    store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>, target: BlockTarget,
     only_header: bool, level: Verbosity,
 ) -> Result<(), Error> {
     let Some(height) = resolve(store, target)? else {
@@ -150,7 +156,7 @@ impl<'a> blockjson::HeaderTimes for ActiveTimes<'a> {
 
 #[unconfined]
 fn answer(
-    store: &Archive, reply: &mut ReplyBuilder, id: RawId<'_>, request: Request<'_>,
+    store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>, request: Request<'_>,
 ) -> Result<(), Error> {
     let tip = store.head()?;
     match request {
@@ -167,15 +173,14 @@ fn answer(
         }
         Request::Block { target, verbosity } => read(store, reply, id, target, false, verbosity),
         Request::FluxNodes { filter } => {
-            let chain = store.chain()?;
-            let times = ActiveTimes { store };
-            let json = blockjson::fluxnodes_json(
-                chain.nodes(), chain.coins(), &times, tip.height, filter, reply.remaining_result_bytes(id),
-            );
-            push_json(reply, id, json)
+            let result = store.rankings(filter, reply.remaining_result_bytes(id));
+            match result {
+                Err(Error::Temporary) => reply.push_error(id, rpc::temporary_unavailable_error()),
+                other => push_json(reply, id, other),
+            }
         }
         Request::NetworkInfo => {
-            let result = blockjson::network_info_json(reply.remaining_result_bytes(id));
+            let result = store.network(reply.remaining_result_bytes(id));
             push_json(reply, id, result)
         }
     }
@@ -185,7 +190,7 @@ fn answer(
 /// Charge only known raw results and array delimiters up front. Decoded
 /// responses use actual output sizes so small blocks can fill a 100-item batch.
 #[unconfined]
-fn check_raw_budget(store: &Archive, batch: &Batch<'_>, limit: usize) -> Result<(), Error> {
+fn check_raw_budget(store: &View<'_>, batch: &Batch<'_>, limit: usize) -> Result<(), Error> {
     let mut bytes = if batch.is_batch() {
         batch.len().checked_add(1).ok_or(Error::Limit)?
     } else { 0 };
@@ -204,7 +209,7 @@ fn check_raw_budget(store: &Archive, batch: &Batch<'_>, limit: usize) -> Result<
 }
 
 #[unconfined]
-fn dispatch(store: &Archive, batch: &Batch<'_>, limit: usize) -> Result<Vec<u8>, Error> {
+fn dispatch(store: &View<'_>, batch: &Batch<'_>, limit: usize) -> Result<Vec<u8>, Error> {
     // Refuse the entire read on a failed writer, including scalar-only batches.
     store.check_snapshot()?;
     check_raw_budget(store, batch, limit)?;
@@ -224,12 +229,30 @@ fn dispatch(store: &Archive, batch: &Batch<'_>, limit: usize) -> Result<Vec<u8>,
 /// when the actual encoded size exceeds the budget or a disk read fails.
 #[unconfined]
 pub fn respond(store: &Archive, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+    execute(Source::Offline(store), body, max_bytes)
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Offline(&'a Archive),
+    Online(&'a Live),
+}
+
+#[unconfined]
+fn execute(source: Source<'_>, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
     if !allowed(max_bytes) { return Err(Error::Limit); }
     let batch = match rpc::decode_classified(body, rpc::Limits::default_explorer()) {
         Ok(batch) => batch,
         Err(err) => return rpc::encode_top_level_error(err, max_bytes),
     };
-    match dispatch(store, &batch, max_bytes) {
+    let result = match source {
+        Source::Offline(store) => dispatch(&View::Offline(store), &batch, max_bytes),
+        Source::Online(live) => match live.pin(&batch) {
+            Ok(view) => dispatch(&view, &batch, max_bytes),
+            Err(err) => Err(err),
+        },
+    };
+    match result {
         Ok(bytes) => Ok(bytes),
         Err(Error::Limit) => {
             let msg = if batch.is_batch() {

@@ -1,0 +1,1215 @@
+//! Mixed JSON-RPC batch request builder and bounded iterative JSON reply
+//! parser and consistency verifier.
+
+use crate::corpus::Corpus;
+use crate::{
+    MAX_NETWORK_CONNECTIONS, MAX_REQUEST_BODY_BYTES, Stage, future_height_for, is_consistent_tip,
+    is_monotonic_step, parse_canonical_i32, parse_canonical_u32, push_byte, push_bytes,
+    push_u64_decimal, sanitize_probe_outcome,
+};
+use outcome::Error;
+
+const MAX_JSON_DEPTH: usize = 16;
+const MAX_OBJECT_FIELDS: usize = 32;
+const MAX_PROBE_BATCH_ITEMS: usize = 8;
+
+const KIND_OBJ_FIRST: u8 = 1;
+const KIND_OBJ_MORE: u8 = 2;
+const KIND_ARR_FIRST: u8 = 3;
+const KIND_ARR_MORE: u8 = 4;
+
+/// Planned mixed JSON-RPC batch with distinct ordered raw JSON IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct PlannedBatch {
+    pub batch_no: u32,
+    pub probe_height: u32,
+    pub target: u32,
+    pub future_height: u32,
+    pub includes_separate_target_raw: bool,
+    pub ids: Vec<Vec<u8>>,
+    pub body: Vec<u8>,
+}
+
+/// Verified observations extracted from one consistent JSON-RPC batch reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchObservation {
+    pub tip_height: u32,
+    pub tip_hash: [u8; 32],
+    pub target_raw_bytes: Option<usize>,
+    pub future_errors: u32,
+    pub network_checked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RpcReply<'a> {
+    Ok(&'a [u8]),
+    Err { code: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChainInfoParsed {
+    blocks: u32,
+    headers: u32,
+    best_hash: [u8; 32],
+}
+
+// ---- Mixed batch request builder
+
+fn make_item_id(batch_no: u32, seq: u8) -> Result<Vec<u8>, Error> {
+    let mut id: Vec<u8> = Vec::new();
+    push_bytes(&mut id, b"\"lp-".as_slice())?;
+    push_u64_decimal(&mut id, batch_no as u64)?;
+    push_byte(&mut id, b'-')?;
+    push_u64_decimal(&mut id, seq as u64)?;
+    push_byte(&mut id, b'"')?;
+    Ok(id)
+}
+
+fn append_rpc_call(
+    out: &mut Vec<u8>,
+    ids: &mut Vec<Vec<u8>>,
+    batch_no: u32,
+    seq: u8,
+    method: &[u8],
+    params_json: &[u8],
+) -> Result<(), Error> {
+    let id = make_item_id(batch_no, seq)?;
+    if !ids.is_empty() {
+        push_byte(out, b',')?;
+    }
+    push_bytes(out, b"{\"jsonrpc\":\"2.0\",\"id\":".as_slice())?;
+    push_bytes(out, id.as_slice())?;
+    push_bytes(out, b",\"method\":\"".as_slice())?;
+    push_bytes(out, method)?;
+    push_bytes(out, b"\",\"params\":".as_slice())?;
+    push_bytes(out, params_json)?;
+    push_byte(out, b'}')?;
+    ids.try_push(id).map_err(|_| Error::Temporary)?;
+    Ok(())
+}
+
+fn params_one_u32(val: u32) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    push_byte(&mut out, b'[')?;
+    push_u64_decimal(&mut out, val as u64)?;
+    push_byte(&mut out, b']')?;
+    Ok(out)
+}
+
+fn params_u32_and_zero(val: u32) -> Result<Vec<u8>, Error> {
+    let mut out: Vec<u8> = Vec::new();
+    push_byte(&mut out, b'[')?;
+    push_u64_decimal(&mut out, val as u64)?;
+    push_bytes(&mut out, b",0]".as_slice())?;
+    Ok(out)
+}
+
+/// Builds one authenticated mixed JSON-RPC probe batch with distinct ordered IDs:
+/// 1. `getblockcount`
+/// 2. `getbestblockhash`
+/// 3. `getblockchaininfo`
+/// 4. `getblockhash [probe_height]`
+/// 5. `getblock [probe_height, 0]`
+/// 6. `getblockhash [target + 1]` (mandatory per-item error)
+/// 7. `getblock [target, 0]` (included when `probe_height < target`: mandatory
+///    per-item error below target, exact raw target block once tip == target)
+/// 8. `getnetworkinfo` (no-relay verification)
+pub(crate) fn build_probe_batch(
+    batch_no: u32,
+    probe_height: u32,
+    target: u32,
+) -> Result<PlannedBatch, Error> {
+    if batch_no == 0 || probe_height > target {
+        return Err(Error::Limit);
+    }
+    let future_height = future_height_for(target).ok_or(Error::Limit)?;
+    let includes_separate_target_raw = probe_height < target;
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+    push_byte(&mut body, b'[')?;
+
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        1,
+        b"getblockcount".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        2,
+        b"getbestblockhash".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        3,
+        b"getblockchaininfo".as_slice(),
+        b"[]".as_slice(),
+    )?;
+
+    let probe_hash_params = params_one_u32(probe_height)?;
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        4,
+        b"getblockhash".as_slice(),
+        probe_hash_params.as_slice(),
+    )?;
+
+    let probe_raw_params = params_u32_and_zero(probe_height)?;
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        5,
+        b"getblock".as_slice(),
+        probe_raw_params.as_slice(),
+    )?;
+
+    let future_params = params_one_u32(future_height)?;
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        6,
+        b"getblockhash".as_slice(),
+        future_params.as_slice(),
+    )?;
+
+    let mut next_seq: u8 = 7;
+    if includes_separate_target_raw {
+        let target_raw_params = params_u32_and_zero(target)?;
+        append_rpc_call(
+            &mut body,
+            &mut ids,
+            batch_no,
+            next_seq,
+            b"getblock".as_slice(),
+            target_raw_params.as_slice(),
+        )?;
+        next_seq = 8;
+    }
+
+    append_rpc_call(
+        &mut body,
+        &mut ids,
+        batch_no,
+        next_seq,
+        b"getnetworkinfo".as_slice(),
+        b"[]".as_slice(),
+    )?;
+
+    push_byte(&mut body, b']')?;
+    if body.len() > MAX_REQUEST_BODY_BYTES || ids.len() > MAX_PROBE_BATCH_ITEMS {
+        return Err(Error::Limit);
+    }
+
+    Ok(PlannedBatch {
+        batch_no,
+        probe_height,
+        target,
+        future_height,
+        includes_separate_target_raw,
+        ids,
+        body,
+    })
+}
+
+// ---- Bounded iterative JSON structural scanner
+
+fn is_json_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn is_ascii_hex(b: u8) -> bool {
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+fn is_json_delim(b: u8) -> bool {
+    is_json_ws(b) || b == b',' || b == b']' || b == b'}' || b == b':'
+}
+
+fn skip_ws(data: &[u8], pos: &mut usize) {
+    while *pos < data.len() {
+        let Some(&b) = data.get(*pos) else {
+            break;
+        };
+        if !is_json_ws(b) {
+            break;
+        }
+        match pos.checked_add(1) {
+            Some(next) => *pos = next,
+            None => break,
+        }
+    }
+}
+
+fn scan_json_string<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+    let start = *pos;
+    if data.get(start) != Some(&b'"') {
+        return Err(Error::Malformed);
+    }
+    let mut i = start.checked_add(1).ok_or(Error::Limit)?;
+    while i < data.len() {
+        let &b = data.get(i).ok_or(Error::Malformed)?;
+        if b == b'"' {
+            let end = i.checked_add(1).ok_or(Error::Limit)?;
+            *pos = end;
+            return data.get(start..end).ok_or(Error::Malformed);
+        }
+        if b == b'\\' {
+            let esc_pos = i.checked_add(1).ok_or(Error::Limit)?;
+            let &esc = data.get(esc_pos).ok_or(Error::Malformed)?;
+            if esc == b'"'
+                || esc == b'\\'
+                || esc == b'/'
+                || esc == b'b'
+                || esc == b'f'
+                || esc == b'n'
+                || esc == b'r'
+                || esc == b't'
+            {
+                i = esc_pos.checked_add(1).ok_or(Error::Limit)?;
+            } else if esc == b'u' {
+                let hex_start = esc_pos.checked_add(1).ok_or(Error::Limit)?;
+                let hex_end = hex_start.checked_add(4).ok_or(Error::Limit)?;
+                let hex = data.get(hex_start..hex_end).ok_or(Error::Malformed)?;
+                for &h in hex {
+                    if !is_ascii_hex(h) {
+                        return Err(Error::Malformed);
+                    }
+                }
+                i = hex_end;
+            } else {
+                return Err(Error::Malformed);
+            }
+        } else if b < 0x20 {
+            return Err(Error::Malformed);
+        } else {
+            i = i.checked_add(1).ok_or(Error::Limit)?;
+        }
+    }
+    Err(Error::Malformed)
+}
+
+fn scan_literal<'a>(data: &'a [u8], pos: &mut usize, lit: &[u8]) -> Result<&'a [u8], Error> {
+    let start = *pos;
+    let end = start.checked_add(lit.len()).ok_or(Error::Limit)?;
+    let got = data.get(start..end).ok_or(Error::Malformed)?;
+    if got != lit {
+        return Err(Error::Malformed);
+    }
+    if let Some(&after) = data.get(end) {
+        if !is_json_delim(after) {
+            return Err(Error::Malformed);
+        }
+    }
+    *pos = end;
+    Ok(got)
+}
+
+fn scan_json_number<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+    let start = *pos;
+    let mut i = start;
+    if data.get(i) == Some(&b'-') {
+        i = i.checked_add(1).ok_or(Error::Limit)?;
+    }
+    let &first_digit = data.get(i).ok_or(Error::Malformed)?;
+    if first_digit == b'0' {
+        i = i.checked_add(1).ok_or(Error::Limit)?;
+    } else if first_digit >= b'1' && first_digit <= b'9' {
+        i = i.checked_add(1).ok_or(Error::Limit)?;
+        while let Some(&b) = data.get(i) {
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            i = i.checked_add(1).ok_or(Error::Limit)?;
+        }
+    } else {
+        return Err(Error::Malformed);
+    }
+
+    if data.get(i) == Some(&b'.') {
+        i = i.checked_add(1).ok_or(Error::Limit)?;
+        let &frac_first = data.get(i).ok_or(Error::Malformed)?;
+        if frac_first < b'0' || frac_first > b'9' {
+            return Err(Error::Malformed);
+        }
+        i = i.checked_add(1).ok_or(Error::Limit)?;
+        while let Some(&b) = data.get(i) {
+            if b < b'0' || b > b'9' {
+                break;
+            }
+            i = i.checked_add(1).ok_or(Error::Limit)?;
+        }
+    }
+
+    if let Some(&exp_b) = data.get(i) {
+        if exp_b == b'e' || exp_b == b'E' {
+            i = i.checked_add(1).ok_or(Error::Limit)?;
+            if let Some(&sign_b) = data.get(i) {
+                if sign_b == b'+' || sign_b == b'-' {
+                    i = i.checked_add(1).ok_or(Error::Limit)?;
+                }
+            }
+            let &exp_first = data.get(i).ok_or(Error::Malformed)?;
+            if exp_first < b'0' || exp_first > b'9' {
+                return Err(Error::Malformed);
+            }
+            i = i.checked_add(1).ok_or(Error::Limit)?;
+            while let Some(&b) = data.get(i) {
+                if b < b'0' || b > b'9' {
+                    break;
+                }
+                i = i.checked_add(1).ok_or(Error::Limit)?;
+            }
+        }
+    }
+
+    if let Some(&after) = data.get(i) {
+        if !is_json_delim(after) {
+            return Err(Error::Malformed);
+        }
+    }
+    *pos = i;
+    data.get(start..i).ok_or(Error::Malformed)
+}
+
+fn scan_json_primitive<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+    let &b = data.get(*pos).ok_or(Error::Malformed)?;
+    if b == b't' {
+        return scan_literal(data, pos, b"true".as_slice());
+    }
+    if b == b'f' {
+        return scan_literal(data, pos, b"false".as_slice());
+    }
+    if b == b'n' {
+        return scan_literal(data, pos, b"null".as_slice());
+    }
+    if b == b'-' || (b >= b'0' && b <= b'9') {
+        return scan_json_number(data, pos);
+    }
+    Err(Error::Malformed)
+}
+
+fn enter_or_scan_atom(
+    data: &[u8],
+    pos: &mut usize,
+    stack: &mut [u8; MAX_JSON_DEPTH],
+    depth: &mut usize,
+) -> Result<(), Error> {
+    let &b = data.get(*pos).ok_or(Error::Malformed)?;
+    if b == b'{' || b == b'[' {
+        if *depth >= MAX_JSON_DEPTH {
+            return Err(Error::Limit);
+        }
+        let kind = if b == b'{' {
+            KIND_OBJ_FIRST
+        } else {
+            KIND_ARR_FIRST
+        };
+        let slot = stack.as_mut_slice().get_mut(*depth).ok_or(Error::Limit)?;
+        *slot = kind;
+        *depth = depth.checked_add(1).ok_or(Error::Limit)?;
+        *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+        return Ok(());
+    }
+    if b == b'"' {
+        let _ = scan_json_string(data, pos)?;
+        return Ok(());
+    }
+    let _ = scan_json_primitive(data, pos)?;
+    Ok(())
+}
+
+/// Scans one complete RFC 8259 JSON value starting at `*pos` without recursion.
+pub(crate) fn scan_json_value<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+    let start = *pos;
+    let &first = data.get(start).ok_or(Error::Malformed)?;
+    if first == b'"' {
+        return scan_json_string(data, pos);
+    }
+    if first != b'{' && first != b'[' {
+        return scan_json_primitive(data, pos);
+    }
+
+    let mut stack = [0u8; MAX_JSON_DEPTH];
+    let mut depth: usize = 0;
+    enter_or_scan_atom(data, pos, &mut stack, &mut depth)?;
+
+    while depth > 0 {
+        skip_ws(data, pos);
+        let top_idx = depth.checked_sub(1).ok_or(Error::Corrupt)?;
+        let top = stack.as_slice().get(top_idx).copied().ok_or(Error::Corrupt)?;
+        let &b = data.get(*pos).ok_or(Error::Malformed)?;
+
+        if top == KIND_OBJ_FIRST {
+            if b == b'}' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                depth = top_idx;
+            } else {
+                let _ = scan_json_string(data, pos)?;
+                skip_ws(data, pos);
+                if data.get(*pos) != Some(&b':') {
+                    return Err(Error::Malformed);
+                }
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                skip_ws(data, pos);
+                if let Some(slot) = stack.as_mut_slice().get_mut(top_idx) {
+                    *slot = KIND_OBJ_MORE;
+                }
+                enter_or_scan_atom(data, pos, &mut stack, &mut depth)?;
+            }
+        } else if top == KIND_OBJ_MORE {
+            if b == b'}' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                depth = top_idx;
+            } else if b == b',' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                skip_ws(data, pos);
+                let _ = scan_json_string(data, pos)?;
+                skip_ws(data, pos);
+                if data.get(*pos) != Some(&b':') {
+                    return Err(Error::Malformed);
+                }
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                skip_ws(data, pos);
+                enter_or_scan_atom(data, pos, &mut stack, &mut depth)?;
+            } else {
+                return Err(Error::Malformed);
+            }
+        } else if top == KIND_ARR_FIRST {
+            if b == b']' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                depth = top_idx;
+            } else {
+                if let Some(slot) = stack.as_mut_slice().get_mut(top_idx) {
+                    *slot = KIND_ARR_MORE;
+                }
+                enter_or_scan_atom(data, pos, &mut stack, &mut depth)?;
+            }
+        } else if top == KIND_ARR_MORE {
+            if b == b']' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                depth = top_idx;
+            } else if b == b',' {
+                *pos = pos.checked_add(1).ok_or(Error::Limit)?;
+                skip_ws(data, pos);
+                enter_or_scan_atom(data, pos, &mut stack, &mut depth)?;
+            } else {
+                return Err(Error::Malformed);
+            }
+        } else {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    data.get(start..*pos).ok_or(Error::Malformed)
+}
+
+fn unquote_plain_ascii(token: &[u8]) -> Result<&[u8], Error> {
+    if token.len() < 2 || token.first() != Some(&b'"') || token.last() != Some(&b'"') {
+        return Err(Error::Malformed);
+    }
+    let end = token.len().checked_sub(1).ok_or(Error::Malformed)?;
+    let inner = token.get(1..end).ok_or(Error::Malformed)?;
+    for &b in inner {
+        if b == b'\\' || b < 0x20 || b >= 0x7f {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(inner)
+}
+
+pub(crate) fn split_batch_array<'a>(
+    body: &'a [u8],
+    expected_len: usize,
+) -> Result<Vec<&'a [u8]>, Error> {
+    if expected_len == 0 || expected_len > MAX_PROBE_BATCH_ITEMS {
+        return Err(Error::Limit);
+    }
+    let mut pos: usize = 0;
+    skip_ws(body, &mut pos);
+    if body.get(pos) != Some(&b'[') {
+        return Err(Error::Malformed);
+    }
+    pos = pos.checked_add(1).ok_or(Error::Limit)?;
+    skip_ws(body, &mut pos);
+
+    let mut out: Vec<&'a [u8]> = Vec::new();
+    out.try_reserve_exact(expected_len)
+        .map_err(|_| Error::Temporary)?;
+
+    for idx in 0usize..expected_len {
+        if idx > 0 {
+            skip_ws(body, &mut pos);
+            if body.get(pos) != Some(&b',') {
+                return Err(Error::Malformed);
+            }
+            pos = pos.checked_add(1).ok_or(Error::Limit)?;
+            skip_ws(body, &mut pos);
+        }
+        let elem = scan_json_value(body, &mut pos)?;
+        out.try_push(elem).map_err(|_| Error::Temporary)?;
+    }
+
+    skip_ws(body, &mut pos);
+    if body.get(pos) != Some(&b']') {
+        return Err(Error::Malformed);
+    }
+    pos = pos.checked_add(1).ok_or(Error::Limit)?;
+    skip_ws(body, &mut pos);
+    if pos != body.len() {
+        return Err(Error::Malformed);
+    }
+    Ok(out)
+}
+
+fn parse_object_fields<'a>(
+    obj: &'a [u8],
+    max_fields: usize,
+) -> Result<Vec<(&'a [u8], &'a [u8])>, Error> {
+    let mut pos: usize = 0;
+    skip_ws(obj, &mut pos);
+    if obj.get(pos) != Some(&b'{') {
+        return Err(Error::Malformed);
+    }
+    pos = pos.checked_add(1).ok_or(Error::Limit)?;
+    skip_ws(obj, &mut pos);
+
+    let mut fields: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+    if obj.get(pos) == Some(&b'}') {
+        pos = pos.checked_add(1).ok_or(Error::Limit)?;
+        skip_ws(obj, &mut pos);
+        if pos != obj.len() {
+            return Err(Error::Malformed);
+        }
+        return Ok(fields);
+    }
+
+    loop {
+        if fields.len() >= max_fields {
+            return Err(Error::Limit);
+        }
+        let key_tok = scan_json_string(obj, &mut pos)?;
+        let key = unquote_plain_ascii(key_tok)?;
+        for &(existing, _) in fields.as_slice() {
+            if existing == key {
+                return Err(Error::Malformed);
+            }
+        }
+        skip_ws(obj, &mut pos);
+        if obj.get(pos) != Some(&b':') {
+            return Err(Error::Malformed);
+        }
+        pos = pos.checked_add(1).ok_or(Error::Limit)?;
+        skip_ws(obj, &mut pos);
+        let val = scan_json_value(obj, &mut pos)?;
+        fields.try_push((key, val)).map_err(|_| Error::Temporary)?;
+
+        skip_ws(obj, &mut pos);
+        let &next = obj.get(pos).ok_or(Error::Malformed)?;
+        if next == b',' {
+            pos = pos.checked_add(1).ok_or(Error::Limit)?;
+            skip_ws(obj, &mut pos);
+        } else if next == b'}' {
+            pos = pos.checked_add(1).ok_or(Error::Limit)?;
+            skip_ws(obj, &mut pos);
+            if pos != obj.len() {
+                return Err(Error::Malformed);
+            }
+            break;
+        } else {
+            return Err(Error::Malformed);
+        }
+    }
+
+    Ok(fields)
+}
+
+fn find_field<'a>(fields: &[(&'a [u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
+    for &(k, v) in fields {
+        if k == name {
+            return Some(v);
+        }
+    }
+    None
+}
+
+// ---- JSON-RPC envelope and method result verifiers
+
+fn parse_error_object(err_val: &[u8]) -> Result<i32, Error> {
+    let fields = parse_object_fields(err_val, MAX_OBJECT_FIELDS)?;
+    let code_val = find_field(fields.as_slice(), b"code".as_slice()).ok_or(Error::Malformed)?;
+    let msg_val = find_field(fields.as_slice(), b"message".as_slice()).ok_or(Error::Malformed)?;
+    if msg_val.len() <= 2 || msg_val.first() != Some(&b'"') || msg_val.last() != Some(&b'"') {
+        return Err(Error::Malformed);
+    }
+    parse_canonical_i32(code_val)
+}
+
+pub(crate) fn parse_rpc_item<'a>(
+    item: &'a [u8],
+    expected_id: &[u8],
+) -> Result<RpcReply<'a>, Error> {
+    let fields = parse_object_fields(item, MAX_OBJECT_FIELDS)?;
+    let mut got_id: Option<&'a [u8]> = None;
+    let mut got_result: Option<&'a [u8]> = None;
+    let mut got_error: Option<&'a [u8]> = None;
+
+    for &(k, v) in fields.as_slice() {
+        if k == b"id".as_slice() {
+            got_id = Some(v);
+        } else if k == b"result".as_slice() {
+            got_result = Some(v);
+        } else if k == b"error".as_slice() {
+            got_error = Some(v);
+        } else if k == b"jsonrpc".as_slice() {
+            if v != b"\"2.0\"".as_slice() && v != b"\"1.0\"".as_slice() {
+                return Err(Error::Malformed);
+            }
+        } else {
+            return Err(Error::Malformed);
+        }
+    }
+
+    if got_id != Some(expected_id) {
+        return Err(Error::Corrupt);
+    }
+
+    let err_is_non_null = match got_error {
+        Some(v) => v != b"null".as_slice(),
+        None => false,
+    };
+    let res_is_non_null = match got_result {
+        Some(v) => v != b"null".as_slice(),
+        None => false,
+    };
+
+    if err_is_non_null && res_is_non_null {
+        return Err(Error::Malformed);
+    }
+    if err_is_non_null {
+        let err_obj = got_error.ok_or(Error::Malformed)?;
+        let code = parse_error_object(err_obj)?;
+        return Ok(RpcReply::Err { code });
+    }
+    if res_is_non_null {
+        let res_val = got_result.ok_or(Error::Malformed)?;
+        return Ok(RpcReply::Ok(res_val));
+    }
+    Err(Error::Malformed)
+}
+
+fn parse_display_hash_json(val: &[u8]) -> Result<[u8; 32], Error> {
+    let inner = unquote_plain_ascii(val)?;
+    if inner.len() != 64 {
+        return Err(Error::Malformed);
+    }
+    for &b in inner {
+        let is_digit = b >= b'0' && b <= b'9';
+        let is_lower = b >= b'a' && b <= b'f';
+        if !is_digit && !is_lower {
+            if b >= b'A' && b <= b'F' {
+                return Err(Error::NonCanonical);
+            }
+            return Err(Error::Malformed);
+        }
+    }
+    hexcodec::from_display(inner).map_err(sanitize_probe_outcome)
+}
+
+fn parse_chain_info_result(val: &[u8]) -> Result<ChainInfoParsed, Error> {
+    let fields = parse_object_fields(val, MAX_OBJECT_FIELDS)?;
+    let chain_val = find_field(fields.as_slice(), b"chain".as_slice()).ok_or(Error::Malformed)?;
+    let chain = unquote_plain_ascii(chain_val)?;
+    if chain != b"main".as_slice() {
+        return Err(Error::Corrupt);
+    }
+    let blocks_val =
+        find_field(fields.as_slice(), b"blocks".as_slice()).ok_or(Error::Malformed)?;
+    let headers_val =
+        find_field(fields.as_slice(), b"headers".as_slice()).ok_or(Error::Malformed)?;
+    let hash_val =
+        find_field(fields.as_slice(), b"bestblockhash".as_slice()).ok_or(Error::Malformed)?;
+
+    let blocks = parse_canonical_u32(blocks_val)?;
+    let headers = parse_canonical_u32(headers_val)?;
+    let best_hash = parse_display_hash_json(hash_val)?;
+
+    Ok(ChainInfoParsed {
+        blocks,
+        headers,
+        best_hash,
+    })
+}
+
+fn verify_raw_block_result(
+    val: &[u8],
+    expected_raw: &[u8],
+    expected_hash: [u8; 32],
+) -> Result<usize, Error> {
+    let hex = unquote_plain_ascii(val)?;
+    let expected_hex_len = expected_raw.len().checked_mul(2).ok_or(Error::Limit)?;
+    if hex.len() != expected_hex_len {
+        return Err(Error::Corrupt);
+    }
+    for &b in hex {
+        let is_digit = b >= b'0' && b <= b'9';
+        let is_lower = b >= b'a' && b <= b'f';
+        if !is_digit && !is_lower {
+            if b >= b'A' && b <= b'F' {
+                return Err(Error::NonCanonical);
+            }
+            return Err(Error::Malformed);
+        }
+    }
+    let decoded =
+        hexcodec::decode(hex, params::MAX_BLOCK_BYTES).map_err(sanitize_probe_outcome)?;
+    if decoded.as_slice() != expected_raw {
+        return Err(Error::Corrupt);
+    }
+    let mut hpos: usize = 0;
+    let hdr = header::decode(decoded.as_slice(), &mut hpos).map_err(sanitize_probe_outcome)?;
+    if hdr.id != expected_hash {
+        return Err(Error::Corrupt);
+    }
+    Ok(decoded.len())
+}
+
+fn is_empty_json_array(val: &[u8]) -> bool {
+    if val.len() < 2 || val.first() != Some(&b'[') || val.last() != Some(&b']') {
+        return false;
+    }
+    let end = val.len().saturating_sub(1);
+    let Some(inner) = val.get(1..end) else {
+        return false;
+    };
+    for &b in inner {
+        if !is_json_ws(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_zero_json_number(val: &[u8]) -> bool {
+    if val.is_empty() || val.len() > 32 {
+        return false;
+    }
+    if val == b"0".as_slice() {
+        return true;
+    }
+    if val.len() < 3 || val.get(0) != Some(&b'0') || val.get(1) != Some(&b'.') {
+        return false;
+    }
+    let Some(frac) = val.get(2..) else {
+        return false;
+    };
+    for &b in frac {
+        if b != b'0' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies `getnetworkinfo` reflects this read-only no-relay node: protocol
+/// version matches mainnet, zero advertised services, zero relay fee, no
+/// inbound local addresses or onion service, and bounded connection count.
+pub(crate) fn verify_network_info_result(val: &[u8]) -> Result<(), Error> {
+    let fields = parse_object_fields(val, MAX_OBJECT_FIELDS)?;
+    let proto_val =
+        find_field(fields.as_slice(), b"protocolversion".as_slice()).ok_or(Error::Malformed)?;
+    let proto = parse_canonical_i32(proto_val)?;
+    if proto != params::PROTOCOL_VERSION {
+        return Err(Error::Corrupt);
+    }
+
+    let svc_val =
+        find_field(fields.as_slice(), b"localservices".as_slice()).ok_or(Error::Malformed)?;
+    if unquote_plain_ascii(svc_val)? != b"0000000000000000".as_slice() {
+        return Err(Error::Corrupt);
+    }
+
+    let svc_names_val =
+        find_field(fields.as_slice(), b"localservicesnames".as_slice()).ok_or(Error::Malformed)?;
+    if !is_empty_json_array(svc_names_val) {
+        return Err(Error::Corrupt);
+    }
+
+    let conn_val =
+        find_field(fields.as_slice(), b"connections".as_slice()).ok_or(Error::Malformed)?;
+    let connections = parse_canonical_u32(conn_val)?;
+    if connections > MAX_NETWORK_CONNECTIONS {
+        return Err(Error::Corrupt);
+    }
+
+    let relay_val =
+        find_field(fields.as_slice(), b"relayfee".as_slice()).ok_or(Error::Malformed)?;
+    if !is_zero_json_number(relay_val) {
+        return Err(Error::Corrupt);
+    }
+
+    let local_addrs_val =
+        find_field(fields.as_slice(), b"localaddresses".as_slice()).ok_or(Error::Malformed)?;
+    if !is_empty_json_array(local_addrs_val) {
+        return Err(Error::Corrupt);
+    }
+
+    if let Some(onion_val) = find_field(fields.as_slice(), b"local_onion".as_slice()) {
+        if onion_val != b"null".as_slice() {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+fn decode_batch_replies<'a>(
+    body: &'a [u8],
+    planned: &PlannedBatch,
+) -> Result<Vec<RpcReply<'a>>, (Stage, Error, &'static str)> {
+    let expected_len = planned.ids.len();
+    let elems = match split_batch_array(body, expected_len) {
+        Ok(e) => e,
+        Err(err) => {
+            return Err((
+                Stage::BatchReply,
+                err,
+                "malformed JSON-RPC batch response array or item count mismatch",
+            ));
+        }
+    };
+    let mut replies: Vec<RpcReply<'_>> = Vec::new();
+    if replies.try_reserve_exact(expected_len).is_err() {
+        return Err((
+            Stage::BatchReply,
+            Error::Temporary,
+            "failed reserving reply vector",
+        ));
+    }
+    for idx in 0usize..expected_len {
+        let elem = match elems.as_slice().get(idx).copied() {
+            Some(e) => e,
+            None => return Err((Stage::BatchReply, Error::Corrupt, "missing batch element")),
+        };
+        let exp_id = match planned.ids.as_slice().get(idx) {
+            Some(id) => id.as_slice(),
+            None => return Err((Stage::BatchReply, Error::Corrupt, "missing expected id")),
+        };
+        let parsed = match parse_rpc_item(elem, exp_id) {
+            Ok(r) => r,
+            Err(err) => {
+                return Err((
+                    Stage::BatchReply,
+                    err,
+                    "batch item envelope or ordered id verification failed",
+                ));
+            }
+        };
+        if replies.try_push(parsed).is_err() {
+            return Err((
+                Stage::BatchReply,
+                Error::Temporary,
+                "failed storing parsed batch reply",
+            ));
+        }
+    }
+    Ok(replies)
+}
+
+fn verify_tip_header_items(
+    replies: &[RpcReply<'_>],
+    planned: &PlannedBatch,
+    corpus: &Corpus,
+    previous_tip: Option<u32>,
+) -> Result<(u32, [u8; 32]), (Stage, Error, &'static str)> {
+    let tip_height = match replies.get(0).copied() {
+        Some(RpcReply::Ok(val)) => match parse_canonical_u32(val) {
+            Ok(h) => h,
+            Err(err) => return Err((Stage::BatchReply, err, "invalid getblockcount result")),
+        },
+        _ => {
+            return Err((
+                Stage::BatchReply,
+                Error::Corrupt,
+                "getblockcount returned error instead of tip height",
+            ));
+        }
+    };
+    if tip_height > planned.target || tip_height < planned.probe_height {
+        return Err((
+            Stage::Consistency,
+            Error::Corrupt,
+            "getblockcount fell outside [probe_height, target]",
+        ));
+    }
+    if let Some(prev) = previous_tip {
+        if !is_monotonic_step(prev, tip_height, planned.target) {
+            return Err((
+                Stage::Consistency,
+                Error::Corrupt,
+                "getblockcount regressed below previous tip or exceeded target",
+            ));
+        }
+    }
+    let expected_tip_hash = match corpus.expected_hash(tip_height) {
+        Some(h) => h,
+        None => {
+            return Err((
+                Stage::Corpus,
+                Error::Corrupt,
+                "observed tip height missing from verified corpus",
+            ));
+        }
+    };
+    let best_hash = match replies.get(1).copied() {
+        Some(RpcReply::Ok(val)) => match parse_display_hash_json(val) {
+            Ok(h) => h,
+            Err(err) => return Err((Stage::BatchReply, err, "invalid getbestblockhash result")),
+        },
+        _ => return Err((Stage::BatchReply, Error::Corrupt, "getbestblockhash returned error")),
+    };
+    if best_hash != expected_tip_hash {
+        return Err((
+            Stage::Consistency,
+            Error::Corrupt,
+            "getbestblockhash disagreed with getblockcount tip in corpus",
+        ));
+    }
+    let chain_info = match replies.get(2).copied() {
+        Some(RpcReply::Ok(val)) => match parse_chain_info_result(val) {
+            Ok(info) => info,
+            Err(err) => return Err((Stage::BatchReply, err, "invalid getblockchaininfo result")),
+        },
+        _ => return Err((Stage::BatchReply, Error::Corrupt, "getblockchaininfo returned error")),
+    };
+    if !is_consistent_tip(tip_height, chain_info.blocks, chain_info.headers, planned.target)
+        || chain_info.best_hash != expected_tip_hash
+    {
+        return Err((
+            Stage::Consistency,
+            Error::Corrupt,
+            "getblockchaininfo disagreed with batch tip height or hash",
+        ));
+    }
+    Ok((tip_height, expected_tip_hash))
+}
+
+fn verify_probe_height_items(
+    replies: &[RpcReply<'_>],
+    planned: &PlannedBatch,
+    corpus: &Corpus,
+) -> Result<usize, (Stage, Error, &'static str)> {
+    let expected_probe_hash = match corpus.expected_hash(planned.probe_height) {
+        Some(h) => h,
+        None => {
+            return Err((
+                Stage::Corpus,
+                Error::Corrupt,
+                "probe height missing from verified corpus",
+            ));
+        }
+    };
+    let probe_hash = match replies.get(3).copied() {
+        Some(RpcReply::Ok(val)) => match parse_display_hash_json(val) {
+            Ok(h) => h,
+            Err(err) => {
+                return Err((
+                    Stage::BatchReply,
+                    err,
+                    "invalid getblockhash result for last observed height",
+                ));
+            }
+        },
+        _ => {
+            return Err((
+                Stage::Consistency,
+                Error::Corrupt,
+                "getblockhash for active observed height returned error",
+            ));
+        }
+    };
+    if probe_hash != expected_probe_hash {
+        return Err((
+            Stage::Consistency,
+            Error::Corrupt,
+            "getblockhash for last observed height mismatched corpus",
+        ));
+    }
+    let expected_probe_raw = match corpus.expected_raw(planned.probe_height) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Err((
+                Stage::Corpus,
+                err,
+                "failed reading expected raw probe block from corpus",
+            ));
+        }
+    };
+    match replies.get(4).copied() {
+        Some(RpcReply::Ok(val)) => {
+            match verify_raw_block_result(val, expected_probe_raw, expected_probe_hash) {
+                Ok(n) => Ok(n),
+                Err(err) => Err((
+                    Stage::Consistency,
+                    err,
+                    "getblock raw bytes for observed height mismatched corpus",
+                )),
+            }
+        }
+        _ => Err((
+            Stage::Consistency,
+            Error::Corrupt,
+            "getblock raw request for active observed height returned error",
+        )),
+    }
+}
+
+fn verify_future_and_target_items(
+    replies: &[RpcReply<'_>],
+    planned: &PlannedBatch,
+    corpus: &Corpus,
+    tip_height: u32,
+    tip_hash: [u8; 32],
+    probe_raw_len: usize,
+) -> Result<(usize, u32, Option<usize>), (Stage, Error, &'static str)> {
+    match replies.get(5).copied() {
+        Some(RpcReply::Err { code }) => {
+            if code != rpc::RPC_INVALID_PARAMETER {
+                return Err((
+                    Stage::Consistency,
+                    Error::Corrupt,
+                    "future height getblockhash returned unexpected RPC error code",
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                Stage::Consistency,
+                Error::Corrupt,
+                "future height getblockhash did not return per-item error",
+            ));
+        }
+    }
+    if !planned.includes_separate_target_raw {
+        let raw_opt = if tip_height == planned.target {
+            Some(probe_raw_len)
+        } else {
+            None
+        };
+        return Ok((6usize, 1u32, raw_opt));
+    }
+    if tip_height < planned.target {
+        match replies.get(6).copied() {
+            Some(RpcReply::Err { code }) => {
+                if code != rpc::RPC_INVALID_PARAMETER {
+                    return Err((
+                        Stage::Consistency,
+                        Error::Corrupt,
+                        "unreached target getblock returned unexpected RPC error code",
+                    ));
+                }
+            }
+            _ => {
+                return Err((
+                    Stage::Consistency,
+                    Error::Corrupt,
+                    "unreached target getblock succeeded despite lower batch tip",
+                ));
+            }
+        }
+        return Ok((7usize, 2u32, None));
+    }
+    let expected_target_raw = match corpus.expected_raw(planned.target) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Err((
+                Stage::Corpus,
+                err,
+                "failed reading expected raw target block from corpus",
+            ));
+        }
+    };
+    let len = match replies.get(6).copied() {
+        Some(RpcReply::Ok(val)) => {
+            match verify_raw_block_result(val, expected_target_raw, tip_hash) {
+                Ok(n) => n,
+                Err(err) => {
+                    return Err((
+                        Stage::Consistency,
+                        err,
+                        "target getblock raw bytes mismatched pinned corpus",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err((
+                Stage::Consistency,
+                Error::Corrupt,
+                "target getblock returned error despite batch tip reaching target",
+            ));
+        }
+    };
+    Ok((7usize, 1u32, Some(len)))
+}
+
+/// Verifies a full mixed probe batch reply against the pinned straight-chain
+/// corpus, asserting exact ordered IDs, single-tip snapshot consistency,
+/// monotonicity against `previous_tip`, exact raw block bytes, mandatory
+/// per-item errors on future heights, and no-relay `getnetworkinfo`.
+pub(crate) fn verify_probe_batch_reply(
+    body: &[u8],
+    planned: &PlannedBatch,
+    corpus: &Corpus,
+    previous_tip: Option<u32>,
+) -> Result<BatchObservation, (Stage, Error, &'static str)> {
+    let replies = decode_batch_replies(body, planned)?;
+    let (tip_height, tip_hash) =
+        verify_tip_header_items(replies.as_slice(), planned, corpus, previous_tip)?;
+    let probe_raw_len = verify_probe_height_items(replies.as_slice(), planned, corpus)?;
+    let (net_idx, future_errors, target_raw_bytes) = verify_future_and_target_items(
+        replies.as_slice(),
+        planned,
+        corpus,
+        tip_height,
+        tip_hash,
+        probe_raw_len,
+    )?;
+
+    match replies.as_slice().get(net_idx).copied() {
+        Some(RpcReply::Ok(val)) => {
+            if let Err(err) = verify_network_info_result(val) {
+                return Err((
+                    Stage::Consistency,
+                    err,
+                    "getnetworkinfo failed no-relay or protocol checks",
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                Stage::BatchReply,
+                Error::Corrupt,
+                "getnetworkinfo returned error",
+            ));
+        }
+    }
+
+    Ok(BatchObservation {
+        tip_height,
+        tip_hash,
+        target_raw_bytes,
+        future_errors,
+        network_checked: true,
+    })
+}

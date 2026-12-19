@@ -9,6 +9,7 @@ use manifest::Receipt;
 use outcome::Error;
 use std::fs;
 use std::path::RefPath;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_LINKS: usize = 16;
@@ -80,6 +81,8 @@ fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bool) -> bool
 }
 
 #[derive(Drop)]
+#[partial]
+#[never_panics]
 struct Pool {
     peers: Vec<Link>,
     dialer: Option<Dialer>,
@@ -400,7 +403,9 @@ impl Pool {
     }
 
     #[unconfined]
-    fn drive(&mut self, store: &mut Archive, target: u32) -> Result<SyncReport, Error> {
+    fn drive<O: Observer>(
+        &mut self, store: &mut Archive, target: u32, observer: &O, cancelled: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
         let mut download = Download::resume(store, archive_config())?;
         download.target = target;
         self.attach_from(&mut download, 0)?;
@@ -408,7 +413,21 @@ impl Pool {
         let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
             .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT);
         self.last_progress = self.ticks()?;
+        let mut observed = None;
         for _ in 0..steps {
+            // Only a durable change or a different set of peers requires a
+            // fresh snapshot. Exclude local work from peer timeout accounting.
+            let current = (self.report.tip.sequence, self.peers.len(), self.report.disconnected);
+            if observed != Some(current) {
+                let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+                observer.committed(store, connections(&self.peers));
+                self.account_local(start)?;
+                observed = Some(current);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                store.check_snapshot()?;
+                return Err(Error::Temporary);
+            }
             if self.report.tip.height == target {
                 store.check_snapshot()?;
                 download.require_anchor(store)?;
@@ -467,13 +486,85 @@ impl Pool {
     }
 }
 
+/// A progress sink can inspect only the committed archive. It cannot
+/// authorize a transition or veto a durable publication.
+pub trait Observer {
+    fn committed(&self, store: &Archive, network: Connections);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Connections {
+    pub count: u32,
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+fn connections(peers: &[Link]) -> Connections {
+    let mut result = Connections { count: 0, ipv4: false, ipv6: false };
+    for peer in peers {
+        result.count = result.count.saturating_add(1);
+        match peer.endpoint {
+            Some(endpoint) if endpoint.ipv4_octets().is_none() => result.ipv6 = true,
+            _ => result.ipv4 = true,
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+struct Headless;
+
+impl Observer for Headless {
+    fn committed(&self, _store: &Archive, _network: Connections) {}
+}
+
+/// Preparing a session completes genesis verification or recovery before
+/// making the writer available for installing an in-process archive reader.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct SyncSession {
+    store: Archive,
+    pool: Pool,
+    target: u32,
+}
+
+impl SyncSession {
+    pub fn archive_mut(&mut self) -> &mut Archive { &mut self.store }
+    pub fn connections(&self) -> Connections { connections(&self.pool.peers) }
+
+    #[unconfined]
+    pub fn run<O: Observer>(mut self, observer: &O) -> Result<SyncReport, Error> {
+        self.run_controlled(observer, &AtomicBool::new(false))
+    }
+
+    /// Cancellation is observed between publication attempts only. Retain
+    /// the archive for the caller's final integrity check after readers exit.
+    #[unconfined]
+    pub fn run_controlled<O: Observer>(
+        &mut self, observer: &O, cancelled: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        if self.store.head()? != self.pool.report.tip { return Err(Error::Stale); }
+        if cancelled.load(Ordering::Acquire) { return Err(Error::Temporary); }
+        let result = if self.pool.report.tip.height == self.target {
+            self.store.check_snapshot()?;
+            Ok(self.pool.report)
+        } else {
+            self.pool.drive(&mut self.store, self.target, observer, cancelled)
+        };
+        self.pool.peers.clear();
+        observer.committed(&self.store, self.connections());
+        result
+    }
+}
+
 /// Connect only to explicitly listed 127.0.0.1 ports. No peer message can
 /// initiate a dial. An empty or duplicate entry fails before any connection.
 #[unconfined]
 pub fn sync_peers_loopback(
     path: RefPath<'_>, ports: &[u16], target: u32,
 ) -> Result<SyncReport, Error> {
-    local_pool(path, ports, target, false)
+    open_loopback(path, ports, target, false)?.run(&Headless)
 }
 
 /// Opt in to low-bandwidth v1 compact requests on explicitly configured
@@ -482,13 +573,13 @@ pub fn sync_peers_loopback(
 pub fn sync_compact_loopback(
     path: RefPath<'_>, ports: &[u16], target: u32,
 ) -> Result<SyncReport, Error> {
-    local_pool(path, ports, target, true)
+    open_loopback(path, ports, target, true)?.run(&Headless)
 }
 
 #[unconfined]
-fn local_pool(
+pub fn open_loopback(
     path: RefPath<'_>, ports: &[u16], target: u32, compact: bool,
-) -> Result<SyncReport, Error> {
+) -> Result<SyncSession, Error> {
     if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
     if !pool_size(ports.len()) { return Err(Error::Limit); }
     for (i, port) in ports.iter().enumerate() {
@@ -502,7 +593,7 @@ fn local_pool(
         let store = Archive::recover(path)?;
         let head = store.head()?;
         if head.height > target { return Err(Error::Stale); }
-        if head.height == target { return Ok(SyncReport::new(head, 0)); }
+        if head.height == target { return prepare(path, target, Some(store), Vec::new(), None); }
         height = head.height;
         existing = Some(store);
     }
@@ -525,7 +616,7 @@ fn local_pool(
         }
     }
     if peers.is_empty() { return Err(last_error); }
-    drive_from(path, target, existing, peers, None)
+    prepare(path, target, existing, peers, None)
 }
 
 /// Only explicitly selected public modes construct a dialer. An existing
@@ -534,6 +625,13 @@ fn local_pool(
 pub fn sync_mainnet(
     path: RefPath<'_>, source: PeerSource, target: u32,
 ) -> Result<SyncReport, Error> {
+    open_mainnet(path, source, target)?.run(&Headless)
+}
+
+#[unconfined]
+pub fn open_mainnet(
+    path: RefPath<'_>, source: PeerSource, target: u32,
+) -> Result<SyncSession, Error> {
     if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
     let mut height = 0u32;
     let mut existing = None;
@@ -541,20 +639,29 @@ pub fn sync_mainnet(
         let store = Archive::recover(path)?;
         let head = store.head()?;
         if head.height > target { return Err(Error::Stale); }
-        if head.height == target { return Ok(SyncReport::new(head, 0)); }
+        if head.height == target { return prepare(path, target, Some(store), Vec::new(), None); }
         height = head.height;
         existing = Some(store);
     }
     let mut dialer = source.open()?;
     let peers = dialer.initial_peers(height)?;
-    drive_from(path, target, existing, peers, Some(dialer))
+    prepare(path, target, existing, peers, Some(dialer))
+}
+
+#[cfg(test)]
+#[unconfined]
+pub(super) fn drive_from(
+    path: RefPath<'_>, target: u32, existing: Option<Archive>,
+    peers: Vec<Link>, dialer: Option<Dialer>,
+) -> Result<SyncReport, Error> {
+    prepare(path, target, existing, peers, dialer)?.run(&Headless)
 }
 
 #[unconfined]
-pub(super) fn drive_from(
+fn prepare(
     path: RefPath<'_>, target: u32, mut existing: Option<Archive>,
     mut peers: Vec<Link>, mut dialer: Option<Dialer>,
-) -> Result<SyncReport, Error> {
+) -> Result<SyncSession, Error> {
     let mut last_error = Error::Incomplete;
     let mut count = peers.len();
     // Never create an archive before independently validating genesis.
@@ -584,15 +691,14 @@ pub(super) fn drive_from(
             let _ = peers.swap_remove(0);
         }
     }
-    let mut store = existing.ok_or(last_error)?;
+    let store = existing.ok_or(last_error)?;
     let mut report = SyncReport::new(store.head()?, count);
     report.disconnected = count.saturating_sub(peers.len());
-    if report.tip.height == target { return Ok(report); }
-    let mut pool = Pool {
+    let pool = Pool {
         peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
         last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
     };
-    pool.drive(&mut store, target)
+    Ok(SyncSession { store, pool, target })
 }
 
 #[test]

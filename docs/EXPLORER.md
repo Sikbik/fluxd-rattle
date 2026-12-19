@@ -11,16 +11,30 @@ bazel-bin/fluxd_rattle serve "$archive" 16124 100 < "$protected_header_file"
 
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
+## Query a running sync
+
+Each command below starts a writer and a loopback HTTP listener in one process. Pick one command. Use a clean absolute directory for a new run or the directory of a previously verified archive to resume. The [network settings](../README.md) are the same as for the corresponding headless commands.
+
+```sh
+bazel-bin/fluxd_rattle sync-serve "$archive" "$ports" "$height" 0 5000 < "$protected_header_file"
+bazel-bin/fluxd_rattle sync-mainnet-serve "$archive" "$numeric_peers" "$height" 16124 5000 < "$protected_header_file"
+bazel-bin/fluxd_rattle sync-seeds-serve "$archive" fallback "$height" 16124 5000 < "$protected_header_file"
+```
+
+The first command dials only loopback peers. The other two opt into public network access. RPC always stays on `127.0.0.1`. A zero RPC port asks the OS to choose a port. After genesis verification or recovery, read the bound port from the startup line. The final argument counts accepted connections including rejections, from 1 to 65,535. One request can be in service at a time. The reader stops at the limit or five seconds after the writer finishes. The writer still finishes if the reader reaches its limit first. New requests during that final five-second period share the same deadline. A request that was already in progress keeps its original deadlines.
+
+A client can see a newer tip on its next batch. Within a batch every chain answer refers to one published tip. The process keeps a separate copy of the FluxNode rankings. If the required copy has yet to catch up, `listfluxnodes` reports temporary unavailability instead of returning another tip's rankings. The other methods remain usable.
+
 ## Methods
 
 | Method | Parameters and behavior |
 | --- | --- |
 | `getblockcount`, `getbestblockhash` | No arguments. Return connected height and the display hash of that tip. |
-| `getblockchaininfo` | No arguments. Reports active work, height, branch IDs, commitments, pool amounts and supply. The offline reader conservatively reports initial download. |
+| `getblockchaininfo` | No arguments. Reports active work, height, branch IDs, commitments, pool amounts and supply. During sync, progress is the fraction of requested blocks committed, including genesis. Both modes conservatively report initial download. |
 | `getblockhash` | Integer height. Only active heights resolve. |
 | `getblockheader` | Display hash and optional boolean verbosity. False returns the exact raw header in hex. |
 | `getblock` | Height, canonical decimal height string or display hash. A 64-character hex string selects a hash. Verbosity 0 returns raw bytes as hex, 1 returns transaction IDs and 2 returns decoded transactions. False and true also select 0 and 1. |
-| `getnetworkinfo` | Describes the offline reader. No peer connections, advertised services or transaction relay. |
+| `getnetworkinfo` | Returns the observed outbound peer count and address families during sync, zero peers offline. Neither mode advertises services or relays transactions. |
 | `listfluxnodes` | Optional filter. Uses the active registry, collateral and block times from the same generation. |
 
 Match a supply reading to both height and best block hash. Use integer zatoshis. A historical block includes its end-of-block Sprout anchor, Sprout and Sapling balance changes and the two balances at that block. The active tip's transparent balance is available in `getblockchaininfo`. The server preserves raw wire bytes even where a signature is excluded from the block ID. A query checks the exact block record against its checksum from verified replay. Recovery and disconnection check the full record pair including undo.
@@ -52,3 +66,23 @@ The [loopback client](../indexercases/src/streams.rt) opens three streams agains
 The [archive reader](../archive/src/reader.rt) lets a writer share its replayed index in process. A batch pins its tip and up to 100 hash or height lookups, including the following block where present. The reader copies at most 201 index rows while holding the publication lock. It authenticates block bytes against those rows after releasing the lock. A later append or branch replacement cannot change an existing batch's answers, including failed hash lookups.
 
 Only a successful durable commit exposes a new tip. An aborted replacement leaves the old generation visible. The writer reserves index space before installing the new pointer. Reserved hashes stay invisible until publication. A confirmed failure of a committed receipt, block checksum or archive identity stops subsequent reads, including cached metadata, until the archive is reopened and replayed. A failed candidate that was fully rolled back leaves the old tip available. The [reader tests](../archive/src/reader_tests.rt) cover failures before and after the pointer rename, an old batch that stays pinned across replacement, and reopened generations. The standalone commands above keep their shared lock for the whole session.
+
+## Repeat the live test
+
+The [probe](../liveprobe/src/main.rt) uses a public synthetic authorization value. Use it only with disposable test directories, the pinned [local corpus](REPLAY.md) and the loopback fixture peers. Start the fixture peers with target 5,500 as shown in the [README](../README.md#run-a-loopback-sync). From the repository root, provide their ports as a comma-separated list in `ports`.
+
+```sh
+bazel build //:fluxd_rattle //liveprobe:liveprobe_runner
+scratch="$(mktemp -d)"
+set +x
+sed -n '/^pub const SYNTHETIC_AUTH: /{n;s/^[^"]*"\([^"]*\)".*/\1/p;}' liveprobe/src/lib.rt |
+  bazel-bin/fluxd_rattle sync-serve "$scratch/archive" "$ports" 5500 0 5000
+```
+
+In a second terminal, set `rpcport` to the reported port and `corpus` to the fixture directory. Run the probe during the download.
+
+```sh
+bazel-bin/liveprobe/liveprobe_runner "$rpcport" 5500 5000 25 < "$corpus/blocks.dat"
+```
+
+The last two numbers limit the batch count and set the gap in milliseconds. The probe checks ordered IDs, agreement between tip fields, exact raw blocks, future-height errors and peer status. The fixture is a straight chain, so the probe also requires monotonic heights. A genuine reorganization can reduce height. This test exercises the local HTTP client and server. It does not establish compatibility with an independently running indexer.

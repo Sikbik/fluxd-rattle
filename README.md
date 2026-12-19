@@ -4,7 +4,7 @@ A standalone, read-only Flux archive node for explorers and other infrastructure
 
 **Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
-The connector also implements Sapling, FluxNode and PoN checks. The continuous fixture ends before those activations. Live public sync, serving during sync, end-to-end validation of later eras and performance parity remain unverified.
+The loopback client also verified authenticated explorer batches while three peers delivered that chain. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
 
 The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
@@ -51,6 +51,8 @@ printf '%s\n' '[{"id":1,"method":"getblockcount","params":[]},{"id":2,"method":"
 The `query` command takes a shared read lock, replays the committed chain and leaves uncommitted tails untouched. The `recover` command takes the writer lock and may clean up uncommitted tails after verified replay. To submit a complete, unframed mainnet block extending the verified tip, run `bazel-bin/fluxd_rattle append "$scratch/archive" < block.bin`. An isolated historical fixture with a missing parent cannot be appended.
 
 The `serve DIR PORT CONNECTIONS` command reads a single `Basic <token>` authorization value from standard input up to EOF. Supply it from a protected file or a pipe. An optional final LF or CRLF is accepted. The server binds only to `127.0.0.1` and handles one HTTP POST per connection, with five seconds to read and ten seconds to write. The count (1 to 65,535) includes rejected connections. All requests see the same generation. This command holds a shared archive lock while waiting for clients, so close the server before resuming writes.
+
+To query the writer while it syncs, use `sync-serve DIR PEER_PORT[,PEER_PORT...] HEIGHT RPC_PORT CONNECTIONS` with the same authorization input. Each batch reads one committed generation. The server shuts down after the connection limit or five seconds after reaching the target. Hitting the connection limit leaves the sync running. See [concurrent operation](docs/EXPLORER.md#query-a-running-sync) for public-peer variants and the loopback test.
 
 While the compiler builds, `bazel build --nobuild //...` checks target analysis only. Passing analysis says nothing about compilation, proofs or runtime behavior.
 
