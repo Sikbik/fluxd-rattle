@@ -95,9 +95,11 @@ The seed pool admits up to eight active peers. Both modes make at most 32 connec
 The archive currently keeps the active UTXOs in memory. The [immutable coin runs](docs/COINS.md) are a separate storage implementation under test. The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
 
 ```sh
-bazel build //coinbench:coinbench_runner
+bazel build //coinbench:coinbench_runner //diskreplay:diskreplay_runner
 scratch="$(mktemp -d)"
 bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
+# For an archive through height 5,500, compare the final 64 blocks.
+bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/check" 5437 5500
 ```
 
 ## Check the reference inputs

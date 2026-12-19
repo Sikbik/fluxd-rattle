@@ -1,0 +1,1216 @@
+//! Fresh derived UTXO coin-store export and verified reopening over `//archive`,
+//! `//coinfile`, `//coinlayers`, and `//coinmanifest`.
+//!
+//! Primary engineering baseline: `fluxd-rust` d8c2e40 `storage/src/overlay.rs` and
+//! `chainstate/src/state/publication.rs` (generation-bound immutable publication).
+//!
+//! A derived coin store never bootstraps validation, never permits consensus bypass,
+//! never writes under an archive directory, never overwrites existing paths, and never
+//! deletes user files.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{PathBuf, RefPath};
+
+use archive::Archive;
+use coinfile::{
+    DiskRunWriter, RunFileReceipt, RunPaths, check_file_identity_stable,
+    check_file_metadata_regular, classify_read_io_error, classify_write_io_error,
+};
+use coinlayers::{DiskSnapshot, LayerDescriptor, LayerLimits, LayerManifest, SnapshotIdentity};
+use coinpage::{CoinView, RunIdentity, RunLimits, compare_outpoint};
+use connect::Chain;
+use digest::Sha256;
+use manifest::Receipt;
+use outcome::Error;
+use utxo::{Commitments, OUTPOINT_BYTES, OutPoint, UtxoTable, UtxoTotals};
+
+use crate::rules::{
+    ARCHIVE_CURRENT, ARCHIVE_INDEX, ARCHIVE_RECORDS, BASE_RUN_ID, MANIFEST_FILE,
+    MANIFEST_TEMP_FILE, MAX_ANCESTOR_DEPTH, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
+    check_archive_genesis_empty, check_bounds_and_digest, check_directory_metadata,
+    check_distinct_objects, check_manifest_file_len, check_snapshot_identity_match,
+    check_store_dir_path, check_totals_exact, check_walk_match, check_whole_walk_summary,
+    checked_add_money_committed, checked_add_u64, checked_add_usize,
+    coin_accounted_bytes_committed, default_layer_limits, is_archive_markers, non_invalid,
+    push_layer, reserve_layers, resize_bytes, u64_from_i64_committed,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArchiveAnchor {
+    head: Receipt,
+    receipt_checksum: [u8; 32],
+    generation: u64,
+    totals: UtxoTotals,
+    utxo_bytes: usize,
+    commitments: Commitments,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreIdentities {
+    dir_dev: u64,
+    dir_ino: u64,
+    manifest_dev: u64,
+    manifest_ino: u64,
+    manifest_len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamStats {
+    streamed_count: u64,
+    streamed_value: i64,
+    streamed_ram_bytes: usize,
+    first_key: Option<OutPoint>,
+    last_key: Option<OutPoint>,
+    write_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WalkEndpoints {
+    first_key: Option<OutPoint>,
+    last_key: Option<OutPoint>,
+    stream_digest: [u8; 32],
+}
+
+// ---- Non-invalid adapters for archive, receipt and codec calls
+
+#[unconfined]
+fn archive_check_snapshot(archive: &Archive) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match archive.check_snapshot() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn archive_head(archive: &Archive) -> Result<Receipt, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match archive.head() {
+        Ok(head) => Ok(head),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn archive_chain<'a>(archive: &'a Archive) -> Result<&'a Chain, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match archive.chain() {
+        Ok(chain) => Ok(chain),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[unconfined]
+fn archive_at_height(archive: &Archive, height: u32) -> Result<Receipt, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match archive.at_height(height) {
+        Ok(row) => Ok(row),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn archive_height_of(archive: &Archive, id: &[u8; 32]) -> Result<Option<u32>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match archive.height_of(id) {
+        Ok(height) => Ok(height),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn receipt_checksum_checked(head: &Receipt) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if head.tip == [0u8; 32] {
+        return Err(Error::Corrupt);
+    }
+    match head.checksum() {
+        Ok(sum) => Ok(sum),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn chain_commitments(chain: &Chain) -> Result<Commitments, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match chain.commitments() {
+        Ok(commitments) => Ok(commitments),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+fn encode_manifest_checked(
+    manifest: &LayerManifest,
+    head: &Receipt,
+    limits: LayerLimits,
+) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match coinmanifest::encode(manifest, head, limits) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+// ---- Validated read-only archive pinning
+
+#[unconfined]
+fn capture_anchor(archive: &Archive) -> Result<ArchiveAnchor, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    archive_check_snapshot(archive)?;
+    let head = archive_head(archive)?;
+    let chain = archive_chain(archive)?;
+    let tip = chain.tip();
+    let at_tip = archive_at_height(archive, head.height)?;
+    if at_tip != head
+        || tip.height != head.height
+        || tip.id != head.tip
+        || chain.work() != head.work
+        || chain.state() != head.state
+        || head.tip == [0u8; 32]
+    {
+        return Err(Error::Corrupt);
+    }
+    if archive_height_of(archive, &head.tip)? != Some(head.height) {
+        return Err(Error::Corrupt);
+    }
+    let receipt_checksum = receipt_checksum_checked(&head)?;
+
+    let table = chain.coins();
+    let totals = table.totals();
+    if (table.len() as u64) != totals.count || chain.totals() != totals {
+        return Err(Error::Corrupt);
+    }
+    let totals_val_u64 = u64_from_i64_committed(totals.total_value)?;
+    check_archive_genesis_empty(head.height, totals.count, totals_val_u64, table.total_bytes())?;
+
+    let commitments = chain_commitments(chain)?;
+    if commitments.outputs != totals.count {
+        return Err(Error::Corrupt);
+    }
+    if head.height == 0 && (commitments.transactions != 0 || head.state != commitments.v1) {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(ArchiveAnchor {
+        head,
+        receipt_checksum,
+        generation: table.generation(),
+        totals,
+        utxo_bytes: table.total_bytes(),
+        commitments,
+    })
+}
+
+#[unconfined]
+fn verify_anchor(archive: &Archive, anchor: &ArchiveAnchor) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    archive_check_snapshot(archive)?;
+    let head = archive_head(archive)?;
+    if head != anchor.head {
+        return Err(Error::Stale);
+    }
+    let receipt_checksum = receipt_checksum_checked(&head)?;
+    if receipt_checksum != anchor.receipt_checksum {
+        return Err(Error::Stale);
+    }
+    let chain = archive_chain(archive)?;
+    let tip = chain.tip();
+    let at_tip = archive_at_height(archive, head.height)?;
+    if at_tip != head
+        || tip.height != head.height
+        || tip.id != head.tip
+        || chain.work() != head.work
+        || chain.state() != head.state
+        || archive_height_of(archive, &head.tip)? != Some(head.height)
+    {
+        return Err(Error::Stale);
+    }
+    let table = chain.coins();
+    if table.generation() != anchor.generation
+        || table.totals() != anchor.totals
+        || (table.len() as u64) != anchor.totals.count
+        || table.total_bytes() != anchor.utxo_bytes
+        || chain.totals() != anchor.totals
+    {
+        return Err(Error::Stale);
+    }
+    let commitments = chain_commitments(chain)?;
+    if commitments != anchor.commitments {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+// ---- Safe O_NOFOLLOW / create_new / identity-pinned filesystem helpers
+
+#[unconfined]
+fn path_present_lstat(path: RefPath<'_>) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(classify_write_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn is_archive_marker_dir(dir: RefPath<'_>) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let cur = dir.join(ARCHIVE_CURRENT);
+    let idx = dir.join(ARCHIVE_INDEX);
+    let rec = dir.join(ARCHIVE_RECORDS);
+    let has_cur = path_present_lstat(cur.as_path())?;
+    let has_idx = path_present_lstat(idx.as_path())?;
+    let has_rec = path_present_lstat(rec.as_path())?;
+    Ok(is_archive_markers(has_cur, has_idx, has_rec))
+}
+
+#[unconfined]
+fn check_dir_and_ancestors_not_archive(start: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut cur = start;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        if is_archive_marker_dir(cur)? {
+            return Err(Error::Malformed);
+        }
+        let Some(anc) = cur.parent() else {
+            return Ok(());
+        };
+        cur = anc;
+    }
+    Err(Error::Limit)
+}
+
+#[unconfined]
+fn canonicalize_for_write(path: RefPath<'_>) -> Result<PathBuf, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::canonicalize(path) {
+        Ok(canon) => Ok(canon),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn check_not_under_archive(dir: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
+    check_dir_and_ancestors_not_archive(parent)?;
+
+    let mut cur = parent;
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        match fs::canonicalize(cur) {
+            Ok(canon) => {
+                check_dir_and_ancestors_not_archive(canon.as_path())?;
+                return Ok(());
+            }
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound {
+                    let Some(anc) = cur.parent() else {
+                        return Ok(());
+                    };
+                    cur = anc;
+                } else {
+                    return Err(classify_write_io_error(&err));
+                }
+            }
+        }
+    }
+    Err(Error::Limit)
+}
+
+#[unconfined]
+fn open_directory_pinned(path: RefPath<'_>, for_write: bool) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return Err(if for_write {
+                classify_write_io_error(&err)
+            } else {
+                classify_read_io_error(&err)
+            });
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(if for_write {
+                classify_write_io_error(&err)
+            } else {
+                classify_read_io_error(&err)
+            });
+        }
+    };
+    check_directory_metadata(meta.is_dir())?;
+    Ok((file, meta.dev(), meta.ino()))
+}
+
+#[unconfined]
+fn verify_directory_identity(
+    path: RefPath<'_>,
+    expected_dev: u64,
+    expected_ino: u64,
+    for_write: bool,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (file, cur_dev, cur_ino) = open_directory_pinned(path, for_write)?;
+    let _ = file.close();
+    check_file_identity_stable(expected_dev, expected_ino, cur_dev, cur_ino)
+}
+
+#[unconfined]
+fn open_regular_readonly_pinned(path: RefPath<'_>) -> Result<(File, u64, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_read_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_read_io_error(&err)),
+    };
+    check_file_metadata_regular(meta.is_file(), meta.nlink())?;
+    Ok((file, meta.dev(), meta.ino(), meta.len()))
+}
+
+#[unconfined]
+fn verify_regular_identity_and_len(
+    path: RefPath<'_>,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_len: u64,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (file, cur_dev, cur_ino, cur_len) = open_regular_readonly_pinned(path)?;
+    let _ = file.close();
+    check_file_identity_stable(expected_dev, expected_ino, cur_dev, cur_ino)?;
+    if cur_len != expected_len {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn create_new_regular_pinned(path: RefPath<'_>) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    check_file_metadata_regular(meta.is_file(), meta.nlink())?;
+    if meta.len() != 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok((file, meta.dev(), meta.ino()))
+}
+
+#[unconfined]
+fn ensure_absent_for_write(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Stale),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(classify_write_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn ensure_absent_committed(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Corrupt),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(classify_read_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn sync_file(file: &File) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn close_file(file: File) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.close() {
+        Ok(_) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn write_all_at_checked(file: &File, bytes: &[u8], offset: u64) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.write_all_at(bytes, offset) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn read_exact_at_checked(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    for_write: bool,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.read_exact_at(buf, offset) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(if for_write {
+            classify_write_io_error(&err)
+        } else {
+            classify_read_io_error(&err)
+        }),
+    }
+}
+
+#[unconfined]
+fn publish_fresh_manifest(from: RefPath<'_>, to: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match coinfile::publish_fresh_file(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+// ---- Canonical stream digest and OutPoint upper-bound helpers
+
+#[total]
+fn fold_coin_entry(hasher: &mut Sha256, outpoint: &OutPoint, coin: CoinView<'_>) {
+    hasher.update(&[1u8]);
+    hasher.update(&outpoint.txid);
+    hasher.update(&outpoint.index.to_le_bytes());
+    hasher.update(&coin.value.to_le_bytes());
+    hasher.update(&coin.height.to_le_bytes());
+    hasher.update(&[if coin.coinbase { 1u8 } else { 0u8 }]);
+    hasher.update(&(coin.script_pubkey.len() as u64).to_le_bytes());
+    hasher.update(coin.script_pubkey);
+}
+
+#[total]
+fn inc_be_hash(mut bytes: [u8; 32]) -> Option<[u8; 32]> {
+    for step in 0usize..32 {
+        let Some(idx) = 31usize.checked_sub(step) else {
+            return None;
+        };
+        let Some(&b) = bytes.as_slice().get(idx) else {
+            return None;
+        };
+        if b < 0xff {
+            let Some(next) = b.checked_add(1) else {
+                return None;
+            };
+            if let Some(slot) = bytes.as_mut_slice().get_mut(idx) {
+                *slot = next;
+            }
+            return Some(bytes);
+        }
+        if let Some(slot) = bytes.as_mut_slice().get_mut(idx) {
+            *slot = 0;
+        }
+    }
+    None
+}
+
+#[total]
+fn step_outpoint_after(key: OutPoint) -> Option<OutPoint> {
+    if key.index < u32::MAX {
+        let Some(next_idx) = key.index.checked_add(1) else {
+            return None;
+        };
+        let cand = OutPoint::new(key.txid, next_idx);
+        if !cand.is_null() {
+            return Some(cand);
+        }
+    }
+    match inc_be_hash(key.txid) {
+        Some(next_txid) => Some(OutPoint::new(next_txid, 0)),
+        None => None,
+    }
+}
+
+// ---- Streaming export into DiskRunWriter
+
+#[unconfined]
+fn stream_entries_into(table: &UtxoTable, writer: &mut DiskRunWriter) -> Result<StreamStats, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut streamed_count: u64 = 0;
+    let mut streamed_value: i64 = 0;
+    let mut streamed_ram_bytes: usize = 0;
+    let mut first_key: Option<OutPoint> = None;
+    let mut last_key: Option<OutPoint> = None;
+    let mut hasher = Sha256::new();
+
+    for (outpoint, coin) in table.entries() {
+        if let Some(prev) = last_key {
+            if !compare_outpoint(&prev, outpoint).is_lt() {
+                return Err(Error::Corrupt);
+            }
+        } else {
+            first_key = Some(*outpoint);
+        }
+        last_key = Some(*outpoint);
+
+        let c_bytes = coin_accounted_bytes_committed(coin)?;
+        let entry_bytes = checked_add_usize(OUTPOINT_BYTES, c_bytes, Error::Limit)?;
+        streamed_ram_bytes = checked_add_usize(streamed_ram_bytes, entry_bytes, Error::Limit)?;
+        streamed_count = checked_add_u64(streamed_count, 1, Error::Limit)?;
+        streamed_value = checked_add_money_committed(streamed_value, coin.value)?;
+        fold_coin_entry(&mut hasher, outpoint, CoinView::from_coin(coin));
+
+        let _ = writer.push_coin(*outpoint, coin)?;
+    }
+
+    Ok(StreamStats {
+        streamed_count,
+        streamed_value,
+        streamed_ram_bytes,
+        first_key,
+        last_key,
+        write_digest: hasher.finalize(),
+    })
+}
+
+#[unconfined]
+fn stream_table_into_run(
+    table: &UtxoTable,
+    run_paths: &RunPaths,
+    run_identity: RunIdentity,
+    run_limits: RunLimits,
+) -> Result<(RunFileReceipt, StreamStats), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut writer = DiskRunWriter::create(run_paths.clone(), run_identity, run_limits)?;
+    let stats = match stream_entries_into(table, &mut writer) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writer.abort();
+            return Err(err);
+        }
+    };
+    let receipt = writer.finish()?;
+
+    let expected_totals = table.totals();
+    check_totals_exact(
+        stats.streamed_count,
+        u64_from_i64_committed(stats.streamed_value)?,
+        expected_totals.count,
+        u64_from_i64_committed(expected_totals.total_value)?,
+    )?;
+    if stats.streamed_ram_bytes != table.total_bytes() {
+        return Err(Error::Corrupt);
+    }
+    if receipt.summary.identity != run_identity
+        || receipt.summary.total_entries != stats.streamed_count
+        || receipt.summary.total_live != stats.streamed_count
+        || receipt.summary.total_tombstones != 0
+        || receipt.summary.total_live_value != stats.streamed_value
+        || receipt.summary.min_key != stats.first_key
+        || receipt.summary.max_key != stats.last_key
+        || receipt.pages_file_bytes != receipt.summary.total_page_bytes
+    {
+        return Err(Error::Corrupt);
+    }
+    ensure_absent_committed(run_paths.pages_temp_path())?;
+    ensure_absent_committed(run_paths.index_temp_path())?;
+
+    Ok((receipt, stats))
+}
+
+// ---- Exact high/low/state/count/walk verification against replayed UtxoTable
+
+#[unconfined]
+fn verify_snapshot_endpoints(
+    snapshot: &DiskSnapshot,
+    expected_id: &SnapshotIdentity,
+    table: &UtxoTable,
+    anchor: &ArchiveAnchor,
+    first_key: Option<OutPoint>,
+    last_key: Option<OutPoint>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if snapshot.run_count() == 1 {
+        let Some(run) = snapshot.run_at(0) else {
+            return Err(Error::Corrupt);
+        };
+        if run.index_header().total_tombstones == 0
+            && (run.min_key() != first_key || run.max_key() != last_key)
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    let zero_key = OutPoint::new([0u8; 32], 0);
+    match (first_key, last_key) {
+        (Some(low_key), Some(high_key)) => {
+            let Some(low_ram) = table.get(&low_key) else {
+                return Err(Error::Corrupt);
+            };
+            let Some(low_bound) = snapshot.lower_bound_live(expected_id, &zero_key)? else {
+                return Err(Error::Corrupt);
+            };
+            if low_bound.outpoint != low_key || low_bound.coin != *low_ram {
+                return Err(Error::Corrupt);
+            }
+            let Some(low_point) = snapshot.get_live(expected_id, &low_key)? else {
+                return Err(Error::Corrupt);
+            };
+            if low_point != *low_ram {
+                return Err(Error::Corrupt);
+            }
+
+            let Some(high_ram) = table.get(&high_key) else {
+                return Err(Error::Corrupt);
+            };
+            let Some(high_bound) = snapshot.lower_bound_live(expected_id, &high_key)? else {
+                return Err(Error::Corrupt);
+            };
+            if high_bound.outpoint != high_key || high_bound.coin != *high_ram {
+                return Err(Error::Corrupt);
+            }
+            let Some(high_point) = snapshot.get_live(expected_id, &high_key)? else {
+                return Err(Error::Corrupt);
+            };
+            if high_point != *high_ram {
+                return Err(Error::Corrupt);
+            }
+            if let Some(after_high) = step_outpoint_after(high_key) {
+                if snapshot.lower_bound_live(expected_id, &after_high)?.is_some() {
+                    return Err(Error::Corrupt);
+                }
+            }
+            Ok(())
+        }
+        (None, None) => {
+            check_totals_exact(
+                0,
+                0,
+                anchor.totals.count,
+                u64_from_i64_committed(anchor.totals.total_value)?,
+            )?;
+            if snapshot.lower_bound_live(expected_id, &zero_key)?.is_some() {
+                return Err(Error::Corrupt);
+            }
+            let genesis_out = OutPoint::new(utxo::GENESIS_COINBASE_TXID, 0);
+            if snapshot.get_live(expected_id, &genesis_out)?.is_some() {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+#[unconfined]
+fn verify_snapshot_matches_table(
+    snapshot: &DiskSnapshot,
+    expected_id: &SnapshotIdentity,
+    table: &UtxoTable,
+    anchor: &ArchiveAnchor,
+) -> Result<WalkEndpoints, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    snapshot.verify_identity(expected_id)?;
+    if snapshot.generation() != anchor.generation
+        || snapshot.generation() != table.generation()
+        || snapshot.branch() != anchor.head.tip
+    {
+        return Err(Error::Stale);
+    }
+    let expected_val_u64 = u64_from_i64_committed(anchor.totals.total_value)?;
+    let snap_totals = snapshot.totals();
+    check_totals_exact(
+        snap_totals.count,
+        u64_from_i64_committed(snap_totals.total_value)?,
+        anchor.totals.count,
+        expected_val_u64,
+    )?;
+
+    snapshot.check_backing_files()?;
+    snapshot.check_paths()?;
+
+    let mut walk = snapshot.walk_all_checked(expected_id)?;
+    let mut ram_iter = table.entries();
+    let max_steps = checked_add_usize(table.len(), 1, Error::Limit)?;
+
+    let mut walked_count: u64 = 0;
+    let mut walked_value: i64 = 0;
+    let mut walked_ram_bytes: usize = 0;
+    let mut prev_key: Option<OutPoint> = None;
+    let mut first_ram: Option<OutPoint> = None;
+    let mut last_ram: Option<OutPoint> = None;
+    let mut first_disk: Option<OutPoint> = None;
+    let mut last_disk: Option<OutPoint> = None;
+    let mut ram_hasher = Sha256::new();
+    let mut disk_hasher = Sha256::new();
+    let mut completed = false;
+
+    for _ in 0..max_steps {
+        let ram_next = ram_iter.next();
+        let disk_next = walk.next_live()?;
+        match (ram_next, disk_next) {
+            (None, None) => {
+                completed = true;
+                break;
+            }
+            (Some((ram_key, ram_coin)), Some(disk_live)) => {
+                if disk_live.outpoint != *ram_key
+                    || disk_live.coin.value != ram_coin.value
+                    || disk_live.coin.height != ram_coin.height
+                    || disk_live.coin.coinbase != ram_coin.coinbase
+                    || disk_live.coin.script_pubkey != ram_coin.script_pubkey
+                {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(prev) = prev_key {
+                    if !compare_outpoint(&prev, ram_key).is_lt() {
+                        return Err(Error::Corrupt);
+                    }
+                } else {
+                    first_ram = Some(*ram_key);
+                    first_disk = Some(disk_live.outpoint);
+                }
+                prev_key = Some(*ram_key);
+                last_ram = Some(*ram_key);
+                last_disk = Some(disk_live.outpoint);
+
+                fold_coin_entry(&mut ram_hasher, ram_key, CoinView::from_coin(ram_coin));
+                fold_coin_entry(
+                    &mut disk_hasher,
+                    &disk_live.outpoint,
+                    CoinView::from_coin(&disk_live.coin),
+                );
+
+                walked_count = checked_add_u64(walked_count, 1, Error::Corrupt)?;
+                walked_value = checked_add_money_committed(walked_value, ram_coin.value)?;
+                let c_bytes = coin_accounted_bytes_committed(ram_coin)?;
+                let entry_bytes = checked_add_usize(OUTPOINT_BYTES, c_bytes, Error::Corrupt)?;
+                walked_ram_bytes =
+                    checked_add_usize(walked_ram_bytes, entry_bytes, Error::Corrupt)?;
+            }
+            _ => return Err(Error::Corrupt),
+        }
+    }
+
+    if !completed || ram_iter.next().is_some() || walk.next_live()?.is_some() {
+        return Err(Error::Corrupt);
+    }
+
+    let walk_finished = walk.is_finished();
+    let walk_failed = walk.is_failed();
+    let walk_resident_bytes = walk.resident_page_bytes();
+    let walk_verified_pages = walk.verified_pages();
+    let walk_verified_page_bytes = walk.verified_page_bytes();
+    let walk_summary_before = walk.summary();
+    let walk_summary = walk.finish_totals()?;
+    if walk_summary != walk_summary_before {
+        return Err(Error::Corrupt);
+    }
+    check_whole_walk_summary(
+        walk_finished,
+        walk_failed,
+        walk_resident_bytes,
+        walk_verified_pages,
+        snapshot.total_pages(),
+        walk_verified_page_bytes,
+        snapshot.total_page_bytes(),
+        walk_summary.consumed_entries,
+        snapshot.total_input_entries(),
+        walk_summary.live_totals.count,
+        walk_summary.shadowed_entries,
+        walk_summary.skipped_tombstones,
+        walk_summary.scanned_keys,
+    )?;
+    check_walk_match(
+        walked_count,
+        anchor.totals.count,
+        walked_ram_bytes,
+        anchor.utxo_bytes,
+        walk_finished,
+    )?;
+    check_totals_exact(
+        walk_summary.live_totals.count,
+        u64_from_i64_committed(walk_summary.live_totals.total_value)?,
+        anchor.totals.count,
+        expected_val_u64,
+    )?;
+    if walk_summary.live_totals != snap_totals {
+        return Err(Error::Corrupt);
+    }
+    check_totals_exact(
+        walked_count,
+        u64_from_i64_committed(walked_value)?,
+        anchor.totals.count,
+        expected_val_u64,
+    )?;
+
+    let ram_digest = ram_hasher.finalize();
+    let disk_digest = disk_hasher.finalize();
+    check_bounds_and_digest(
+        first_ram == first_disk,
+        last_ram == last_disk,
+        ram_digest == disk_digest,
+    )?;
+
+    verify_snapshot_endpoints(snapshot, expected_id, table, anchor, first_ram, last_ram)?;
+
+    Ok(WalkEndpoints {
+        first_key: first_ram,
+        last_key: last_ram,
+        stream_digest: disk_digest,
+    })
+}
+
+// ---- Atomic manifest staging and publication
+
+#[unconfined]
+fn publish_manifest_atomic(
+    dir: RefPath<'_>,
+    dir_file: &File,
+    dir_dev: u64,
+    dir_ino: u64,
+    manifest_bytes: &[u8],
+) -> Result<(u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let temp_path = dir.join(MANIFEST_TEMP_FILE);
+    ensure_absent_for_write(manifest_path.as_path())?;
+    ensure_absent_for_write(temp_path.as_path())?;
+
+    let (tmp_file, tmp_dev, tmp_ino) = create_new_regular_pinned(temp_path.as_path())?;
+    check_distinct_objects(dir_dev, dir_ino, tmp_dev, tmp_ino)?;
+
+    let expected_len = manifest_bytes.len() as u64;
+    write_all_at_checked(&tmp_file, manifest_bytes, 0)?;
+
+    let post_meta = match tmp_file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    check_file_metadata_regular(post_meta.is_file(), post_meta.nlink())?;
+    check_file_identity_stable(tmp_dev, tmp_ino, post_meta.dev(), post_meta.ino())?;
+    if post_meta.len() != expected_len {
+        return Err(Error::Corrupt);
+    }
+
+    let mut readback = Vec::new();
+    resize_bytes(&mut readback, manifest_bytes.len())?;
+    read_exact_at_checked(&tmp_file, readback.as_mut_slice(), 0, true)?;
+    if readback.as_slice() != manifest_bytes {
+        return Err(Error::Corrupt);
+    }
+
+    sync_file(&tmp_file)?;
+    close_file(tmp_file)?;
+
+    ensure_absent_for_write(manifest_path.as_path())?;
+    verify_directory_identity(dir, dir_dev, dir_ino, true)?;
+    publish_fresh_manifest(temp_path.as_path(), manifest_path.as_path())?;
+    sync_file(dir_file)?;
+
+    ensure_absent_committed(temp_path.as_path())?;
+    verify_regular_identity_and_len(manifest_path.as_path(), tmp_dev, tmp_ino, expected_len)?;
+    Ok((tmp_dev, tmp_ino))
+}
+
+// ---- Checked reopen implementation
+
+#[unconfined]
+fn read_manifest_file_pinned(
+    dir: RefPath<'_>,
+    dir_dev: u64,
+    dir_ino: u64,
+) -> Result<(Vec<u8>, u64, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let temp_path = dir.join(MANIFEST_TEMP_FILE);
+    ensure_absent_committed(temp_path.as_path())?;
+
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let (file, m_dev, m_ino, m_len_u64) = open_regular_readonly_pinned(manifest_path.as_path())?;
+    check_distinct_objects(dir_dev, dir_ino, m_dev, m_ino)?;
+    let m_len = check_manifest_file_len(m_len_u64)?;
+
+    let mut bytes = Vec::new();
+    resize_bytes(&mut bytes, m_len)?;
+    read_exact_at_checked(&file, bytes.as_mut_slice(), 0, false)?;
+
+    let post_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_read_io_error(&err)),
+    };
+    check_file_metadata_regular(post_meta.is_file(), post_meta.nlink())?;
+    check_file_identity_stable(m_dev, m_ino, post_meta.dev(), post_meta.ino())?;
+    if post_meta.len() != m_len_u64 {
+        return Err(Error::Corrupt);
+    }
+    let _ = file.close();
+    Ok((bytes, m_dev, m_ino, m_len_u64))
+}
+
+#[unconfined]
+fn open_matching_verified(
+    archive: &Archive,
+    dir: RefPath<'_>,
+) -> Result<(DiskSnapshot, StoreIdentities), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_store_dir_path(dir)?;
+    if dir.file_name().is_none() || dir.parent().is_none() {
+        return Err(Error::Malformed);
+    }
+
+    let anchor = capture_anchor(archive)?;
+    let table = archive_chain(archive)?.coins();
+    let layer_limits = default_layer_limits()?;
+
+    let (dir_file, dir_dev, dir_ino) = open_directory_pinned(dir, false)?;
+    match dir_file.try_lock_shared() {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+
+    let (manifest_bytes, m_dev, m_ino, m_len_u64) =
+        read_manifest_file_pinned(dir, dir_dev, dir_ino)?;
+    let decoded = coinmanifest::decode_matching(
+        manifest_bytes.as_slice(), dir, &anchor.head, layer_limits, anchor.generation, anchor.totals,
+    )?;
+
+    let expected_id = SnapshotIdentity::mainnet(anchor.head.tip, anchor.generation);
+    check_snapshot_identity_match(
+        decoded.identity.is_mainnet(),
+        decoded.identity.branch == expected_id.branch,
+        decoded.identity.generation,
+        expected_id.generation,
+    )?;
+
+    for i in 0..decoded.layers.len() {
+        let Some(layer) = decoded.layers.as_slice().get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if layer.paths.dir().as_os_str().as_bytes() != dir.as_os_str().as_bytes() {
+            return Err(Error::Corrupt);
+        }
+        ensure_absent_committed(layer.paths.pages_temp_path())?;
+        ensure_absent_committed(layer.paths.index_temp_path())?;
+    }
+
+    let snapshot = DiskSnapshot::open_checked(expected_id, &decoded, layer_limits)?;
+    if snapshot.run_count() != decoded.layers.len() {
+        return Err(Error::Corrupt);
+    }
+    let _ = verify_snapshot_matches_table(&snapshot, &expected_id, table, &anchor)?;
+
+    snapshot.check_backing_files()?;
+    snapshot.check_paths()?;
+    verify_directory_identity(dir, dir_dev, dir_ino, false)?;
+    let manifest_path = dir.join(MANIFEST_FILE);
+    verify_regular_identity_and_len(manifest_path.as_path(), m_dev, m_ino, m_len_u64)?;
+    let temp_path = dir.join(MANIFEST_TEMP_FILE);
+    ensure_absent_committed(temp_path.as_path())?;
+    verify_anchor(archive, &anchor)?;
+
+    let _ = dir_file.close();
+    Ok((
+        snapshot,
+        StoreIdentities {
+            dir_dev,
+            dir_ino,
+            manifest_dev: m_dev,
+            manifest_ino: m_ino,
+            manifest_len: m_len_u64,
+        },
+    ))
+}
+
+// ---- Public API
+
+/// Export a fresh derived disk-backed UTXO index from a validated read-only `archive`
+/// into a brand-new absolute directory `dir`, returning a verified `DiskSnapshot`.
+///
+/// Streams `archive.chain()?.coins().entries()` into a `DiskRunWriter`, verifies run
+/// sync, checksums, and full lockstep parity with the replayed table before atomically
+/// exposing `MANIFEST_FILE`, then reopens and verifies the published directory via
+/// `open_matching`. Never overwrites existing paths, deletes user files, or writes
+/// inside an archive directory.
+#[unconfined]
+pub fn export_fresh(archive: &Archive, dir: RefPath<'_>) -> Result<DiskSnapshot, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_store_dir_path(dir)?;
+    if dir.file_name().is_none() {
+        return Err(Error::Malformed);
+    }
+    let Some(parent) = dir.parent() else {
+        return Err(Error::Malformed);
+    };
+    check_not_under_archive(dir)?;
+
+    let anchor = capture_anchor(archive)?;
+    let table = archive_chain(archive)?.coins();
+    let layer_limits = default_layer_limits()?;
+    let run_limits = RunLimits::default_bounds();
+    run_limits.validate()?;
+
+    let (parent_file, parent_dev, parent_ino) = open_directory_pinned(parent, true)?;
+    let canon_parent = canonicalize_for_write(parent)?;
+    verify_directory_identity(canon_parent.as_path(), parent_dev, parent_ino, true)?;
+    check_dir_and_ancestors_not_archive(canon_parent.as_path())?;
+    ensure_absent_for_write(dir)?;
+
+    if let Err(err) = DirBuilder::new().mode(0o700).create(dir) {
+        return Err(classify_write_io_error(&err));
+    }
+    sync_file(&parent_file)?;
+    verify_directory_identity(parent, parent_dev, parent_ino, true)?;
+    close_file(parent_file)?;
+
+    let (dir_file, dir_dev, dir_ino) = open_directory_pinned(dir, true)?;
+    match dir_file.try_lock() {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+
+    let run_paths = RunPaths::for_run(dir, BASE_RUN_ID)?;
+    let run_identity = RunIdentity::mainnet(BASE_RUN_ID, anchor.generation);
+    let (receipt, stats) = stream_table_into_run(table, &run_paths, run_identity, run_limits)?;
+
+    let layer = LayerDescriptor::new(run_paths, receipt, anchor.head.tip, 0);
+    let mut layers = Vec::new();
+    reserve_layers(&mut layers, 1)?;
+    push_layer(&mut layers, layer)?;
+    let manifest = LayerManifest::mainnet(
+        anchor.head.tip,
+        anchor.generation,
+        anchor.totals,
+        layers,
+    );
+    let manifest_bytes = encode_manifest_checked(&manifest, &anchor.head, layer_limits)?;
+    let decoded = coinmanifest::decode_matching(
+        manifest_bytes.as_slice(), dir, &anchor.head, layer_limits, anchor.generation, anchor.totals,
+    )?;
+    if decoded != manifest {
+        return Err(Error::Corrupt);
+    }
+
+    let expected_id = SnapshotIdentity::mainnet(anchor.head.tip, anchor.generation);
+    {
+        let pre_snap = DiskSnapshot::open_checked(expected_id, &decoded, layer_limits)?;
+        let pre_walk = verify_snapshot_matches_table(&pre_snap, &expected_id, table, &anchor)?;
+        check_bounds_and_digest(
+            pre_walk.first_key == stats.first_key,
+            pre_walk.last_key == stats.last_key,
+            pre_walk.stream_digest == stats.write_digest,
+        )?;
+        pre_snap.check_backing_files()?;
+        pre_snap.check_paths()?;
+    }
+    verify_anchor(archive, &anchor)?;
+
+    let (manifest_dev, manifest_ino) = publish_manifest_atomic(
+        dir,
+        &dir_file,
+        dir_dev,
+        dir_ino,
+        manifest_bytes.as_slice(),
+    )?;
+    let manifest_len_u64 = manifest_bytes.len() as u64;
+    close_file(dir_file)?;
+
+    let (snapshot, opened_ids) = open_matching_verified(archive, dir)?;
+    check_file_identity_stable(dir_dev, dir_ino, opened_ids.dir_dev, opened_ids.dir_ino)?;
+    check_file_identity_stable(
+        manifest_dev,
+        manifest_ino,
+        opened_ids.manifest_dev,
+        opened_ids.manifest_ino,
+    )?;
+    if opened_ids.manifest_len != manifest_len_u64 {
+        return Err(Error::Corrupt);
+    }
+    verify_anchor(archive, &anchor)?;
+    Ok(snapshot)
+}
+
+/// Reopen and verify an existing derived coin-store directory `dir` against a
+/// validated `archive`, returning a verified `DiskSnapshot`.
+///
+/// Strictly read-only: checks `O_NOFOLLOW` regular files and directory object
+/// identities, rejects crash residue, decodes `MANIFEST_FILE` via `coinmanifest::decode_matching`,
+/// opens `DiskSnapshot::open_checked`, verifies every page checksum and exact totals,
+/// and performs an exact high/low/state/count/lockstep walk comparison against
+/// `archive.chain()?.coins()`. A derived cache never bootstraps validation or permits
+/// bypass of archive replay.
+#[unconfined]
+pub fn open_matching(archive: &Archive, dir: RefPath<'_>) -> Result<DiskSnapshot, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (snapshot, _) = open_matching_verified(archive, dir)?;
+    Ok(snapshot)
+}

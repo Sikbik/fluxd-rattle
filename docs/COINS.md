@@ -8,7 +8,8 @@ The authoritative table is still built by full archive replay. These packages ex
 * `coinrun` merges in-memory runs. `coinlayers` walks disk runs newest first. A deletion in a newer layer suppresses all older copies. Both representations require unbroken coverage from the base through the requested generation. Only a merge reaching the base may discard deletions. The disk merge limits resident page data to 16 MiB by default, separately from index memory. Full totals verification and compaction use the sum of input entry counts as a work bound. Interactive range reads retain their shorter scan limit.
 * `coinmanifest` encodes a derived layer list bound to an independently replayed receipt, its checksum, chain state, tip and generation. Paths follow the run ID under a caller-supplied directory. The manifest records the branch because a page alone lacks the branch hash. The `decode_matching` entry point requires the replayed generation and exact table totals. Genesis has an empty table. A zero-value coin still counts as live.
 * `coinprobes` pins one snapshot and collects the exact spend and pre-block BIP30 lookups for a decoded block. An unrequested coin is unknown. Missing coverage returns an error. The caller can supply up to four additional parent-state outpoints, including the three possible legacy FluxNode payees. The input references and result keys have explicit memory limits.
-* `coindelta::Group` combines up to 32 consecutive deltas by default. It keeps the first preimage and the final coin for each key and removes changes that cancel out. A failed push leaves the previous group intact. The archive writer still uses the in-memory table.
+* `coindelta::Group` combines up to 32 consecutive deltas by default. It keeps the first preimage and the final coin for each key and removes changes that cancel out. A failed push leaves the previous group intact. Its view applies the pending changes over a generation-matched parent. A deletion stops lookup, and an unanswered parent lookup remains an error.
+* `coinstore` exports the verified table into a fresh, private directory. It syncs the pages, index and manifest and installs them with Linux `RENAME_NOREPLACE`. A filesystem lacking this operation returns an error. Opening the export requires the matching archive receipt, generation, totals and an ordered comparison of every coin. An interrupted export is disposable. It does not change the archive.
 
 ## Reproduce a comparison
 
@@ -18,7 +19,8 @@ Use a disposable archive created by the [replay procedure](REPLAY.md) and a fres
 bazel test //coinpage:coinpage_test //coinfile:coinfile_test //coinrun:coinrun_test \
   //coinlayers:coinlayers_test //coinmanifest:coinmanifest_test \
   //coinprobes:coinprobes_test //coindelta:coindelta_test //coinbench:coinbench_test
-bazel build //coinbench:coinbench_runner
+bazel test //coinstore:coinstore_test //transparent:transparent_test //diskreplay:diskreplay_test
+bazel build //coinbench:coinbench_runner //diskreplay:diskreplay_runner
 scratch="$(mktemp -d)"
 bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
 ```
@@ -26,3 +28,15 @@ bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
 The runner checks every outpoint and coin in order after reopening the new files. It then compares RAM and disk lookups on the same keys. A second comparison groups point queries by page, preserving the caller's order and result types. Every timed round consumes the results. Page reads count requests made by the reader and can hit the operating system cache.
 
 For the 5,500-height reorganization fixture, the single-run scan matched all 164,950 live coins across 764 pages. A sample of 256 hits and 256 misses required 509 page reads individually and 376 grouped. Three misses were answered by the index. This experiment excludes concurrent writer activity, crash publication of derived files, cold-cache control and the cost of maintaining layers during sync.
+
+## Compare consecutive blocks
+
+For a disposable archive through height 5,500, use the following command with a fresh workspace.
+
+```sh
+bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/check" 5437 5500
+```
+
+Choose one to 64 consecutive heights between 1 and the smaller of 5,500 and the source tip. The runner opens the source read-only and builds an independent archive from genesis through the parent in groups of at most 32 blocks and 32 MiB. It checks every height's receipt, pools and block bytes. It exports and reopens the parent table, then stages each block against both the full table and the disk probes. It compares fees, signature operation counts, generations, ordered changes and totals. Only the ordinary archive validator advances the replay. Each accepted block adds an immutable delta run to the comparison.
+
+At heights 5,437 through 5,500 the parent held 161,925 coins. The final ordered comparison covered 164,950 live coins across 65 layers and matched the reference UTXO commitment. The disk snapshot remains a derived comparison. Sync and recovery still require the RAM table.
