@@ -1,0 +1,323 @@
+//! Bounded IPv4 loopback-only TCP binding, single-connection accept, and framed v1
+//! transport I/O with explicit short-read/short-write loops and absolute deadlines.
+
+use framing::{Command, FRAME_HEADER_BYTES, FrameHeader};
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+use super::{
+    frame_within_budget, is_ipv4_localhost_addr, is_ipv4_loopback_addr, is_valid_bind_port,
+};
+
+const ACCEPT_POLL_MS: u64 = 5;
+
+/// Result of reading one Flux v1 frame at a clean frame boundary.
+#[derive(Drop)]
+pub(crate) enum ReceivedFrame {
+    /// Clean peer EOF with zero bytes read at a frame boundary.
+    Closed,
+    /// Complete checksum-verified frame within the configured budget.
+    Frame {
+        header: FrameHeader,
+        payload: Vec<u8>,
+        wire_bytes: usize,
+    },
+}
+
+/// Computes an absolute monotonic deadline from `timeout`.
+#[unconfined]
+pub fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now()
+        .map_err(|_| Error::Temporary)?
+        .checked_add(timeout)
+        .ok_or(Error::Limit)
+}
+
+#[unconfined]
+pub(crate) fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+pub(crate) fn earlier(a: Instant, b: Instant) -> Instant {
+    if a < b { a } else { b }
+}
+
+/// Binds a disposable TCP listener strictly on IPv4 `127.0.0.1`.
+/// Accepts `port == 0` (ephemeral OS-assigned port) or explicit nonprivileged ports
+/// (`1024..=65535`). Rejects privileged ports (`1..=1023`) before creating any socket.
+#[unconfined]
+pub fn bind_loopback_v4(port: u16) -> Result<(TcpListener, u16), Error> {
+    if !is_valid_bind_port(port) {
+        return Err(Error::Limit);
+    }
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    if !is_ipv4_localhost_addr(addr) {
+        return Err(Error::Limit);
+    }
+    let listener = TcpListener::bind(addr).map_err(|_| Error::Temporary)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_localhost_addr(bound) {
+        return Err(Error::Limit);
+    }
+    let bound_port = bound.port();
+    if bound_port == 0 {
+        return Err(Error::Temporary);
+    }
+    if port != 0 && bound_port != port {
+        return Err(Error::Temporary);
+    }
+    Ok((listener, bound_port))
+}
+
+/// Verifies that both endpoints of a connected socket are strictly IPv4 loopback
+/// (`127.0.0.1` local, `127.0.0.0/8` peer) and returns `(local_port, peer_port)`.
+#[unconfined]
+pub(crate) fn verify_loopback_v4_socket(socket: &TcpStream) -> Result<(u16, u16), Error> {
+    let local = socket.local_addr().map_err(|_| Error::Temporary)?;
+    let peer = socket.peer_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_localhost_addr(local) || !is_ipv4_loopback_addr(peer) {
+        return Err(Error::Limit);
+    }
+    Ok((local.port(), peer.port()))
+}
+
+#[unconfined]
+pub(crate) fn close_socket(socket: &TcpStream) {
+    let _ = socket.shutdown(Shutdown::Write);
+}
+
+/// Accepts exactly one IPv4 loopback connection from `listener` before `end`,
+/// switches the accepted socket to blocking mode with TCP_NODELAY, verifies both
+/// endpoints, and returns `(socket, local_port, peer_port)`.
+#[unconfined]
+pub(crate) fn accept_one_deadline(
+    listener: &TcpListener,
+    end: Instant,
+) -> Result<(TcpStream, u16, u16), Error> {
+    let local = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_localhost_addr(local) {
+        return Err(Error::Limit);
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::Temporary)?;
+    let poll = Duration::from_millis(ACCEPT_POLL_MS);
+    loop {
+        let left = remaining(end)?;
+        match listener.accept() {
+            Ok((socket, peer_addr)) => {
+                if socket.set_nonblocking(false).is_err() {
+                    close_socket(&socket);
+                    return Err(Error::Temporary);
+                }
+                if !is_ipv4_loopback_addr(peer_addr) {
+                    close_socket(&socket);
+                    return Err(Error::Limit);
+                }
+                let (local_port, peer_port) = match verify_loopback_v4_socket(&socket) {
+                    Ok(ports) => ports,
+                    Err(err) => {
+                        close_socket(&socket);
+                        return Err(err);
+                    }
+                };
+                let _ = socket.set_nodelay(true);
+                return Ok((socket, local_port, peer_port));
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => {
+                    let wait = if left < poll { left } else { poll };
+                    std::thread::try_sleep(wait).map_err(|_| Error::Temporary)?;
+                }
+                _ => return Err(Error::Temporary),
+            },
+        }
+    }
+}
+
+#[unconfined]
+fn read_exact_deadline(
+    socket: &mut TcpStream,
+    mut dest: &mut [u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !dest.is_empty() {
+        let left = remaining(end)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.read(dest) {
+            Ok(0) => return Err(Error::Incomplete),
+            Ok(n) => {
+                let Some((_, rest)) = dest.split_at_mut_checked(n) else {
+                    return Err(Error::Temporary);
+                };
+                dest = rest;
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn write_all_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let left = remaining(end)?;
+        socket
+            .set_write_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Temporary)?;
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Framed Flux v1 TCP stream enforcing strict header-before-allocation caps,
+/// short-read/short-write loops, SHA-256d checksums, and terminal failure on partial I/O.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct PeerStream {
+    socket: TcpStream,
+    failed: bool,
+}
+
+impl PeerStream {
+    pub(crate) fn new(socket: TcpStream) -> PeerStream {
+        PeerStream {
+            socket,
+            failed: false,
+        }
+    }
+
+    #[unconfined]
+    pub(crate) fn close(&self) {
+        close_socket(&self.socket);
+    }
+
+    /// Reads one complete Flux v1 frame under `idle_end` (for the first byte) and
+    /// `frame_timeout` (once a frame has started), both clamped by `session_end`.
+    /// Clean EOF before any header byte returns `Ok(ReceivedFrame::Closed)`.
+    #[unconfined]
+    pub(crate) fn receive(
+        &mut self,
+        budget: usize,
+        idle_end: Instant,
+        frame_timeout: Duration,
+        session_end: Instant,
+    ) -> Result<ReceivedFrame, Error> {
+        if self.failed {
+            return Err(Error::Stale);
+        }
+        if budget < FRAME_HEADER_BYTES {
+            return Err(Error::Limit);
+        }
+        let first_end = earlier(idle_end, session_end);
+        let mut prefix = [0u8; FRAME_HEADER_BYTES];
+        let mut got: usize = 0;
+
+        loop {
+            let left = remaining(first_end)?;
+            self.socket
+                .set_read_timeout(Some(left))
+                .map_err(|_| Error::Temporary)?;
+            match self.socket.read(prefix.as_mut_slice()) {
+                Ok(0) => return Ok(ReceivedFrame::Closed),
+                Ok(n) => {
+                    self.failed = true;
+                    if n > FRAME_HEADER_BYTES {
+                        return Err(Error::Temporary);
+                    }
+                    got = n;
+                    break;
+                }
+                Err(err) => match err.kind() {
+                    io::ErrorKind::Interrupted => {}
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                        return Err(Error::Temporary);
+                    }
+                    _ => {
+                        self.failed = true;
+                        return Err(Error::Temporary);
+                    }
+                },
+            }
+        }
+
+        let frame_end = earlier(deadline(frame_timeout)?, session_end);
+        if got < FRAME_HEADER_BYTES {
+            let Some(tail) = prefix.as_mut_slice().get_mut(got..) else {
+                return Err(Error::Temporary);
+            };
+            read_exact_deadline(&mut self.socket, tail, frame_end)?;
+        }
+
+        let header = framing::peek_header(prefix.as_slice())?;
+        if !frame_within_budget(header.payload_len, budget) {
+            return Err(Error::Limit);
+        }
+        let wire_bytes = framing::total_frame_bytes(header.payload_len).ok_or(Error::Limit)?;
+
+        let mut payload: Vec<u8> = Vec::new();
+        if header.payload_len > 0 {
+            payload
+                .try_resize(header.payload_len, 0u8)
+                .map_err(|_| Error::Temporary)?;
+            read_exact_deadline(&mut self.socket, payload.as_mut_slice(), frame_end)?;
+        }
+        if framing::checksum4(payload.as_slice()) != header.checksum {
+            return Err(Error::Malformed);
+        }
+        self.failed = false;
+        Ok(ReceivedFrame::Frame {
+            header,
+            payload,
+            wire_bytes,
+        })
+    }
+
+    /// Encodes and writes one Flux v1 frame via `framing::frame_bytes` under `end`.
+    #[unconfined]
+    pub(crate) fn send(
+        &mut self,
+        command: Command,
+        payload: &[u8],
+        end: Instant,
+    ) -> Result<usize, Error> {
+        if self.failed {
+            return Err(Error::Stale);
+        }
+        let _ = remaining(end)?;
+        let frame = framing::frame_bytes(command, payload)?;
+        self.failed = true;
+        write_all_deadline(&mut self.socket, frame.as_slice(), end)?;
+        self.failed = false;
+        Ok(frame.len())
+    }
+}

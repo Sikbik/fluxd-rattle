@@ -1,0 +1,400 @@
+//! Bounded, cancel-safe Flux v1 TCP frames. One absolute deadline covers each
+//! receive or send call. Poll timeouts and temporary local budget shortages
+//! preserve buffered bytes without poisoning the stream; wire violations,
+//! EOF/truncation, and terminal I/O errors poison the stream and drop retained
+//! memory immediately.
+#![targets("x86_64-linux")]
+
+use framing::{Command, FRAME_HEADER_BYTES, FrameHeader};
+use outcome::Error;
+use std::io::{ErrorKind, Read, Write};
+use std::mem;
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+/// Incremental payload allocation and read step matching Rust
+/// `READ_BUF_CHUNK_RESERVE` (64 KiB, `flux_v2_transport.rs:44`).
+pub const READ_CHUNK_BYTES: usize = 65_536;
+
+/// Stack probe size for the first payload read so a 24-byte header with no
+/// arriving payload bytes allocates zero heap memory.
+const INITIAL_PROBE_BYTES: usize = 4_096;
+
+#[derive(Drop)]
+pub struct Packet {
+    header: FrameHeader,
+    bytes: Vec<u8>,
+}
+
+impl Packet {
+    pub fn command(&self) -> Command { self.header.command }
+    pub fn payload(&self) -> &[u8] { &self.bytes }
+    pub fn into_payload(self) -> Vec<u8> { self.bytes }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Stream {
+    socket: TcpStream,
+    failed: bool,
+    prefix: [u8; FRAME_HEADER_BYTES],
+    prefix_len: usize,
+    header: Option<FrameHeader>,
+    payload: Vec<u8>,
+    payload_filled: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ReadResult {
+    Bytes(usize),
+    Eof,
+    Timeout,
+    Terminal,
+}
+
+/// A caller reserves the header as well as the payload from its shared budget.
+/// This limit is independent of the wire and per-command payload ceilings.
+#[total]
+pub fn held(payload: usize, budget: usize) -> bool
+    ensures { result ≡ specs.held payload budget }
+{
+    budget >= FRAME_HEADER_BYTES && payload <= budget - FRAME_HEADER_BYTES
+}
+
+/// Next initialized payload read window after `filled` bytes have arrived,
+/// advancing by at most `READ_CHUNK_BYTES` and never exceeding `total`.
+#[total]
+pub fn next_read_end(filled: usize, total: usize) -> usize
+    ensures value { result ≡ specs.next_read_end filled total }
+    ensures bounded { result ≤ total }
+{
+    if filled >= total {
+        return total;
+    }
+    let rem = total - filled;
+    let step = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES };
+    filled + step
+}
+
+/// Next payload capacity for incremental reads: starts at
+/// `min(total, READ_CHUNK_BYTES)`, doubles only when prior capacity fills,
+/// and never exceeds `total`.
+#[total]
+pub fn next_payload_capacity(current: usize, filled: usize, total: usize) -> usize
+    ensures value { result ≡ specs.next_payload_capacity current filled total }
+    ensures bounded { result ≤ total }
+{
+    if current >= total {
+        return total;
+    }
+    let min_target = next_read_end(filled, total);
+    if current >= min_target {
+        return current;
+    }
+    let doubled = if current <= total - current {
+        current + current
+    } else {
+        total
+    };
+    if doubled > min_target { doubled } else { min_target }
+}
+
+#[unconfined]
+fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() { return Err(Error::Temporary); }
+    Ok(left)
+}
+
+#[unconfined]
+pub fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now().map_err(|_| Error::Temporary)?.checked_add(timeout).ok_or(Error::Limit)
+}
+
+#[unconfined]
+fn read_once(socket: &mut TcpStream, dest: &mut [u8], end: Instant) -> ReadResult {
+    if dest.is_empty() {
+        return ReadResult::Terminal;
+    }
+    loop {
+        let Ok(left) = remaining(end) else {
+            return ReadResult::Timeout;
+        };
+        if socket.set_read_timeout(Some(left)).is_err() {
+            return ReadResult::Terminal;
+        }
+        match socket.read(dest) {
+            Ok(0) => return ReadResult::Eof,
+            Ok(n) => {
+                if n > dest.len() {
+                    return ReadResult::Terminal;
+                }
+                return ReadResult::Bytes(n);
+            }
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted => {}
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => return ReadResult::Timeout,
+                _ => return ReadResult::Terminal,
+            },
+        }
+    }
+}
+
+#[unconfined]
+fn flush(socket: &mut TcpStream, mut bytes: &[u8], end: Instant) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        socket.set_write_timeout(Some(remaining(end)?)).map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => bytes = bytes.get(n..).ok_or(Error::Temporary)?,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(Error::Temporary),
+        }
+    }
+    Ok(())
+}
+
+impl Stream {
+    pub fn new(socket: TcpStream) -> Stream {
+        Stream {
+            socket,
+            failed: false,
+            prefix: [0u8; FRAME_HEADER_BYTES],
+            prefix_len: 0,
+            header: None,
+            payload: Vec::new(),
+            payload_filled: 0,
+        }
+    }
+
+    #[total]
+    pub fn failed(&self) -> bool { self.failed }
+
+    /// Buffered partial-frame header bytes plus any reserved payload capacity.
+    /// Zero at clean frame boundaries and after terminal stream failure.
+    #[total]
+    pub fn retained_bytes(&self) -> usize {
+        self.prefix_len.saturating_add(self.payload.capacity())
+    }
+
+    fn clear_frame(&mut self) {
+        self.prefix_len = 0;
+        self.header = None;
+        self.payload = Vec::new();
+        self.payload_filled = 0;
+    }
+
+    fn poison(&mut self) {
+        self.failed = true;
+        self.clear_frame();
+    }
+
+    #[unconfined]
+    fn read_header(&mut self, end: Instant) -> Result<FrameHeader, Error> {
+        if let Some(header) = self.header {
+            return Ok(header);
+        }
+        while self.prefix_len < FRAME_HEADER_BYTES {
+            let start = self.prefix_len;
+            let step = match self.prefix.as_mut_slice().get_mut(start..FRAME_HEADER_BYTES) {
+                Some(dest) => read_once(&mut self.socket, dest, end),
+                None => ReadResult::Terminal,
+            };
+            match step {
+                ReadResult::Bytes(n) => {
+                    let Some(next) = start.checked_add(n) else {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    };
+                    if next > FRAME_HEADER_BYTES {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    }
+                    self.prefix_len = next;
+                }
+                ReadResult::Eof => {
+                    self.poison();
+                    return Err(Error::Incomplete);
+                }
+                ReadResult::Timeout => return Err(Error::Temporary),
+                ReadResult::Terminal => {
+                    self.poison();
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        match framing::peek_header(self.prefix.as_slice()) {
+            Ok(header) => {
+                self.header = Some(header);
+                Ok(header)
+            }
+            Err(err) => {
+                self.poison();
+                Err(err)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn read_initial_payload(&mut self, total: usize, end: Instant) -> Result<(), Error> {
+        let want = if total < INITIAL_PROBE_BYTES { total } else { INITIAL_PROBE_BYTES };
+        let mut probe = [0u8; INITIAL_PROBE_BYTES];
+        let step = match probe.as_mut_slice().get_mut(..want) {
+            Some(dest) => read_once(&mut self.socket, dest, end),
+            None => ReadResult::Terminal,
+        };
+        let n = match step {
+            ReadResult::Bytes(n) => n,
+            ReadResult::Eof => {
+                self.poison();
+                return Err(Error::Incomplete);
+            }
+            ReadResult::Timeout => return Err(Error::Temporary),
+            ReadResult::Terminal => {
+                self.poison();
+                return Err(Error::Temporary);
+            }
+        };
+        if n == 0 || n > want {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        let Some(got) = probe.as_slice().get(..n) else {
+            self.poison();
+            return Err(Error::Temporary);
+        };
+        let init_cap = next_payload_capacity(0, 0, total);
+        let init_len = next_read_end(0, total);
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(init_cap).is_err() {
+            if buf.try_reserve_exact(n).is_err() || buf.try_extend_from_copies(got).is_err() {
+                self.poison();
+                return Err(Error::Temporary);
+            }
+            self.payload = buf;
+            self.payload_filled = n;
+            return Ok(());
+        }
+        if buf.try_extend_from_copies(got).is_err() {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        if n < total && init_len > n {
+            if buf.try_resize(init_len, 0u8).is_err() {
+                self.payload = buf;
+                self.payload_filled = n;
+                return Err(Error::Temporary);
+            }
+        }
+        self.payload = buf;
+        self.payload_filled = n;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn grow_payload_window(&mut self, total: usize) -> Result<(), Error> {
+        let filled = self.payload_filled;
+        let target_len = next_read_end(filled, total);
+        let current_cap = self.payload.capacity();
+        if current_cap < target_len {
+            let target_cap = next_payload_capacity(current_cap, filled, total);
+            if let Some(extra) = target_cap.checked_sub(self.payload.len()) {
+                if extra > 0 && self.payload.try_reserve_exact(extra).is_err() {
+                    let Some(min_extra) = target_len.checked_sub(self.payload.len()) else {
+                        return Err(Error::Temporary);
+                    };
+                    if min_extra > 0 && self.payload.try_reserve_exact(min_extra).is_err() {
+                        return Err(Error::Temporary);
+                    }
+                }
+            }
+        }
+        if self.payload.len() < target_len {
+            if self.payload.try_resize(target_len, 0u8).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn fill_payload(&mut self, total: usize, end: Instant) -> Result<(), Error> {
+        while self.payload_filled < total {
+            if self.payload_filled == 0 && self.payload.is_empty() {
+                self.read_initial_payload(total, end)?;
+                continue;
+            }
+            if self.payload_filled >= self.payload.len() {
+                self.grow_payload_window(total)?;
+            }
+            let filled = self.payload_filled;
+            let cap_len = self.payload.len();
+            let step = match self.payload.as_mut_slice().get_mut(filled..cap_len) {
+                Some(dest) => read_once(&mut self.socket, dest, end),
+                None => ReadResult::Terminal,
+            };
+            match step {
+                ReadResult::Bytes(n) => {
+                    let Some(next) = filled.checked_add(n) else {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    };
+                    if next > total || next > cap_len {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    }
+                    self.payload_filled = next;
+                }
+                ReadResult::Eof => {
+                    self.poison();
+                    return Err(Error::Incomplete);
+                }
+                ReadResult::Timeout => return Err(Error::Temporary),
+                ReadResult::Terminal => {
+                    self.poison();
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn receive(&mut self, budget: usize, end: Instant) -> Result<Packet, Error> {
+        if self.failed { return Err(Error::Stale); }
+        if budget < FRAME_HEADER_BYTES { return Err(Error::Limit); }
+        let header = self.read_header(end)?;
+        if !held(header.payload_len, budget) { return Err(Error::Limit); }
+        self.fill_payload(header.payload_len, end)?;
+        if self.payload_filled != header.payload_len || self.payload.len() != header.payload_len {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        if framing::checksum4(self.payload.as_slice()) != header.checksum {
+            self.poison();
+            return Err(Error::Malformed);
+        }
+        let bytes = mem::replace(&mut self.payload, Vec::new());
+        self.prefix_len = 0;
+        self.header = None;
+        self.payload_filled = 0;
+        Ok(Packet { header, bytes })
+    }
+
+    #[unconfined]
+    pub fn send(&mut self, command: Command, payload: &[u8], end: Instant) -> Result<(), Error> {
+        if self.failed { return Err(Error::Stale); }
+        let _ = remaining(end)?;
+        let frame = framing::frame_bytes(command, payload)?;
+        if let Err(err) = flush(&mut self.socket, &frame, end) {
+            self.poison();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

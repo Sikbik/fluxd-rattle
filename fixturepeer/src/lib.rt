@@ -1,0 +1,691 @@
+//! Bounded, disposable single-connection loopback-only Flux v1 fixture peer.
+//!
+//! Serves an exact pinned mainnet prefix (`0..=HEIGHT`, where `0 <= HEIGHT <= 5500`)
+//! loaded from `.toolchain/reference/flux-0-5500/blocks.dat` over IPv4 `127.0.0.1`
+//! using `//framing` and `//peer`. No raw corpus is embedded, no remote network I/O
+//! is permitted, and no consensus validity verdict is ever asserted.
+#![targets("x86_64-linux")]
+
+mod conn;
+mod corpus;
+mod session;
+
+use framing::{Command, FRAME_HEADER_BYTES};
+use outcome::Error;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+pub use conn::{bind_loopback_v4, deadline};
+pub use corpus::{
+    BlockEntry, CORPUS_BLOCK_COUNT, CORPUS_BYTES, CORPUS_SHA256_HEX, Corpus, MAX_CORPUS_HEIGHT,
+    TIP_5500_HASH_HEX, encode_length_prefixed,
+};
+pub use session::{
+    DEFAULT_FEEFILTER_RATE, DEFAULT_PING_NONCE, DEFAULT_SERVER_NONCE, DEFAULT_SERVER_USER_AGENT,
+    PeerSession, Reply, feefilter_message, sendcmpct_message,
+};
+
+use conn::{
+    PeerStream, ReceivedFrame, accept_one_deadline, close_socket, earlier,
+    verify_loopback_v4_socket,
+};
+
+/// Minimum explicit nonprivileged bind port (`port == 0` selects an ephemeral port).
+pub const MIN_EXPLICIT_PORT: u16 = 1_024;
+/// Hard per-request `getdata` item cap aligned with `fluxd-rust` `MAX_INBOUND_GETDATA`.
+pub const MAX_GETDATA_ITEMS: usize = 256;
+/// Hard handshake frame count cap aligned with `//ingest`.
+pub const MAX_HANDSHAKE_FRAMES: usize = 16;
+/// Hard total inbound frame cap for one disposable fixture connection.
+pub const MAX_SESSION_MESSAGES: usize = 65_536;
+/// Hard total outbound block count cap for one disposable fixture connection.
+pub const MAX_OUTBOUND_BLOCKS: usize = 16_384;
+/// Hard total outbound wire byte cap for one disposable fixture connection (128 MiB).
+pub const MAX_OUTBOUND_BYTES: u64 = 134_217_728;
+/// Inbound frame budget during handshake (aligned with `//ingest`).
+pub const HANDSHAKE_FRAME_BUDGET: usize = 65_536 + FRAME_HEADER_BYTES;
+/// Inbound frame budget after handshake (provisional 2 MiB outer cap + 24-byte header).
+pub const READY_FRAME_BUDGET: usize = framing::PROVISIONAL_MAX_MESSAGE_BYTES + FRAME_HEADER_BYTES;
+
+/// Default bounded timeouts (milliseconds) for a local loopback test session.
+pub const DEFAULT_ACCEPT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_IDLE_READ_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_FRAME_READ_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_SESSION_TIMEOUT_MS: u64 = 1_800_000;
+/// Default deterministic timestamp used in pure in-memory tests.
+pub const DEFAULT_TIMESTAMP: i64 = 1_700_000_000;
+
+/// Lifecycle phase of the single-connection inbound fixture peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerPhase {
+    AwaitingVersion,
+    AwaitingVerack,
+    Ready,
+    Closed,
+    Rejected,
+}
+
+/// Serving mode controlling batch ordering, header format, and benign control frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerMode {
+    /// Deterministic request-order blocks, full `headers`, benign Rust control frames.
+    Deterministic,
+    /// Reversed `getdata` block batches, full `headers`, benign Rust control frames.
+    Reversed,
+    /// Deterministic order plus a server-initiated startup `ping` after handshake.
+    WithPing,
+    /// Reversed `getdata` batches plus a server-initiated startup `ping` after handshake.
+    ReversedWithPing,
+    /// Negotiated `cmpheaders` (when client protocol >= 170021), deterministic blocks.
+    CompactHeaders,
+    /// Minimal `version`/`verack` only with no unsolicited Rust control frames.
+    Minimal,
+}
+
+impl PeerMode {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            PeerMode::Deterministic => "default",
+            PeerMode::Reversed => "reversed",
+            PeerMode::WithPing => "ping",
+            PeerMode::ReversedWithPing => "reversed-ping",
+            PeerMode::CompactHeaders => "cmpheaders",
+            PeerMode::Minimal => "minimal",
+        }
+    }
+
+    #[total]
+    pub fn emits_rust_control_frames(self) -> bool
+        ensures { result ≡ specs.mode_emits_rust_control self }
+    {
+        match self {
+            PeerMode::Deterministic
+            | PeerMode::Reversed
+            | PeerMode::WithPing
+            | PeerMode::ReversedWithPing
+            | PeerMode::CompactHeaders => true,
+            PeerMode::Minimal => false,
+        }
+    }
+
+    #[total]
+    pub fn reverses_getdata_batches(self) -> bool
+        ensures { result ≡ specs.mode_reverses_getdata self }
+    {
+        match self {
+            PeerMode::Reversed | PeerMode::ReversedWithPing => true,
+            PeerMode::Deterministic
+            | PeerMode::WithPing
+            | PeerMode::CompactHeaders
+            | PeerMode::Minimal => false,
+        }
+    }
+
+    #[total]
+    pub fn sends_startup_ping(self) -> bool
+        ensures { result ≡ specs.mode_sends_startup_ping self }
+    {
+        match self {
+            PeerMode::WithPing | PeerMode::ReversedWithPing => true,
+            PeerMode::Deterministic
+            | PeerMode::Reversed
+            | PeerMode::CompactHeaders
+            | PeerMode::Minimal => false,
+        }
+    }
+
+    #[total]
+    pub fn uses_cmpheaders(self) -> bool
+        ensures { result ≡ specs.mode_uses_cmpheaders self }
+    {
+        match self {
+            PeerMode::CompactHeaders => true,
+            PeerMode::Deterministic
+            | PeerMode::Reversed
+            | PeerMode::WithPing
+            | PeerMode::ReversedWithPing
+            | PeerMode::Minimal => false,
+        }
+    }
+}
+
+/// Finite caps and deadlines for one disposable loopback peer session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerConfig {
+    pub max_getdata_items: usize,
+    pub max_handshake_frames: usize,
+    pub max_session_messages: usize,
+    pub max_outbound_blocks: usize,
+    pub max_outbound_bytes: u64,
+    pub local_nonce: u64,
+    pub ping_nonce: u64,
+    pub timestamp: i64,
+    pub accept_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub idle_read_timeout: Duration,
+    pub frame_read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub session_timeout: Duration,
+}
+
+impl PeerConfig {
+    /// Default finite-resource bounds and deadlines for local loopback testing.
+    #[total]
+    pub fn default_local() -> PeerConfig {
+        PeerConfig {
+            max_getdata_items: MAX_GETDATA_ITEMS,
+            max_handshake_frames: MAX_HANDSHAKE_FRAMES,
+            max_session_messages: MAX_SESSION_MESSAGES,
+            max_outbound_blocks: MAX_OUTBOUND_BLOCKS,
+            max_outbound_bytes: MAX_OUTBOUND_BYTES,
+            local_nonce: DEFAULT_SERVER_NONCE,
+            ping_nonce: DEFAULT_PING_NONCE,
+            timestamp: DEFAULT_TIMESTAMP,
+            accept_timeout: Duration::from_millis(DEFAULT_ACCEPT_TIMEOUT_MS),
+            handshake_timeout: Duration::from_millis(DEFAULT_HANDSHAKE_TIMEOUT_MS),
+            idle_read_timeout: Duration::from_millis(DEFAULT_IDLE_READ_TIMEOUT_MS),
+            frame_read_timeout: Duration::from_millis(DEFAULT_FRAME_READ_TIMEOUT_MS),
+            write_timeout: Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS),
+            session_timeout: Duration::from_millis(DEFAULT_SESSION_TIMEOUT_MS),
+        }
+    }
+}
+
+/// Summary counters recorded during one single-connection fixture exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionStats {
+    pub handshake_complete: bool,
+    pub client_protocol: i32,
+    pub client_start_height: i32,
+    pub frames_received: usize,
+    pub frames_sent: usize,
+    pub control_frames_received: usize,
+    pub control_frames_sent: usize,
+    pub getheaders_received: usize,
+    pub headers_sent: usize,
+    pub getdata_received: usize,
+    pub blocks_sent: usize,
+    pub notfound_sent: usize,
+    pub pings_received: usize,
+    pub pongs_sent: usize,
+    pub pings_sent: usize,
+    pub pongs_matched: usize,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+}
+
+impl SessionStats {
+    #[total]
+    pub fn empty() -> SessionStats {
+        SessionStats {
+            handshake_complete: false,
+            client_protocol: 0,
+            client_start_height: 0,
+            frames_received: 0,
+            frames_sent: 0,
+            control_frames_received: 0,
+            control_frames_sent: 0,
+            getheaders_received: 0,
+            headers_sent: 0,
+            getdata_received: 0,
+            blocks_sent: 0,
+            notfound_sent: 0,
+            pings_received: 0,
+            pongs_sent: 0,
+            pings_sent: 0,
+            pongs_matched: 0,
+            bytes_received: 0,
+            bytes_sent: 0,
+        }
+    }
+}
+
+/// Parsed CLI configuration for `fixturepeer_runner PORT HEIGHT [mode]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CliConfig {
+    pub port: u16,
+    pub height: u32,
+    pub mode: PeerMode,
+}
+
+/// Top-level CLI action for `fixturepeer_runner`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction {
+    Help,
+    Run(CliConfig),
+}
+
+// ---- Proved core policy rules
+
+/// Fixture peer operations never assert consensus `Error::Invalid`.
+#[total]
+pub fn is_peer_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_peer_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+pub(crate) fn sanitize_outcome(err: Error) -> Error
+    ensures { specs.is_peer_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+/// Exact pinned byte size check for `.toolchain/reference/flux-0-5500/blocks.dat`.
+#[total]
+pub fn is_pinned_corpus_size(bytes: usize) -> bool
+    ensures { result ≡ specs.pinned_corpus_size bytes }
+{
+    bytes == CORPUS_BYTES
+}
+
+/// Checks inclusive mainnet prefix height cap (`0..=5500`).
+#[total]
+pub fn is_valid_target_height(height: u32) -> bool
+    ensures { result ≡ specs.valid_height height }
+{
+    height <= MAX_CORPUS_HEIGHT
+}
+
+/// Checks whether `port` is either ephemeral (`0`) or explicit nonprivileged (`1024..=65535`).
+#[total]
+pub fn is_valid_bind_port(port: u16) -> bool
+    ensures { result ≡ specs.valid_bind_port port }
+{
+    port == 0 || port >= MIN_EXPLICIT_PORT
+}
+
+/// Strict IPv4 `127.0.0.1` bind address check. Rejects IPv6, wildcard, and external addresses.
+#[total]
+pub fn is_ipv4_localhost_addr(addr: SocketAddr) -> bool
+    ensures { result ≡ specs.ipv4_localhost_socket addr }
+{
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().to_bits() == 0x7f00_0001,
+        SocketAddr::V6(_) => false,
+    }
+}
+
+/// Strict IPv4 loopback peer check (`127.0.0.0/8` only).
+#[total]
+pub fn is_ipv4_loopback_addr(addr: SocketAddr) -> bool
+    ensures { result ≡ specs.ipv4_loopback_socket addr }
+{
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().is_loopback(),
+        SocketAddr::V6(_) => false,
+    }
+}
+
+/// Overflow-free frame budget check: `24 + payload_len <= budget`.
+#[total]
+pub fn frame_within_budget(payload_len: usize, budget: usize) -> bool
+    ensures { result ≡ specs.frame_within_budget payload_len budget }
+{
+    budget >= FRAME_HEADER_BYTES && payload_len <= budget - FRAME_HEADER_BYTES
+}
+
+/// Computes the inclusive end height for a header batch starting at `start` up to `tip`
+/// capped at `max_items` headers, or `None` when empty.
+#[total]
+pub fn headers_batch_end(start: u32, tip: u32, max_items: u32) -> Option<u32>
+    ensures { result ≡ specs.batch_end start tip max_items }
+{
+    if max_items == 0 || start > tip {
+        return None;
+    }
+    let span = max_items - 1;
+    let avail = tip - start;
+    let step = if avail < span { avail } else { span };
+    Some(start + step)
+}
+
+/// Inbound v1 command admission by server handshake phase.
+#[total]
+pub fn server_phase_allows(phase: ServerPhase, command: Command) -> bool
+    ensures { result ≡ specs.server_phase_allows phase command }
+{
+    match phase {
+        ServerPhase::AwaitingVersion => match command {
+            Command::Version => true,
+            _ => false,
+        },
+        ServerPhase::AwaitingVerack => match command {
+            Command::Verack
+            | Command::Ping
+            | Command::SendAddrV2
+            | Command::Addr
+            | Command::Alert
+            | Command::Reject => true,
+            _ => false,
+        },
+        ServerPhase::Ready => match command {
+            Command::Version
+            | Command::Verack
+            | Command::Headers
+            | Command::CmpHeaders
+            | Command::Block => false,
+            _ => true,
+        },
+        ServerPhase::Closed | ServerPhase::Rejected => false,
+    }
+}
+
+/// Validates finite-resource caps on `PeerConfig`.
+#[total]
+pub fn caps_valid(config: &PeerConfig) -> bool
+    ensures {
+        result ≡ specs.caps_ok
+            config.now.max_getdata_items
+            config.now.max_handshake_frames
+            config.now.max_session_messages
+            config.now.max_outbound_blocks
+            config.now.max_outbound_bytes
+            config.now.local_nonce
+            config.now.ping_nonce
+    }
+{
+    config.max_getdata_items > 0
+        && config.max_getdata_items <= MAX_GETDATA_ITEMS
+        && config.max_handshake_frames > 0
+        && config.max_handshake_frames <= MAX_HANDSHAKE_FRAMES
+        && config.max_session_messages > 0
+        && config.max_session_messages <= MAX_SESSION_MESSAGES
+        && config.max_outbound_blocks > 0
+        && config.max_outbound_blocks <= MAX_OUTBOUND_BLOCKS
+        && config.max_outbound_bytes >= params::MAX_BLOCK_BYTES as u64
+        && config.max_outbound_bytes <= MAX_OUTBOUND_BYTES
+        && config.local_nonce > 1
+        && config.ping_nonce > 0
+}
+
+/// Validates strictly positive deadlines on `PeerConfig`.
+#[total]
+pub fn timeouts_valid(config: &PeerConfig) -> bool
+    ensures {
+        result ≡ specs.timeouts_ok
+            config.now.accept_timeout
+            config.now.handshake_timeout
+            config.now.idle_read_timeout
+            config.now.frame_read_timeout
+            config.now.write_timeout
+            config.now.session_timeout
+    }
+{
+    !config.accept_timeout.is_zero()
+        && !config.handshake_timeout.is_zero()
+        && !config.idle_read_timeout.is_zero()
+        && !config.frame_read_timeout.is_zero()
+        && !config.write_timeout.is_zero()
+        && !config.session_timeout.is_zero()
+}
+
+/// Validates both finite caps and positive deadlines on `PeerConfig`.
+#[total]
+pub fn config_valid(config: &PeerConfig) -> bool
+    ensures {
+        result ≡ (specs.caps_ok
+            config.now.max_getdata_items
+            config.now.max_handshake_frames
+            config.now.max_session_messages
+            config.now.max_outbound_blocks
+            config.now.max_outbound_bytes
+            config.now.local_nonce
+            config.now.ping_nonce
+            && specs.timeouts_ok
+                config.now.accept_timeout
+                config.now.handshake_timeout
+                config.now.idle_read_timeout
+                config.now.frame_read_timeout
+                config.now.write_timeout
+                config.now.session_timeout)
+    }
+{
+    caps_valid(config) && timeouts_valid(config)
+}
+
+// ---- CLI argument parsing
+
+fn parse_decimal_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 10 {
+        return None;
+    }
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    text.parse::<u32>().ok()
+}
+
+/// Parses an explicit serving mode name.
+pub fn parse_mode(bytes: &[u8]) -> Result<PeerMode, Error> {
+    if bytes == b"default" || bytes == b"deterministic" {
+        return Ok(PeerMode::Deterministic);
+    }
+    if bytes == b"reversed" || bytes == b"reverse" {
+        return Ok(PeerMode::Reversed);
+    }
+    if bytes == b"ping" {
+        return Ok(PeerMode::WithPing);
+    }
+    if bytes == b"reversed-ping" {
+        return Ok(PeerMode::ReversedWithPing);
+    }
+    if bytes == b"cmpheaders" {
+        return Ok(PeerMode::CompactHeaders);
+    }
+    if bytes == b"minimal" {
+        return Ok(PeerMode::Minimal);
+    }
+    Err(Error::Malformed)
+}
+
+/// Parses CLI arguments `fixturepeer_runner [--help | PORT HEIGHT [mode]]`.
+pub fn parse_cli_args(
+    first: Option<&[u8]>,
+    second: Option<&[u8]>,
+    third: Option<&[u8]>,
+    has_fourth: bool,
+) -> Result<CliAction, Error> {
+    if has_fourth {
+        return Err(Error::Malformed);
+    }
+    let Some(arg1) = first else {
+        return Err(Error::Malformed);
+    };
+    if arg1 == b"--help" || arg1 == b"-h" {
+        if second.is_some() || third.is_some() {
+            return Err(Error::Malformed);
+        }
+        return Ok(CliAction::Help);
+    }
+    let Some(arg2) = second else {
+        return Err(Error::Malformed);
+    };
+    let port_u32 = parse_decimal_u32(arg1).ok_or(Error::Malformed)?;
+    let port = u16::try_from(port_u32).map_err(|_| Error::Malformed)?;
+    if !is_valid_bind_port(port) {
+        return Err(Error::Limit);
+    }
+    let height = parse_decimal_u32(arg2).ok_or(Error::Malformed)?;
+    if !is_valid_target_height(height) {
+        return Err(Error::Limit);
+    }
+    let mode = match third {
+        Some(raw_mode) => parse_mode(raw_mode)?,
+        None => PeerMode::Deterministic,
+    };
+    Ok(CliAction::Run(CliConfig { port, height, mode }))
+}
+
+// ---- Single-connection loopback server entrypoints
+
+#[unconfined]
+fn write_replies(
+    corpus: &Corpus,
+    session: &mut PeerSession,
+    stream: &mut PeerStream,
+    replies: &[Reply],
+    write_timeout: Duration,
+    session_end: std::time::Instant,
+) -> Result<(), Error> {
+    for reply in replies {
+        let (cmd, payload) = match reply {
+            Reply::Message(msg) => (msg.command, msg.payload.as_slice()),
+            Reply::BlockHeight(height) => (Command::Block, corpus.block_bytes(*height)?),
+        };
+        let wire_len = framing::total_frame_bytes(payload.len()).ok_or(Error::Limit)?;
+        session.check_outbound_budget(wire_len)?;
+        let write_end = earlier(deadline(write_timeout)?, session_end);
+        let sent = stream.send(cmd, payload, write_end)?;
+        session.note_wire_sent(sent)?;
+    }
+    Ok(())
+}
+
+/// Serves exactly one already-accepted IPv4 loopback connection using `corpus`,
+/// enforcing all framing, protocol, byte, message, and deadline bounds, then closes
+/// the socket.
+#[unconfined]
+pub fn serve_socket(
+    corpus: &Corpus,
+    socket: TcpStream,
+    mode: PeerMode,
+    config: PeerConfig,
+) -> Result<SessionStats, Error> {
+    if !config_valid(&config) {
+        close_socket(&socket);
+        return Err(Error::Limit);
+    }
+    let (local_port, peer_port) = match verify_loopback_v4_socket(&socket) {
+        Ok(ports) => ports,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_outcome(err));
+        }
+    };
+    let _ = socket.set_nodelay(true);
+
+    let session_end = match deadline(config.session_timeout) {
+        Ok(end) => end,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_outcome(err));
+        }
+    };
+    let handshake_end = match deadline(config.handshake_timeout) {
+        Ok(end) => earlier(end, session_end),
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_outcome(err));
+        }
+    };
+
+    let mut session = match PeerSession::new(mode, config, local_port, peer_port) {
+        Ok(s) => s,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_outcome(err));
+        }
+    };
+    let mut stream = PeerStream::new(socket);
+
+    let outcome = loop {
+        let (budget, idle_end) = if session.is_ready() {
+            let idle = match deadline(config.idle_read_timeout) {
+                Ok(end) => end,
+                Err(err) => break Err(err),
+            };
+            (READY_FRAME_BUDGET, idle)
+        } else {
+            (HANDSHAKE_FRAME_BUDGET, handshake_end)
+        };
+
+        let received = match stream.receive(budget, idle_end, config.frame_read_timeout, session_end)
+        {
+            Ok(frame) => frame,
+            Err(err) => break Err(err),
+        };
+        match received {
+            ReceivedFrame::Closed => match session.on_clean_eof() {
+                Ok(()) => break Ok(session.stats()),
+                Err(err) => break Err(err),
+            },
+            ReceivedFrame::Frame {
+                header,
+                payload,
+                wire_bytes,
+            } => {
+                session.note_wire_received(wire_bytes);
+                let replies = match session.on_message(corpus, header.command, payload.as_slice()) {
+                    Ok(list) => list,
+                    Err(err) => break Err(err),
+                };
+                if let Err(err) = write_replies(
+                    corpus,
+                    &mut session,
+                    &mut stream,
+                    replies.as_slice(),
+                    config.write_timeout,
+                    session_end,
+                ) {
+                    break Err(err);
+                }
+            }
+        }
+    };
+
+    stream.close();
+    match outcome {
+        Ok(stats) => Ok(stats),
+        Err(err) => Err(sanitize_outcome(err)),
+    }
+}
+
+/// Accepts exactly one IPv4 loopback connection from `listener` within
+/// `config.accept_timeout`, drops `listener` immediately so no second peer can connect,
+/// serves that single connection, and returns its session statistics.
+#[unconfined]
+pub fn serve_listener(
+    corpus: &Corpus,
+    listener: TcpListener,
+    mode: PeerMode,
+    config: PeerConfig,
+) -> Result<SessionStats, Error> {
+    if !config_valid(&config) {
+        return Err(Error::Limit);
+    }
+    let accept_end = deadline(config.accept_timeout)?;
+    let (socket, _, _) = accept_one_deadline(&listener, accept_end)?;
+    std::mem::drop(listener);
+    serve_socket(corpus, socket, mode, config)
+}
+
+#[cfg(test)]
+mod tests;
