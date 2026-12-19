@@ -2,7 +2,7 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Offline development checkpoint.** The command line inspects mainnet rules. The libraries reconstruct genesis and check block framing, transaction structure, proof of work, retargeting and chainwork. The replay tool checks eight standalone headers and four historical blocks from the pinned Rust node. These sparse fixtures cannot establish a valid chain. This version cannot sync, maintain chain state or serve RPC.
+**Offline development checkpoint.** The command line inspects mainnet rules. The libraries reconstruct genesis and check block framing, transaction structure, proof of work, retargeting and chainwork. The replay tool checks eight standalone headers and four historical blocks from the pinned Rust node. The libraries also check transparent scripts, public shielded authorizations and historical Sprout and Sapling proofs. These sparse fixtures cannot establish a valid chain. This version cannot sync, maintain chain state or serve RPC.
 
 We use fluxd-rust for engineering and performance comparisons. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
 
@@ -73,6 +73,20 @@ bazel-bin/zipbench/zipbench_runner 500 6
 ```
 
 Expect 500 digest cases, 86 transaction cases and 1,020 script cases. The benchmark alternates direct and shared transaction digests on four fixed inputs. Timings cover signature digest computation only.
+
+## Shielded verification
+
+`shieldedverify::Verifier` checks JoinSplit Ed25519 signatures, Sapling spend and binding signatures, and the proof format for the block height. It prepares the three Groth16 keys once. Historical Flux transactions require a separate Sprout PHGR verifier. The public key is 1,449 bytes with SHA-256 `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`, pinned by the [historical Flux parameter manifest](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/zcutil/fetch-params.sh#L215).
+
+Run the public proof vectors and compare serial and parallel verification on four historical blocks from the same Rust export.
+
+```sh
+bazel test //phgr:phgr_test //shieldedverify:shieldedverify_test
+bazel build //proofbench:proofbench_runner
+bazel-bin/proofbench/proofbench_runner 1 4 < "$ref/crates/node/tests/vectors/historical_blocks.txt"
+```
+
+The unit tests include PHGR transactions from Flux heights 110, 111 and 117 and a Zcash interoperability case at height 396. The timed corpus covers seven Groth16 proofs across six transactions. Key preparation is timed separately. The benchmark excludes chain state, anchors, nullifiers and transparent inputs. The arithmetic contracts cover specific bounds and operations. Known-answer and rejection tests provide additional evidence for the pairing and signature implementations.
 
 ## Trust and readiness
 
