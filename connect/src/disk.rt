@@ -1,0 +1,552 @@
+//! Genesis-derived validation with bounded disk layers and an in-memory group.
+//! The archive remains the durable history. This writer accepts no table,
+//! external manifest, prevalidated height or precomputed chain digest.
+use crate::chain::{Balances, Candidate, Extension, Prepared, Reads, State, Writes};
+use crate::Transition;
+use authbatch::Authorized;
+use block::Block;
+use coinbuffer::Layers;
+use coindelta::Group;
+use coinlayers::{LayerLimits, SnapshotIdentity};
+use fluxnode::FluxnodeState;
+use history::Ancestor;
+use outcome::Error;
+use std::path::RefPath;
+use utxo::{Coin, Commitments, UtxoTotals};
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct DiskChain {
+    pub(crate) core: State,
+    layers: Layers,
+    disk_tip: [u8; 32],
+    group: Group,
+    reclaim: bool,
+    failed: Option<Error>,
+}
+
+// An upper bound before cancellation. A group can occupy fewer bytes
+// than the sum of two deltas, but it can never require more entries.
+#[total]
+fn space(used: usize, extra: usize, limit: usize) -> bool
+    ensures { result ≡ specs.disk_space used extra limit }
+{
+    used <= limit && extra <= limit - used
+}
+
+#[total]
+fn generation_matches(base: u64, steps: usize, current: u64) -> bool
+    ensures { result ≡ specs.disk_generation base steps current }
+{
+    base <= current && current - base == steps as u64
+}
+
+fn coin_bytes(coin: Option<&Coin>) -> Result<usize, Error> {
+    match coin {
+        None => Ok(0),
+        Some(value) => utxo::COIN_FIXED_BYTES.checked_add(value.script_pubkey.len())
+            .ok_or(Error::Limit),
+    }
+}
+
+fn charge(used: usize, a: Option<&Coin>, b: Option<&Coin>) -> Result<usize, Error> {
+    let bytes = coindelta::checked_entry_bytes(coin_bytes(a)?, coin_bytes(b)?)?;
+    used.checked_add(bytes).ok_or(Error::Limit)
+}
+
+// The ordinary group target governs accumulation only. One large valid
+// block may spend far more script bytes than its own encoded size.
+#[total]
+fn crosses_flush_target(steps: usize, used: usize, extra: usize) -> bool
+    ensures { result ≡ specs.crosses_flush_target steps used extra }
+{
+    steps > 0 && !space(used, extra, coindelta::DEFAULT_MAX_BYTES)
+}
+
+#[total]
+fn point_limits() -> coinprobes::Limits {
+    let mut limits = coinprobes::Limits::default_mainnet();
+    limits.max_positive_coins = coinprobes::MAX_POSITIVE_COINS;
+    limits.max_absent_outpoints = coinprobes::MAX_ABSENT_OUTPOINTS;
+    limits
+}
+
+impl DiskChain {
+    /// Use a disposable private directory. All immutable runs are derived
+    /// from the checked genesis and this instance's ordered transitions.
+    #[unconfined]
+    pub fn new(
+        origin: &Transition<'_>, dir: RefPath<'_>, high_water: usize, low_water: usize,
+    ) -> Result<Self, Error> {
+        let core = State::new(origin)?;
+        let disk_tip = core.tip().id;
+        let mut bounds = coindelta::Limits::default_bounds();
+        bounds.max_bytes = coindelta::MAX_BYTES;
+        let group = Group::new(0, UtxoTotals::empty(), bounds)?;
+        let mut limits = LayerLimits::default_bounds();
+        limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+        let layers = Layers::empty(dir, disk_tip, limits, high_water, low_water)?;
+        let chain = DiskChain { core, layers, disk_tip, group, reclaim: false, failed: None };
+        chain.expected()?;
+        Ok(chain)
+    }
+
+    /// The caller owns a fresh private directory for this writer alone.
+    /// Retire only the files superseded by a completed internal compaction.
+    /// No other component may open or change files in this directory.
+    #[unconfined]
+    pub fn new_scratch(
+        origin: &Transition<'_>, dir: RefPath<'_>, high_water: usize, low_water: usize,
+    ) -> Result<Self, Error> {
+        let mut chain = Self::new(origin, dir, high_water, low_water)?;
+        chain.reclaim = true;
+        Ok(chain)
+    }
+
+    pub fn tip(&self) -> Ancestor { self.core.tip() }
+    pub fn history(&self) -> &[Ancestor] { self.core.history() }
+    pub fn work(&self) -> [u8; 32] { self.core.work() }
+    pub fn state(&self) -> [u8; 32] { self.core.state() }
+    pub fn nodes(&self) -> &FluxnodeState { self.core.nodes() }
+    pub fn balances(&self) -> Balances { self.core.balances(self.totals()) }
+    pub fn sprout_root(&self) -> [u8; 32] { self.core.sprout_root() }
+    pub fn sapling_root(&self) -> [u8; 32] { self.core.sapling_root() }
+    pub fn sprout_leaves(&self) -> u64 { self.core.sprout_leaves() }
+    pub fn sapling_leaves(&self) -> u64 { self.core.sapling_leaves() }
+
+    pub fn authorize_window<'a>(&self, first: u32, bodies: &[&'a [u8]])
+        -> Result<Vec<Authorized<'a>>, Error>
+    {
+        self.core.authorize_window(first, bodies)
+    }
+
+    pub fn authorize_owned<'a>(&self, first: u32, bodies: &[&'a block::OwnedBlock])
+        -> Result<Vec<Authorized<'a>>, Error>
+    {
+        self.core.authorize_owned(first, bodies)
+    }
+
+    pub fn totals(&self) -> UtxoTotals { self.group.totals() }
+    pub fn generation(&self) -> u64 { self.group.generation() }
+    pub fn pending(&self) -> usize { self.group.deltas_pushed() }
+    pub fn layer_count(&self) -> usize { self.layers.snapshot().run_count() }
+    pub fn stats(&self) -> coinbuffer::Stats { self.layers.stats() }
+
+    fn expected(&self) -> Result<SnapshotIdentity, Error> {
+        if let Some(err) = self.failed { return Err(err); }
+        let next = self.generation();
+        let base = self.group.base_generation();
+        if !generation_matches(base, self.pending(), next) { return Err(Error::Corrupt); }
+        if self.pending() == 0 && self.disk_tip != self.tip().id { return Err(Error::Stale); }
+        let identity = SnapshotIdentity::mainnet(self.disk_tip, base);
+        let snapshot = self.layers.snapshot();
+        snapshot.verify_identity(&identity)?;
+        if self.group.base_totals() != snapshot.totals() { return Err(Error::Corrupt); }
+        Ok(identity)
+    }
+
+    /// Load only the explicit prior coins needed for a read projection.
+    /// A point probe cannot establish BIP30 absence for a transaction.
+    #[unconfined]
+    pub fn point_probes(&self, keys: &[utxo::OutPoint]) -> Result<coinprobes::PointProbes, Error> {
+        coinprobes::prepare_outpoints(self.layers.snapshot(), self.expected()?, keys, point_limits())
+    }
+
+    pub fn point_view<'a>(&'a self, probes: &'a coinprobes::PointProbes)
+        -> Result<coindelta::GroupView<'a, coinprobes::PointProbes>, Error>
+    {
+        probes.verify_identity(&self.expected()?)?;
+        self.group.view(probes)
+    }
+
+    #[unconfined]
+    pub fn commitments(&self) -> Result<Commitments, Error> {
+        coinhash::commitments(
+            self.layers.snapshot(), self.expected()?, &self.group, self.tip().height, &self.tip().id,
+        )
+    }
+
+    /// A group with no remaining entries may still cover a nonempty
+    /// sequence of transitions. Only the step count decides whether to flush.
+    #[unconfined]
+    pub fn flush(&mut self) -> Result<(), Error> {
+        self.expected()?;
+        if self.pending() == 0 { return Ok(()); }
+        let empty = Group::new(self.generation(), self.totals(), self.group.limits())?;
+        let tip = self.tip().id;
+        let retired = if self.reclaim {
+            Some(self.layers.flush_scratch(&self.group, tip)?)
+        } else {
+            self.layers.flush(&self.group, tip)?;
+            None
+        };
+        self.group = empty;
+        self.disk_tip = tip;
+        self.expected()?;
+        // All actual reads borrow this writer. Point probes returned to
+        // callers own their data and never depend on a retired file.
+        if let Some(old) = retired {
+            self.finish_reclaim(old.reclaim())?;
+        }
+        Ok(())
+    }
+
+    // The active state is intact. Failure to dispose of replaced scratch files
+    // requires a fresh workspace and cannot establish archive corruption.
+    fn finish_reclaim(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        if result.is_err() {
+            self.failed = Some(Error::Temporary);
+            return Err(Error::Temporary);
+        }
+        Ok(())
+    }
+
+    fn needs_flush(&self, count: usize, bytes: usize) -> Result<bool, Error> {
+        let limits = self.group.limits();
+        if count > limits.max_entries || bytes > limits.max_bytes { return Err(Error::Limit); }
+        Ok(!space(self.pending(), 1, limits.max_deltas)
+            || !space(self.group.len(), count, limits.max_entries)
+            || crosses_flush_target(self.pending(), self.group.staged_bytes(), bytes))
+    }
+
+    /// Only complete contextual checks may produce a candidate extension.
+    #[unconfined]
+    pub fn stage<'a>(&self, view: &Block<'a>, now: u64) -> Result<Extension<'a>, Error> {
+        self.stage_on_branch(view, now, self.tip().height)
+    }
+
+    /// During a branch switch the old active height still governs clock and
+    /// reorg limits. Moving the check forward may only tighten admission.
+    #[unconfined]
+    pub fn stage_on_branch<'a>(
+        &self, view: &Block<'a>, now: u64, active_tip: u32,
+    ) -> Result<Extension<'a>, Error> {
+        self.stage_on_branch_with_pow(view, now, active_tip, None)
+    }
+
+    #[unconfined]
+    pub fn stage_on_branch_with_pow<'a>(
+        &self, view: &Block<'a>, now: u64, active_tip: u32, pow: Option<&block::CheckedPow>,
+    ) -> Result<Extension<'a>, Error> {
+        self.stage_candidate(Candidate::Decode(view), now, active_tip, pow).map(|(e, _)| e)
+    }
+
+    #[unconfined]
+    pub fn stage_authorized<'a>(
+        &self, checked: &Authorized<'a>, now: u64, active_tip: u32,
+    ) -> Result<Extension<'a>, Error> {
+        self.stage_authorized_with_pow(checked, now, active_tip, None)
+    }
+
+    #[unconfined]
+    pub fn stage_authorized_with_pow<'a>(
+        &self, checked: &Authorized<'a>, now: u64, active_tip: u32, pow: Option<&block::CheckedPow>,
+    ) -> Result<Extension<'a>, Error> {
+        self.stage_candidate(Candidate::Authorized(checked), now, active_tip, pow).map(|(e, _)| e)
+    }
+
+    /// The same ordered validation, with the cost of its disk reads for replay measurements.
+    #[unconfined]
+    pub fn stage_authorized_with_stats<'a>(
+        &self, checked: &Authorized<'a>, now: u64, active_tip: u32,
+    ) -> Result<(Extension<'a>, coinprobes::Stats), Error> {
+        self.stage_candidate(Candidate::Authorized(checked), now, active_tip, None)
+    }
+
+    #[unconfined]
+    fn stage_candidate<'a>(
+        &self, candidate: Candidate<'_, 'a>, now: u64, active_tip: u32,
+        pow: Option<&block::CheckedPow>,
+    ) -> Result<(Extension<'a>, coinprobes::Stats), Error> {
+        let admission = self.core.admit(candidate, now, active_tip, pow)?;
+        let extras = nodecheck::payee_utxo_outpoints(admission.height(), self.nodes())?;
+        let identity = self.expected()?;
+        let probes = coinprobes::prepare_with_extras(
+            self.layers.snapshot(), identity, admission.view(), extras.as_slice(),
+            coinprobes::Limits::default_mainnet(),
+        )?;
+        probes.verify_identity(&identity)?;
+        probes.verify_block(admission.view())?;
+        let extension = admission.finish(Reads::Buffered(self.group.view(&probes)?))?;
+        Ok((extension, probes.stats()))
+    }
+
+    /// Flushing earlier changes leaves the current generation and balances
+    /// unchanged. The candidate remains private until every subsystem accepts it.
+    #[unconfined]
+    pub fn apply(&mut self, next: Extension<'_>) -> Result<(), Error> {
+        self.expected()?;
+        self.core.check_parent(&next)?;
+        if next.delta().base_generation != self.generation() { return Err(Error::Stale); }
+        let mut bytes = 0usize;
+        for entry in next.delta().entries.iter() {
+            bytes = charge(bytes, entry.before.as_ref(), entry.after.as_ref())?;
+        }
+        if self.needs_flush(next.delta().entries.len(), bytes)? { self.flush()?; }
+        self.core.apply(next, Writes::Buffered(&mut self.group))
+    }
+
+    /// Reconstruct the exact undo, including omitted older outputs, before
+    /// reading the base layer. The pending group overrides those base reads.
+    #[unconfined]
+    pub fn rewind<S: undoref::CoinSource>(
+        &mut self, undo_bytes: &[u8], parent_state: &[u8; 32], parent_work: &[u8; 32],
+        source: &S,
+    ) -> Result<(), Error> {
+        let (state, undo) = self.core.plan_rewind(undo_bytes, parent_state, parent_work, source)?;
+        if undo.entries.len() > coinprobes::MAX_RAW_REFS { return Err(Error::Limit); }
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(undo.entries.len()).map_err(|_| Error::Temporary)?;
+        let mut bytes = 0usize;
+        for entry in undo.entries.iter() {
+            bytes = charge(bytes, entry.expected.as_ref(), entry.restore.as_ref())?;
+            keys.try_push(entry.outpoint).map_err(|_| Error::Temporary)?;
+        }
+        let flush = self.needs_flush(keys.len(), bytes)?;
+        let identity = self.expected()?;
+        let probes = coinprobes::prepare_outpoints(
+            self.layers.snapshot(), identity, keys.as_slice(), point_limits(),
+        )?;
+        probes.verify_identity(&identity)?;
+        if flush {
+            // Check the inverse against the pending view before writing anything.
+            // A successful flush materializes exactly that generation and totals.
+            let mut next = Group::new(self.generation(), self.totals(), self.group.limits())?;
+            let view = self.group.view(&probes)?;
+            let coins = next.prepare_disconnect(&view, undo)?;
+            self.flush()?;
+            self.core.restore(state, Prepared::Buffered(coins))?;
+            self.group = next;
+            return Ok(());
+        }
+        let coins = self.group.prepare_disconnect(&probes, undo)?;
+        self.core.restore(state, Prepared::Buffered(coins))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    #[unconfined]
+    fn fresh(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name);
+        DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+        dir
+    }
+
+    #[unconfined]
+    fn compare(chain: &crate::Chain, disk: &DiskChain) {
+        assert_eq!(disk.tip().id, chain.tip().id);
+        assert_eq!(disk.tip().height, chain.tip().height);
+        assert_eq!(disk.work(), chain.work());
+        assert_eq!(disk.state(), chain.state());
+        assert_eq!(disk.totals(), chain.totals());
+        assert_eq!(disk.balances(), chain.balances());
+        assert_eq!(disk.commitments().unwrap(), chain.commitments().unwrap());
+    }
+
+    #[test]
+    fn one_transition_can_exceed_the_group_target() {
+        assert!(!crosses_flush_target(0, 0, 34_020_400));
+        assert!(!crosses_flush_target(1, 100, 33_554_332));
+        assert!(crosses_flush_target(1, 100, 33_554_333));
+        assert!(crosses_flush_target(1, 34_020_400, 0));
+        assert!(point_limits().max_positive_coins >= utxo::DEFAULT_MAX_OVERLAY_ENTRIES);
+        assert!(point_limits().max_absent_outpoints >= utxo::DEFAULT_MAX_OVERLAY_ENTRIES);
+        point_limits().validate().unwrap();
+    }
+
+    #[test]
+    #[unconfined]
+    fn point_projection_can_cover_more_than_a_block_input_budget() {
+        use utxo::{OutPoint, UtxoView};
+        let dir = fresh("wide-undo-points");
+        let raw = genesis::block().unwrap();
+        let origin = crate::origin(&raw).unwrap();
+        let mut disk = DiskChain::new(&origin, dir.as_path(), 2, 1).unwrap();
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(65_537).unwrap();
+        for vout in 0u32..65_537 {
+            keys.try_push(OutPoint::new([1u8; 32], vout)).unwrap();
+        }
+        let probes = disk.point_probes(&keys).unwrap();
+        assert_eq!(probes.stats().referenced_outpoints, 65_537);
+        let view = disk.point_view(&probes).unwrap();
+        assert_eq!(view.get_coin(keys.last().unwrap()), Ok(None));
+        assert_eq!(view.get_coin(&OutPoint::new([1u8; 32], 65_537)), Err(Error::Incomplete));
+        let first = samples::first_block().unwrap();
+        let block = block::decode(&first).unwrap();
+        let next = disk.stage(&block, 2_000_000_000).unwrap();
+        disk.apply(next).unwrap();
+        disk.flush().unwrap();
+        assert!(matches!(disk.point_view(&probes), Err(Error::Stale)));
+    }
+
+    #[test]
+    #[unconfined]
+    fn disk_rewind_cancels_pending_and_flushed_changes() {
+        exercise_rewind(false);
+        exercise_rewind(true);
+    }
+
+    #[unconfined]
+    fn exercise_rewind(reclaim: bool) {
+        let dir = fresh(if reclaim { "rewind-scratch" } else { "rewind" });
+        let raw = genesis::block().unwrap();
+        let origin = crate::origin(&raw).unwrap();
+        let mut source = undoref::VerifiedSnapshot::new();
+        source.push_block(0, raw.clone()).unwrap();
+        let mut disk = if reclaim {
+            DiskChain::new_scratch(&origin, dir.as_path(), 2, 1).unwrap()
+        } else {
+            DiskChain::new(&origin, dir.as_path(), 2, 1).unwrap()
+        };
+        let mut chain = crate::Chain::new(&origin).unwrap();
+        let first = samples::first_block().unwrap();
+        let view = block::decode(&first).unwrap();
+        let now = 2_000_000_000;
+        let stale = disk.stage(&view, now).unwrap();
+        compare(&chain, &disk);
+        for flush_before_undo in [false, true] {
+            let next = disk.stage(&view, now).unwrap();
+            let other = chain.stage(&view, now).unwrap();
+            assert_eq!(next.undo(), other.undo());
+            let undo = other.undo().to_vec();
+            disk.apply(next).unwrap();
+            chain.apply(other).unwrap();
+            compare(&chain, &disk);
+            assert_eq!(disk.pending(), 1);
+            if flush_before_undo { disk.flush().unwrap(); }
+            let retired = if flush_before_undo {
+                let paths = &disk.layers.manifest().layers.first().unwrap().paths;
+                Some((paths.pages_path().to_path_buf(), paths.index_path().to_path_buf()))
+            } else { None };
+            let tip_generation = disk.generation();
+            assert_eq!(disk.rewind(&[], &origin.state(), &origin.work(), &source), Err(Error::Corrupt));
+            assert_eq!(disk.generation(), tip_generation);
+            compare(&chain, &disk);
+            disk.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+            chain.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+            assert_eq!(disk.pending(), if flush_before_undo { 1 } else { 2 });
+            compare(&chain, &disk);
+            disk.flush().unwrap();
+            assert_eq!(disk.pending(), 0);
+            if let Some((pages, index)) = retired {
+                assert_eq!(std::fs::exists(pages.as_path()).unwrap(), !reclaim);
+                assert_eq!(std::fs::exists(index.as_path()).unwrap(), !reclaim);
+            }
+            let flushes = disk.stats().flushes;
+            disk.flush().unwrap();
+            assert_eq!(disk.stats().flushes, flushes);
+            compare(&chain, &disk);
+        }
+        assert_eq!(disk.generation(), 4);
+        assert_eq!(disk.stats().flushes, 3);
+        assert_eq!(disk.stats().compactions, 1);
+        assert_eq!(disk.apply(stale), Err(Error::Stale));
+        compare(&chain, &disk);
+    }
+
+    #[test]
+    #[unconfined]
+    fn scratch_retirement_failure_requires_a_fresh_workspace() {
+        for cause in [Error::Stale, Error::Corrupt, Error::Temporary] {
+            let name = match cause {
+                Error::Stale => "retired-stale",
+                Error::Corrupt => "retired-corrupt",
+                _ => "retired-io",
+            };
+            let dir = fresh(name);
+            let raw = genesis::block().unwrap();
+            let origin = crate::origin(&raw).unwrap();
+            let mut disk = DiskChain::new_scratch(&origin, dir.as_path(), 2, 1).unwrap();
+            assert_eq!(disk.finish_reclaim(Ok(())), Ok(()));
+            assert_eq!(disk.finish_reclaim(Err(cause)), Err(Error::Temporary));
+            assert_eq!(disk.flush(), Err(Error::Temporary));
+            assert_eq!(disk.commitments(), Err(Error::Temporary));
+            assert_eq!(disk.pending(), 0);
+            assert_eq!(disk.generation(), 0);
+            assert_eq!(disk.state(), origin.state());
+        }
+    }
+
+    #[test]
+    #[unconfined]
+    fn rewind_checks_disk_postimages_before_flushing_a_full_cancelled_group() {
+        use std::os::unix::fs::FileExt;
+        let dir = fresh("full-rewind");
+        let raw = genesis::block().unwrap();
+        let origin = crate::origin(&raw).unwrap();
+        let mut source = undoref::VerifiedSnapshot::new();
+        source.push_block(0, raw.clone()).unwrap();
+        let mut disk = DiskChain::new(&origin, dir.as_path(), 2, 1).unwrap();
+        let first = samples::first_block().unwrap();
+        let view = block::decode(&first).unwrap();
+        let next = disk.stage(&view, 2_000_000_000).unwrap();
+        let undo = next.undo().to_vec();
+        disk.apply(next).unwrap();
+        disk.flush().unwrap();
+        for _ in 0..16 {
+            disk.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+            let again = disk.stage(&view, 2_000_000_000).unwrap();
+            disk.apply(again).unwrap();
+        }
+        assert!(disk.group.is_empty());
+        assert_eq!(disk.pending(), 32);
+        let seal = disk.state();
+        let stats = disk.stats();
+        let id = disk.layers.next_run_id();
+        let path = disk.layers.manifest().layers.first().unwrap().paths.pages_path();
+        let file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut first_byte = [0u8; 1];
+        file.read_exact_at(&mut first_byte, 0).unwrap();
+        file.write_all_at(&[0], 0).unwrap();
+        assert_eq!(disk.rewind(&undo, &origin.state(), &origin.work(), &source), Err(Error::Corrupt));
+        assert_eq!(disk.stats(), stats);
+        assert_eq!(disk.pending(), 32);
+        assert_eq!(disk.layer_count(), 1);
+        assert_eq!(disk.layers.next_run_id(), id);
+        assert_eq!(disk.generation(), 33);
+        assert_eq!(disk.state(), seal);
+        file.write_all_at(&first_byte, 0).unwrap();
+        disk.rewind(&undo, &origin.state(), &origin.work(), &source).unwrap();
+        assert_eq!(disk.pending(), 1);
+        assert_eq!(disk.layer_count(), 2);
+        assert_eq!(disk.generation(), 34);
+        assert_eq!(disk.state(), origin.state());
+        disk.flush().unwrap();
+        assert_eq!(disk.commitments().unwrap(), crate::Chain::new(&origin).unwrap().commitments().unwrap());
+    }
+
+    #[test]
+    #[unconfined]
+    fn truncated_run_cannot_supply_undo_postimages() {
+        let dir = fresh("short-run");
+        let raw = genesis::block().unwrap();
+        let origin = crate::origin(&raw).unwrap();
+        let mut source = undoref::VerifiedSnapshot::new();
+        source.push_block(0, raw.clone()).unwrap();
+        let mut disk = DiskChain::new(&origin, dir.as_path(), 2, 1).unwrap();
+        let first = samples::first_block().unwrap();
+        let view = block::decode(&first).unwrap();
+        let next = disk.stage(&view, 2_000_000_000).unwrap();
+        let undo = next.undo().to_vec();
+        let seal = next.state();
+        disk.apply(next).unwrap();
+        disk.flush().unwrap();
+        let path = disk.layers.manifest().layers.first().unwrap().paths.pages_path();
+        OpenOptions::new().write(true).open(path).unwrap().set_len(1).unwrap();
+        assert_eq!(disk.commitments(), Err(Error::Corrupt));
+        assert_eq!(disk.rewind(&undo, &origin.state(), &origin.work(), &source), Err(Error::Corrupt));
+        assert_eq!(disk.state(), seal);
+        assert_eq!(disk.generation(), 1);
+        assert_eq!(disk.pending(), 0);
+        assert_eq!(disk.tip().height, 1);
+    }
+}

@@ -2,7 +2,7 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
+**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It supports both an in-memory coin table and [disk-backed UTXOs](docs/COINS.md). It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
 A three-peer run checked 1,126 authenticated explorer batches across 172 published tips. Its records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
 
@@ -94,9 +94,23 @@ Two commands opt into public networking. Both take an absolute archive path and 
 
 The seed pool admits up to eight active peers. Both modes make at most 32 connection attempts per invocation, with at most two parallel handshakes. Protocol v1 is unencrypted. Neither mode runs an inbound peer server. Tests use isolated loopback sockets and offline address fixtures. Public peer availability and successful live sync have yet to be established.
 
-## Check disk-backed UTXO lookups
+## Choose the UTXO backend
 
-The archive currently keeps the active UTXOs in memory. The [immutable coin runs](docs/COINS.md) are a separate storage implementation under test. The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
+The default writer keeps active coins in memory. For disk-backed coins, prefix an archive command with `--disk FRESH_ABS_DIR`. Each invocation needs its own nonexistent directory outside the archive. Give the process exclusive use of that workspace. A read-only command also writes to its own scratch directory. All opens replay the archive from genesis, so later commands can switch backends.
+
+```sh
+work="$(mktemp -d)"
+bazel-bin/fluxd_rattle --disk "$work/create" init "$work/archive"
+bazel-bin/fluxd_rattle --disk "$work/replay" recover "$work/archive"
+printf '%s' '{"id":1,"method":"getblockcount"}' |
+  bazel-bin/fluxd_rattle --disk "$work/read" query "$work/archive"
+```
+
+[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog and other chain state still use memory. The process reclaims superseded scratch runs after successful merges. Its last active files remain in the workspace after exit and are disposable once the process has stopped. Keep the archive.
+
+## Compare coin lookups and grouped writes
+
+The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
 
 ```sh
 bazel build //coinbench:coinbench_runner //diskreplay:diskreplay_runner
@@ -178,4 +192,4 @@ The runner compares fixed and adaptive requests with and without speculative ret
 
 ## Trust and readiness
 
-[Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. No sync speedup has been established.
+[Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. No end-to-end speedup over the Rust daemon has been established.

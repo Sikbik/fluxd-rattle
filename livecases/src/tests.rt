@@ -1,11 +1,20 @@
 use super::*;
-use archive::Archive;
+use archive::{Archive, Pinned, Reader, Target};
 use std::env;
 use std::fs::{self, File};
 use std::path::PathBuf;
 
 #[derive(Drop)]
 struct Bench { raw0: Vec<u8>, raw1: Vec<u8>, raw2: Vec<u8>, tx1: String, probe: Vec<u8> }
+/// Every archive and every coin workspace takes its own unused name under TEST_TMPDIR, shared
+/// with no other case. The archive refuses a workspace nested in or around its own directory.
+#[unconfined]
+fn fresh(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    dir
+}
+fn on_disk(store: &Archive) -> bool { matches!(store.active(), Ok(archive::ActiveChain::Disk(_))) }
 impl Bench {
     fn new() -> Bench {
         let (raw0, raw1, raw2) = (genesis::block().unwrap(), samples::first_block().unwrap(), samples::second_block().unwrap());
@@ -15,14 +24,44 @@ impl Bench {
         Bench { raw0, raw1, raw2, tx1, probe }
     }
     fn fx(&self) -> Fixture<'_> { Fixture { raws: [self.raw0.as_slice(), self.raw1.as_slice(), self.raw2.as_slice()], first_hex: samples::FIRST_ID, second_hex: samples::SECOND_ID, tx1_hex: self.tx1.as_bytes() } }
+    /// `coins` names the workspace of a disk-backed writer. `None` keeps the coins in memory.
     #[unconfined]
-    fn open_genesis(&self, name: &str) -> (PathBuf, Archive) {
-        let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name);
-        assert!(!fs::exists(dir.as_path()).unwrap());
+    fn open_genesis(&self, name: &str, coins: Option<&str>) -> (PathBuf, Archive) {
+        let dir = fresh(name);
         let origin = connect::origin(self.raw0.as_slice()).unwrap();
-        let archive = Archive::create(dir.as_path(), &origin).unwrap();
-        (dir, archive)
+        let store = match coins {
+            None => Archive::create(dir.as_path(), &origin).unwrap(),
+            Some(work) => { let coin_dir = fresh(work); Archive::create_disk(dir.as_path(), &origin, coin_dir.as_path()).unwrap() },
+        };
+        assert_eq!(on_disk(&store), coins.is_some());
+        (dir, store)
     }
+}
+/// Recovery replays into a workspace of its own, never the one a writer used.
+#[unconfined]
+fn reopen(dir: &PathBuf, coins: Option<&str>) -> Result<Archive, Error> {
+    let store = match coins {
+        None => Archive::recover(dir.as_path())?,
+        Some(work) => { let coin_dir = fresh(work); Archive::recover_disk(dir.as_path(), coin_dir.as_path())? },
+    };
+    if on_disk(&store) != coins.is_some() { return Err(Error::Corrupt); }
+    Ok(store)
+}
+fn pin_all<'a>(reader: &'a Reader) -> Pinned<'a> {
+    reader.pin(&[Target::Height(0), Target::Height(1), Target::Height(2)]).unwrap()
+}
+/// A pin keeps reading its own generation after the writer has published another.
+#[unconfined]
+fn assert_pin(pin: &Pinned<'_>, tip: Summary, raws: [&[u8]; 3]) {
+    assert_eq!(pin.summary(), Ok(tip));
+    pin.check_snapshot().unwrap();
+    let count = tip.head.height.checked_add(1).unwrap();
+    for h in 0..count { assert_eq!(pin.published_block(h).unwrap().raw().unwrap(), *raws.as_slice().get(h as usize).unwrap()); }
+    assert_eq!(pin.at_height(count), Err(Error::Incomplete));
+}
+fn assert_same(a: &[Vec<u8>], b: &[Vec<u8>]) {
+    assert_eq!(a.len(), b.len());
+    for i in 0..a.len() { assert_eq!(a.get(i).unwrap().as_slice(), b.get(i).unwrap().as_slice()); }
 }
 fn copy_vec(src: &[u8]) -> Result<Vec<u8>, Error> { let mut out = Vec::new(); ps(&mut out, src)?; Ok(out) }
 #[unconfined]
@@ -45,6 +84,18 @@ fn post_once(live: &Live, body: &[u8], allowed: &[Status], ct: ContentType) -> (
         || serve_live_loop(live, &listener, &auth, 1, &done, &wake, end),
     );
     assert_eq!(served_res.unwrap(), 1); client_res.unwrap()
+}
+/// Recover a closed archive, check every committed block and serve the probe from a new listener.
+#[unconfined]
+fn recovered_reply(b: &Bench, dir: &PathBuf, coins: Option<&str>, tip: Summary, net: NetExpect) -> Vec<u8> {
+    let mut again = reopen(dir, coins).unwrap();
+    assert_eq!(again.head(), Ok(tip.head));
+    assert_eq!(capture_tip(&again, b.fx().raws), Ok(tip));
+    let live = Live::open(&mut again, 2).unwrap();
+    live.refresh(&again, net.connections, net.ipv4, net.ipv6).unwrap();
+    let (_, body) = post_once(&live, b.probe.as_slice(), [Status::HttpOk].as_slice(), ContentType::ApplicationJson);
+    assert_tip(body.as_slice(), tip, net, b.fx());
+    body
 }
 #[unconfined]
 fn run_steps(addr: SocketAddr, wire: &[u8], bad: Option<&[u8]>, steps: &[(u32, u32)], gate: &Gate, wake: &Gate, end: Instant) -> Result<Vec<Vec<u8>>, Error> {
@@ -86,12 +137,15 @@ fn write_one_two(store: &mut Archive, live: &Live, raws: [&[u8]; 3], gate: &Gate
     live.refresh(store, 3, true, true).map_err(sanitize_outcome)?;
     gate.advance(4); Ok((tip1, tip2))
 }
-#[test]
+/// One loopback session over a writer that appends blocks one and two. Returns the archive
+/// directory, the final tip and the three gated replies, one for each published tip.
 #[unconfined]
-fn concurrent_http_publication_preserves_single_tip_batches() {
-    let b = Bench::new(); let fx = b.fx();
-    let (_, mut store) = b.open_genesis("livecases-concurrent-pub");
+fn publication_session(b: &Bench, name: &str, coins: Option<&str>) -> (PathBuf, Summary, Vec<Vec<u8>>) {
+    let fx = b.fx();
+    let (dir, mut store) = b.open_genesis(name, coins);
     let (tip0, live) = (capture_tip(&store, fx.raws).unwrap(), Live::open(&mut store, 2).unwrap());
+    let reader = store.reader().unwrap();
+    let pin0 = pin_all(&reader);
     let init = live.respond(b.probe.as_slice(), indexercases::MAX_RESPONSE_BODY_BYTES).unwrap();
     assert_tip(init.as_slice(), tip0, NetExpect { connections: 0, ipv4: false, ipv6: false }, fx);
     live.refresh(&store, 1, true, false).unwrap();
@@ -138,6 +192,34 @@ fn concurrent_http_publication_preserves_single_tip_batches() {
     let pos = indexercases::find_subslice(torn.as_slice(), b"\"result\":0,".as_slice(), 0).unwrap();
     if let Some(slot) = torn.as_mut_slice().get_mut(pos.checked_add(9).unwrap()) { *slot = b'1'; }
     assert_eq!(verify_probe_batch(torn.as_slice(), all_tips.as_slice(), all_nets.as_slice(), fx, 2, false), Err(Error::Corrupt));
+    // The pin taken at genesis spans both appends. A new pin reads all three blocks.
+    assert_pin(&pin0, tip0, fx.raws);
+    assert_pin(&pin_all(&reader), tip2, fx.raws);
+    (dir, tip2, gated)
+}
+/// `replay` names the workspace of a disk-backed recovery. Its reply must equal the writer's last one.
+#[unconfined]
+fn run_publication(b: &Bench, name: &str, coins: Option<&str>, replay: Option<&str>) -> (Summary, Vec<Vec<u8>>) {
+    let (dir, tip2, gated) = publication_session(b, name, coins);
+    let net = NetExpect { connections: 3, ipv4: true, ipv6: true };
+    assert_eq!(recovered_reply(b, &dir, replay, tip2, net), *gated.as_slice().get(2).unwrap());
+    (tip2, gated)
+}
+#[test]
+#[unconfined]
+fn concurrent_http_publication_preserves_single_tip_batches() {
+    let b = Bench::new();
+    let (_, gated) = run_publication(&b, "livecases-concurrent-pub", None, None);
+    assert_eq!(gated.len(), 3);
+}
+#[test]
+#[unconfined]
+fn disk_publication_pins_and_recovery_match_memory() {
+    let b = Bench::new();
+    let (ram_tip, ram) = run_publication(&b, "livecases-pub-ram", None, None);
+    let (disk_tip, disk) = run_publication(&b, "livecases-pub-disk", Some("livecases-pub-coins-writer"), Some("livecases-pub-coins-replay"));
+    assert_eq!(disk_tip, ram_tip);
+    assert_same(disk.as_slice(), ram.as_slice());
 }
 #[derive(Drop)]
 struct GatedSource<'a> { first: &'a [u8], second: &'a [u8], fail_second: bool, seen: usize, gate: &'a Gate, enter: u32, resume: u32, end: Instant }
@@ -164,15 +246,18 @@ fn run_suffix_writer(store: &mut Archive, live: &Live, tip1_seq: u64, raws: [&[u
     live.refresh(store, 4, true, true).map_err(sanitize_outcome)?;
     gate.advance(7); Ok(tip2)
 }
-#[test]
+/// An abandoned and then a successful replacement of height one, read over loopback from inside
+/// the block source callback. Returns the replacement tip and the four gated replies.
 #[unconfined]
-fn block_source_callback_abandoned_suffix_and_replacement_reads() {
-    let b = Bench::new(); let fx = b.fx();
-    let (dir, tip2_head) = {
-        let (dir, mut store) = b.open_genesis("livecases-suffix");
+fn run_replacement(b: &Bench, name: &str, coins: Option<&str>, replay: Option<&str>) -> (Summary, Vec<Vec<u8>>) {
+    let fx = b.fx();
+    let (dir, tip2, replies) = {
+        let (dir, mut store) = b.open_genesis(name, coins);
         let v1 = block::decode(b.raw1.as_slice()).unwrap();
         let row1 = store.append(&v1).unwrap();
         let (tip1, live) = (capture_tip(&store, fx.raws).unwrap(), Live::open(&mut store, 2).unwrap());
+        let reader = store.reader().unwrap();
+        let pin1 = pin_all(&reader);
         live.refresh(&store, 2, true, false).unwrap();
         let (listener, addr, auth, end) = start_loopback().unwrap();
         let wire = build_post(addr.port(), Some(SYNTHETIC_AUTH.as_bytes()), b.probe.as_slice()).unwrap();
@@ -188,17 +273,43 @@ fn block_source_callback_abandoned_suffix_and_replacement_reads() {
         let (tip2, replies, n_before) = (writer_res.unwrap(), client_res.unwrap(), NetExpect { connections: 2, ipv4: true, ipv6: false });
         for i in 0usize..3 { assert_tip(replies.as_slice().get(i).unwrap().as_slice(), tip1, n_before, fx); }
         assert_tip(replies.as_slice().get(3).unwrap().as_slice(), tip2, NetExpect { connections: 4, ipv4: true, ipv6: true }, fx);
-        (dir, tip2.head)
+        // The old pin still resolves height one to the retired row. A new pin reads its replacement.
+        assert_pin(&pin1, tip1, fx.raws);
+        assert_eq!(pin1.at_height(1), Ok(row1));
+        let pin2 = pin_all(&reader);
+        assert_pin(&pin2, tip2, fx.raws);
+        assert!(pin2.at_height(1).unwrap().sequence != row1.sequence);
+        (dir, tip2, replies)
     };
-    assert_eq!(Archive::recover(dir.as_path()).unwrap().head(), Ok(tip2_head));
+    let net = NetExpect { connections: 4, ipv4: true, ipv6: true };
+    assert_eq!(recovered_reply(b, &dir, replay, tip2, net), *replies.as_slice().get(3).unwrap());
+    (tip2, replies)
 }
 #[test]
 #[unconfined]
-fn halted_publication_fails_closed_and_recovery_restores_live_http() {
-    let b = Bench::new(); let fx = b.fx();
+fn block_source_callback_abandoned_suffix_and_replacement_reads() {
+    let b = Bench::new();
+    let (_, replies) = run_replacement(&b, "livecases-suffix", None, None);
+    assert_eq!(replies.len(), 4);
+}
+#[test]
+#[unconfined]
+fn disk_replacement_pins_and_recovery_match_memory() {
+    let b = Bench::new();
+    // The committed files do not depend on the coin backend, so the memory writer's archive is recovered on disk too.
+    let (ram_tip, ram) = run_replacement(&b, "livecases-swap-ram", None, Some("livecases-swap-ram-replay"));
+    let (disk_tip, disk) = run_replacement(&b, "livecases-swap-disk", Some("livecases-swap-coins-writer"), Some("livecases-swap-coins-replay"));
+    assert_eq!(disk_tip, ram_tip);
+    assert_same(disk.as_slice(), ram.as_slice());
+}
+/// Returns the final tip and four replies: two refusals from the halted writer, then one for each
+/// tip served after recovery.
+#[unconfined]
+fn run_halt(b: &Bench, name: &str, coins: Option<&str>, replay: Option<&str>) -> (Summary, Vec<Vec<u8>>) {
+    let fx = b.fx();
     let view2 = block::decode(b.raw2.as_slice()).unwrap();
-    let (dir, tip1) = {
-        let (dir, mut store) = b.open_genesis("livecases-recover");
+    let (dir, tip1, s_body, b_body) = {
+        let (dir, mut store) = b.open_genesis(name, coins);
         let v1 = block::decode(b.raw1.as_slice()).unwrap();
         let _ = store.append(&v1).unwrap();
         let (tip1, live) = (capture_tip(&store, fx.raws).unwrap(), Live::open(&mut store, 2).unwrap());
@@ -206,14 +317,15 @@ fn halted_publication_fails_closed_and_recovery_restores_live_http() {
         let _ = File::create_new(dir.as_path().join("CURRENT.next")).unwrap();
         assert!(store.append(&view2).is_err());
         assert_eq!(live.refresh(&store, 2, true, false), Err(Error::Temporary));
-        assert!(matches!(Archive::recover(dir.as_path()), Err(Error::Temporary)));
+        // The writer still holds the lock. A refused recovery creates no workspace, so `replay` stays unused.
+        assert!(matches!(reopen(&dir, replay), Err(Error::Temporary)));
         let (_, s_body) = post_once(&live, b"{\"id\":1,\"method\":\"getblockcount\"}".as_slice(), [Status::InternalServerError].as_slice(), ContentType::ApplicationJson);
         assert!(indexercases::find_subslice(s_body.as_slice(), b"\"code\":-28,".as_slice(), 0).is_some() && indexercases::count_subslice(s_body.as_slice(), b"\"error\":null".as_slice()) == 0);
         let (_, b_body) = post_once(&live, b.probe.as_slice(), [Status::HttpOk, Status::InternalServerError].as_slice(), ContentType::ApplicationJson);
         assert_eq!(verify_probe_batch(b_body.as_slice(), &[], &[], fx, 2, true), Ok(BatchVerdict::Retryable(rpc::RPC_IN_WARMUP)));
-        (dir, tip1)
+        (dir, tip1, s_body, b_body)
     };
-    let mut recovered = Archive::recover(dir.as_path()).unwrap();
+    let mut recovered = reopen(&dir, replay).unwrap();
     assert_eq!(recovered.head().unwrap(), tip1.head);
     let live2 = Live::open(&mut recovered, 2).unwrap();
     live2.refresh(&recovered, 2, false, true).unwrap();
@@ -225,4 +337,21 @@ fn halted_publication_fails_closed_and_recovery_restores_live_http() {
     let (_, body2) = post_once(&live2, b.probe.as_slice(), [Status::HttpOk].as_slice(), ContentType::ApplicationJson);
     assert_tip(body2.as_slice(), tip2, NetExpect { connections: 3, ipv4: true, ipv6: true }, fx);
     assert_eq!(live2.respond(b.probe.as_slice(), indexercases::MAX_RESPONSE_BODY_BYTES).unwrap(), body2);
+    (tip2, vec![s_body, b_body, body1, body2])
+}
+#[test]
+#[unconfined]
+fn halted_publication_fails_closed_and_recovery_restores_live_http() {
+    let b = Bench::new();
+    let (_, replies) = run_halt(&b, "livecases-recover", None, None);
+    assert_eq!(replies.len(), 4);
+}
+#[test]
+#[unconfined]
+fn disk_halted_publication_and_recovery_match_memory() {
+    let b = Bench::new();
+    let (ram_tip, ram) = run_halt(&b, "livecases-halt-ram", None, None);
+    let (disk_tip, disk) = run_halt(&b, "livecases-halt-disk", Some("livecases-halt-coins-writer"), Some("livecases-halt-coins-replay"));
+    assert_eq!(disk_tip, ram_tip);
+    assert_same(disk.as_slice(), ram.as_slice());
 }

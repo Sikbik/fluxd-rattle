@@ -6,6 +6,12 @@
 //! with synthetic in-memory Basic auth, and drives up to three concurrent
 //! independent pure-Rattle TCP client streams via `std::thread::join`.
 //!
+//! The optional `--disk FRESH_ABS_DIR` prefix opens the same archive through
+//! `archive::Archive::read_only_disk` instead. The replay then derives its coin
+//! layers with the second coin backend inside that fresh separate workspace only,
+//! the archive still sees zero writes, and the same three streams run unchanged.
+//! Snapshot pinning reads only scalar state through `Archive::active`.
+//!
 //! Primary engineering reference: `fluxd-rust` d8c2e40 `crates/node/src/rpc.rs`
 //! (`MAX_RPC_BATCH_SIZE = 64`, `getblockchaininfo`, `getnetworkinfo`,
 //! `getblockcount`, `getbestblockhash`, `getblockhash`, `getblockheader`,
@@ -27,7 +33,7 @@ mod client;
 mod streams;
 mod verify;
 
-use archive::Archive;
+use archive::{ActiveChain, Archive};
 use manifest::Receipt;
 use outcome::Error;
 use std::net::SocketAddr;
@@ -64,6 +70,16 @@ pub const MAX_SESSION_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_RETRY_SPLITS: usize = 7;
 pub const MAX_TOTAL_CONNECTIONS: usize = 4_096;
 pub const RETAINED_ORACLE_BYTES_CAP: usize = 8_388_608;
+
+/// Run argument tail lengths: `ARCHIVE_DIR` alone, or with `START_HEIGHT END_HEIGHT`.
+pub const RUN_TAIL_AUTO_ARGS: usize = 1;
+pub const RUN_TAIL_RANGE_ARGS: usize = 3;
+/// Arguments consumed by the optional `--disk FRESH_ABS_DIR` prefix.
+pub const DISK_PREFIX_ARGS: usize = 2;
+/// Largest accepted count: `--disk FRESH_ABS_DIR ARCHIVE_DIR START_HEIGHT END_HEIGHT`.
+pub const MAX_CLI_ARGS: usize = 5;
+/// One past `MAX_CLI_ARGS`, so the runner still sees and rejects a surplus argument.
+pub const CLI_ARG_READ_CAP: usize = 6;
 
 /// Truthful development client version integer for `0.1.0` per `//peer` and `//blockjson`.
 pub const OFFLINE_CLIENT_VERSION: u32 = 10_000;
@@ -292,6 +308,15 @@ pub fn softfork_found_count(height: u32) -> u32
     } else {
         height + 1
     }
+}
+
+/// Checks the run argument tail `ARCHIVE_DIR [START_HEIGHT END_HEIGHT]` (1 or 3 items),
+/// shared by the plain form and the `--disk FRESH_ABS_DIR` prefixed form.
+#[total]
+pub fn is_valid_run_tail_len(n: usize) -> bool
+    ensures { result ≡ specs.valid_run_tail_len n }
+{
+    n == RUN_TAIL_AUTO_ARGS || n == RUN_TAIL_RANGE_ARGS
 }
 
 // ---- Core proved configuration and policy types
@@ -635,12 +660,38 @@ impl HarnessConfig {
 
 // ---- Reports and CLI types
 
+/// Coin backend that replayed the single read-only archive behind one harness run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoinBackend {
+    /// `Archive::read_only`: active coins held in the in-memory table.
+    Memory,
+    /// `Archive::read_only_disk`: coin layers derived in a fresh separate workspace.
+    Disk,
+}
+
+impl CoinBackend {
+    /// Stable lowercase label for runner output.
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            CoinBackend::Memory => "memory",
+            CoinBackend::Disk => "disk",
+        }
+    }
+}
+
 /// Parsed CLI action for `indexercases_runner`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliAction<'a> {
     Help,
     Run {
         dir: &'a str,
+        range: RangeRequest,
+    },
+    /// `--disk FRESH_ABS_DIR ARCHIVE_DIR [START_HEIGHT END_HEIGHT]`.
+    RunDisk {
+        dir: &'a str,
+        scratch: &'a str,
         range: RangeRequest,
     },
 }
@@ -730,6 +781,8 @@ pub struct HarnessReport {
     pub total_supply: i64,
     pub max_mixed_batch_seen: usize,
     pub max_raw_batch_seen: usize,
+    /// Backend observed through `Archive::active` on the opened archive.
+    pub backend: CoinBackend,
 }
 
 // ---- Bounded formatting, parsing, and byte-slice helpers
@@ -980,36 +1033,67 @@ pub fn parse_directory_str(bytes: &[u8]) -> Result<&str, Error> {
     Ok(text)
 }
 
+/// True when any `/`-separated segment of `bytes` is exactly `.` or `..`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    let mut seg_len: usize = 0;
+    let mut only_dots = true;
+    for &byte in bytes {
+        if byte == b'/' {
+            if only_dots && (seg_len == 1 || seg_len == 2) {
+                return true;
+            }
+            seg_len = 0;
+            only_dots = true;
+        } else {
+            if byte != b'.' {
+                only_dots = false;
+            }
+            seg_len = seg_len.saturating_add(1);
+        }
+    }
+    only_dots && (seg_len == 1 || seg_len == 2)
+}
+
+/// Strictly validate the fresh absolute coin workspace path given to `--disk`:
+/// the archive directory rules plus no `.` or `..` segment. Whether the name is
+/// unused and resolves outside the archive is decided by `Archive::read_only_disk`.
+pub fn parse_scratch_str(bytes: &[u8]) -> Result<&str, Error> {
+    let text = parse_directory_str(bytes)?;
+    if has_dot_segment(bytes) {
+        return Err(Error::Malformed);
+    }
+    Ok(text)
+}
+
+/// True when two paths are equal or one is a component-wise ancestor of the other.
+fn paths_overlap(a: RefPath<'_>, b: RefPath<'_>) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 fn is_help_flag(arg: &[u8]) -> bool {
     arg == b"--help".as_slice() || arg == b"-h".as_slice()
 }
 
-/// Parse bounded CLI arguments:
-/// `--help` | `ARCHIVE_DIR [START_HEIGHT END_HEIGHT]`
-pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error> {
-    if args.is_empty() || args.len() == 2 || args.len() > 3 {
+fn is_disk_flag(arg: &[u8]) -> bool {
+    arg == b"--disk".as_slice()
+}
+
+/// Parse the run tail `ARCHIVE_DIR [START_HEIGHT END_HEIGHT]` shared by both forms.
+fn parse_run_tail<'a>(tail: &[&'a [u8]]) -> Result<(&'a str, RangeRequest), Error> {
+    if !is_valid_run_tail_len(tail.len()) {
         return Err(Error::Malformed);
     }
-    let Some(&a0) = args.get(0) else {
+    let Some(&a0) = tail.get(0) else {
         return Err(Error::Malformed);
     };
-    if is_help_flag(a0) {
-        if args.len() == 1 {
-            return Ok(CliAction::Help);
-        }
-        return Err(Error::Malformed);
-    }
     let dir = parse_directory_str(a0)?;
-    if args.len() == 1 {
-        return Ok(CliAction::Run {
-            dir,
-            range: RangeRequest::Auto,
-        });
+    if tail.len() == RUN_TAIL_AUTO_ARGS {
+        return Ok((dir, RangeRequest::Auto));
     }
-    let Some(&a1) = args.get(1) else {
+    let Some(&a1) = tail.get(1) else {
         return Err(Error::Malformed);
     };
-    let Some(&a2) = args.get(2) else {
+    let Some(&a2) = tail.get(2) else {
         return Err(Error::Malformed);
     };
     let start = parse_bounded_u32(a1, 0, u32::MAX)?;
@@ -1021,9 +1105,46 @@ pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error> {
     if diff >= MAX_RANGE_BLOCKS {
         return Err(Error::Limit);
     }
-    Ok(CliAction::Run {
+    Ok((dir, RangeRequest::Explicit { start, end }))
+}
+
+/// Parse bounded CLI arguments:
+/// `--help` | `[--disk FRESH_ABS_DIR] ARCHIVE_DIR [START_HEIGHT END_HEIGHT]`
+///
+/// The prefix is accepted only in first position. Its workspace must be lexically
+/// disjoint from `ARCHIVE_DIR`; the canonical check stays with the archive.
+pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error> {
+    let Some(&a0) = args.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if is_help_flag(a0) {
+        if args.len() == 1 {
+            return Ok(CliAction::Help);
+        }
+        return Err(Error::Malformed);
+    }
+    if !is_disk_flag(a0) {
+        let (dir, range) = parse_run_tail(args)?;
+        return Ok(CliAction::Run { dir, range });
+    }
+    let Some(&raw_scratch) = args.get(1) else {
+        return Err(Error::Malformed);
+    };
+    let Some(tail) = args.get(DISK_PREFIX_ARGS..) else {
+        return Err(Error::Malformed);
+    };
+    if !is_valid_run_tail_len(tail.len()) {
+        return Err(Error::Malformed);
+    }
+    let scratch = parse_scratch_str(raw_scratch)?;
+    let (dir, range) = parse_run_tail(tail)?;
+    if paths_overlap(RefPath::new(dir), RefPath::new(scratch)) {
+        return Err(Error::Malformed);
+    }
+    Ok(CliAction::RunDisk {
         dir,
-        range: RangeRequest::Explicit { start, end },
+        scratch,
+        range,
     })
 }
 
@@ -1037,14 +1158,8 @@ pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error> {
 /// values, and confirms snapshot immutability on exit.
 #[unconfined]
 pub fn run_harness(dir: RefPath<'_>, range_req: RangeRequest) -> Result<HarnessReport, Error> {
-    if !dir.is_absolute() || dir.file_name().is_none() {
-        return Err(Error::Malformed);
-    }
-    let store = Archive::read_only(dir).map_err(sanitize_harness_outcome)?;
-    let anchor = verify::capture_anchor(&store).map_err(sanitize_harness_outcome)?;
-    let range = HeightRange::resolve(range_req, anchor.head.height)?;
-    let config = HarnessConfig::default_for_range(range);
-    run_on_pinned_archive(&store, anchor, range, config)
+    let store = open_read_only(dir, None)?;
+    run_on_opened(&store, CoinBackend::Memory, range_req, None)
 }
 
 /// Runs the harness with explicit caller-supplied bounded `HarnessConfig`.
@@ -1054,18 +1169,81 @@ pub fn run_harness_with_config(
     range_req: RangeRequest,
     config: HarnessConfig,
 ) -> Result<HarnessReport, Error> {
+    let store = open_read_only(dir, None)?;
+    run_on_opened(&store, CoinBackend::Memory, range_req, Some(config))
+}
+
+/// Runs the same harness after replaying the archive with the second coin backend.
+///
+/// Opens exactly one archive strictly via `Archive::read_only_disk`: the shared lock,
+/// verified replay from genesis and zero archive writes are unchanged, and the derived
+/// coin layers go only to `scratch`. That path must be absolute, must not exist yet and
+/// must lie outside the archive. Every open needs a new one. The three client streams,
+/// the synthetic authorization fixture and all verification gates are shared with
+/// `run_harness`.
+#[unconfined]
+pub fn run_harness_disk(
+    dir: RefPath<'_>,
+    scratch: RefPath<'_>,
+    range_req: RangeRequest,
+) -> Result<HarnessReport, Error> {
+    let store = open_read_only(dir, Some(scratch))?;
+    run_on_opened(&store, CoinBackend::Disk, range_req, None)
+}
+
+/// Opens the single archive under a shared lock with zero archive writes. A workspace
+/// selects the second coin backend, whose replay writes stay inside that directory.
+#[unconfined]
+fn open_read_only(dir: RefPath<'_>, scratch: Option<RefPath<'_>>) -> Result<Archive, Error> {
     if !dir.is_absolute() || dir.file_name().is_none() {
         return Err(Error::Malformed);
     }
-    let store = Archive::read_only(dir).map_err(sanitize_harness_outcome)?;
-    let anchor = verify::capture_anchor(&store).map_err(sanitize_harness_outcome)?;
+    let opened = match scratch {
+        None => Archive::read_only(dir),
+        Some(workspace) => {
+            if !workspace.is_absolute() || workspace.file_name().is_none() {
+                return Err(Error::Malformed);
+            }
+            Archive::read_only_disk(dir, workspace)
+        }
+    };
+    opened.map_err(sanitize_harness_outcome)
+}
+
+/// Reports which coin backend replayed the opened archive, through `Archive::active`.
+fn opened_backend(store: &Archive) -> Result<CoinBackend, Error> {
+    match store.active().map_err(sanitize_harness_outcome)? {
+        ActiveChain::Memory(_) => Ok(CoinBackend::Memory),
+        ActiveChain::Disk(_) => Ok(CoinBackend::Disk),
+    }
+}
+
+/// Shared path for both coin backends: confirm the opened backend is the requested
+/// one, pin the snapshot, bind the range and run the same three client streams.
+#[unconfined]
+fn run_on_opened(
+    store: &Archive,
+    expected: CoinBackend,
+    range_req: RangeRequest,
+    config: Option<HarnessConfig>,
+) -> Result<HarnessReport, Error> {
+    let backend = opened_backend(store)?;
+    if backend != expected {
+        return Err(Error::Corrupt);
+    }
+    let anchor = verify::capture_anchor(store).map_err(sanitize_harness_outcome)?;
     let range = HeightRange::resolve(range_req, anchor.head.height)?;
-    run_on_pinned_archive(&store, anchor, range, config)
+    let config = match config {
+        Some(explicit) => explicit,
+        None => HarnessConfig::default_for_range(range),
+    };
+    run_on_pinned_archive(store, backend, anchor, range, config)
 }
 
 #[unconfined]
 fn run_on_pinned_archive(
     store: &Archive,
+    backend: CoinBackend,
     anchor: SnapshotAnchor,
     range: HeightRange,
     config: HarnessConfig,
@@ -1206,6 +1384,7 @@ fn run_on_pinned_archive(
         total_supply: built.total_supply,
         max_mixed_batch_seen: built.max_mixed_batch_seen,
         max_raw_batch_seen: built.max_raw_batch_seen,
+        backend,
     })
 }
 

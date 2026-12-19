@@ -32,6 +32,8 @@ cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
   "$runner" --check-readonly "$scratch/full" 5500
 cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
   "$runner" --exercise-reorg "$scratch/replacement" 114
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  "$runner" --exercise-disk "$scratch/disk-archive" "$scratch/workspaces" 5500
 ```
 
 Normal replay checks raw bytes as each block is appended, compares each applicable row, drops the writer and recovers from disk. Read-only mode with both files verifies every active block byte and all applicable receipt hashes and work values. It compares the recovered tip against the full state row when present. Supplying only the TSV in read-only mode omits the raw body comparison.
@@ -40,7 +42,9 @@ Recovery and read-only open group consecutive extensions for transaction authori
 
 When outbound sync resumes, the retarget window comes from this verified history. The downloader checks each predecessor's identity, link, height, cumulative work, time and target against the archive before retaining it. It can reuse the archive's prior Equihash verification only for an immutable block returned by the verified reader. Untrusted headers still require full checks.
 
-The separate replacement exercise requires a target of at least five. At target 114 it reaches height 113, rewinds to 109 and interrupts the replacement after writing blocks 110 and 111. It checks the original receipt and state, repeats with an equal-work suffix that must be refused, then commits 110 through 114 together. The final five receipts must point into the new physical suffix and link to the correct common ancestor. Recovery verifies the result again. This exercises rollback with real historical bytes. Both branches share their first four blocks, so this test does not cover distinct competing histories.
+The separate replacement exercise requires a target of at least five. At target 114 it reaches height 113, rewinds to 109 and interrupts the replacement after writing blocks 110 and 111. It checks the original receipt and state, rejects both lower-work and equal-work suffixes, then commits 110 through 114 together. The final five receipts must point into the new physical suffix and link to the correct common ancestor. Recovery verifies the result again. This exercises rollback with real historical bytes. Both branches share their first four blocks, so this test does not cover distinct competing histories.
+
+The disk exercise repeats the same checks and opens a fresh private workspace for each of creation, recovery and read-only verification. Through height 5,500, it checked 5,501 raw blocks and 147 state rows. The resulting `records.flx`, `receipts.flx` and `CURRENT` matched the memory-backed replacement exercise byte for byte. The workspaces are disposable after exit.
 
 The [recovery tests](../crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
 

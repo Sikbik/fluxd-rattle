@@ -30,6 +30,16 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
   bazel-bin/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
 ```
 
+For a disk-backed trial, start a fresh fixture peer and use its new port. Use separate workspaces for the live writer and the independent recovery.
+
+```sh
+trial="$(mktemp -d)"
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
+```
+
+The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
+
 The runner refuses an existing output directory. Use a target between 1 and 5,500 and mode `full` or `compact`. To exercise missing-transaction requests, use a peer in mode `compact` or `compact-fallback` with a `compact` client.
 
 * `sync_stats` starts before opening the production loopback session and includes the handshake, genesis download, full verification, durable publication and a checked explorer batch. The batch reads the raw block, decoded transactions, best hash and chain information in process. The timer stops after the session returns with the same receipt. Peer startup, public discovery and HTTP transport are outside this interval.

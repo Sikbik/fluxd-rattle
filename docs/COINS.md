@@ -1,6 +1,30 @@
 # Immutable UTXO runs
 
-The authoritative table is still built by full archive replay. These packages exercise an alternative representation for an archive that outgrows RAM. A run, a layer manifest or a matching checksum cannot bootstrap consensus.
+The archive offers an in-memory coin table by default and a disk-backed writer with `--disk FRESH_ABS_DIR`. Both start at genesis and share the ordered [connection and rollback logic](../connect/src/chain.rt). The durable source is the verified chain of archive records and receipts. No run file, manifest or external snapshot can bootstrap consensus.
+
+## Disk-backed validation
+
+Each open creates an independent private directory with mode `0700` outside the archive. Before discovery or dialing, sync rejects existing scratch names, dangling links and overlap with the archive. This check does not reserve the path. Creation rechecks it. Archive readers can use either backend, regardless of the writer used originally. The disk writer builds a new stack during replay and keeps the latest changes in a bounded group. When reading a block, it prepares the exact input coins, checks pre-existing outputs for BIP30, resolves referenced FluxNode collateral and includes legacy parent-selected payout keys. It applies pending changes over those results before staging the block. Rollback checks every expected coin before accepting the inverse changes.
+
+The group normally flushes after 32 changes of chain tip or before adding a transition that would take it over 32 MiB. A single larger transition can use up to the 512 MiB hard ceiling. A snapshot allows 32 MiB of encoded sparse indexes, 16 MiB per index, 64 KiB per page and 16 MiB across simultaneous input cursor pages. These limits apply to individual components. Compaction temporarily opens input and output runs together, and decoding, the block catalog, shielded state and FluxNode state all need additional memory.
+
+At 16 runs, the next flush merges seven contiguous runs into one before adding the next delta. The resulting stack has 11 runs. Successful merges retire replaced files only in the private workspace. A failed cleanup stops that writer with a temporary storage error. The archive remains available for independent recovery. For recovery, choose a new workspace and replay the durable archive. After the process exits, the remaining workspace files can be discarded.
+
+### Compare both writers
+
+With the [pinned corpus](REPLAY.md), select the target, group length and high and low layer counts. The comparison runner retains all of its run files for inspection.
+
+```sh
+bazel test //diskcases:diskcases_test
+bazel build //diskcases:diskcases_runner
+trial="$(mktemp -d)"
+for low in 8 10; do
+  cat "$corpus"/{blocks.dat,strict-state.tsv} |
+    bazel-bin/diskcases/diskcases_runner "$trial/runs-$low" 5500 32 16 "$low"
+done
+```
+
+The runner compares the proposed extensions and undo bytes, applied state, balances, roots, commitments, four disconnections and reconnection. For the 5,500-block prefix after genesis, both settings matched 147 reference rows. Before rollback, each had made 172 flushes. A low count of 8 wrote 81,935,939 bytes in run files and performed 20 merges. A low count of 10 wrote 43,925,094 bytes and performed 26 merges. These are encoded page and index bytes for this prefix. Device traffic, full-chain behavior and elapsed sync time require separate measurements.
 
 ## Layout and checks
 
@@ -50,4 +74,4 @@ bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/grouped" 5437 5500 3
 
 Choose one to 64 consecutive heights between 1 and the smaller of 5,500 and the source tip. The runner opens the source read-only and builds an independent archive from genesis through the parent in groups of at most 32 blocks and 32 MiB. It checks every height's receipt, pools and block bytes. It exports and reopens the parent table, then stages each block against both the full table and the disk probes. It compares fees, signature operation counts, generations, ordered changes and totals. Only the ordinary archive validator advances the replay. The optional final argument selects how many accepted blocks to combine into a run, from 1 through 32. The default writes one run per block. Between writes, the next block sees the pending changes over the same pinned disk layers. The final partial group is always written.
 
-At heights 5,437 through 5,500 the parent held 161,925 coins. Both commands matched all 164,950 live coins and the reference UTXO commitment. The first used 65 layers including the parent. The second used three layers, coalescing 4,181 changes into 4,001 entries. The two archive replays produced identical block and undo records, receipt indexes and `CURRENT` files. The disk snapshot remains a derived comparison. Sync and recovery still require the RAM table.
+At heights 5,437 through 5,500 the parent held 161,925 coins. Both commands matched all 164,950 live coins and the reference UTXO commitment. The first used 65 layers including the parent. The second used three layers, coalescing 4,181 changes into 4,001 entries. The two archive replays produced identical block and undo records, receipt indexes and `CURRENT` files. This comparison uses the RAM archive as an independent reference. The production disk path builds its own layers from genesis.

@@ -9,6 +9,8 @@ printf '%s\n' '[{"id":"tip","method":"getblockchaininfo","params":[]},{"id":2,"m
 bazel-bin/fluxd_rattle serve "$archive" 16124 100 < "$protected_header_file"
 ```
 
+For [disk-backed coins](COINS.md), insert `--disk FRESH_ABS_DIR` before `query`, `serve` or the sync command. Each open needs a new directory outside the archive. The disk backend reads just the legacy collateral keys needed for the confirmed FluxNode ranking. Both backends serve the same JSON and use the same request bounds.
+
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
 The server compares the complete authorization value, including the scheme, over 1,024 zero-padded byte positions and checks its length. A mismatch at any position fails authentication. The source uses a fixed iteration count. Machine-level timing has not been measured.
@@ -59,6 +61,14 @@ The runner accepts a range of 1 to 200 blocks and separates archive open time fr
 bazel test //indexercases:indexercases_test
 bazel build //indexercases:indexercases_runner
 bazel-bin/indexercases/indexercases_runner "$archive" 0 5500
+```
+
+Both benchmark runners accept a disk workspace before the archive path. Each invocation replays the archive under a shared lock and writes its coin layers only in the supplied workspace.
+
+```sh
+work="$(mktemp -d)"
+bazel-bin/explorerbench/explorerbench_runner --disk "$work/queries" "$archive" 5301 5500 100 1 6 1
+bazel-bin/indexercases/indexercases_runner --disk "$work/http" "$archive" 0 5500
 ```
 
 The [loopback client](../indexercases/src/streams.rt) opens three streams against a verified read-only archive. It exercises batches of up to 100 mixed calls, 15 raw blocks per batch, retries and error responses. The service uses a fresh loopback port and synthetic authorization kept in memory. The replay through height 5,500 matched all three streams on 631 connections, including 17 expected HTTP rejections. The archive stayed unchanged. This check uses the built-in workload with a fixed tip.

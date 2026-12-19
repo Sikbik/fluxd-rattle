@@ -2,9 +2,11 @@
 //! drop-and-recover verification, and read-only verification of existing archives.
 
 use crate::{
-    ArchiveSnapshot, BlockIndex, CORPUS_BLOCK_COUNT, Field, FieldDiff, ReadOnlyCorpus,
-    ReadOnlySummary, ReplayFailure, ReplaySummary, Stage, StateRow, StrictStateTable, TargetHeight,
-    index_blocks_dat, parse_strict_state_tsv, verify_corpus_bytes, verify_readonly_corpus_bytes,
+    ArchiveSnapshot, BlockIndex, CORPUS_BLOCK_COUNT, DiskExerciseSummary, Field, FieldDiff,
+    ReadOnlyCorpus, ReadOnlySummary, ReplayFailure, ReplaySummary, SCRATCH_CREATE_CHILD,
+    SCRATCH_READONLY_CHILD, SCRATCH_RECOVER_CHILD, Stage, StateRow, StrictStateTable, TargetHeight,
+    check_fresh_dir_path, index_blocks_dat, is_valid_reorg_height, parse_strict_state_tsv,
+    paths_overlap, verify_corpus_bytes, verify_readonly_corpus_bytes,
 };
 use archive::Archive;
 use manifest::Receipt;
@@ -56,8 +58,350 @@ pub(super) fn compare_pools(
     Ok(())
 }
 
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::RefPath;
 use std::time::Instant;
+
+const O_NOFOLLOW: i32 = 0o400000;
+const O_DIRECTORY: i32 = 0o200000;
+const MAX_ANCESTOR_DEPTH: usize = 256;
+const ARCHIVE_CURRENT: &str = "CURRENT";
+const ARCHIVE_INDEX: &str = "receipts.flx";
+const ARCHIVE_RECORDS: &str = "records.flx";
+
+#[derive(Clone, Copy)]
+enum Storage<'a> {
+    Ram,
+    Disk(RefPath<'a>),
+}
+
+fn classify_fs_error(err: &io::Error) -> Error {
+    // ELOOP on Linux (40) is how O_NOFOLLOW reports a final symlink.
+    if err.raw_os_error() == Some(40) {
+        return Error::Corrupt;
+    }
+    match err.kind() {
+        ErrorKind::AlreadyExists => Error::Stale,
+        ErrorKind::Unsupported => Error::Unsupported,
+        ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::InvalidFilename => {
+            Error::Malformed
+        }
+        _ => Error::Temporary,
+    }
+}
+
+#[unconfined]
+fn path_present_lstat(path: RefPath<'_>, stage: Stage) -> Result<bool, ReplayFailure> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(ReplayFailure::at_stage(
+                    stage,
+                    classify_fs_error(&err),
+                    "failed inspecting path with symlink_metadata",
+                ))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn ensure_absent(
+    path: RefPath<'_>,
+    stage: Stage,
+    detail: &'static str,
+) -> Result<(), ReplayFailure> {
+    if path_present_lstat(path, stage)? {
+        return Err(ReplayFailure::at_stage(stage, Error::Stale, detail));
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn check_not_under_archive(dir: RefPath<'_>, stage: Stage) -> Result<(), ReplayFailure> {
+    let mut cur = dir;
+    for _ in 0usize..MAX_ANCESTOR_DEPTH {
+        let Some(anc) = cur.parent() else {
+            return Ok(());
+        };
+        // O_DIRECTORY | O_NOFOLLOW may report ENOTDIR for a symlink.
+        // Check each ancestor explicitly, including intermediate aliases.
+        let meta = fs::symlink_metadata(anc).map_err(|err| ReplayFailure::at_stage(
+            stage, classify_fs_error(&err), "failed inspecting replay parent",
+        ))?;
+        if !meta.is_dir() {
+            return Err(ReplayFailure::at_stage(
+                stage, Error::Corrupt, "replay parent is a symlink or non-directory",
+            ));
+        }
+        for marker in [ARCHIVE_CURRENT, ARCHIVE_INDEX, ARCHIVE_RECORDS, "CURRENT.next"] {
+            if path_present_lstat(anc.join(marker).as_path(), stage)? {
+                return Err(ReplayFailure::at_stage(
+                    stage, Error::Malformed, "replay paths must be outside existing archives",
+                ));
+            }
+        }
+        if anc.parent().is_none() {
+            return Ok(());
+        }
+        cur = anc;
+    }
+    Err(ReplayFailure::at_stage(
+        stage,
+        Error::Limit,
+        "scratch parent ancestor depth exceeded limit",
+    ))
+}
+
+#[unconfined]
+fn open_dir_pinned(
+    path: RefPath<'_>,
+    stage: Stage,
+    detail: &'static str,
+) -> Result<(File, u64, u64, u32), ReplayFailure> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) => return Err(ReplayFailure::at_stage(stage, classify_fs_error(&err), detail)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = file.close();
+            return Err(ReplayFailure::at_stage(stage, classify_fs_error(&err), detail));
+        }
+    };
+    if !meta.is_dir() {
+        let _ = file.close();
+        return Err(ReplayFailure::at_stage(stage, Error::Corrupt, detail));
+    }
+    Ok((file, meta.dev(), meta.ino(), meta.mode()))
+}
+
+#[unconfined]
+fn precheck_disk_paths(dir: RefPath<'_>, scratch_parent: RefPath<'_>) -> Result<(), ReplayFailure> {
+    let stage = Stage::CreateScratch;
+    if let Err(err) = check_fresh_dir_path(dir) {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            err,
+            "archive path must be a clean absolute non-root disposable path",
+        ));
+    }
+    if let Err(err) = check_fresh_dir_path(scratch_parent) {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            err,
+            "scratch parent must be a clean absolute non-root disposable path",
+        ));
+    }
+    if paths_overlap(dir, scratch_parent) {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            Error::Malformed,
+            "archive directory and scratch parent must not overlap",
+        ));
+    }
+    check_not_under_archive(dir, stage)?;
+    check_not_under_archive(scratch_parent, stage)?;
+    ensure_absent(
+        dir,
+        stage,
+        "archive directory already exists; refusing to overwrite or delete",
+    )?;
+    ensure_absent(
+        scratch_parent,
+        stage,
+        "scratch parent already exists; refusing to reuse, overwrite, or delete",
+    )?;
+    let Some(enclosing) = scratch_parent.parent() else {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            Error::Malformed,
+            "scratch parent has no enclosing directory",
+        ));
+    };
+    let (enclosing_dir, _, _, _) = open_dir_pinned(
+        enclosing,
+        stage,
+        "enclosing directory for scratch parent is missing, symlinked, or invalid",
+    )?;
+    let _ = enclosing_dir.close();
+    Ok(())
+}
+
+#[unconfined]
+fn create_scratch_parent(
+    dir: RefPath<'_>,
+    scratch_parent: RefPath<'_>,
+) -> Result<(), ReplayFailure> {
+    let stage = Stage::CreateScratch;
+    precheck_disk_paths(dir, scratch_parent)?;
+    let Some(enclosing) = scratch_parent.parent() else {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            Error::Malformed,
+            "scratch parent has no enclosing directory",
+        ));
+    };
+    let (enclosing_file, enc_dev, enc_ino, _) = open_dir_pinned(
+        enclosing,
+        stage,
+        "enclosing directory for scratch parent is missing, symlinked, or invalid",
+    )?;
+    ensure_absent(
+        scratch_parent,
+        stage,
+        "scratch parent already exists; refusing to reuse, overwrite, or delete",
+    )?;
+    if let Err(err) = DirBuilder::new().mode(0o700).create(scratch_parent) {
+        let _ = enclosing_file.close();
+        let detail = if err.kind() == ErrorKind::AlreadyExists {
+            "scratch parent already exists; refusing to reuse, overwrite, or delete"
+        } else {
+            "failed creating private 0700 scratch parent directory"
+        };
+        return Err(ReplayFailure::at_stage(stage, classify_fs_error(&err), detail));
+    }
+    if let Err(err) = enclosing_file.sync_all() {
+        let _ = enclosing_file.close();
+        return Err(ReplayFailure::at_stage(
+            stage,
+            classify_fs_error(&err),
+            "failed syncing enclosing directory after creating scratch parent",
+        ));
+    }
+    let (recheck_enc, enc_dev2, enc_ino2, _) = open_dir_pinned(
+        enclosing,
+        stage,
+        "enclosing directory disappeared or changed after creating scratch parent",
+    )?;
+    let _ = recheck_enc.close();
+    let _ = enclosing_file.close();
+    if enc_dev != enc_dev2 || enc_ino != enc_ino2 {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            Error::Stale,
+            "enclosing directory identity changed during scratch parent creation",
+        ));
+    }
+    let (created_dir, _, _, mode) = open_dir_pinned(
+        scratch_parent,
+        stage,
+        "created scratch parent could not be verified with O_NOFOLLOW",
+    )?;
+    let _ = created_dir.close();
+    if (mode & 0o777) != 0o700 {
+        return Err(ReplayFailure::at_stage(
+            stage,
+            Error::Corrupt,
+            "created scratch parent did not receive private 0700 permissions",
+        ));
+    }
+    Ok(())
+}
+
+impl<'a> Storage<'a> {
+    #[unconfined]
+    fn create(
+        self,
+        dir: RefPath<'_>,
+        origin: &connect::Transition<'_>,
+    ) -> Result<Archive, ReplayFailure> {
+        match self {
+            Storage::Ram => Archive::create(dir, origin).map_err(|err| {
+                ReplayFailure::at_block(
+                    Stage::CreateArchive,
+                    0,
+                    err,
+                    "Archive::create failed on disposable directory",
+                )
+            }),
+            Storage::Disk(scratch_parent) => {
+                let child = scratch_parent.join(SCRATCH_CREATE_CHILD);
+                ensure_absent(
+                    child.as_path(),
+                    Stage::CreateArchive,
+                    "disk create scratch child path already exists",
+                )?;
+                Archive::create_disk(dir, origin, child.as_path()).map_err(|err| {
+                    ReplayFailure::at_block(
+                        Stage::CreateArchive,
+                        0,
+                        err,
+                        "Archive::create_disk failed on disposable directory",
+                    )
+                })
+            }
+        }
+    }
+
+    #[unconfined]
+    fn recover(self, dir: RefPath<'_>, target_h: u32) -> Result<Archive, ReplayFailure> {
+        match self {
+            Storage::Ram => Archive::recover(dir).map_err(|err| {
+                ReplayFailure::at_block(
+                    Stage::RecoverArchive,
+                    target_h,
+                    err,
+                    "Archive::recover failed after dropping writer",
+                )
+            }),
+            Storage::Disk(scratch_parent) => {
+                let child = scratch_parent.join(SCRATCH_RECOVER_CHILD);
+                ensure_absent(
+                    child.as_path(),
+                    Stage::RecoverArchive,
+                    "disk recover scratch child path already exists",
+                )?;
+                Archive::recover_disk(dir, child.as_path()).map_err(|err| {
+                    ReplayFailure::at_block(
+                        Stage::RecoverArchive,
+                        target_h,
+                        err,
+                        "Archive::recover_disk failed after dropping writer",
+                    )
+                })
+            }
+        }
+    }
+
+    #[unconfined]
+    fn read_only(self, dir: RefPath<'_>, target_h: u32) -> Result<Archive, ReplayFailure> {
+        match self {
+            Storage::Ram => Archive::read_only(dir).map_err(|err| {
+                ReplayFailure::at_block(
+                    Stage::ReadOnlyOpen,
+                    target_h,
+                    err,
+                    "Archive::read_only failed on existing archive",
+                )
+            }),
+            Storage::Disk(scratch_parent) => {
+                let child = scratch_parent.join(SCRATCH_READONLY_CHILD);
+                ensure_absent(
+                    child.as_path(),
+                    Stage::ReadOnlyOpen,
+                    "disk read-only scratch child path already exists",
+                )?;
+                Archive::read_only_disk(dir, child.as_path()).map_err(|err| {
+                    ReplayFailure::at_block(
+                        Stage::ReadOnlyOpen,
+                        target_h,
+                        err,
+                        "Archive::read_only_disk failed on existing archive",
+                    )
+                })
+            }
+        }
+    }
+}
 
 fn checked_add_u64(
     a: u64,
@@ -128,8 +472,9 @@ fn elapsed_nanos(
 }
 
 /// Capture all consensus-derived state fields from an open `Archive` and verify
-/// internal consistency between `head()`, `chain()`, `totals()`, `balances()`,
+/// internal consistency between `head()`, `active()`, `totals()`, `balances()`,
 /// and `commitments()`.
+#[unconfined]
 pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot, ReplayFailure> {
     let head = match store.head() {
         Ok(h) => h,
@@ -141,20 +486,20 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
             ));
         }
     };
-    let chain = match store.chain() {
+    let active = match store.active() {
         Ok(c) => c,
         Err(err) => {
             return Err(ReplayFailure::at_block(
                 stage,
                 head.height,
                 err,
-                "Archive::chain failed while capturing snapshot",
+                "Archive::active failed while capturing snapshot",
             ));
         }
     };
-    let tip = chain.tip();
-    let work = chain.work();
-    let state_seal = chain.state();
+    let tip = active.tip();
+    let work = active.work();
+    let state_seal = active.state();
     if head.height != tip.height {
         return Err(ReplayFailure::at_diff(
             stage,
@@ -165,7 +510,7 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: head.height,
             },
             Error::Corrupt,
-            "Archive::head height disagreed with Chain::tip",
+            "Archive::head height disagreed with ActiveChain::tip",
         ));
     }
     if head.tip != tip.id {
@@ -178,7 +523,7 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: head.tip,
             },
             Error::Corrupt,
-            "Archive::head tip hash disagreed with Chain::tip",
+            "Archive::head tip hash disagreed with ActiveChain::tip",
         ));
     }
     if head.work != work {
@@ -191,7 +536,7 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: head.work,
             },
             Error::Corrupt,
-            "Archive::head work disagreed with Chain::work",
+            "Archive::head work disagreed with ActiveChain::work",
         ));
     }
     if head.state != state_seal {
@@ -204,22 +549,22 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: head.state,
             },
             Error::Corrupt,
-            "Archive::head state seal disagreed with Chain::state",
+            "Archive::head state seal disagreed with ActiveChain::state",
         ));
     }
-    let commitments = match chain.commitments() {
+    let commitments = match active.commitments() {
         Ok(c) => c,
         Err(err) => {
             return Err(ReplayFailure::at_block(
                 stage,
                 tip.height,
                 err,
-                "Chain::commitments failed",
+                "ActiveChain::commitments failed",
             ));
         }
     };
-    let totals = chain.totals();
-    let balances = chain.balances();
+    let totals = active.totals();
+    let balances = active.balances();
     if commitments.outputs != totals.count {
         return Err(ReplayFailure::at_diff(
             stage,
@@ -230,7 +575,7 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: commitments.outputs,
             },
             Error::Corrupt,
-            "Chain::commitments outputs disagreed with Chain::totals count",
+            "ActiveChain::commitments outputs disagreed with ActiveChain::totals count",
         ));
     }
     if balances.transparent != totals.total_value {
@@ -243,7 +588,7 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
                 actual: balances.transparent,
             },
             Error::Corrupt,
-            "Chain::balances transparent disagreed with Chain::totals value",
+            "ActiveChain::balances transparent disagreed with ActiveChain::totals value",
         ));
     }
     Ok(ArchiveSnapshot {
@@ -258,10 +603,10 @@ pub fn capture_snapshot(store: &Archive, stage: Stage) -> Result<ArchiveSnapshot
         utxo_commitment_legacy: commitments.legacy,
         sprout_amount: balances.sprout,
         sapling_amount: balances.sapling,
-        sprout_root: chain.sprout_root(),
-        sprout_leaves: chain.sprout_leaves(),
-        sapling_root: chain.sapling_root(),
-        sapling_leaves: chain.sapling_leaves(),
+        sprout_root: active.sprout_root(),
+        sprout_leaves: active.sprout_leaves(),
+        sapling_root: active.sapling_root(),
+        sapling_leaves: active.sapling_leaves(),
     })
 }
 
@@ -779,9 +1124,13 @@ fn replace_suffix(
     let before = capture_snapshot(store, stage)?;
     let original = index.slice(blocks, old.height)?;
     let mut feed = Suffix { index, bytes: blocks, floor, available: 5, requests: 0 };
-    for (available, calls, outcome) in [(2usize, 3usize, Error::Incomplete), (4, 4, Error::Stale)] {
+    for (count, available, calls, outcome) in [
+        (4usize, 2usize, 3usize, Error::Incomplete),
+        (3, 3, 3, Error::Stale),
+        (4, 4, 4, Error::Stale),
+    ] {
         let mut attempt = Suffix { available, ..feed };
-        let result = store.activate(floor, 4, &mut attempt);
+        let result = store.activate(floor, count, &mut attempt);
         if result != Err(outcome) || attempt.requests != calls {
             return Err(at(result.err().unwrap_or(Error::Corrupt), "unexpected branch decision or source position"));
         }
@@ -826,6 +1175,7 @@ fn replay_prefix_into_new_archive(
     block_index: &BlockIndex,
     tsv: &StrictStateTable,
     exercise_reorg: bool,
+    storage: Storage<'_>,
 ) -> Result<PrefixOutcome, ReplayFailure> {
     let target_h = target.value();
     let block0_raw = block_index.slice(blocks_dat, 0)?;
@@ -840,17 +1190,7 @@ fn replay_prefix_into_new_archive(
             ));
         }
     };
-    let mut store = match Archive::create(dir, &origin_tx) {
-        Ok(s) => s,
-        Err(err) => {
-            return Err(ReplayFailure::at_block(
-                Stage::CreateArchive,
-                0,
-                err,
-                "Archive::create failed on disposable directory",
-            ));
-        }
-    };
+    let mut store = storage.create(dir, &origin_tx)?;
     let head0 = match store.head() {
         Ok(h) => h,
         Err(err) => {
@@ -1092,22 +1432,13 @@ fn verify_recovered_archive(
     block_index: &BlockIndex,
     tsv: &StrictStateTable,
     pre_drop: PrefixOutcome,
+    storage: Storage<'_>,
 ) -> Result<(ArchiveSnapshot, bool), ReplayFailure> {
     let target_h = target.value();
     let block0_raw = block_index.slice(blocks_dat, 0)?;
     let target_raw = block_index.slice(blocks_dat, target_h)?;
 
-    let recovered = match Archive::recover(dir) {
-        Ok(s) => s,
-        Err(err) => {
-            return Err(ReplayFailure::at_block(
-                Stage::RecoverArchive,
-                target_h,
-                err,
-                "Archive::recover failed after dropping writer",
-            ));
-        }
-    };
+    let recovered = storage.recover(dir, target_h)?;
     if let Err(err) = recovered.check_snapshot() {
         return Err(ReplayFailure::at_block(
             Stage::RecoverArchive,
@@ -1186,7 +1517,17 @@ pub fn replay_archive_from_parts(
     blocks_sha256: [u8; 32],
     tsv_sha256: [u8; 32],
 ) -> Result<ReplaySummary, ReplayFailure> {
-    replay_with_mode(dir, target, blocks_dat, block_index, tsv, blocks_sha256, tsv_sha256, false)
+    replay_with_mode(
+        dir,
+        target,
+        blocks_dat,
+        block_index,
+        tsv,
+        blocks_sha256,
+        tsv_sha256,
+        false,
+        Storage::Ram,
+    )
 }
 
 #[unconfined]
@@ -1199,8 +1540,9 @@ fn replay_with_mode(
     blocks_sha256: [u8; 32],
     tsv_sha256: [u8; 32],
     exercise_reorg: bool,
+    storage: Storage<'_>,
 ) -> Result<ReplaySummary, ReplayFailure> {
-    if exercise_reorg && target.value() < 5 {
+    if exercise_reorg && !is_valid_reorg_height(target.value()) {
         return Err(ReplayFailure::at_stage(Stage::ReplaceSuffix, Error::Limit, "target below height five"));
     }
     let required_blocks = target.block_count();
@@ -1219,13 +1561,21 @@ fn replay_with_mode(
     }
 
     let replay_start = read_clock(Stage::Origin, Some(0))?;
-    let outcome = replay_prefix_into_new_archive(dir, target, blocks_dat, block_index, tsv, exercise_reorg)?;
+    let outcome = replay_prefix_into_new_archive(
+        dir,
+        target,
+        blocks_dat,
+        block_index,
+        tsv,
+        exercise_reorg,
+        storage,
+    )?;
     let replay_end = read_clock(Stage::VerifyState, Some(target.value()))?;
     let replay_nanos = elapsed_nanos(replay_start, replay_end, Stage::VerifyState, Some(target.value()))?;
 
     let recover_start = read_clock(Stage::RecoverArchive, Some(target.value()))?;
     let (final_snapshot, tip_row_checked) =
-        verify_recovered_archive(dir, target, blocks_dat, block_index, tsv, outcome)?;
+        verify_recovered_archive(dir, target, blocks_dat, block_index, tsv, outcome, storage)?;
     let recover_end = read_clock(Stage::RecoverState, Some(target.value()))?;
     let recover_nanos =
         elapsed_nanos(recover_start, recover_end, Stage::RecoverState, Some(target.value()))?;
@@ -1258,8 +1608,8 @@ pub fn replay_pinned_corpus(
     pinned_mode(dir, target, stdin_bytes, false)
 }
 
-/// Verify the same pinned prefix with an interrupted suffix, an equal-work
-/// suffix and a greater-work replacement before recovery.
+/// Verify the same pinned prefix with an interrupted suffix, lower-work and
+/// equal-work suffixes, and a greater-work replacement before recovery.
 #[unconfined]
 pub fn exercise_pinned_reorg(
     dir: RefPath<'_>, target: TargetHeight, stdin_bytes: &[u8],
@@ -1283,6 +1633,86 @@ fn pinned_mode(
         slices.blocks_sha256,
         slices.tsv_sha256,
         exercise_reorg,
+        Storage::Ram,
+    )
+}
+
+#[unconfined]
+pub(super) fn exercise_disk_from_parts(
+    dir: RefPath<'_>,
+    scratch_parent: RefPath<'_>,
+    target: TargetHeight,
+    blocks_dat: &[u8],
+    block_index: &BlockIndex,
+    tsv: &StrictStateTable,
+    blocks_sha256: [u8; 32],
+    tsv_sha256: [u8; 32],
+    exercise_reorg: bool,
+) -> Result<DiskExerciseSummary, ReplayFailure> {
+    if exercise_reorg && !is_valid_reorg_height(target.value()) {
+        return Err(ReplayFailure::at_stage(
+            Stage::ReplaceSuffix,
+            Error::Limit,
+            "target below height five",
+        ));
+    }
+    create_scratch_parent(dir, scratch_parent)?;
+    let storage = Storage::Disk(scratch_parent);
+    let replay = replay_with_mode(
+        dir,
+        target,
+        blocks_dat,
+        block_index,
+        tsv,
+        blocks_sha256,
+        tsv_sha256,
+        exercise_reorg,
+        storage,
+    )?;
+    let readonly = check_readonly_with_storage(
+        dir,
+        target,
+        Some((blocks_dat, block_index, blocks_sha256)),
+        tsv,
+        tsv_sha256,
+        storage,
+    )?;
+    compare_snapshots(&replay.final_snapshot, &readonly.tip_snapshot, Stage::ReadOnlyState)?;
+    Ok(DiskExerciseSummary { replay, readonly })
+}
+
+/// Verify the pinned prefix on disk-backed storage (`create_disk`, `recover_disk`,
+/// `read_only_disk`) under a freshly created `0700` scratch parent with unique
+/// child paths, exercising aborted, lower-work, equal-work, and greater-work
+/// suffix replacement before recovery and read-only verification.
+#[unconfined]
+pub fn exercise_pinned_disk(
+    dir: RefPath<'_>,
+    scratch_parent: RefPath<'_>,
+    target: TargetHeight,
+    stdin_bytes: &[u8],
+) -> Result<DiskExerciseSummary, ReplayFailure> {
+    if !is_valid_reorg_height(target.value()) {
+        return Err(ReplayFailure::at_stage(
+            Stage::ReplaceSuffix,
+            Error::Limit,
+            "target below height five",
+        ));
+    }
+    precheck_disk_paths(dir, scratch_parent)?;
+    let slices = verify_corpus_bytes(stdin_bytes)?;
+    let block_index = index_blocks_dat(slices.blocks_dat, CORPUS_BLOCK_COUNT)?;
+    let tsv = parse_strict_state_tsv(slices.tsv_text, true)?;
+    exercise_disk_from_parts(
+        dir,
+        scratch_parent,
+        target,
+        slices.blocks_dat,
+        &block_index,
+        &tsv,
+        slices.blocks_sha256,
+        slices.tsv_sha256,
+        true,
     )
 }
 
@@ -1390,20 +1820,22 @@ pub fn check_existing_archive_readonly_from_parts(
     tsv: &StrictStateTable,
     tsv_sha256: [u8; 32],
 ) -> Result<ReadOnlySummary, ReplayFailure> {
+    check_readonly_with_storage(dir, target, blocks, tsv, tsv_sha256, Storage::Ram)
+}
+
+#[unconfined]
+fn check_readonly_with_storage(
+    dir: RefPath<'_>,
+    target: TargetHeight,
+    blocks: Option<(&[u8], &BlockIndex, [u8; 32])>,
+    tsv: &StrictStateTable,
+    tsv_sha256: [u8; 32],
+    storage: Storage<'_>,
+) -> Result<ReadOnlySummary, ReplayFailure> {
     let target_h = target.value();
     let start = read_clock(Stage::ReadOnlyOpen, Some(target_h))?;
 
-    let store = match Archive::read_only(dir) {
-        Ok(s) => s,
-        Err(err) => {
-            return Err(ReplayFailure::at_block(
-                Stage::ReadOnlyOpen,
-                target_h,
-                err,
-                "Archive::read_only failed on existing archive",
-            ));
-        }
-    };
+    let store = storage.read_only(dir, target_h)?;
     if let Err(err) = store.check_snapshot() {
         return Err(ReplayFailure::at_block(
             Stage::ReadOnlyOpen,

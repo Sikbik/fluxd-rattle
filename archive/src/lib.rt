@@ -5,6 +5,8 @@
 mod branch;
 mod catalog;
 mod replay;
+mod scratch;
+pub use connect::ActiveChain;
 pub use branch::{BlockSource, MAX_BATCH_BLOCKS};
 
 use catalog::Catalog;
@@ -42,7 +44,7 @@ pub struct Archive {
     index: File,
     head: Receipt,
     path: PathBuf,
-    chain: Chain,
+    chain: ActiveChain,
     catalog: Catalog,
     failed: bool,
     // A confirmed failure of the committed data also invalidates readers
@@ -72,8 +74,24 @@ fn write_error(error: io::Error) -> Error {
     segment::classify_io_error(error.kind(), false)
 }
 
+fn create_error(err: io::Error) -> Error {
+    if err.kind() == io::ErrorKind::AlreadyExists { Error::Stale } else { write_error(err) }
+}
+
+#[unconfined]
+fn archive_present(path: RefPath<'_>) -> Result<bool, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    match fs::symlink_metadata(coinbuffer::rules::trim_dir_trailing_slashes(path)) {
+        Ok(meta) => if meta.is_dir() { Ok(true) } else { Err(Error::Stale) },
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(write_error(err)) }
+        }
+    }
+}
+
 #[unconfined]
 fn directory(path: RefPath<'_>) -> Result<File, Error> {
+    let path = coinbuffer::rules::trim_dir_trailing_slashes(path);
     if !path.is_absolute() { return Err(Error::Malformed); }
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
@@ -243,13 +261,41 @@ impl Archive {
     /// prior attempt, another writer or a directory belonging to a different node.
     #[unconfined]
     pub fn create(path: RefPath<'_>, ready: &Transition<'_>) -> Result<Archive, Error> {
-        if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+        Archive::initialize(path, ready, None)
+    }
+
+    /// Create the same on-disk archive with a separate, fresh coin workspace.
+    #[unconfined]
+    pub fn create_disk(path: RefPath<'_>, ready: &Transition<'_>, scratch: RefPath<'_>)
+        -> Result<Archive, Error>
+    {
+        Archive::initialize(path, ready, Some(scratch))
+    }
+
+    /// Check directory names before discovery or dialing. This does no writes
+    /// and reserves neither name. Creation and recovery recheck their inputs.
+    #[unconfined]
+    pub fn preflight_sync(path: RefPath<'_>, scratch: Option<RefPath<'_>>) -> Result<bool, Error> {
+        let present = archive_present(path)?;
+        if let Some(dir) = scratch { let _ = scratch::check_fresh(path, dir)?; }
+        if !present { let _ = directory(path.parent().ok_or(Error::Malformed)?)?; }
+        Ok(present)
+    }
+
+    #[unconfined]
+    fn initialize(path: RefPath<'_>, ready: &Transition<'_>, scratch: Option<RefPath<'_>>)
+        -> Result<Archive, Error>
+    {
+        if archive_present(path)? { return Err(Error::Stale); }
         let parent = directory(path.parent().ok_or(Error::Malformed)?)?;
         let (head, pair, block_checksum) = origin_pair(ready)?;
-        let chain = Chain::new(ready)?;
+        if let Some(dir) = scratch {
+            scratch::fresh(path, dir)?;
+        }
+        let chain = scratch::start(ready, scratch)?;
         let mut catalog = Catalog::new();
         catalog.add(&head, &chain, block_checksum)?;
-        DirBuilder::new().mode(0o700).create(path).map_err(write_error)?;
+        DirBuilder::new().mode(0o700).create(path).map_err(create_error)?;
         let dir = lock(path)?;
         let records = new_file(path, RECORDS)?;
         let index = new_file(path, INDEX)?;
@@ -265,18 +311,30 @@ impl Archive {
     /// a checksum failure, or infer a commit from an intact unreferenced tail.
     #[unconfined]
     pub fn recover(path: RefPath<'_>) -> Result<Archive, Error> {
-        Archive::open(path, true)
+        Archive::open(path, true, None)
     }
 
     /// Shares the directory lock with other offline readers. Replay the
     /// generation selected by CURRENT but never delete or truncate a tail.
     #[unconfined]
     pub fn read_only(path: RefPath<'_>) -> Result<Archive, Error> {
-        Archive::open(path, false)
+        Archive::open(path, false, None)
     }
 
     #[unconfined]
-    fn open(path: RefPath<'_>, writable: bool) -> Result<Archive, Error> {
+    pub fn recover_disk(path: RefPath<'_>, scratch: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true, Some(scratch))
+    }
+
+    /// All replay writes are confined to a new coin workspace. The committed
+    /// history and any interrupted tails in the source remain untouched.
+    #[unconfined]
+    pub fn read_only_disk(path: RefPath<'_>, scratch: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, false, Some(scratch))
+    }
+
+    #[unconfined]
+    fn open(path: RefPath<'_>, writable: bool, scratch: Option<RefPath<'_>>) -> Result<Archive, Error> {
         let dir = if writable {
             lock(path)?
         } else {
@@ -296,8 +354,9 @@ impl Archive {
         if read_row(&index, manifest::row_offset(head.sequence)?)? != head {
             return Err(Error::Corrupt);
         }
-        let (chain, catalog) = replay::rebuild(&index, &records, &head, now_secs()?)
-            .map_err(segment::classify_committed_error)?;
+        if let Some(dir) = scratch { scratch::fresh(path, dir)?; }
+        let (chain, catalog) = replay::rebuild(&index, &records, &head, now_secs()?, scratch)
+            .map_err(|err| replay::replay_error(err, scratch.is_some()))?;
         let opened = Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
             chain, catalog, failed: false, corrupt: AtomicBool::new(false), writable,
@@ -353,7 +412,15 @@ impl Archive {
         Ok(())
     }
 
+    /// Access the full table only when the in-memory writer was selected.
     pub fn chain(&self) -> Result<&Chain, Error> {
+        match self.active()? {
+            ActiveChain::Memory(chain) => Ok(chain),
+            ActiveChain::Disk(_) => Err(Error::Unsupported),
+        }
+    }
+
+    pub fn active(&self) -> Result<&ActiveChain, Error> {
         self.healthy()?;
         Ok(&self.chain)
     }
