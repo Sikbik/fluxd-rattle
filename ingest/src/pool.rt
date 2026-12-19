@@ -3,6 +3,7 @@
 use crate::{Download, Link, Progress, archive_config, reject_response};
 use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
                     epoch, local_link, progress_deadline};
+use crate::outbound::{Dialer, PeerSource};
 use archive::Archive;
 use manifest::Receipt;
 use outcome::Error;
@@ -76,6 +77,7 @@ fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bool) -> bool
 #[derive(Drop)]
 struct Pool {
     peers: Vec<Link>,
+    dialer: Option<Dialer>,
     waiting: Option<(u64, u64)>,
     cursor: usize,
     started: Instant,
@@ -105,11 +107,48 @@ impl Pool {
         }
         let before = download.stats().pending_blocks;
         let _ = download.detach(link);
+        if let Some(dialer) = self.dialer.as_mut() {
+            dialer.disconnected(link, epoch()?)?;
+        }
         self.count_returns(download, before);
         let _ = self.peers.swap_remove(index);
         self.report.disconnected = self.report.disconnected.saturating_add(1);
         self.last_error = error;
         Ok(())
+    }
+
+    /// Only seed mode exchanges addresses. Register ready streams before
+    /// the first getaddr so every failing write is detached normally.
+    #[unconfined]
+    fn attach_from(&mut self, download: &mut Download, from: usize) -> Result<(), Error> {
+        let discover = self.dialer.as_mut().and_then(|d| d.registry()).is_some();
+        for index in (from..self.peers.len()).rev() {
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            download.attach(link)?;
+            if discover {
+                let end = transport::deadline(Duration::from_millis(1_000))?;
+                if let Err(err) = link.request_addresses(end) {
+                    self.remove(download, index, err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Connect in pairs between requests. No peer clock can expire while
+    /// a block or header request is outstanding due to a new handshake.
+    #[unconfined]
+    fn refresh(&mut self, download: &mut Download) -> Result<bool, Error> {
+        if self.waiting.is_some() || download.stats().in_flight_blocks != 0 {
+            return Ok(false);
+        }
+        let Some(dialer) = self.dialer.as_mut() else { return Ok(false); };
+        let before = self.peers.len();
+        if !dialer.dial_pair(&mut self.peers, self.report.tip.height)? { return Ok(false); }
+        let added = self.peers.len().saturating_sub(before);
+        self.report.peers = self.report.peers.saturating_add(added);
+        self.attach_from(download, before)?;
+        Ok(true)
     }
 
     fn count_returns(&mut self, download: &Download, before: usize) {
@@ -131,7 +170,7 @@ impl Pool {
                 }
             }
         }
-        if self.peers.is_empty() { return Err(self.last_error); }
+        if self.peers.is_empty() { return Ok(()); }
         let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
         let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
         let id = link.id();
@@ -269,7 +308,8 @@ impl Pool {
             let start = Instant::try_now().map_err(|_| Error::Temporary)?;
             let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
             let pending = download.stats().pending_blocks;
-            let event = download.receive_at(link, now, epoch()?, end, Some(start), None);
+            let sink = self.dialer.as_mut().and_then(|d| d.registry());
+            let event = download.receive_at(link, now, epoch()?, end, Some(start), sink);
             match event {
                 Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
                     if matches!(self.waiting, Some((sender, _)) if sender == id) {
@@ -358,7 +398,7 @@ impl Pool {
     fn drive(&mut self, store: &mut Archive, target: u32) -> Result<SyncReport, Error> {
         let mut download = Download::resume(store, archive_config())?;
         download.target = target;
-        for link in self.peers.as_slice() { download.attach(link)?; }
+        self.attach_from(&mut download, 0)?;
         let mut frames = 0usize;
         let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
             .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT);
@@ -383,12 +423,16 @@ impl Pool {
                 frames = 0;
                 continue;
             }
-            if self.peers.is_empty() { return Err(self.last_error); }
             if now.saturating_sub(self.last_progress) >= PROGRESS_MS { return Err(Error::Temporary); }
             if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
             if pressure { self.relieve(&mut download, now)?; }
+            if self.peers.is_empty() {
+                if self.refresh(&mut download)? { continue; }
+                return Err(self.last_error);
+            }
             if download.stats().tracked_blocks == 0 {
-                self.ask_headers(&mut download, store, now)?;
+                let _ = self.refresh(&mut download)?;
+                self.ask_headers(&mut download, store, self.ticks()?)?;
             } else {
                 self.schedule(&mut download, now)?;
                 if download.stats().in_flight_blocks == 0 {
@@ -399,6 +443,7 @@ impl Pool {
                     // A timeout is retryable. While all eligible suppliers
                     // cool down, continue polling and enforce progress time.
                     if download.queue.frontier_retry_at(now).is_none() {
+                        if self.refresh(&mut download)? { continue; }
                         if self.try_alternate(&mut download, now)? { continue; }
                         return Err(self.last_error);
                     }
@@ -445,10 +490,49 @@ pub fn sync_peers_loopback(
         }
     }
     if peers.is_empty() { return Err(last_error); }
-    let count = peers.len();
+    drive_from(path, target, existing, peers, None)
+}
+
+/// Only explicitly selected public modes construct a dialer. An existing
+/// verified archive at the requested height requires no DNS or connections.
+#[unconfined]
+pub fn sync_mainnet(
+    path: RefPath<'_>, source: PeerSource, target: u32,
+) -> Result<SyncReport, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    let mut height = 0u32;
+    let mut existing = None;
+    if fs::exists(path).map_err(|_| Error::Temporary)? {
+        let store = Archive::recover(path)?;
+        let head = store.head()?;
+        if head.height > target { return Err(Error::Stale); }
+        if head.height == target { return Ok(SyncReport::new(head, 0)); }
+        height = head.height;
+        existing = Some(store);
+    }
+    let mut dialer = source.open()?;
+    let peers = dialer.initial_peers(height)?;
+    drive_from(path, target, existing, peers, Some(dialer))
+}
+
+#[unconfined]
+pub(super) fn drive_from(
+    path: RefPath<'_>, target: u32, mut existing: Option<Archive>,
+    mut peers: Vec<Link>, mut dialer: Option<Dialer>,
+) -> Result<SyncReport, Error> {
+    let mut last_error = Error::Incomplete;
+    let mut count = peers.len();
     // Never create an archive before independently validating genesis.
     if existing.is_none() {
-        for _ in 0..count {
+        for _ in 0..32 {
+            if peers.is_empty() {
+                let Some(source) = dialer.as_mut() else { break; };
+                peers = match source.initial_peers(0) {
+                    Ok(links) => links,
+                    Err(_) => break,
+                };
+                count = count.saturating_add(peers.len());
+            }
             let link = peers.first_mut().ok_or(last_error)?;
             let result = link.fetch_genesis_bytes(progress_deadline()?);
             match result {
@@ -461,6 +545,7 @@ pub fn sync_peers_loopback(
                     Err(err) => last_error = err,
                 }
             }
+            if let Some(source) = dialer.as_mut() { source.disconnected(link, epoch()?)?; }
             let _ = peers.swap_remove(0);
         }
     }
@@ -469,7 +554,7 @@ pub fn sync_peers_loopback(
     report.disconnected = count.saturating_sub(peers.len());
     if report.tip.height == target { return Ok(report); }
     let mut pool = Pool {
-        peers, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
+        peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
         last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
     };
     pool.drive(&mut store, target)

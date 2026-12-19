@@ -2,9 +2,9 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Development checkpoint.** The CLI syncs from explicit loopback peers, replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
+**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
-The connector also implements Sapling, FluxNode and PoN checks. The continuous fixture ends before those activations. Public network discovery, serving during sync, end-to-end validation of later eras and performance parity remain open.
+The connector also implements Sapling, FluxNode and PoN checks. The continuous fixture ends before those activations. Live public sync, serving during sync, end-to-end validation of later eras and performance parity remain unverified.
 
 The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
@@ -74,6 +74,15 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
 ```
 
 The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command groups contiguous bodies, checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
+
+## Outbound mainnet modes
+
+Two commands opt into public networking. Both take an absolute archive path and a target height, use the same validation and publication path as the loopback pool and stop at the requested height. A fresh directory is created only after genesis verifies. Recovery at the target height exits without contacting a resolver or peer.
+
+* `sync-mainnet DIR IP[:PORT][,...] HEIGHT` uses one to sixteen distinct numeric public endpoints. IPv6 with a port requires brackets. The default port is 16125. This mode never resolves names or adds peers from the network.
+* `sync-seeds DIR fallback HEIGHT` starts with the pinned fallback list and requests addresses from peers. Replace `fallback` with a numeric UDP resolver such as `127.0.0.1:53` to query the pinned seed hostnames first. The resolver is explicit. There is no system resolver lookup. The registry admits public addresses on the default port and limits active connections per network group.
+
+The seed pool admits up to eight active peers. Both modes make at most 32 connection attempts per invocation, with at most two parallel handshakes. Protocol v1 is unencrypted. Neither mode runs an inbound peer server. Tests use isolated loopback sockets and offline address fixtures. Public peer availability and successful live sync have yet to be established.
 
 ## Check the reference inputs
 
