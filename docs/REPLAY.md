@@ -40,6 +40,8 @@ The separate replacement exercise requires a target of at least five. At target 
 
 The [recovery tests](../crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
 
+The [branch spool](../branchspool/src/spool.rt) stores candidate bodies in a bounded temporary file in a private scratch directory. Each slot is tied to a generation, an expected block hash and a checksum of the full bytes. The writer still verifies the entire candidate suffix and requires strictly greater work before publication. The [activation tests](../branchspool/src/activation_tests.rt) include incomplete and retired spools, rollback after an earlier candidate write, equal and lower work, and a replacement followed by recovery. The network downloader does not yet spill branches to disk.
+
 ## Independent proof checks
 
 The [historical proof runner](../phgrbench/src/lib.rt) accepts the pinned block file alone. The first pass checks each JoinSplit twice, once as recorded and once with the low bit of its first anchor byte flipped. The timed pass repeats the original proofs. This isolates public proof verification from signature checks and ledger connection.

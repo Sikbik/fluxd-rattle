@@ -46,3 +46,9 @@ bazel-bin/indexercases/indexercases_runner "$archive" 0 5500
 ```
 
 The [loopback client](../indexercases/src/streams.rt) opens three streams against a verified read-only archive. It exercises batches of up to 100 mixed calls, 15 raw blocks per batch, retries and error responses. The service uses a fresh loopback port and synthetic authorization kept in memory. The replay through height 5,500 matched all three streams on 631 connections, including 17 expected HTTP rejections. The archive stayed unchanged. This check uses the built-in workload with a fixed tip.
+
+## Reads during publication
+
+The [archive reader](../archive/src/reader.rt) lets a writer share its replayed index in process. A batch pins its tip and up to 100 hash or height lookups, including the following block where present. The reader copies at most 201 index rows while holding the publication lock. It authenticates block bytes against those rows after releasing the lock. A later append or branch replacement cannot change an existing batch's answers, including failed hash lookups.
+
+Only a successful durable commit exposes a new tip. An aborted replacement leaves the old generation visible. An unrecoverable writer error halts reads until the archive is reopened and replayed. The [reader tests](../archive/src/reader_tests.rt) cover these cases, including a failed write of the next publication pointer. The standalone commands above keep their shared lock for the whole session.
