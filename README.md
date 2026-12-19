@@ -2,7 +2,7 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Offline development checkpoint.** The command line inspects mainnet rules. The libraries reconstruct genesis and check block framing, transaction structure, proof of work, retargeting and chainwork. The replay tool checks eight standalone headers and four historical blocks from the pinned Rust node. The libraries also check transparent scripts, public shielded authorizations and historical Sprout and Sapling proofs. These sparse fixtures cannot establish a valid chain. A fixture peer and download scheduler support offline testing. This version cannot sync, maintain chain state or serve RPC.
+**Offline development checkpoint.** The archive now verifies and connects blocks from genesis. A replay through Flux mainnet height 5,500 checked 5,501 blocks and 11,141 transactions against 147 reference states. It verified historical Sprout proofs starting at height 110. The [replay procedure](docs/REPLAY.md) includes a four-block rollback and recovery exercise. This early prefix does not cover Acadia, FluxNode activation or PoN. The daemon CLI still only inspects mainnet rules in this checkpoint.
 
 We use fluxd-rust for engineering and performance comparisons. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
 
@@ -73,6 +73,12 @@ bazel-bin/zipbench/zipbench_runner 500 6
 ```
 
 Expect 500 digest cases, 86 transaction cases and 1,020 script cases. The benchmark alternates direct and shared transaction digests on four fixed inputs. Timings cover signature digest computation only.
+
+## Archive validation
+
+The writer verifies each block against its parent before publishing a receipt. Its recovery path replays committed blocks from genesis, checks the undo data and restores the active height and hash indexes. A read-only open never shortens the files. Unavailable verification or corrupt committed data stops progress.
+
+See [archive replay](docs/REPLAY.md) for the pinned corpus format, expected state, negative cases and remaining limits. The fixture data stays outside Git.
 
 ## Shielded verification
 

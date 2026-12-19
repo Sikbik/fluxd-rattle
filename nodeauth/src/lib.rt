@@ -1,0 +1,924 @@
+//! Pure Rattle mainnet FluxNode START, delegation, CONFIRM, and benchmark public
+//! message preimages and ECDSA compact-recovery signature verification.
+//!
+//! Reference baseline:
+//! - Flux C++ v9.1.0 (`src/fluxnode/fluxnode.cpp`, `src/fluxnode/obfuscation.cpp`,
+//!   `src/main.cpp`, `src/coins.cpp`, `src/chainparams.cpp`, `src/pubkey.{h,cpp}`,
+//!   `src/primitives/transaction.{h,cpp}`, `src/script/standard.cpp`).
+//! - Cross-checked against pinned `fluxd-rust` d8c2e40
+//!   (`crates/script/src/message.rs`, `crates/fluxnode/src/validation.rs`,
+//!   `crates/chainstate/src/state.rs`, `crates/consensus/src/params.rs`).
+//!
+//! Recorded C++ v9.1.0 vs `fluxd-rust` d8c2e40 differences:
+//! - ConfirmV6 before PoN (`2_020_000`) is rejected here following C++ v9.1.0
+//!   `ContextualCheckTransaction` (`main.cpp:1320-1333`), where `nFluxTxVersion`
+//!   defaults to `0`.
+//! - v5 START non-P2SH collateral allows both P2PKH and valid P2PK following C++
+//!   `ExtractDestination` (`script/standard.cpp:202-230`), while v6 Normal requires
+//!   exact P2PKH (`main.cpp:1535`) and v6 P2SH requires exact P2SH (`main.cpp:1543`).
+//! - `verify_signed_message` compares `CPubKey::GetID()` (`HASH160`) with a raw
+//!   byte-equality fast path, matching `CObfuScationSigner::VerifyMessage` (`obfuscation.cpp:83`).
+//!
+//! Scope and trust boundaries:
+//! - Standard public verification only: no signing, no key generation, no private keys,
+//!   no testnet benchmark bypass, no `fIsVerifying` skip.
+//! - Independent of `//fluxnode`: callers supply explicit state-derived public inputs
+//!   (`StartContext`, `ConfirmContext`).
+//! - Never trusts `tx.id` or caller-declared verification flags; recomputes `SER_GETHASH`
+//!   from `(raw, tx)` and returns non-forgeable verdict types with private fields.
+//! - Non-hash-committed signature failures (`sig`, `benchmark_sig` excluded by `SER_GETHASH`)
+//!   return `Error::Malformed` so callers do not permanently poison candidates by `tx.id`.
+//! - Does NOT verify collateral UTXO existence/unspentness, 100-block maturity, collateral
+//!   amount/tier match, FluxNode lifecycle state/queues, update cooldowns, or coinbase payouts.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod keys;
+mod preimage;
+mod script_rules;
+
+use outcome::Error;
+use secp::RecoveredPubkey;
+use transaction::{
+    DELEGATE_TYPE_SIGNING, DELEGATE_TYPE_UPDATE, FLUXNODE_TX_UPGRADEABLE_VERSION,
+    FLUXNODE_TX_VERSION, Fluxnode, FluxnodeConfirm, FluxnodeStartV5, FluxnodeStartV6,
+    FluxnodeStartVariantV6, OutPoint, Transaction, has_delegates_bit,
+};
+
+pub use keys::{
+    BENCHMARK_IP_V2_TIME, CONFIRM_MAX_IP_V1, CONFIRM_MAX_IP_V2, HALVING_HEIGHT, KAMATA_HEIGHT,
+    MAINNET_BENCHMARKING_KEY_COUNT, MAINNET_BENCHMARKING_PUBKEYS, MAINNET_BENCHMARKING_TIMESTAMPS,
+    MAINNET_P2SH_KEY_COUNT, MAINNET_P2SH_PUBKEYS, MAINNET_P2SH_TIMESTAMPS, MAX_DELEGATE_PUBKEYS,
+    P2SH_NODES_HEIGHT, PON_HEIGHT, TIER_CUMULUS, TIER_NIMBUS, TIER_STRATUS, TimedPubKey,
+    UPDATE_TYPE_INITIAL_CONFIRM, UPDATE_TYPE_UPDATE_CONFIRM, check_delegate_header,
+    check_fluxnode_version_for_height, is_any_timed_pubkey, is_compressed_cpubkey,
+    is_compressed_cpubkey_header, is_mainnet_foundation_p2sh_pubkey, is_valid_benchmark_tier,
+    is_valid_cpubkey, is_valid_cpubkey_header, is_valid_update_type, key_id,
+    legacy_foundation_p2sh_allowed, mainnet_benchmarking_key_index, mainnet_benchmarking_pubkey,
+    mainnet_p2sh_pubkey, max_confirm_ip_len, select_timed_pubkey,
+};
+pub use preimage::{
+    ConfirmMessage, MAX_PREIMAGE_BYTES, SIGNED_MESSAGE_MAGIC, SIGNED_MESSAGE_PREFIX,
+    benchmark_message, benchmark_message_hash, compact_size_len, confirm_message,
+    confirm_message_hash, recompute_fluxnode_txid, signed_message_hash, signed_message_preimage,
+    start_message, start_message_hash, u32_decimal_len,
+};
+pub use script_rules::{
+    CollateralDestination, MAX_MULTISIG_PUBKEYS, MAX_SCRIPT_SIZE, MultisigScript,
+    decode_small_int_opcode, extract_collateral_destination, is_multisig_redeem_script,
+    list_multisig_pubkeys, multisig_counts_valid, p2pk_key_id, p2pkh_hash, p2sh_hash,
+    parse_multisig_redeem_script,
+};
+
+use preimage::{checked_pubkey_span, is_null_outpoint, span_slice_in};
+
+/// Which authorization rule satisfied a FluxNode START signature check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartAuthMode {
+    /// Signed by `collateral_pubkey` matching the collateral P2PKH (or v5 P2PK) output.
+    NormalOwner,
+    /// Legacy v5 P2SH collateral signed by the pinned foundation P2SH key in `[Halving, P2SHNodes)`.
+    FoundationP2sh,
+    /// Upgraded v6 P2SH collateral signed by a valid `CPubKey` listed in `P2SHRedeemScript`.
+    UpgradedP2sh,
+    /// Post-PoN v6 START with `DELEGATE_TYPE_SIGNING` signed by a previously stored delegate key.
+    Delegate,
+}
+
+/// Delegate payload action carried by a verified START transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelegateAction {
+    /// No delegate feature bit set.
+    None,
+    /// Owner-signed `DELEGATE_TYPE_UPDATE` replacing stored delegates (0..=4 compressed keys).
+    Update,
+    /// Delegate-signed `DELEGATE_TYPE_SIGNING` using existing stored delegates.
+    Signing,
+}
+
+/// Explicit state-derived public inputs required to authenticate a FluxNode START transaction
+/// without depending on `//fluxnode` or UTXO storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartContext<'a> {
+    /// Exact `scriptPubKey` bytes of the unspent collateral UTXO.
+    pub collateral_script_pubkey: &'a [u8],
+    /// Previously stored 33-byte compressed delegate starting keys for `collateral`
+    /// (empty if none are stored).
+    pub stored_delegates: &'a [&'a [u8]],
+}
+
+/// Explicit state-derived public inputs required to authenticate a FluxNode CONFIRM transaction
+/// without depending on `//fluxnode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmContext<'a> {
+    /// Registered operator public key (`pubKey`) from the existing Started or Confirmed
+    /// FluxNode record for `confirm.collateral`.
+    pub operator_pubkey: &'a [u8],
+}
+
+/// Non-forgeable receipt certifying that a FluxNode START transaction passed
+/// `SER_GETHASH` binding, height/version gates, collateral-script binding,
+/// delegate structural rules, and ECDSA compact-recovery signature verification.
+///
+/// Private fields prevent callers from constructing a verified receipt directly.
+/// Does NOT attest UTXO unspentness, maturity, collateral amount, or lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartAuthVerdict {
+    txid: [u8; 32],
+    collateral_hash: [u8; 32],
+    collateral_index: u32,
+    height: u32,
+    mode: StartAuthMode,
+    delegate_action: DelegateAction,
+    signer_key_id: [u8; 20],
+}
+
+impl StartAuthVerdict {
+    #[total]
+    pub fn txid(&self) -> [u8; 32] {
+        self.txid
+    }
+
+    #[total]
+    pub fn collateral(&self) -> OutPoint {
+        OutPoint {
+            hash: self.collateral_hash,
+            index: self.collateral_index,
+        }
+    }
+
+    #[total]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[total]
+    pub fn mode(&self) -> StartAuthMode {
+        self.mode
+    }
+
+    #[total]
+    pub fn delegate_action(&self) -> DelegateAction {
+        self.delegate_action
+    }
+
+    #[total]
+    pub fn signer_key_id(&self) -> [u8; 20] {
+        self.signer_key_id
+    }
+}
+
+/// Non-forgeable receipt certifying that a FluxNode CONFIRM transaction passed
+/// `SER_GETHASH` binding, height/version gates, confirm field bounds, operator
+/// signature verification, and benchmark signature verification.
+///
+/// Private fields prevent callers from constructing a verified receipt directly.
+/// Does NOT attest UTXO maturity/amount, lifecycle status, or update cooldowns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmAuthVerdict {
+    txid: [u8; 32],
+    collateral_hash: [u8; 32],
+    collateral_index: u32,
+    height: u32,
+    update_type: u8,
+    benchmark_tier: u8,
+    operator_key_id: [u8; 20],
+    benchmark_key_id: [u8; 20],
+    benchmark_key_index: usize,
+}
+
+impl ConfirmAuthVerdict {
+    #[total]
+    pub fn txid(&self) -> [u8; 32] {
+        self.txid
+    }
+
+    #[total]
+    pub fn collateral(&self) -> OutPoint {
+        OutPoint {
+            hash: self.collateral_hash,
+            index: self.collateral_index,
+        }
+    }
+
+    #[total]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[total]
+    pub fn update_type(&self) -> u8 {
+        self.update_type
+    }
+
+    #[total]
+    pub fn benchmark_tier(&self) -> u8 {
+        self.benchmark_tier
+    }
+
+    #[total]
+    pub fn operator_key_id(&self) -> [u8; 20] {
+        self.operator_key_id
+    }
+
+    #[total]
+    pub fn benchmark_key_id(&self) -> [u8; 20] {
+        self.benchmark_key_id
+    }
+
+    #[total]
+    pub fn benchmark_key_index(&self) -> usize {
+        self.benchmark_key_index
+    }
+}
+
+/// Non-forgeable receipt certifying that a FluxNode CONFIRM benchmark signature
+/// verified against the active timestamped benchmark public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchmarkAuthVerdict {
+    benchmark_key_id: [u8; 20],
+    benchmark_key_index: usize,
+    benchmark_tier: u8,
+    benchmark_sig_time: u32,
+}
+
+impl BenchmarkAuthVerdict {
+    #[total]
+    pub fn benchmark_key_id(&self) -> [u8; 20] {
+        self.benchmark_key_id
+    }
+
+    #[total]
+    pub fn benchmark_key_index(&self) -> usize {
+        self.benchmark_key_index
+    }
+
+    #[total]
+    pub fn benchmark_tier(&self) -> u8 {
+        self.benchmark_tier
+    }
+
+    #[total]
+    pub fn benchmark_sig_time(&self) -> u32 {
+        self.benchmark_sig_time
+    }
+}
+
+// ---- Signed-message compact recovery and public key matching ----
+
+/// Recovers a serialized secp256k1 public key from a Flux signed message and 65-byte
+/// compact signature (`CPubKey::RecoverCompact` on `signed_message_hash(message)`).
+#[total]
+pub fn recover_signed_message_pubkey(
+    message: &[u8],
+    compact_sig: &[u8],
+) -> Result<RecoveredPubkey, Error> {
+    let digest = signed_message_hash(message);
+    secp::recover_compact(&digest, compact_sig)
+}
+
+#[total]
+fn recovered_matches_pubkey(
+    recovered_bytes: &[u8],
+    recovered_id: &[u8; 20],
+    expected_pubkey: &[u8],
+) -> bool {
+    if !is_valid_cpubkey(expected_pubkey) {
+        return false;
+    }
+    if recovered_bytes == expected_pubkey {
+        return true;
+    }
+    legacyhash::hash160(expected_pubkey) == *recovered_id
+}
+
+/// Verifies a Flux signed message against one expected public key, matching C++
+/// `CObfuScationSigner::VerifyMessage` (`obfuscation.cpp:68-84`).
+///
+/// Rejects empty or non-canonical `expected_pubkey` and malformed signatures by returning
+/// `Ok(false)`. Accepts high-S compact signatures with matching recovery header parity.
+#[total]
+pub fn verify_signed_message(
+    expected_pubkey: &[u8],
+    message: &[u8],
+    compact_sig: &[u8],
+) -> Result<bool, Error> {
+    if !is_valid_cpubkey(expected_pubkey) {
+        return Ok(false);
+    }
+    let Ok(recovered) = recover_signed_message_pubkey(message, compact_sig) else {
+        return Ok(false);
+    };
+    let rec_slice = recovered.as_slice();
+    if rec_slice == expected_pubkey {
+        return Ok(true);
+    }
+    Ok(legacyhash::hash160(rec_slice) == legacyhash::hash160(expected_pubkey))
+}
+
+/// Verifies a Flux signed message against a list of candidate public keys using a single
+/// secp256k1 recovery. Returns `Ok(Some(key_id))` on the first match, or `Ok(None)` on
+/// recovery failure or mismatch.
+#[total]
+pub fn verify_signed_message_any(
+    expected_pubkeys: &[&[u8]],
+    message: &[u8],
+    compact_sig: &[u8],
+) -> Result<Option<[u8; 20]>, Error> {
+    if expected_pubkeys.is_empty() {
+        return Ok(None);
+    }
+    let Ok(recovered) = recover_signed_message_pubkey(message, compact_sig) else {
+        return Ok(None);
+    };
+    let rec_slice = recovered.as_slice();
+    let rec_id = legacyhash::hash160(rec_slice);
+    for &candidate in expected_pubkeys {
+        if recovered_matches_pubkey(rec_slice, &rec_id, candidate) {
+            return Ok(Some(rec_id));
+        }
+    }
+    Ok(None)
+}
+
+#[total]
+fn verify_digest_single(
+    expected_pubkey: &[u8],
+    digest: &[u8; 32],
+    compact_sig: &[u8],
+) -> Result<[u8; 20], Error> {
+    if !is_valid_cpubkey(expected_pubkey) {
+        return Err(Error::Invalid);
+    }
+    let Ok(recovered) = secp::recover_compact(digest, compact_sig) else {
+        return Err(Error::Malformed);
+    };
+    let rec_slice = recovered.as_slice();
+    let rec_id = legacyhash::hash160(rec_slice);
+    if !recovered_matches_pubkey(rec_slice, &rec_id, expected_pubkey) {
+        return Err(Error::Malformed);
+    }
+    Ok(rec_id)
+}
+
+#[total]
+fn verify_digest_delegates(
+    stored_delegates: &[&[u8]],
+    digest: &[u8; 32],
+    compact_sig: &[u8],
+) -> Result<[u8; 20], Error> {
+    if stored_delegates.is_empty() {
+        return Err(Error::Invalid);
+    }
+    for &dk in stored_delegates {
+        if !is_compressed_cpubkey(dk) {
+            return Err(Error::Corrupt);
+        }
+    }
+    let Ok(recovered) = secp::recover_compact(digest, compact_sig) else {
+        return Err(Error::Malformed);
+    };
+    let rec_slice = recovered.as_slice();
+    let rec_id = legacyhash::hash160(rec_slice);
+    for &dk in stored_delegates {
+        if recovered_matches_pubkey(rec_slice, &rec_id, dk) {
+            return Ok(rec_id);
+        }
+    }
+    Err(Error::Malformed)
+}
+
+#[total]
+fn verify_digest_multisig(
+    redeem_script: &[u8],
+    multisig: &MultisigScript,
+    digest: &[u8; 32],
+    compact_sig: &[u8],
+) -> Result<[u8; 20], Error> {
+    let count = multisig.valid_pubkey_count();
+    if count == 0 {
+        return Err(Error::Invalid);
+    }
+    let Ok(recovered) = secp::recover_compact(digest, compact_sig) else {
+        return Err(Error::Malformed);
+    };
+    let rec_slice = recovered.as_slice();
+    let rec_id = legacyhash::hash160(rec_slice);
+    for i in 0..count {
+        let Some(span) = multisig.valid_pubkey(i) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(pk) = redeem_script.get(span.start..span.end) else {
+            return Err(Error::Corrupt);
+        };
+        if recovered_matches_pubkey(rec_slice, &rec_id, pk) {
+            return Ok(rec_id);
+        }
+    }
+    Err(Error::Malformed)
+}
+
+// ---- Shared transaction envelope and delegate structural checks ----
+
+#[total]
+fn check_fluxnode_tx_envelope(tx: &Transaction) -> Result<(), Error> {
+    if tx.overwintered
+        || !tx.inputs.is_empty()
+        || !tx.outputs.is_empty()
+        || tx.shielded.spends.count != 0
+        || tx.shielded.outputs.count != 0
+        || tx.shielded.joinsplits.count != 0
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+#[total]
+fn check_v6_start_delegates(
+    raw: &[u8],
+    lo: usize,
+    hi: usize,
+    start: &FluxnodeStartV6,
+) -> Result<DelegateAction, Error> {
+    let has_del = has_delegates_bit(start.flux_tx_version.cast_unsigned());
+    if !has_del {
+        if start.using_delegates || start.delegates.is_some() {
+            return Err(Error::Invalid);
+        }
+        return Ok(DelegateAction::None);
+    }
+    if !start.using_delegates {
+        return Err(Error::Invalid);
+    }
+    let Some(delegates) = start.delegates.as_ref() else {
+        return Err(Error::Invalid);
+    };
+    check_delegate_header(delegates.version, delegates.kind)?;
+    if delegates.kind == DELEGATE_TYPE_SIGNING {
+        if !delegates.starting_keys.is_empty() {
+            return Err(Error::Invalid);
+        }
+        return Ok(DelegateAction::Signing);
+    }
+    if delegates.kind != DELEGATE_TYPE_UPDATE {
+        return Err(Error::Unsupported);
+    }
+    if delegates.starting_keys.len() > MAX_DELEGATE_PUBKEYS {
+        return Err(Error::Invalid);
+    }
+    for &pk_span in delegates.starting_keys.as_slice() {
+        let Some(key_bytes) = checked_pubkey_span(raw, lo, hi, pk_span)? else {
+            return Err(Error::Invalid);
+        };
+        if !is_compressed_cpubkey(key_bytes) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(DelegateAction::Update)
+}
+
+// ---- FluxNode START verification ----
+
+#[total]
+fn verify_start_v5_inner(
+    raw: &[u8],
+    tx: &Transaction,
+    txid: [u8; 32],
+    start: &FluxnodeStartV5,
+    height: u32,
+    ctx: &StartContext<'_>,
+    p2sh_keys: &[TimedPubKey<'_>],
+) -> Result<StartAuthVerdict, Error> {
+    check_fluxnode_version_for_height(tx.version, true, 0, height)?;
+    if is_null_outpoint(start.collateral) {
+        return Err(Error::Invalid);
+    }
+    let Some(cpk) = checked_pubkey_span(raw, tx.start, tx.end, start.collateral_pubkey)? else {
+        return Err(Error::Invalid);
+    };
+    let _ = checked_pubkey_span(raw, tx.start, tx.end, start.pubkey)?;
+    let sig_bytes = span_slice_in(raw, tx.start, tx.end, start.sig)?;
+
+    // Legacy foundation P2SH signing key height window [Halving, P2SHNodes) (coins.cpp:656-675).
+    if is_any_timed_pubkey(cpk, p2sh_keys) && !legacy_foundation_p2sh_allowed(height) {
+        return Err(Error::Invalid);
+    }
+
+    let Some(dest) = extract_collateral_destination(ctx.collateral_script_pubkey) else {
+        return Err(Error::Invalid);
+    };
+    let mode = match dest {
+        CollateralDestination::ScriptHash(_) => {
+            let (_, expected_p2sh_key) = select_timed_pubkey(p2sh_keys, start.sig_time)?;
+            if !legacy_foundation_p2sh_allowed(height) || cpk != expected_p2sh_key {
+                return Err(Error::Invalid);
+            }
+            StartAuthMode::FoundationP2sh
+        }
+        CollateralDestination::KeyId(expected_id) => {
+            if legacyhash::hash160(cpk) != expected_id {
+                return Err(Error::Invalid);
+            }
+            StartAuthMode::NormalOwner
+        }
+    };
+
+    let digest = start_message_hash(&txid);
+    let signer_key_id = verify_digest_single(cpk, &digest, sig_bytes)?;
+
+    Ok(StartAuthVerdict {
+        txid,
+        collateral_hash: start.collateral.hash,
+        collateral_index: start.collateral.index,
+        height,
+        mode,
+        delegate_action: DelegateAction::None,
+        signer_key_id,
+    })
+}
+
+#[total]
+fn verify_start_v6_inner(
+    raw: &[u8],
+    tx: &Transaction,
+    txid: [u8; 32],
+    start: &FluxnodeStartV6,
+    height: u32,
+    ctx: &StartContext<'_>,
+    p2sh_keys: &[TimedPubKey<'_>],
+) -> Result<StartAuthVerdict, Error> {
+    check_fluxnode_version_for_height(tx.version, true, start.flux_tx_version, height)?;
+    let delegate_action = check_v6_start_delegates(raw, tx.start, tx.end, start)?;
+    let fv = start.flux_tx_version;
+    let is_normal = fv == 1 || fv == 257;
+    let is_p2sh = fv == 2 || fv == 258;
+    if !is_normal && !is_p2sh {
+        return Err(Error::Unsupported);
+    }
+    let digest = start_message_hash(&txid);
+
+    match start.variant {
+        FluxnodeStartVariantV6::Normal {
+            collateral,
+            collateral_pubkey,
+            pubkey,
+            sig_time: _,
+            sig,
+        } => {
+            if !is_normal {
+                return Err(Error::Corrupt);
+            }
+            if is_null_outpoint(collateral) {
+                return Err(Error::Invalid);
+            }
+            let Some(cpk) = checked_pubkey_span(raw, tx.start, tx.end, collateral_pubkey)? else {
+                return Err(Error::Invalid);
+            };
+            let _ = checked_pubkey_span(raw, tx.start, tx.end, pubkey)?;
+            let sig_bytes = span_slice_in(raw, tx.start, tx.end, sig)?;
+
+            // Legacy foundation P2SH key is retired at P2SHNodes (coins.cpp:672-675).
+            if is_any_timed_pubkey(cpk, p2sh_keys) {
+                return Err(Error::Invalid);
+            }
+            // Upgraded v6 Normal requires exact 25-byte P2PKH (main.cpp:1534-1539).
+            let Some(expected_id) = p2pkh_hash(ctx.collateral_script_pubkey) else {
+                return Err(Error::Invalid);
+            };
+            if legacyhash::hash160(cpk) != expected_id {
+                return Err(Error::Invalid);
+            }
+
+            let (mode, signer_key_id) = match delegate_action {
+                DelegateAction::Signing => {
+                    let kid = verify_digest_delegates(ctx.stored_delegates, &digest, sig_bytes)?;
+                    (StartAuthMode::Delegate, kid)
+                }
+                DelegateAction::None | DelegateAction::Update => {
+                    let kid = verify_digest_single(cpk, &digest, sig_bytes)?;
+                    (StartAuthMode::NormalOwner, kid)
+                }
+            };
+
+            Ok(StartAuthVerdict {
+                txid,
+                collateral_hash: collateral.hash,
+                collateral_index: collateral.index,
+                height,
+                mode,
+                delegate_action,
+                signer_key_id,
+            })
+        }
+        FluxnodeStartVariantV6::P2sh {
+            collateral,
+            pubkey,
+            redeem_script,
+            sig_time: _,
+            sig,
+        } => {
+            if !is_p2sh {
+                return Err(Error::Corrupt);
+            }
+            if is_null_outpoint(collateral) {
+                return Err(Error::Invalid);
+            }
+            let _ = checked_pubkey_span(raw, tx.start, tx.end, pubkey)?;
+            let rs_bytes = span_slice_in(raw, tx.start, tx.end, redeem_script)?;
+            let sig_bytes = span_slice_in(raw, tx.start, tx.end, sig)?;
+
+            // CheckTransaction: size <= MAX_SCRIPT_SIZE and IsMultiSigRedeemScript (main.cpp:1770-1782).
+            let multisig = parse_multisig_redeem_script(rs_bytes)?;
+
+            // ContextualCheckTransaction: exact 23-byte P2SH matching Hash160(redeem_script) (main.cpp:1542-1566).
+            let Some(expected_sh) = p2sh_hash(ctx.collateral_script_pubkey) else {
+                return Err(Error::Invalid);
+            };
+            if legacyhash::hash160(rs_bytes) != expected_sh {
+                return Err(Error::Invalid);
+            }
+
+            let (mode, signer_key_id) = match delegate_action {
+                DelegateAction::Signing => {
+                    let kid = verify_digest_delegates(ctx.stored_delegates, &digest, sig_bytes)?;
+                    (StartAuthMode::Delegate, kid)
+                }
+                DelegateAction::None | DelegateAction::Update => {
+                    let kid = verify_digest_multisig(rs_bytes, &multisig, &digest, sig_bytes)?;
+                    (StartAuthMode::UpgradedP2sh, kid)
+                }
+            };
+
+            Ok(StartAuthVerdict {
+                txid,
+                collateral_hash: collateral.hash,
+                collateral_index: collateral.index,
+                height,
+                mode,
+                delegate_action,
+                signer_key_id,
+            })
+        }
+    }
+}
+
+/// Authenticates a decoded FluxNode START transaction (`StartV5` or `StartV6`) using an
+/// explicit legacy P2SH key schedule. Prefer `verify_start` for mainnet validation.
+#[total]
+pub fn verify_start_with_p2sh_keys(
+    raw: &[u8],
+    tx: &Transaction,
+    height: u32,
+    ctx: &StartContext<'_>,
+    p2sh_keys: &[TimedPubKey<'_>],
+) -> Result<StartAuthVerdict, Error> {
+    if tx.version > FLUXNODE_TX_UPGRADEABLE_VERSION {
+        return Err(Error::Unsupported);
+    }
+    check_fluxnode_tx_envelope(tx)?;
+    match tx.fluxnode.as_ref() {
+        Some(Fluxnode::StartV5(start)) => {
+            if tx.version != FLUXNODE_TX_VERSION {
+                return Err(Error::Corrupt);
+            }
+            check_fluxnode_version_for_height(tx.version, true, 0, height)?;
+            let txid = recompute_fluxnode_txid(raw, tx)?;
+            verify_start_v5_inner(raw, tx, txid, start, height, ctx, p2sh_keys)
+        }
+        Some(Fluxnode::StartV6(start)) => {
+            if tx.version != FLUXNODE_TX_UPGRADEABLE_VERSION {
+                return Err(Error::Corrupt);
+            }
+            check_fluxnode_version_for_height(tx.version, true, start.flux_tx_version, height)?;
+            if has_delegates_bit(start.flux_tx_version.cast_unsigned()) {
+                if let Some(del) = start.delegates.as_ref() {
+                    check_delegate_header(del.version, del.kind)?;
+                }
+            }
+            let txid = recompute_fluxnode_txid(raw, tx)?;
+            verify_start_v6_inner(raw, tx, txid, start, height, ctx, p2sh_keys)
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// Authenticates a decoded FluxNode START transaction (`StartV5` or `StartV6`) under exact
+/// mainnet C++ v9.1.0 rules using pinned mainnet legacy foundation P2SH keys and explicit
+/// state-derived `StartContext`.
+#[total]
+pub fn verify_start(
+    raw: &[u8],
+    tx: &Transaction,
+    height: u32,
+    ctx: &StartContext<'_>,
+) -> Result<StartAuthVerdict, Error> {
+    let p2sh0 = MAINNET_P2SH_PUBKEYS[0];
+    let mainnet_p2sh = [TimedPubKey {
+        valid_from: MAINNET_P2SH_TIMESTAMPS[0],
+        pubkey: p2sh0.as_slice(),
+    }];
+    verify_start_with_p2sh_keys(raw, tx, height, ctx, mainnet_p2sh.as_slice())
+}
+
+// ---- FluxNode CONFIRM and BENCHMARK verification ----
+
+#[total]
+fn verify_benchmark_inner(
+    raw: &[u8],
+    lo: usize,
+    hi: usize,
+    confirm: &FluxnodeConfirm,
+    bench_keys: &[TimedPubKey<'_>],
+) -> Result<BenchmarkAuthVerdict, Error> {
+    if is_null_outpoint(confirm.collateral) {
+        return Err(Error::Invalid);
+    }
+    if !is_valid_benchmark_tier(confirm.benchmark_tier) {
+        return Err(Error::Invalid);
+    }
+    if !is_valid_update_type(confirm.update_type) {
+        return Err(Error::Invalid);
+    }
+    let ip_bytes = span_slice_in(raw, lo, hi, confirm.ip)?;
+    if ip_bytes.len() > max_confirm_ip_len(confirm.benchmark_sig_time) {
+        return Err(Error::Invalid);
+    }
+    let sig_bytes = span_slice_in(raw, lo, hi, confirm.sig)?;
+    let bench_sig_bytes = span_slice_in(raw, lo, hi, confirm.benchmark_sig)?;
+
+    let (bench_idx, bench_pubkey) = select_timed_pubkey(bench_keys, confirm.benchmark_sig_time)?;
+    let bench_digest = benchmark_message_hash(
+        sig_bytes,
+        confirm.benchmark_tier,
+        confirm.benchmark_sig_time,
+        ip_bytes,
+    )?;
+    let bench_key_id = verify_digest_single(bench_pubkey, &bench_digest, bench_sig_bytes)?;
+
+    Ok(BenchmarkAuthVerdict {
+        benchmark_key_id: bench_key_id,
+        benchmark_key_index: bench_idx,
+        benchmark_tier: confirm.benchmark_tier,
+        benchmark_sig_time: confirm.benchmark_sig_time,
+    })
+}
+
+/// Verifies a FluxNode CONFIRM benchmark signature against an explicit timestamped
+/// benchmark key schedule. Prefer `verify_benchmark` for mainnet validation.
+#[total]
+pub fn verify_benchmark_with_keys(
+    raw: &[u8],
+    confirm: &FluxnodeConfirm,
+    bench_keys: &[TimedPubKey<'_>],
+) -> Result<BenchmarkAuthVerdict, Error> {
+    verify_benchmark_inner(raw, 0, raw.len(), confirm, bench_keys)
+}
+
+/// Verifies a FluxNode CONFIRM benchmark signature against the 5 pinned mainnet
+/// benchmarking public keys (`chainparams.cpp:234-238`, `fluxnode.cpp:186-203`).
+#[total]
+pub fn verify_benchmark(
+    raw: &[u8],
+    confirm: &FluxnodeConfirm,
+) -> Result<BenchmarkAuthVerdict, Error> {
+    let k0 = MAINNET_BENCHMARKING_PUBKEYS[0];
+    let k1 = MAINNET_BENCHMARKING_PUBKEYS[1];
+    let k2 = MAINNET_BENCHMARKING_PUBKEYS[2];
+    let k3 = MAINNET_BENCHMARKING_PUBKEYS[3];
+    let k4 = MAINNET_BENCHMARKING_PUBKEYS[4];
+    let schedule = [
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[0],
+            pubkey: k0.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[1],
+            pubkey: k1.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[2],
+            pubkey: k2.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[3],
+            pubkey: k3.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[4],
+            pubkey: k4.as_slice(),
+        },
+    ];
+    verify_benchmark_inner(raw, 0, raw.len(), confirm, schedule.as_slice())
+}
+
+/// Authenticates a decoded FluxNode CONFIRM transaction (`ConfirmV5` or `ConfirmV6`)
+/// using an explicit timestamped benchmark key schedule. Prefer `verify_confirm` for mainnet.
+#[total]
+pub fn verify_confirm_with_benchmark_keys(
+    raw: &[u8],
+    tx: &Transaction,
+    height: u32,
+    ctx: &ConfirmContext<'_>,
+    bench_keys: &[TimedPubKey<'_>],
+) -> Result<ConfirmAuthVerdict, Error> {
+    if tx.version > FLUXNODE_TX_UPGRADEABLE_VERSION {
+        return Err(Error::Unsupported);
+    }
+    check_fluxnode_tx_envelope(tx)?;
+    let confirm = match tx.fluxnode.as_ref() {
+        Some(Fluxnode::ConfirmV5(c)) => {
+            if tx.version != FLUXNODE_TX_VERSION {
+                return Err(Error::Corrupt);
+            }
+            c
+        }
+        Some(Fluxnode::ConfirmV6(c)) => {
+            if tx.version != FLUXNODE_TX_UPGRADEABLE_VERSION {
+                return Err(Error::Corrupt);
+            }
+            c
+        }
+        _ => return Err(Error::Invalid),
+    };
+
+    check_fluxnode_version_for_height(tx.version, false, 0, height)?;
+    let txid = recompute_fluxnode_txid(raw, tx)?;
+
+    if is_null_outpoint(confirm.collateral) {
+        return Err(Error::Invalid);
+    }
+    if !is_valid_benchmark_tier(confirm.benchmark_tier) {
+        return Err(Error::Invalid);
+    }
+    if !is_valid_update_type(confirm.update_type) {
+        return Err(Error::Invalid);
+    }
+    let ip_bytes = span_slice_in(raw, tx.start, tx.end, confirm.ip)?;
+    if ip_bytes.len() > max_confirm_ip_len(confirm.benchmark_sig_time) {
+        return Err(Error::Invalid);
+    }
+    let sig_bytes = span_slice_in(raw, tx.start, tx.end, confirm.sig)?;
+
+    // Verify operator signature against explicit state-derived operator_pubkey.
+    let op_digest = confirm_message_hash(confirm.collateral, confirm.update_type, confirm.sig_time);
+    let operator_key_id = verify_digest_single(ctx.operator_pubkey, &op_digest, sig_bytes)?;
+
+    // Verify benchmark signature against timestamp-selected benchmarking key.
+    let bench = verify_benchmark_inner(raw, tx.start, tx.end, confirm, bench_keys)?;
+
+    Ok(ConfirmAuthVerdict {
+        txid,
+        collateral_hash: confirm.collateral.hash,
+        collateral_index: confirm.collateral.index,
+        height,
+        update_type: confirm.update_type,
+        benchmark_tier: confirm.benchmark_tier,
+        operator_key_id,
+        benchmark_key_id: bench.benchmark_key_id,
+        benchmark_key_index: bench.benchmark_key_index,
+    })
+}
+
+/// Authenticates a decoded FluxNode CONFIRM transaction (`ConfirmV5` or `ConfirmV6`)
+/// under exact mainnet C++ v9.1.0 rules using the 5 pinned mainnet benchmarking keys
+/// and explicit state-derived `ConfirmContext`.
+#[total]
+pub fn verify_confirm(
+    raw: &[u8],
+    tx: &Transaction,
+    height: u32,
+    ctx: &ConfirmContext<'_>,
+) -> Result<ConfirmAuthVerdict, Error> {
+    let k0 = MAINNET_BENCHMARKING_PUBKEYS[0];
+    let k1 = MAINNET_BENCHMARKING_PUBKEYS[1];
+    let k2 = MAINNET_BENCHMARKING_PUBKEYS[2];
+    let k3 = MAINNET_BENCHMARKING_PUBKEYS[3];
+    let k4 = MAINNET_BENCHMARKING_PUBKEYS[4];
+    let schedule = [
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[0],
+            pubkey: k0.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[1],
+            pubkey: k1.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[2],
+            pubkey: k2.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[3],
+            pubkey: k3.as_slice(),
+        },
+        TimedPubKey {
+            valid_from: MAINNET_BENCHMARKING_TIMESTAMPS[4],
+            pubkey: k4.as_slice(),
+        },
+    ];
+    verify_confirm_with_benchmark_keys(raw, tx, height, ctx, schedule.as_slice())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1185 @@
+//! Bounded canonical section codec for `shieldedstate::BlockUndo`.
+//!
+//! Format scope:
+//! - Encodes only the shielded undo section representing `shieldedstate::BlockUndo`.
+//! - Performs no outer whole-block undo framing, magic, outer version, checksum,
+//!   or filesystem I/O; the integrator owns the outer versioned undo record.
+//! - Codec failures never return `Error::Invalid` (reserved for consensus rejection)
+//!   and decoding an undo section never confers consensus validity or tip
+//!   publication authority.
+//!
+//! Canonical section layout:
+//!   height[4]               = block height u32 little endian (0 allowed for genesis)
+//!   flags[2]                = u16 little endian:
+//!                               bit 0 (0x0001): sprout_root_changed
+//!                               bit 1 (0x0002): has_replaced_sprout_anchor (requires bit 0)
+//!                               bit 2 (0x0004): sapling_root_changed
+//!                               bit 3 (0x0008): sapling_anchor_existed (requires bit 2)
+//!                               bit 4 (0x0010): prev_sprout_nonempty
+//!                               bit 5 (0x0020): prev_sapling_nonempty
+//!                               bit 6 (0x0040): sprout_pool_changed
+//!                               bit 7 (0x0080): sapling_pool_changed
+//!                               bits 8..=15 (0xff00): reserved (must be 0; nonzero -> Unsupported)
+//!   prev_sprout_pool        = canonical CompactSize u64 (0 <= value <= MAX_MONEY)
+//!   next_sprout_pool?       = present iff bit 6 set; canonical CompactSize u64
+//!                             (0 <= value <= MAX_MONEY, must differ from prev_sprout_pool)
+//!   prev_sapling_pool       = canonical CompactSize u64 (0 <= value <= MAX_MONEY)
+//!   next_sapling_pool?      = present iff bit 7 set; canonical CompactSize u64
+//!                             (0 <= value <= MAX_MONEY, must differ from prev_sapling_pool)
+//!   prev_sprout_frontier?   = present iff bit 4 set; canonical //sprout Frontier
+//!                             (must be non-empty; omitted empty tree uses empty_tree_root)
+//!   next_sprout_frontier?   = present iff bit 0 set; canonical //sprout Frontier
+//!                             (computed root must differ from prev_sprout_root)
+//!   replaced_sprout_anchor? = present iff bit 1 set; canonical //sprout Frontier
+//!                             (computed root must equal next_sprout_root)
+//!   prev_sapling_frontier?  = present iff bit 5 set; canonical //saplingtree Frontier
+//!                             (must be non-empty; omitted empty tree uses empty_tree_root)
+//!   next_sapling_frontier?  = present iff bit 2 set; canonical //saplingtree Frontier
+//!                             (computed root must differ from prev_sapling_root)
+//!   sprout_nf_count         = canonical CompactSize (<= MAX_SPROUT_NULLIFIERS)
+//!   sprout_nullifiers       = sprout_nf_count * 32 raw bytes, strictly ascending
+//!   sapling_nf_count        = canonical CompactSize (<= MAX_SAPLING_NULLIFIERS)
+//!   sapling_nullifiers      = sapling_nf_count * 32 raw bytes, strictly ascending
+//!
+//! Source size calculation per 2,000,000-byte Flux consensus block
+//! (Flux C++ v9.1.0 `consensus/consensus.h:23`, `primitives/transaction.h`,
+//! `flux/Zelcash.h:8-13`, `amount.h:31`; `//params`, `//transaction`, `//sprout`,
+//! `//saplingtree`, `//shieldedstate`):
+//! - Consensus block ceiling: `MAX_BLOCK_BYTES = 2,000,000` bytes.
+//! - Sprout Groth16 `JSDescription` is 1,698 bytes (smaller than legacy PHGR 1,802 bytes)
+//!   and emits `ZC_NUM_JS_INPUTS = 2` nullifiers (32 bytes each):
+//!   `floor(2,000,000 / 1,698) = 1,177` JoinSplits -> at most `2,354` Sprout nullifiers
+//!   (`75,328` bytes).
+//! - Sapling `SpendDescription` is 384 bytes and emits 1 nullifier (32 bytes):
+//!   `floor(2,000,000 / 384) = 5,208` Sapling nullifiers (`166,656` bytes).
+//! - Both compete for the same 2,000,000-byte block, so the joint consensus nullifier
+//!   payload cannot exceed `5,208 * 32 = 166,656` bytes.
+//! - Non-nullifier maximum: `4 (height) + 2 (flags) + 4 * 9 (pools) + 3 * 991 (Sprout
+//!   depth-29 frontiers) + 2 * 1,090 (Sapling depth-32 frontiers) + 3 + 3 (counts) = 5,201`
+//!   bytes. Joint 2 MB consensus worst case is `5,201 + 166,656 = 171,857` bytes.
+//! - Hard codec nullifier caps match `shieldedstate::StageLimits::default_mainnet()`
+//!   (`4,096` Sprout + `8,192` Sapling, strictly above the 2 MB consensus bounds),
+//!   giving an exact tight codec ceiling of:
+//!   `5,201 + 4,096 * 32 + 8,192 * 32 = 398,417` bytes (`<= 1,000,000` section budget).
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use outcome::Error;
+use shieldedstate::{
+    BlockUndo, DEFAULT_MAX_STAGE_SAPLING_NULLIFIERS, DEFAULT_MAX_STAGE_SPROUT_NULLIFIERS,
+    PoolDeltas, ValuePools,
+};
+
+/// Consensus block byte ceiling (`params::MAX_BLOCK_BYTES = 2,000,000`).
+pub const MAX_BLOCK_BYTES: usize = params::MAX_BLOCK_BYTES;
+/// Configured upper budget for one shielded undo section per 2 MB Flux block.
+pub const SECTION_BUDGET_BYTES: usize = 1_000_000;
+
+/// Maximum consensus monetary value in zatoshis (`shieldedstate::MAX_MONEY`).
+pub const MAX_MONEY: i64 = shieldedstate::MAX_MONEY;
+/// Minimum consensus value-pool delta in zatoshis (`shieldedstate::NEG_MAX_MONEY`).
+pub const NEG_MAX_MONEY: i64 = shieldedstate::NEG_MAX_MONEY;
+const MAX_MONEY_U64: u64 = 44_000_000_000_000_000;
+
+/// Maximum Sprout nullifiers that can fit inside one 2 MB Flux consensus block
+/// (`floor(2,000,000 / 1,698) * 2 = 2,354`).
+pub const MAX_CONSENSUS_SPROUT_NULLIFIERS: usize = 2_354;
+/// Maximum Sapling nullifiers that can fit inside one 2 MB Flux consensus block
+/// (`floor(2,000,000 / 384) = 5,208`).
+pub const MAX_CONSENSUS_SAPLING_NULLIFIERS: usize = 5_208;
+
+/// Hard codec ceiling for Sprout nullifiers, aligned with `shieldedstate::StageLimits`.
+pub const MAX_SPROUT_NULLIFIERS: usize = DEFAULT_MAX_STAGE_SPROUT_NULLIFIERS;
+/// Hard codec ceiling for Sapling nullifiers, aligned with `shieldedstate::StageLimits`.
+pub const MAX_SAPLING_NULLIFIERS: usize = DEFAULT_MAX_STAGE_SAPLING_NULLIFIERS;
+/// Width of one Sprout or Sapling nullifier in raw wire byte order.
+pub const NULLIFIER_BYTES: usize = 32;
+
+/// Fixed leading bytes: `height` (4) + `flags` (2).
+pub const FIXED_HEADER_BYTES: usize = 6;
+/// Minimum canonical section length (empty unmodified block with zero pools and no nullifiers).
+pub const MIN_SECTION_BYTES: usize = 10;
+/// Exact tight upper bound across all valid sections under codec caps (`<= 1,000,000`).
+pub const MAX_SECTION_BYTES: usize = 398_417;
+
+/// Flag bit: Sprout commitment root changed in this block (`next_sprout_frontier` present).
+pub const FLAG_SPROUT_ROOT_CHANGED: u16 = 0x0001;
+/// Flag bit: `replaced_sprout_anchor` is `Some` (requires `FLAG_SPROUT_ROOT_CHANGED`).
+pub const FLAG_REPLACED_SPROUT_ANCHOR: u16 = 0x0002;
+/// Flag bit: Sapling commitment root changed in this block (`next_sapling_frontier` present).
+pub const FLAG_SAPLING_ROOT_CHANGED: u16 = 0x0004;
+/// Flag bit: `sapling_anchor_existed` is true (requires `FLAG_SAPLING_ROOT_CHANGED`).
+pub const FLAG_SAPLING_ANCHOR_EXISTED: u16 = 0x0008;
+/// Flag bit: `prev_sprout_frontier` is non-empty and encoded on wire.
+pub const FLAG_PREV_SPROUT_NONEMPTY: u16 = 0x0010;
+/// Flag bit: `prev_sapling_frontier` is non-empty and encoded on wire.
+pub const FLAG_PREV_SAPLING_NONEMPTY: u16 = 0x0020;
+/// Flag bit: `next_pools.sprout != prev_pools.sprout` (`next_sprout_pool` encoded on wire).
+pub const FLAG_SPROUT_POOL_CHANGED: u16 = 0x0040;
+/// Flag bit: `next_pools.sapling != prev_pools.sapling` (`next_sapling_pool` encoded on wire).
+pub const FLAG_SAPLING_POOL_CHANGED: u16 = 0x0080;
+/// Mask of all defined section flag bits; any bit outside this mask fails closed as `Unsupported`.
+pub const FLAGS_KNOWN_MASK: u16 = 0x00ff;
+
+/// Unpacked canonical section flags for one shielded undo section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionFlags {
+    pub sprout_root_changed: bool,
+    pub has_replaced_sprout_anchor: bool,
+    pub sapling_root_changed: bool,
+    pub sapling_anchor_existed: bool,
+    pub prev_sprout_nonempty: bool,
+    pub prev_sapling_nonempty: bool,
+    pub sprout_pool_changed: bool,
+    pub sapling_pool_changed: bool,
+}
+
+// ---- Pure proved flag, monetary, sizing, and pre-allocation rules
+
+/// Canonical Bitcoin/Flux CompactSize width in bytes for `value`.
+#[total]
+pub fn compact_len(value: u64) -> usize
+    ensures exact { result ≡ specs.compact_len value }
+    ensures bounds {
+        (1 ≤ result)
+        × (result ≤ 9)
+        × (value ≤ 65535 → result ≤ 3)
+    }
+{
+    if value < 253 {
+        1
+    } else if value <= 65_535 {
+        3
+    } else if value <= 4_294_967_295 {
+        5
+    } else {
+        9
+    }
+}
+
+#[inline]
+#[total]
+fn opt_compact_len(value: Option<u64>) -> usize
+    ensures exact { result ≡ specs.opt_compact_len value }
+    ensures bounds { result ≤ 9 }
+{
+    match value {
+        None => 0,
+        Some(v) => compact_len(v),
+    }
+}
+
+#[inline]
+#[total]
+fn flag_bit(flag: bool, weight: u16) -> u16
+    ensures exact { result ≡ specs.flag_bit flag weight }
+    ensures bound { result ≤ weight }
+{
+    if flag { weight } else { 0 }
+}
+
+/// Pack canonical section flags into a 16-bit mask (`0..=255`).
+/// Rejects `has_replaced_sprout_anchor` without `sprout_root_changed`, and
+/// `sapling_anchor_existed` without `sapling_root_changed`, as `Error::Malformed`.
+#[total]
+pub fn encode_flags(flags: SectionFlags) -> Result<u16, Error>
+    ensures exact { result ≡ specs.encode_flags flags }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !flags.sprout_root_changed && flags.has_replaced_sprout_anchor {
+        return Err(Error::Malformed);
+    }
+    if !flags.sapling_root_changed && flags.sapling_anchor_existed {
+        return Err(Error::Malformed);
+    }
+    let b0 = flag_bit(flags.sprout_root_changed, FLAG_SPROUT_ROOT_CHANGED);
+    let b1 = flag_bit(flags.has_replaced_sprout_anchor, FLAG_REPLACED_SPROUT_ANCHOR);
+    let b2 = flag_bit(flags.sapling_root_changed, FLAG_SAPLING_ROOT_CHANGED);
+    let b3 = flag_bit(flags.sapling_anchor_existed, FLAG_SAPLING_ANCHOR_EXISTED);
+    let b4 = flag_bit(flags.prev_sprout_nonempty, FLAG_PREV_SPROUT_NONEMPTY);
+    let b5 = flag_bit(flags.prev_sapling_nonempty, FLAG_PREV_SAPLING_NONEMPTY);
+    let b6 = flag_bit(flags.sprout_pool_changed, FLAG_SPROUT_POOL_CHANGED);
+    let b7 = flag_bit(flags.sapling_pool_changed, FLAG_SAPLING_POOL_CHANGED);
+    Ok(((((((b0 + b1) + b2) + b3) + b4) + b5) + b6) + b7)
+}
+
+/// Unpack and validate a 16-bit section flag mask.
+/// Fails closed with `Error::Unsupported` on any reserved high bit (`>= 256`),
+/// and `Error::Malformed` on contradictory anchor preimage flags.
+#[total]
+pub fn decode_flags(raw: u16) -> Result<SectionFlags, Error>
+    ensures exact { result ≡ specs.decode_flags raw }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if raw >= 256 {
+        return Err(Error::Unsupported);
+    }
+    let sprout_root_changed = (raw % 2) == 1;
+    let has_replaced_sprout_anchor = ((raw / 2) % 2) == 1;
+    let sapling_root_changed = ((raw / 4) % 2) == 1;
+    let sapling_anchor_existed = ((raw / 8) % 2) == 1;
+    let prev_sprout_nonempty = ((raw / 16) % 2) == 1;
+    let prev_sapling_nonempty = ((raw / 32) % 2) == 1;
+    let sprout_pool_changed = ((raw / 64) % 2) == 1;
+    let sapling_pool_changed = ((raw / 128) % 2) == 1;
+    if !sprout_root_changed && has_replaced_sprout_anchor {
+        return Err(Error::Malformed);
+    }
+    if !sapling_root_changed && sapling_anchor_existed {
+        return Err(Error::Malformed);
+    }
+    Ok(SectionFlags {
+        sprout_root_changed,
+        has_replaced_sprout_anchor,
+        sapling_root_changed,
+        sapling_anchor_existed,
+        prev_sprout_nonempty,
+        prev_sapling_nonempty,
+        sprout_pool_changed,
+        sapling_pool_changed,
+    })
+}
+
+/// Reports whether a shielded pool balance lies within consensus `0..=MAX_MONEY`.
+#[total]
+pub fn pool_in_range(value: i64) -> bool
+    ensures { result ≡ specs.pool_in_range value }
+{
+    value >= 0 && value <= MAX_MONEY
+}
+
+/// Validates monetary bounds (`0..=MAX_MONEY`) and exact pool delta consistency
+/// (`delta == next - prev`), returning `Ok(next != prev)`.
+#[total]
+pub fn check_pool_transition(prev: i64, next: i64, delta: i64) -> Result<bool, Error>
+    ensures exact { result ≡ specs.check_pool_transition prev next delta }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !pool_in_range(prev) || !pool_in_range(next) {
+        return Err(Error::Malformed);
+    }
+    if delta != next - prev {
+        return Err(Error::Malformed);
+    }
+    Ok(next != prev)
+}
+
+/// Validates decoded pool balances and derives `(prev, next, delta)`.
+/// Rejects out-of-range amounts as `Error::Malformed` and redundant `Some(prev)`
+/// (unchanged pool marked changed) as `Error::NonCanonical`.
+#[total]
+pub fn decode_pool_transition(
+    prev_raw: u64,
+    next_raw: Option<u64>,
+) -> Result<(i64, i64, i64), Error>
+    ensures exact { result ≡ specs.decode_pool_transition prev_raw next_raw }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if prev_raw > MAX_MONEY_U64 {
+        return Err(Error::Malformed);
+    }
+    let prev = prev_raw as i64;
+    match next_raw {
+        None => Ok((prev, prev, 0)),
+        Some(raw_next) => {
+            if raw_next > MAX_MONEY_U64 {
+                return Err(Error::Malformed);
+            }
+            if raw_next == prev_raw {
+                return Err(Error::NonCanonical);
+            }
+            let next = raw_next as i64;
+            Ok((prev, next, next - prev))
+        }
+    }
+}
+
+/// Verify that `count` 32-byte nullifiers stay within `max_count` and fit together
+/// with at least `min_trailing` following bytes inside `remaining` before allocation.
+#[total]
+pub fn check_nullifiers_fit(
+    count: usize,
+    max_count: usize,
+    min_trailing: usize,
+    remaining: usize,
+) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_nullifiers_fit count max_count min_trailing remaining }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_count > MAX_SAPLING_NULLIFIERS || min_trailing > FIXED_HEADER_BYTES {
+        return Err(Error::Limit);
+    }
+    if count > max_count {
+        return Err(Error::Limit);
+    }
+    let needed = (count * NULLIFIER_BYTES) + min_trailing;
+    if remaining < needed {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+/// Compute exact canonical encoded section length from bounded component sizes.
+#[total]
+pub fn section_encoded_len(
+    prev_sprout_pool: u64,
+    next_sprout_pool: Option<u64>,
+    prev_sapling_pool: u64,
+    next_sapling_pool: Option<u64>,
+    prev_sprout_frontier_len: usize,
+    next_sprout_frontier_len: usize,
+    replaced_sprout_anchor_len: usize,
+    prev_sapling_frontier_len: usize,
+    next_sapling_frontier_len: usize,
+    sprout_nf_count: usize,
+    sapling_nf_count: usize,
+) -> Result<usize, Error>
+    ensures exact {
+        result ≡ specs.section_encoded_len
+            prev_sprout_pool next_sprout_pool
+            prev_sapling_pool next_sapling_pool
+            prev_sprout_frontier_len next_sprout_frontier_len replaced_sprout_anchor_len
+            prev_sapling_frontier_len next_sapling_frontier_len
+            sprout_nf_count sapling_nf_count
+    }
+    ensures bounds {
+        elim result [
+            | Ok len ↦ (10 ≤ len) × (len ≤ 398417)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if prev_sprout_frontier_len > sprout::MAX_ENCODED_BYTES
+        || next_sprout_frontier_len > sprout::MAX_ENCODED_BYTES
+        || replaced_sprout_anchor_len > sprout::MAX_ENCODED_BYTES
+        || prev_sapling_frontier_len > saplingtree::MAX_ENCODED_BYTES
+        || next_sapling_frontier_len > saplingtree::MAX_ENCODED_BYTES
+        || sprout_nf_count > MAX_SPROUT_NULLIFIERS
+        || sapling_nf_count > MAX_SAPLING_NULLIFIERS
+    {
+        return Err(Error::Limit);
+    }
+    let total = FIXED_HEADER_BYTES
+        + compact_len(prev_sprout_pool)
+        + opt_compact_len(next_sprout_pool)
+        + compact_len(prev_sapling_pool)
+        + opt_compact_len(next_sapling_pool)
+        + prev_sprout_frontier_len
+        + next_sprout_frontier_len
+        + replaced_sprout_anchor_len
+        + prev_sapling_frontier_len
+        + next_sapling_frontier_len
+        + compact_len(sprout_nf_count as u64)
+        + (sprout_nf_count * NULLIFIER_BYTES)
+        + compact_len(sapling_nf_count as u64)
+        + (sapling_nf_count * NULLIFIER_BYTES);
+    Ok(total)
+}
+
+// ---- Checked error, wire, allocation, and frontier helpers
+
+#[total]
+fn non_invalid(err: Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+#[total]
+fn read_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u16(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u32(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_hash(bytes: &[u8], cursor: &mut usize) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_hash(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_compact(bytes: &[u8], cursor: &mut usize) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::compact(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_count(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok n ↦ n ≤ limit
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match wire::count(bytes, cursor, limit) {
+        Ok(n) => {
+            if n > limit {
+                return Err(Error::Limit);
+            }
+            Ok(n)
+        }
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn reserve_exact_bytes(out: &mut Vec<u8>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_exact_hashes(out: &mut Vec<[u8; 32]>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn extend_bytes(out: &mut Vec<u8>, slice: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_extend_from_copies(slice) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn push_hash(out: &mut Vec<[u8; 32]>, item: [u8; 32]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(item) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn opt_bytes_eq(a: Option<&Vec<u8>>, b: &[u8]) -> bool {
+    match a {
+        Some(v) => bytes_eq(v.as_slice(), b),
+        None => false,
+    }
+}
+
+#[total]
+fn opt_hash_eq(a: Option<[u8; 32]>, b: Option<[u8; 32]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[total]
+fn hash_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    for i in 0usize..32 {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+#[total]
+fn is_strictly_ascending_hashes(items: &[[u8; 32]]) -> bool {
+    if items.len() < 2 {
+        return true;
+    }
+    for i in 1..items.len() {
+        if !hash_lt(&items[i - 1], &items[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn sprout_frontier_root(frontier: &sprout::Frontier) -> [u8; 32] {
+    if frontier.is_empty() {
+        sprout::empty_tree_root()
+    } else {
+        frontier.root()
+    }
+}
+
+#[total]
+fn sapling_frontier_root(frontier: &saplingtree::Frontier) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if frontier.is_empty() {
+        return Ok(saplingtree::empty_tree_root());
+    }
+    match frontier.root() {
+        Ok(root) => Ok(root),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn encode_sprout_frontier(frontier: &sprout::Frontier) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (3 ≤ length bytes) × (length bytes ≤ 991)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let expected = frontier.encoded_len();
+    let encoded = match frontier.encode() {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(non_invalid(err)),
+    };
+    if encoded.len() != expected
+        || encoded.len() < sprout::MIN_ENCODED_BYTES
+        || encoded.len() > sprout::MAX_ENCODED_BYTES
+    {
+        return Err(Error::Malformed);
+    }
+    Ok(encoded)
+}
+
+#[total]
+fn encode_sapling_frontier(frontier: &saplingtree::Frontier) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (3 ≤ length bytes) × (length bytes ≤ 1090)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let expected = frontier.encoded_len();
+    let encoded = match frontier.encode() {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(non_invalid(err)),
+    };
+    if encoded.len() != expected
+        || encoded.len() < saplingtree::MIN_ENCODED_BYTES
+        || encoded.len() > saplingtree::MAX_ENCODED_BYTES
+    {
+        return Err(Error::Malformed);
+    }
+    Ok(encoded)
+}
+
+#[total]
+fn decode_sprout_frontier(bytes: &[u8], cursor: &mut usize) -> Result<sprout::Frontier, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match sprout::Frontier::decode(bytes, cursor) {
+        Ok(frontier) => Ok(frontier),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn decode_sapling_frontier(
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<saplingtree::Frontier, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match saplingtree::Frontier::decode(bytes, cursor) {
+        Ok(frontier) => Ok(frontier),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn pool_u64(value: i64) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match u64::try_from(value) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Malformed),
+    }
+}
+
+#[total]
+fn opt_vec_len(opt: Option<&Vec<u8>>) -> usize {
+    match opt {
+        Some(v) => v.len(),
+        None => 0,
+    }
+}
+
+// ---- Pass 1: validation, deduplicated root verification, and exact sizing
+
+#[derive(Drop)]
+struct PreparedEncode {
+    flags: u16,
+    prev_sprout_pool: u64,
+    next_sprout_pool: Option<u64>,
+    prev_sapling_pool: u64,
+    next_sapling_pool: Option<u64>,
+    prev_sprout_bytes: Option<Vec<u8>>,
+    next_sprout_bytes: Option<Vec<u8>>,
+    replaced_sprout_bytes: Option<Vec<u8>>,
+    prev_sapling_bytes: Option<Vec<u8>>,
+    next_sapling_bytes: Option<Vec<u8>>,
+}
+
+#[total]
+fn prepare_encode(undo: &BlockUndo) -> Result<(PreparedEncode, usize), Error>
+    ensures {
+        elim result [
+            | Ok pair ↦ (10 ≤ pair.1) × (pair.1 ≤ 398417)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    // 1. Validate monetary bounds and exact pool delta arithmetic first (O(1)).
+    let sprout_pool_changed = check_pool_transition(
+        undo.prev_pools.sprout,
+        undo.next_pools.sprout,
+        undo.pool_deltas.sprout,
+    )?;
+    let sapling_pool_changed = check_pool_transition(
+        undo.prev_pools.sapling,
+        undo.next_pools.sapling,
+        undo.pool_deltas.sapling,
+    )?;
+    let prev_sprout_pool = pool_u64(undo.prev_pools.sprout)?;
+    let next_sprout_pool = if sprout_pool_changed {
+        Some(pool_u64(undo.next_pools.sprout)?)
+    } else {
+        None
+    };
+    let prev_sapling_pool = pool_u64(undo.prev_pools.sapling)?;
+    let next_sapling_pool = if sapling_pool_changed {
+        Some(pool_u64(undo.next_pools.sapling)?)
+    } else {
+        None
+    };
+
+    // 2. Pack and validate canonical section flags.
+    let prev_sprout_nonempty = !undo.prev_sprout_frontier.is_empty();
+    let prev_sapling_nonempty = !undo.prev_sapling_frontier.is_empty();
+    let has_replaced_sprout_anchor = undo.replaced_sprout_anchor.is_some();
+    let flags = encode_flags(SectionFlags {
+        sprout_root_changed: undo.sprout_root_changed,
+        has_replaced_sprout_anchor,
+        sapling_root_changed: undo.sapling_root_changed,
+        sapling_anchor_existed: undo.sapling_anchor_existed,
+        prev_sprout_nonempty,
+        prev_sapling_nonempty,
+        sprout_pool_changed,
+        sapling_pool_changed,
+    })?;
+
+    // 3. Enforce nullifier count bounds and strict ascending order (no duplicates).
+    let sprout_nf_count = undo.sprout_nullifiers.len();
+    let sapling_nf_count = undo.sapling_nullifiers.len();
+    if sprout_nf_count > MAX_SPROUT_NULLIFIERS || sapling_nf_count > MAX_SAPLING_NULLIFIERS {
+        return Err(Error::Limit);
+    }
+    if !is_strictly_ascending_hashes(undo.sprout_nullifiers.as_slice())
+        || !is_strictly_ascending_hashes(undo.sapling_nullifiers.as_slice())
+    {
+        return Err(Error::Malformed);
+    }
+
+    // 4. Cheap structural frontier and root consistency checks before hashing.
+    if !undo.prev_sprout_frontier.is_canonical_shape()
+        || !undo.next_sprout_frontier.is_canonical_shape()
+        || !undo.prev_sapling_frontier.is_canonical_shape()
+        || !undo.next_sapling_frontier.is_canonical_shape()
+    {
+        return Err(Error::NonCanonical);
+    }
+    if let Some(rep) = undo.replaced_sprout_anchor.as_ref() {
+        if !rep.is_canonical_shape() {
+            return Err(Error::NonCanonical);
+        }
+    }
+
+    if undo.sprout_root_changed {
+        if undo.next_sprout_root == undo.prev_sprout_root {
+            return Err(Error::Malformed);
+        }
+    } else if undo.next_sprout_root != undo.prev_sprout_root
+        || undo.prev_sprout_frontier.len() != undo.next_sprout_frontier.len()
+        || undo.prev_sprout_frontier.parents_len() != undo.next_sprout_frontier.parents_len()
+        || !opt_hash_eq(undo.prev_sprout_frontier.last(), undo.next_sprout_frontier.last())
+    {
+        return Err(Error::Malformed);
+    }
+
+    if undo.sapling_root_changed {
+        if undo.next_sapling_root == undo.prev_sapling_root {
+            return Err(Error::Malformed);
+        }
+    } else if undo.next_sapling_root != undo.prev_sapling_root
+        || undo.prev_sapling_frontier.len() != undo.next_sapling_frontier.len()
+        || undo.prev_sapling_frontier.parents_len() != undo.next_sapling_frontier.parents_len()
+        || !opt_hash_eq(undo.prev_sapling_frontier.last(), undo.next_sapling_frontier.last())
+    {
+        return Err(Error::Malformed);
+    }
+
+    // 5. Verify Sprout snapshots and roots without redundant recomputation.
+    let prev_sprout_bytes = if prev_sprout_nonempty {
+        if undo.prev_sprout_frontier.root() != undo.prev_sprout_root {
+            return Err(Error::Malformed);
+        }
+        Some(encode_sprout_frontier(&undo.prev_sprout_frontier)?)
+    } else {
+        if undo.prev_sprout_root != sprout::empty_tree_root() {
+            return Err(Error::Malformed);
+        }
+        None
+    };
+
+    let (next_sprout_bytes, replaced_sprout_bytes) = if undo.sprout_root_changed {
+        if sprout_frontier_root(&undo.next_sprout_frontier) != undo.next_sprout_root {
+            return Err(Error::Malformed);
+        }
+        let next_enc = encode_sprout_frontier(&undo.next_sprout_frontier)?;
+        let rep_enc = match undo.replaced_sprout_anchor.as_ref() {
+            None => None,
+            Some(rep) => {
+                let enc = encode_sprout_frontier(rep)?;
+                if !bytes_eq(enc.as_slice(), next_enc.as_slice())
+                    && sprout_frontier_root(rep) != undo.next_sprout_root
+                {
+                    return Err(Error::Malformed);
+                }
+                Some(enc)
+            }
+        };
+        (Some(next_enc), rep_enc)
+    } else {
+        if prev_sprout_nonempty {
+            let next_enc = encode_sprout_frontier(&undo.next_sprout_frontier)?;
+            if !opt_bytes_eq(prev_sprout_bytes.as_ref(), next_enc.as_slice()) {
+                return Err(Error::Malformed);
+            }
+        }
+        (None, None)
+    };
+
+    // 6. Verify Sapling snapshots and roots, skipping empty trees and unchanged next tree.
+    let prev_sapling_bytes = if prev_sapling_nonempty {
+        let computed = sapling_frontier_root(&undo.prev_sapling_frontier)?;
+        if computed != undo.prev_sapling_root {
+            return Err(Error::Malformed);
+        }
+        Some(encode_sapling_frontier(&undo.prev_sapling_frontier)?)
+    } else {
+        if undo.prev_sapling_root != saplingtree::empty_tree_root() {
+            return Err(Error::Malformed);
+        }
+        None
+    };
+
+    let next_sapling_bytes = if undo.sapling_root_changed {
+        let computed = sapling_frontier_root(&undo.next_sapling_frontier)?;
+        if computed != undo.next_sapling_root {
+            return Err(Error::Malformed);
+        }
+        Some(encode_sapling_frontier(&undo.next_sapling_frontier)?)
+    } else {
+        if prev_sapling_nonempty {
+            let next_enc = encode_sapling_frontier(&undo.next_sapling_frontier)?;
+            if !opt_bytes_eq(prev_sapling_bytes.as_ref(), next_enc.as_slice()) {
+                return Err(Error::Malformed);
+            }
+        }
+        None
+    };
+
+    // 7. Compute exact total canonical byte length and verify section bounds.
+    let total_len = section_encoded_len(
+        prev_sprout_pool,
+        next_sprout_pool,
+        prev_sapling_pool,
+        next_sapling_pool,
+        opt_vec_len(prev_sprout_bytes.as_ref()),
+        opt_vec_len(next_sprout_bytes.as_ref()),
+        opt_vec_len(replaced_sprout_bytes.as_ref()),
+        opt_vec_len(prev_sapling_bytes.as_ref()),
+        opt_vec_len(next_sapling_bytes.as_ref()),
+        sprout_nf_count,
+        sapling_nf_count,
+    )?;
+
+    let prep = PreparedEncode {
+        flags,
+        prev_sprout_pool,
+        next_sprout_pool,
+        prev_sapling_pool,
+        next_sapling_pool,
+        prev_sprout_bytes,
+        next_sprout_bytes,
+        replaced_sprout_bytes,
+        prev_sapling_bytes,
+        next_sapling_bytes,
+    };
+    Ok((prep, total_len))
+}
+
+/// Validates `undo` and returns its exact canonical encoded section length in bytes.
+#[total]
+pub fn encoded_len(undo: &BlockUndo) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok len ↦ (10 ≤ len) × (len ≤ 398417)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let (_, total_len) = prepare_encode(undo)?;
+    Ok(total_len)
+}
+
+// ---- Pass 2: canonical bounded encoder
+
+/// Encodes `undo` into its bounded canonical shielded undo section bytes.
+///
+/// Validates pool balances and deltas, flag consistency, canonical Sprout and
+/// Sapling frontiers and roots (skipping empty-tree and unchanged-next-tree
+/// recomputation), strict nullifier order without duplicates, and exact section
+/// length bounds before reserving the output buffer.
+#[total]
+pub fn encode(undo: &BlockUndo) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (10 ≤ length bytes) × (length bytes ≤ 398417)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let (prep, total_len) = prepare_encode(undo)?;
+    let mut out = Vec::new();
+    reserve_exact_bytes(&mut out, total_len)?;
+
+    extend_bytes(&mut out, undo.height.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, prep.flags.to_le_bytes().as_slice())?;
+
+    wire::put_compact(&mut out, prep.prev_sprout_pool);
+    if let Some(next_sp) = prep.next_sprout_pool {
+        wire::put_compact(&mut out, next_sp);
+    }
+    wire::put_compact(&mut out, prep.prev_sapling_pool);
+    if let Some(next_za) = prep.next_sapling_pool {
+        wire::put_compact(&mut out, next_za);
+    }
+
+    if let Some(b) = prep.prev_sprout_bytes.as_ref() {
+        extend_bytes(&mut out, b.as_slice())?;
+    }
+    if let Some(b) = prep.next_sprout_bytes.as_ref() {
+        extend_bytes(&mut out, b.as_slice())?;
+    }
+    if let Some(b) = prep.replaced_sprout_bytes.as_ref() {
+        extend_bytes(&mut out, b.as_slice())?;
+    }
+    if let Some(b) = prep.prev_sapling_bytes.as_ref() {
+        extend_bytes(&mut out, b.as_slice())?;
+    }
+    if let Some(b) = prep.next_sapling_bytes.as_ref() {
+        extend_bytes(&mut out, b.as_slice())?;
+    }
+
+    wire::put_compact(&mut out, undo.sprout_nullifiers.len() as u64);
+    for nf in undo.sprout_nullifiers.as_slice() {
+        extend_bytes(&mut out, nf.as_slice())?;
+    }
+    wire::put_compact(&mut out, undo.sapling_nullifiers.len() as u64);
+    for nf in undo.sapling_nullifiers.as_slice() {
+        extend_bytes(&mut out, nf.as_slice())?;
+    }
+
+    if out.len() != total_len || out.len() < MIN_SECTION_BYTES {
+        return Err(Error::Malformed);
+    }
+    if out.len() > MAX_SECTION_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+// ---- Bounded canonical decoder
+
+#[total]
+fn decode_nullifiers(
+    bytes: &[u8],
+    cursor: &mut usize,
+    count: usize,
+    max_count: usize,
+) -> Result<Vec<[u8; 32]>, Error>
+    ensures {
+        elim result [
+            | Ok items ↦ length items ≤ max_count
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if count > max_count {
+        return Err(Error::Limit);
+    }
+    let mut out = Vec::new();
+    if count > 0 {
+        reserve_exact_hashes(&mut out, count)?;
+    }
+    let mut prev: Option<[u8; 32]> = None;
+    for _ in 0..count {
+        let nf = read_hash(bytes, cursor)?;
+        if let Some(p) = prev {
+            if !hash_lt(&p, &nf) {
+                return Err(Error::Malformed);
+            }
+        }
+        prev = Some(nf);
+        push_hash(&mut out, nf)?;
+    }
+    if out.len() != count || out.len() > max_count {
+        return Err(Error::Malformed);
+    }
+    Ok(out)
+}
+
+/// Decodes a bounded canonical shielded undo section into `shieldedstate::BlockUndo`.
+///
+/// Enforces section byte ceiling, canonical `//wire` CompactSize, flag validity
+/// and fail-closed reserved bits, monetary bounds and canonical pool change flags,
+/// canonical `//sprout` and `//saplingtree` frontiers and derived roots without
+/// unnecessary empty or unchanged-tree recomputation, pre-allocation nullifier
+/// bounds, strictly ascending non-duplicate nullifiers, and exact byte consumption.
+/// Never returns `Error::Invalid`.
+#[total]
+pub fn decode(bytes: &[u8]) -> Result<BlockUndo, Error>
+    ensures {
+        elim result [
+            | Ok undo ↦
+                (10 ≤ length bytes.now)
+                × (length bytes.now ≤ 398417)
+                × (length undo.sprout_nullifiers ≤ 4096)
+                × (length undo.sapling_nullifiers ≤ 8192)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if bytes.len() > MAX_SECTION_BYTES {
+        return Err(Error::Limit);
+    }
+
+    let mut cursor: usize = 0;
+    let height = read_u32(bytes, &mut cursor)?;
+    let raw_flags = read_u16(bytes, &mut cursor)?;
+    let flags = decode_flags(raw_flags)?;
+
+    // Decode pools and derive exact deltas.
+    let prev_sprout_raw = read_compact(bytes, &mut cursor)?;
+    let next_sprout_raw = if flags.sprout_pool_changed {
+        Some(read_compact(bytes, &mut cursor)?)
+    } else {
+        None
+    };
+    let (prev_sprout_pool, next_sprout_pool, sprout_delta) =
+        decode_pool_transition(prev_sprout_raw, next_sprout_raw)?;
+
+    let prev_sapling_raw = read_compact(bytes, &mut cursor)?;
+    let next_sapling_raw = if flags.sapling_pool_changed {
+        Some(read_compact(bytes, &mut cursor)?)
+    } else {
+        None
+    };
+    let (prev_sapling_pool, next_sapling_pool, sapling_delta) =
+        decode_pool_transition(prev_sapling_raw, next_sapling_raw)?;
+
+    // Decode Sprout frontiers and compute roots without redundant hashing.
+    let (prev_sprout_frontier, prev_sprout_root) = if flags.prev_sprout_nonempty {
+        let f = decode_sprout_frontier(bytes, &mut cursor)?;
+        if f.is_empty() {
+            return Err(Error::NonCanonical);
+        }
+        let r = f.root();
+        (f, r)
+    } else {
+        (sprout::Frontier::new(), sprout::empty_tree_root())
+    };
+
+    let (next_sprout_frontier, next_sprout_root, replaced_sprout_anchor) =
+        if flags.sprout_root_changed {
+            let next_start = cursor;
+            let next_f = decode_sprout_frontier(bytes, &mut cursor)?;
+            let next_end = cursor;
+            let next_r = sprout_frontier_root(&next_f);
+            if next_r == prev_sprout_root {
+                return Err(Error::Malformed);
+            }
+            let replaced = if flags.has_replaced_sprout_anchor {
+                let rep_start = cursor;
+                let rep_f = decode_sprout_frontier(bytes, &mut cursor)?;
+                let rep_end = cursor;
+                let same_as_next = match (
+                    bytes.get(rep_start..rep_end),
+                    bytes.get(next_start..next_end),
+                ) {
+                    (Some(a), Some(b)) => bytes_eq(a, b),
+                    _ => false,
+                };
+                if !same_as_next && sprout_frontier_root(&rep_f) != next_r {
+                    return Err(Error::Malformed);
+                }
+                Some(rep_f)
+            } else {
+                None
+            };
+            (next_f, next_r, replaced)
+        } else {
+            (prev_sprout_frontier, prev_sprout_root, None)
+        };
+
+    // Decode Sapling frontiers and compute roots, skipping empty and unchanged-next trees.
+    let (prev_sapling_frontier, prev_sapling_root) = if flags.prev_sapling_nonempty {
+        let f = decode_sapling_frontier(bytes, &mut cursor)?;
+        if f.is_empty() {
+            return Err(Error::NonCanonical);
+        }
+        let r = sapling_frontier_root(&f)?;
+        (f, r)
+    } else {
+        (saplingtree::Frontier::new(), saplingtree::empty_tree_root())
+    };
+
+    let (next_sapling_frontier, next_sapling_root) = if flags.sapling_root_changed {
+        let next_f = decode_sapling_frontier(bytes, &mut cursor)?;
+        let next_r = sapling_frontier_root(&next_f)?;
+        if next_r == prev_sapling_root {
+            return Err(Error::Malformed);
+        }
+        (next_f, next_r)
+    } else {
+        (prev_sapling_frontier, prev_sapling_root)
+    };
+
+    // Decode Sprout nullifiers with strict pre-allocation byte bounds (leaving >= 1 byte for sapling count).
+    let sprout_nf_count = read_count(bytes, &mut cursor, MAX_SPROUT_NULLIFIERS)?;
+    let rem_sprout = match bytes.len().checked_sub(cursor) {
+        Some(r) => r,
+        None => return Err(Error::Incomplete),
+    };
+    check_nullifiers_fit(sprout_nf_count, MAX_SPROUT_NULLIFIERS, 1, rem_sprout)?;
+    let sprout_nullifiers =
+        decode_nullifiers(bytes, &mut cursor, sprout_nf_count, MAX_SPROUT_NULLIFIERS)?;
+
+    // Decode Sapling nullifiers with exact remaining-byte check before allocation.
+    let sapling_nf_count = read_count(bytes, &mut cursor, MAX_SAPLING_NULLIFIERS)?;
+    let rem_sapling = match bytes.len().checked_sub(cursor) {
+        Some(r) => r,
+        None => return Err(Error::Incomplete),
+    };
+    check_nullifiers_fit(sapling_nf_count, MAX_SAPLING_NULLIFIERS, 0, rem_sapling)?;
+    let exact_sapling_bytes = sapling_nf_count * NULLIFIER_BYTES;
+    if rem_sapling != exact_sapling_bytes {
+        return Err(Error::Malformed);
+    }
+    let sapling_nullifiers =
+        decode_nullifiers(bytes, &mut cursor, sapling_nf_count, MAX_SAPLING_NULLIFIERS)?;
+
+    // Enforce exact consumption and output bounds.
+    if cursor < MIN_SECTION_BYTES || cursor != bytes.len() {
+        return Err(Error::Malformed);
+    }
+    if bytes.len() > MAX_SECTION_BYTES {
+        return Err(Error::Limit);
+    }
+    if sprout_nullifiers.len() > MAX_SPROUT_NULLIFIERS
+        || sapling_nullifiers.len() > MAX_SAPLING_NULLIFIERS
+    {
+        return Err(Error::Limit);
+    }
+
+    Ok(BlockUndo {
+        height,
+        prev_pools: ValuePools {
+            sprout: prev_sprout_pool,
+            sapling: prev_sapling_pool,
+        },
+        next_pools: ValuePools {
+            sprout: next_sprout_pool,
+            sapling: next_sapling_pool,
+        },
+        pool_deltas: PoolDeltas {
+            sprout: sprout_delta,
+            sapling: sapling_delta,
+        },
+        prev_sprout_frontier,
+        prev_sprout_root,
+        next_sprout_frontier,
+        next_sprout_root,
+        sprout_root_changed: flags.sprout_root_changed,
+        replaced_sprout_anchor,
+        prev_sapling_frontier,
+        prev_sapling_root,
+        next_sapling_frontier,
+        next_sapling_root,
+        sapling_root_changed: flags.sapling_root_changed,
+        sapling_anchor_existed: flags.sapling_anchor_existed,
+        sprout_nullifiers,
+        sapling_nullifiers,
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,173 @@
+//! Rebuild the active state and lookup index from the origin. This is also
+//! the validation boundary for a data directory copied from another host.
+use crate::{Catalog, read_pair, read_row};
+use connect::{Chain, Extension};
+use manifest::Receipt;
+use outcome::Error;
+use std::fs::File;
+
+#[total]
+pub(crate) fn adjacent(
+    parent: u64, height: u32, prior_height: u32, seq: u64, prior_seq: u64,
+) -> bool
+    ensures { result ≡ specs.adjacent parent height prior_height seq prior_seq }
+{
+    parent == prior_seq && prior_height.checked_add(1) == Some(height)
+        && prior_seq.checked_add(1) == Some(seq)
+}
+
+pub(crate) fn following(
+    prev: &Receipt, next: &Extension<'_>,
+) -> Result<(Receipt, Vec<u8>), Error> {
+    on_parent(prev, prev, next)
+}
+
+/// Keep the physical append chain and the logical parent chain distinct.
+pub(crate) fn on_parent(
+    prev: &Receipt, parent: &Receipt, next: &Extension<'_>,
+) -> Result<(Receipt, Vec<u8>), Error> {
+    let h = next.ancestor();
+    if parent.sequence > prev.sequence || h.prev != parent.tip
+        || parent.height.checked_add(1) != Some(h.height) {
+        return Err(Error::Stale);
+    }
+    let sequence = prev.sequence.checked_add(1).ok_or(Error::Limit)?;
+    if !manifest::sequence_ok(sequence) { return Err(Error::Limit); }
+    let mut pair = Vec::new();
+    segment::append_block(&mut pair, h.height, &h.id, next.raw())?;
+    let split = prev.end.checked_add(pair.len() as u64).ok_or(Error::Limit)?;
+    segment::append_undo(&mut pair, h.height, &h.id, next.undo())?;
+    let end = prev.end.checked_add(pair.len() as u64).ok_or(Error::Limit)?;
+    if end > manifest::FILE_LIMIT { return Err(Error::Limit); }
+    let row = Receipt {
+        sequence, parent: parent.sequence, height: h.height, start: prev.end, split, end,
+        tip: h.id, work: next.work(), state: next.state(),
+        records: digest::sha256d(&pair), previous: prev.checksum()?,
+    };
+    row.follows(Some(prev))?;
+    Ok((row, pair))
+}
+
+fn replay_origin(row: &Receipt, pair: &[u8]) -> Result<Chain, Error> {
+    row.follows(None)?;
+    let (raw, undo) = row.unpack(pair)?;
+    let ready = connect::origin(raw)?;
+    if ready.ancestor().id != row.tip || ready.work() != row.work
+        || ready.state() != row.state || ready.undo() != undo {
+        return Err(Error::Corrupt);
+    }
+    Chain::new(&ready)
+}
+
+pub(crate) fn replay_next(
+    chain: &mut Chain, row: &Receipt, pair: &[u8], now: u64, active: u32,
+) -> Result<(), Error> {
+    let (raw, undo) = row.unpack(pair)?;
+    let view = block::decode(raw)?;
+    let ready = chain.stage_on_branch(&view, now, active)?;
+    if ready.ancestor().id != row.tip || ready.ancestor().height != row.height
+        || ready.work() != row.work || ready.state() != row.state || ready.undo() != undo {
+        return Err(Error::Corrupt);
+    }
+    chain.apply(ready)
+}
+
+/// A reversal can resolve only the specific active prefix below the tip.
+#[derive(Clone, Copy)]
+struct Parents<'a> {
+    index: &'a File,
+    records: &'a File,
+    catalog: &'a Catalog,
+    height: u32,
+}
+
+impl<'a> undoref::CoinSource for Parents<'a> {
+    #[total]
+    fn tip_height(&self) -> u32 { self.height }
+
+    #[unconfined]
+    fn ancestor_block(&self, height: u32) -> Result<undoref::AncestorBlock, Error> {
+        if height > self.height { return Err(Error::Incomplete); }
+        let row = self.catalog.lookup(self.index, height)?;
+        let pair = read_pair(self.records, &row)?;
+        let (raw, _) = row.unpack(&pair)?;
+        let mut bytes = Vec::new();
+        bytes.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
+        Ok(undoref::AncestorBlock { height, block_id: row.tip, raw: bytes })
+    }
+}
+
+fn bound(chain: &Chain, row: &Receipt) -> bool {
+    chain.tip().height == row.height && chain.tip().id == row.tip
+        && chain.state() == row.state && chain.work() == row.work
+}
+
+/// Reverse each transition through its exact authenticated parent. An error
+/// after the first disconnect requires replay before further use.
+#[unconfined]
+pub(crate) fn rewind_to(
+    index: &File, records: &File, chain: &mut Chain, catalog: &mut Catalog,
+    current: &Receipt, height: u32,
+) -> Result<Receipt, Error> {
+    // The caller checks reorg depth before leaving a published branch.
+    // An abandoned, unpublished batch may need to undo its entire suffix.
+    if height > current.height { return Err(Error::Stale); }
+    let mut row = *current;
+    if !bound(chain, &row) || catalog.lookup(index, row.height)? != row {
+        return Err(Error::Corrupt);
+    }
+    for _ in height..current.height {
+        let prior = row.height.checked_sub(1).ok_or(Error::Corrupt)?;
+        let parent = catalog.lookup(index, prior)?;
+        if row.parent != parent.sequence { return Err(Error::Corrupt); }
+        let pair = read_pair(records, &row)?;
+        let (_, undo) = row.unpack(&pair)?;
+        let source = Parents { index, records, catalog, height: prior };
+        chain.rewind(undo, &parent.state, &parent.work, &source)
+            .map_err(segment::classify_committed_error)?;
+        if !bound(chain, &parent) { return Err(Error::Corrupt); }
+        catalog.pop_tip(&row)?;
+        row = parent;
+    }
+    if row.height != height { return Err(Error::Corrupt); }
+    Ok(row)
+}
+
+#[unconfined]
+pub(crate) fn rebuild(
+    index: &File, records: &File, head: &Receipt, now: u64,
+) -> Result<(Chain, Catalog), Error> {
+    let mut row = read_row(index, 0)?;
+    let mut chain = replay_origin(&row, &read_pair(records, &row)?)?;
+    let mut catalog = Catalog::new();
+    catalog.add(&row, chain.tip().time, chain.tip().time)?;
+    // A candidate suffix can temporarily have less work during replay,
+    // but neither the durable head nor another switch may end there.
+    let mut displaced: Option<Receipt> = None;
+    for n in 1u64..head.sequence {
+        let seq = n.checked_add(1).ok_or(Error::Corrupt)?;
+        let next = read_row(index, manifest::row_offset(seq)?)?;
+        if next.end > head.end { return Err(Error::Corrupt); }
+        next.follows(Some(&row))?;
+        if !adjacent(next.parent, next.height, row.height, next.sequence, row.sequence) {
+            if displaced.is_some() { return Err(Error::Corrupt); }
+            let height = next.height.checked_sub(1).ok_or(Error::Corrupt)?;
+            if height >= row.height || !params::parent_within_window(row.height, height) {
+                return Err(Error::Corrupt);
+            }
+            let parent = rewind_to(index, records, &mut chain, &mut catalog, &row, height)?;
+            if parent.sequence != next.parent { return Err(Error::Corrupt); }
+            displaced = Some(row);
+        }
+        let active = match displaced { Some(old) => old.height, None => row.height };
+        let pair = read_pair(records, &next)?;
+        replay_next(&mut chain, &next, &pair, now, active)?;
+        if let Some(old) = displaced {
+            if chainwork::cmp_lt(&old.work, &chain.work()) { displaced = None; }
+        }
+        catalog.add(&next, chain.tip().time, history::median_time_past(chain.history())?)?;
+        row = next;
+    }
+    if displaced.is_some() || row != *head { return Err(Error::Corrupt); }
+    Ok((chain, catalog))
+}

@@ -1,0 +1,59 @@
+# Replaying the first 5,501 Flux blocks
+
+This check compares a fresh Rattle archive with output from [fluxd-rust at d8c2e40](https://github.com/Sikbik/fluxd-rust/tree/d8c2e40ca283ad463db83e248f93909326da63ba/crates). The reader never loads state from the reference. Validation starts from the exact genesis bytes. A missing check, a different digest or an inconsistent state stops the run.
+
+## Inputs
+
+The public fixture is kept outside the repository. `blocks.dat` contains heights 0 through 5,500 in order. Each record is a four-byte little-endian length and exactly that many bytes of block data. No transport header is included.
+
+`strict-state.tsv` contains the header and 147 tab-separated rows from a serial Rust replay with script verification enabled and checkpoint shortcuts disabled. It records every height through 120, multiples of 250 through 5,250 and heights 5,496 through 5,500. The [parser](../chainreplay/src/corpus.rt) checks column order, widths and canonical numbers. The block hash is in display order, work is big-endian hexadecimal and commitments and roots use raw API bytes. Amounts use integer zatoshis.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `blocks.dat` | 25,826,498 | `315be4be1fc6090ca2f701e5925a7bb07e5c0dd72e45040996f59511f1350e15` |
+| `strict-state.tsv` | 53,631 | `0529b7bade580243e1cab9a57f4c9e4fe5331e43ce5bc9f9aefed27e7c85a38c` |
+
+The [modern Rust verifier](https://github.com/Sikbik/fluxd-rust/blob/d8c2e40ca283ad463db83e248f93909326da63ba/crates/shielded/src/verify.rs#L316-L319) skips PHGR verification. Rattle checks the 2,903 historical JoinSplit proofs in this prefix. The independent reference for these proofs is the [historical Flux verifier](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/src/zelcash/JoinSplit.cpp#L104-L140). The first JoinSplit appears at height 110, in transaction `12f7d114677d94e0a7d78b29e1b51dc8f89e3de1946e84fc3befd1761391a624`.
+
+## Commands
+
+Set `corpus` to the directory containing the two exact files. Use a new disposable directory for each replay. A smaller target still requires the complete pinned input. Without the large fixture, the unit tests replay genesis and height one using the two embedded samples.
+
+```sh
+set -eu
+bazel test //archive:archive_test //connect:connect_test //chainreplay:chainreplay_test \
+  //crashcases:crashcases_test
+bazel build //chainreplay:chainreplay_runner
+runner=bazel-bin/chainreplay/chainreplay_runner
+scratch="$(mktemp -d)"
+cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
+  "$runner" "$scratch/full" 5500
+cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
+  "$runner" --check-readonly "$scratch/full" 5500
+cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
+  "$runner" --exercise-reorg "$scratch/replacement" 114
+```
+
+Normal replay checks raw bytes as each block is appended, compares each applicable row, drops the writer and recovers from disk. Read-only mode with both files verifies every active block byte and all applicable receipt hashes and work values. It compares the recovered tip against the full state row when present. Supplying only the TSV in read-only mode omits the raw body comparison.
+
+The separate replacement exercise requires a target of at least five. At target 114 it reaches height 113, rewinds to 109 and interrupts the replacement after writing blocks 110 and 111. It checks the original receipt and state, repeats with an equal-work suffix that must be refused, then commits 110 through 114 together. The final five receipts must point into the new physical suffix and link to the correct common ancestor. Recovery verifies the result again. This exercises rollback with real historical bytes. Both branches share their first four blocks, so this test does not cover distinct competing histories.
+
+The [recovery tests](../crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
+
+## Observed result at height 5,500
+
+The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts.
+
+| Field | Value |
+| --- | --- |
+| Active hash | `0000000e7724f8bace09dd762657169c10622af4a6a8e959152cd00b9119848e` |
+| Cumulative work in hex | `126e5ee5955` |
+| Transactions processed | 11,141 |
+| Active UTXOs | 164,950 across 6,937 transactions |
+| Transparent amount | 49,714,919,407,291 zatoshis |
+| UTXO commitment v1 | `496f3777eb6bf3d8ff678156b60a681e1b7c743d4fd33e092e1f173d52d0ee23` |
+| Sprout amount | 1,297,285,119,592,709 zatoshis |
+| Sprout leaves | 5,806 |
+| Sprout root | `b65c3596ab75f8ac1a5ba81dacb25d741f24a87b2b11a4f59d17c76557a8b179` |
+
+The early prefix establishes agreement for these inputs only. It does not cover later activation boundaries, independent mainnet sync, arbitrary crash points or performance parity. The current archive keeps active state in memory and replays committed history on open. Unusually large combined undo sections can still hit the storage limit and stop publication. See the [measurement protocol](BENCHMARKS.md) before drawing throughput conclusions.

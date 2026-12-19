@@ -1,0 +1,414 @@
+//! Locked, append-only block records and a fixed-width index. No file, even a
+//! checksummed head, is a substitute for replaying the corresponding state.
+#![targets("x86_64-linux")]
+
+mod branch;
+mod catalog;
+mod replay;
+pub use branch::{BlockSource, MAX_BATCH_BLOCKS};
+
+use catalog::Catalog;
+use connect::{Chain, Transition};
+use manifest::Receipt;
+use outcome::Error;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{PathBuf, RefPath};
+use std::time::UNIX_EPOCH;
+
+const RECORDS: &str = "records.flx";
+const INDEX: &str = "receipts.flx";
+const CURRENT: &str = "CURRENT";
+const NEXT: &str = "CURRENT.next";
+
+// Linux x86-64 open flags. Refuse final symlinks and avoid waiting on FIFOs.
+const NOFOLLOW: i32 = 0o400000;
+const DIRECTORY: i32 = 0o200000;
+const NONBLOCK: i32 = 0o4000;
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Archive {
+    directory: File,
+    records: File,
+    index: File,
+    head: Receipt,
+    path: PathBuf,
+    chain: Chain,
+    catalog: Catalog,
+    failed: bool,
+    writable: bool,
+}
+
+#[total]
+fn intact(index: u64, records: u64, index_end: u64, records_end: u64) -> bool
+    ensures { result ≡ specs.intact index records index_end records_end }
+{
+    index >= index_end && records >= records_end
+}
+
+fn stored_error(error: io::Error) -> Error {
+    // ELOOP on Linux is also how O_NOFOLLOW reports a final symlink.
+    if error.raw_os_error() == Some(40) { return Error::Corrupt; }
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => Error::Corrupt,
+        kind => segment::classify_io_error(kind, true),
+    }
+}
+
+fn write_error(error: io::Error) -> Error {
+    segment::classify_io_error(error.kind(), false)
+}
+
+#[unconfined]
+fn directory(path: RefPath<'_>) -> Result<File, Error> {
+    if !path.is_absolute() { return Err(Error::Malformed); }
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
+    options.open(path).map_err(stored_error)
+}
+
+#[unconfined]
+fn lock(path: RefPath<'_>) -> Result<File, Error> {
+    let handle = directory(path)?;
+    handle.try_lock().map_err(|_| Error::Temporary)?;
+    Ok(handle)
+}
+
+#[unconfined]
+fn new_file(path: RefPath<'_>, name: &str) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600).custom_flags(NOFOLLOW);
+    options.open(path.join(name)).map_err(write_error)
+}
+
+#[unconfined]
+fn existing(path: RefPath<'_>, name: &str, writable: bool) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).custom_flags(NOFOLLOW | NONBLOCK);
+    let file = options.open(path.join(name)).map_err(stored_error)?;
+    let meta = file.metadata().map_err(stored_error)?;
+    if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Corrupt); }
+    Ok(file)
+}
+
+#[unconfined]
+fn file_len(file: &File) -> Result<u64, Error> {
+    Ok(file.metadata().map_err(stored_error)?.len())
+}
+
+#[unconfined]
+fn read_row(file: &File, offset: u64) -> Result<Receipt, Error> {
+    let mut bytes = [0u8; manifest::ROW_BYTES];
+    file.read_exact_at(&mut bytes, offset).map_err(stored_error)?;
+    manifest::decode(&bytes)
+}
+
+#[unconfined]
+fn read_pair(file: &File, receipt: &Receipt) -> Result<Vec<u8>, Error> {
+    if !manifest::extent_ok(receipt.start, receipt.split, receipt.end) {
+        return Err(Error::Corrupt);
+    }
+    let size = receipt.end.checked_sub(receipt.start).ok_or(Error::Corrupt)?;
+    let len = usize::try_from(size).map_err(|_| Error::Corrupt)?;
+    let mut pair = Vec::new();
+    pair.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
+    file.read_exact_at(&mut pair, receipt.start).map_err(stored_error)?;
+    Ok(pair)
+}
+
+fn origin_pair(ready: &Transition<'_>) -> Result<(Receipt, Vec<u8>), Error> {
+    let h = ready.ancestor();
+    if h.height != 0 || h.prev != [0; 32] { return Err(Error::Stale); }
+    let mut pair = Vec::new();
+    segment::append_block(&mut pair, 0, &h.id, ready.raw())?;
+    let split = pair.len() as u64;
+    segment::append_undo(&mut pair, 0, &h.id, ready.undo())?;
+    let head = Receipt {
+        sequence: 1, parent: 0, height: 0,
+        start: 0, split, end: pair.len() as u64,
+        tip: h.id, work: ready.work(), state: ready.state(),
+        records: digest::sha256d(&pair), previous: [0u8; 32],
+    };
+    head.follows(None)?;
+    Ok((head, pair))
+}
+
+#[unconfined]
+fn now_secs() -> Result<u64, Error> {
+    Ok(UNIX_EPOCH.try_elapsed().map_err(|_| Error::Temporary)?.as_secs())
+}
+
+#[unconfined]
+fn same_object(file: &File, current: &File) -> Result<(), Error> {
+    let first = file.metadata().map_err(stored_error)?;
+    let second = current.metadata().map_err(stored_error)?;
+    if first.dev() != second.dev() || first.ino() != second.ino() {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn sync(file: &File) -> Result<(), Error> {
+    file.sync_all().map_err(write_error)
+}
+
+/// An uninstalled head never takes precedence over CURRENT. Reject unexpected
+/// object types or additional links, even for this otherwise disposable file.
+#[unconfined]
+fn discard_prepared(path: RefPath<'_>) -> Result<(), Error> {
+    let pending = path.join(NEXT);
+    match fs::symlink_metadata(pending.as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > manifest::ROW_BYTES as u64 {
+                return Err(Error::Corrupt);
+            }
+            fs::remove_file(pending).map_err(write_error)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(stored_error(err)),
+    }
+}
+
+/// Atomically replace the durable head only after syncing both append files.
+/// The caller must drop the writer on any error, including an ambiguous rename.
+#[unconfined]
+fn install(
+    path: RefPath<'_>, dir: &File, records: &File, index: &File,
+    head: &Receipt, pair: &[u8],
+) -> Result<(), Error> {
+    write_tail(records, index, head, pair)?;
+    publish(path, dir, records, index, head)
+}
+
+#[unconfined]
+fn write_tail(records: &File, index: &File, head: &Receipt, pair: &[u8]) -> Result<(), Error> {
+    let row = head.encode()?;
+    let offset = manifest::row_offset(head.sequence)?;
+    if file_len(records)? != head.start || file_len(index)? != offset {
+        return Err(Error::Stale);
+    }
+    records.write_all_at(pair, head.start).map_err(write_error)?;
+    index.write_all_at(&row, offset).map_err(write_error)
+}
+
+#[unconfined]
+fn publish(
+    path: RefPath<'_>, dir: &File, records: &File, index: &File, head: &Receipt,
+) -> Result<(), Error> {
+    let row = head.encode()?;
+    // The old head covers neither uncommitted tail. Its replacement must be
+    // ordered after the data barrier and then the receipt barrier.
+    sync(records)?;
+    sync(index)?;
+    // Persist newly created directory entries before the head can reference them.
+    sync(dir)?;
+    let temporary = new_file(path, NEXT)?;
+    temporary.write_all_at(&row, 0).map_err(write_error)?;
+    sync(&temporary)?;
+    let _ = temporary.close().map_err(write_error)?;
+    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)?;
+    sync(dir)
+}
+
+impl Archive {
+    /// Requires a new absolute directory name. Never initializes over a failed
+    /// prior attempt, another writer or a directory belonging to a different node.
+    #[unconfined]
+    pub fn create(path: RefPath<'_>, ready: &Transition<'_>) -> Result<Archive, Error> {
+        if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+        let parent = directory(path.parent().ok_or(Error::Malformed)?)?;
+        let (head, pair) = origin_pair(ready)?;
+        let chain = Chain::new(ready)?;
+        let mut catalog = Catalog::new();
+        catalog.add(&head, chain.tip().time, chain.tip().time)?;
+        DirBuilder::new().mode(0o700).create(path).map_err(write_error)?;
+        let dir = lock(path)?;
+        let records = new_file(path, RECORDS)?;
+        let index = new_file(path, INDEX)?;
+        install(path, &dir, &records, &index, &head, &pair)?;
+        sync(&parent)?;
+        Ok(Archive {
+            directory: dir, records, index, head, path: path.to_path_buf(),
+            chain, catalog, failed: false, writable: true,
+        })
+    }
+
+    /// The head is the only committed boundary. Never select an older row after
+    /// a checksum failure, or infer a commit from an intact unreferenced tail.
+    #[unconfined]
+    pub fn recover(path: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true)
+    }
+
+    /// Shares the directory lock with other offline readers. Replay the
+    /// generation selected by CURRENT but never delete or truncate a tail.
+    #[unconfined]
+    pub fn read_only(path: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, false)
+    }
+
+    #[unconfined]
+    fn open(path: RefPath<'_>, writable: bool) -> Result<Archive, Error> {
+        let dir = if writable {
+            lock(path)?
+        } else {
+            let dir = directory(path)?;
+            dir.try_lock_shared().map_err(|_| Error::Temporary)?;
+            dir
+        };
+        let current = existing(path, CURRENT, false)?;
+        if file_len(&current)? != manifest::ROW_BYTES as u64 { return Err(Error::Corrupt); }
+        let head = read_row(&current, 0)?;
+        let index = existing(path, INDEX, writable)?;
+        let records = existing(path, RECORDS, writable)?;
+        let index_end = head.index_end()?;
+        let index_len = file_len(&index)?;
+        let records_len = file_len(&records)?;
+        if !intact(index_len, records_len, index_end, head.end) { return Err(Error::Corrupt); }
+        if read_row(&index, manifest::row_offset(head.sequence)?)? != head {
+            return Err(Error::Corrupt);
+        }
+        let (chain, catalog) = replay::rebuild(&index, &records, &head, now_secs()?)
+            .map_err(segment::classify_committed_error)?;
+        let opened = Archive {
+            directory: dir, records, index, head, path: path.to_path_buf(),
+            chain, catalog, failed: false, writable,
+        };
+        opened.check_snapshot()?;
+        if writable {
+            discard_prepared(path)?;
+            // All committed bytes passed replay. Both cuts are idempotent if
+            // interrupted between the operations or before either sync.
+            if index_len > index_end {
+                opened.index.set_len(index_end).map_err(write_error)?;
+                sync(&opened.index)?;
+            }
+            if records_len > head.end {
+                opened.records.set_len(head.end).map_err(write_error)?;
+                sync(&opened.records)?;
+            }
+            sync(&opened.directory)?;
+        }
+        Ok(opened)
+    }
+
+    /// An ambiguous publication failure invalidates even metadata reads.
+    pub fn head(&self) -> Result<Receipt, Error> {
+        self.healthy()?;
+        Ok(self.head)
+    }
+
+    fn healthy(&self) -> Result<(), Error> {
+        if self.failed { return Err(Error::Temporary); }
+        Ok(())
+    }
+
+    fn writer(&self) -> Result<(), Error> {
+        self.healthy()?;
+        if !self.writable { return Err(Error::Unsupported); }
+        Ok(())
+    }
+
+    pub fn chain(&self) -> Result<&Chain, Error> {
+        self.healthy()?;
+        Ok(&self.chain)
+    }
+
+    pub fn height_of(&self, id: &[u8; 32]) -> Result<Option<u32>, Error> {
+        self.healthy()?;
+        Ok(self.catalog.height(id))
+    }
+
+    /// Time of the verified active header, distinct from the rolling median.
+    pub fn timestamp(&self, height: u32) -> Result<u32, Error> {
+        self.healthy()?;
+        self.catalog.timestamp(height)
+    }
+
+    pub fn median_time(&self, height: u32) -> Result<u32, Error> {
+        self.healthy()?;
+        self.catalog.median(height)
+    }
+
+    /// A shared borrow pins one recovered generation throughout a batch.
+    #[unconfined]
+    pub fn at_height(&self, height: u32) -> Result<Receipt, Error> {
+        self.healthy()?;
+        self.catalog.lookup(&self.index, height)
+    }
+
+    /// Do not accept a caller-supplied receipt. A height must resolve through
+    /// the exact active index populated while verifying this generation.
+    #[unconfined]
+    pub fn read_block(&self, height: u32) -> Result<Vec<u8>, Error> {
+        let row = self.at_height(height)?;
+        let pair = read_pair(&self.records, &row)?;
+        let (raw, _) = row.unpack(&pair)?;
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
+        Ok(copy)
+    }
+
+    #[unconfined]
+    pub fn read_tip(&self) -> Result<Vec<u8>, Error> {
+        self.read_block(self.head.height)
+    }
+
+    #[unconfined]
+    pub fn check_snapshot(&self) -> Result<(), Error> {
+        self.healthy()?;
+        self.check_files()
+    }
+
+    #[unconfined]
+    fn check_files(&self) -> Result<(), Error> {
+        self.check_paths()?;
+        if self.catalog.lookup(&self.index, self.head.height)? != self.head {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn check_paths(&self) -> Result<(), Error> {
+        let path = self.path.as_path();
+        same_object(&self.directory, &directory(path)?)?;
+        same_object(&self.records, &existing(path, RECORDS, false)?)?;
+        same_object(&self.index, &existing(path, INDEX, false)?)?;
+        let current = existing(path, CURRENT, false)?;
+        if file_len(&current)? != manifest::ROW_BYTES as u64
+            || read_row(&current, 0)? != self.head
+            || read_row(&self.index, manifest::row_offset(self.head.sequence)?)? != self.head {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Consensus failures leave the writer reusable. Once admission starts,
+    /// a failed I/O or state operation requires recovery, including when the
+    /// rename succeeded but directory sync did not. No reader can observe
+    /// the staged generation before the final sync and exclusive borrow end.
+    #[unconfined]
+    pub fn append(&mut self, view: &block::Block<'_>) -> Result<Receipt, Error> {
+        self.writer()?;
+        let ready = self.chain.stage(view, now_secs()?)?;
+        let (row, pair) = replay::following(&self.head, &ready)?;
+        self.check_files()?;
+        self.require_end(&self.head)?;
+        self.failed = true;
+        self.chain.apply(ready)?;
+        self.catalog.add(&row, self.chain.tip().time, history::median_time_past(self.chain.history())?)?;
+        install(self.path.as_path(), &self.directory, &self.records, &self.index, &row, &pair)?;
+        self.head = row;
+        self.failed = false;
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests;

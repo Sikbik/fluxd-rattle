@@ -1,0 +1,436 @@
+//! A writer can extend only the verified branch represented by this state.
+//! Staging borrows the block and does not change the table or the header window.
+use crate::{Transition, reversal};
+use shieldedstate::{BlockTransition, ShieldedState, StageLimits};
+use shieldedverify::Verifier;
+use std::sync::OnceLock;
+use block::Block;
+use digest::Sha256;
+use fluxnode::FluxnodeState;
+use history::Ancestor;
+use outcome::Error;
+use utxo::{Commitments, OverlayLimits, UtxoDelta, UtxoTable, UtxoTotals};
+
+pub const WINDOW: usize = 61;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Balances {
+    pub transparent: i64,
+    pub sprout: i64,
+    pub sapling: i64,
+}
+
+#[derive(Drop)]
+pub struct Chain {
+    tip: Ancestor,
+    previous: Vec<Ancestor>,
+    work: [u8; 32],
+    state: [u8; 32],
+    coins: UtxoTable,
+    nodes: FluxnodeState,
+    shielded: ShieldedState,
+    verifier: OnceLock<Verifier>,
+}
+
+#[derive(Drop)]
+pub struct Extension<'a> {
+    raw: &'a [u8],
+    ancestor: Ancestor,
+    work: [u8; 32],
+    parent_state: [u8; 32],
+    state: [u8; 32],
+    undo: Vec<u8>,
+    delta: UtxoDelta,
+    shielded: Option<BlockTransition>,
+    nodes: Option<nodecheck::Staged>,
+}
+
+impl<'a> Extension<'a> {
+    pub fn raw(&self) -> &'a [u8] { self.raw }
+    pub fn ancestor(&self) -> Ancestor { self.ancestor }
+    pub fn work(&self) -> [u8; 32] { self.work }
+    pub fn state(&self) -> [u8; 32] { self.state }
+    pub fn undo(&self) -> &[u8] { &self.undo }
+}
+
+#[total]
+fn pre_kamata(height: u32) -> bool
+    ensures { result ≡ specs.pre_kamata height }
+{
+    height > 0 && height < params::KAMATA_HEIGHT
+}
+
+#[total]
+fn enforce_sapling(height: u32) -> bool
+    ensures { result ≡ specs.enforce_sapling height }
+{
+    height >= params::ACADIA_HEIGHT
+}
+
+#[total]
+fn window_room(n: usize) -> bool
+    ensures { result ≡ specs.window_room n }
+{
+    n < WINDOW
+}
+
+// The incremental seal commits to the ordered history and the exact
+// before/after coin data. The comparator's full UTXO hash is computed by
+// commitments() on request, never by rescanning the entire set per block.
+fn seal(
+    parent: &[u8; 32], parent_work: &[u8; 32], dropped: Option<Ancestor>,
+    h: Ancestor, work: &[u8; 32], undo: &[u8],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"FLUXD-RATTLE-TRANSITION-V1");
+    hash.update(parent);
+    hash.update(parent_work);
+    // The parent context loses exactly its oldest header when the window is
+    // full. Bind every omitted field, so a rewind needs no trusted context.
+    match dropped {
+        None => hash.update(&[0]),
+        Some(old) => {
+            hash.update(&[1]);
+            hash.update(&old.height.to_le_bytes());
+            hash.update(&old.id);
+            hash.update(&old.prev);
+            hash.update(&old.time.to_le_bytes());
+            hash.update(&old.bits.to_le_bytes());
+        }
+    }
+    hash.update(&h.height.to_le_bytes());
+    hash.update(&h.prev);
+    hash.update(&h.id);
+    hash.update(work);
+    hash.update(undo);
+    hash.finalize_double()
+}
+
+impl Chain {
+    /// Only an independently checked origin can create a writer.
+    pub fn new(origin: &Transition<'_>) -> Result<Chain, Error> {
+        let tip = origin.ancestor();
+        if tip.height != 0 || tip.prev != [0; 32] { return Err(Error::Stale); }
+        let mut previous = Vec::new();
+        previous.try_reserve_exact(WINDOW).map_err(|_| Error::Temporary)?;
+        previous.try_push(tip).map_err(|_| Error::Temporary)?;
+        Ok(Chain {
+            tip, previous, work: origin.work(), state: origin.state(), coins: UtxoTable::new(),
+            nodes: FluxnodeState::default_bounded(),
+            shielded: ShieldedState::new(), verifier: OnceLock::new(),
+        })
+    }
+
+    pub fn tip(&self) -> Ancestor { self.tip }
+    pub fn history(&self) -> &[Ancestor] { &self.previous }
+    pub fn work(&self) -> [u8; 32] { self.work }
+    pub fn state(&self) -> [u8; 32] { self.state }
+    pub fn totals(&self) -> UtxoTotals { self.coins.totals() }
+    pub fn coins(&self) -> &UtxoTable { &self.coins }
+    pub fn nodes(&self) -> &FluxnodeState { &self.nodes }
+    pub fn balances(&self) -> Balances {
+        let pools = self.shielded.pools();
+        Balances {
+            transparent: self.coins.totals().total_value,
+            sprout: pools.sprout, sapling: pools.sapling,
+        }
+    }
+    pub fn sprout_root(&self) -> [u8; 32] { self.shielded.sprout_root() }
+    pub fn sapling_root(&self) -> [u8; 32] { self.shielded.sapling_root() }
+    pub fn sprout_leaves(&self) -> u64 { self.shielded.sprout_frontier().len() }
+    pub fn sapling_leaves(&self) -> u64 { self.shielded.sapling_frontier().len() }
+    pub fn commitments(&self) -> Result<Commitments, Error> {
+        self.coins.commitments(self.tip.height, &self.tip.id)
+    }
+
+    // Failed setup must not poison a retry or classify a peer's block as invalid.
+    fn verifier(&self) -> Result<&Verifier, Error> {
+        if let Some(ready) = self.verifier.get() { return Ok(ready); }
+        let checked = Verifier::new().map_err(undoref::classify_archive_error)?;
+        let _ = self.verifier.set(checked);
+        self.verifier.get().ok_or(Error::Temporary)
+    }
+
+    fn authorize_shielded(&self, view: &Block<'_>, height: u32) -> Result<(), Error> {
+        let verifier = self.verifier()?;
+        for tx in view.transactions() {
+            if tx.has_shielded() { verifier.verify(view.raw(), tx, height)?; }
+        }
+        Ok(())
+    }
+
+    fn stage_values(
+        &self, view: &Block<'_>, height: u32,
+    ) -> Result<(transparent::Changes, Option<BlockTransition>), Error> {
+        let mut required = false;
+        for tx in view.transactions() {
+            if tx.is_fluxnode() && pre_kamata(height) { return Err(Error::Invalid); }
+            // Both historical PHGR and Groth16 require authorization and
+            // cryptographic verification before a transition can be issued.
+            if tx.has_shielded() { required = true; }
+        }
+        let limits = OverlayLimits::default_bounds();
+        let root = &view.header().final_root;
+        if !required {
+            if enforce_sapling(height) && *root != self.shielded.sapling_root() {
+                return Err(Error::Invalid);
+            }
+            return Ok((transparent::stage_ledger(&self.coins, view, height, limits)?, None));
+        }
+        // Anchor and nullifier lookup is against this exact parent. Cheap
+        // checks precede the expensive work. Both jobs finish before staging.
+        view.check_transaction_context(height)?;
+        let shielded = shieldedstate::stage_block(
+            &self.shielded, height, root, view.raw(), view.transactions(), StageLimits::default_mainnet(),
+        )?;
+        let (ledger, proofs) = std::thread::join(
+            || transparent::stage_ledger(&self.coins, view, height, limits),
+            || self.authorize_shielded(view, height),
+        );
+        let changes = ledger?;
+        proofs?;
+        Ok((changes, Some(shielded)))
+    }
+
+    /// Only complete contextual checks may produce a candidate extension.
+    pub fn stage<'a>(&self, view: &Block<'a>, now: u64) -> Result<Extension<'a>, Error> {
+        self.stage_on_branch(view, now, self.tip.height)
+    }
+
+    /// During a branch switch the old active height still governs clock and
+    /// reorg limits. Moving the check forward may only tighten admission.
+    pub fn stage_on_branch<'a>(
+        &self, view: &Block<'a>, now: u64, active_tip: u32,
+    ) -> Result<Extension<'a>, Error> {
+        let h = view.header();
+        if h.prev != self.tip.id { return Err(Error::Stale); }
+        let height = self.tip.height.checked_add(1).ok_or(Error::Unsupported)?;
+        nodecheck::check_consensus_height(height)?;
+        let active = active_tip.max(self.tip.height);
+        let step = if params::pon_active(height) {
+            let parent = poncheck::ParentNodes::AtParent {
+                block_id: self.tip.id, height: self.tip.height, state: &self.nodes,
+            };
+            poncheck::check_header(view.raw(), h, active, now, self.history(), parent)?.work()
+        } else {
+            view.check_pow_child(active, now, self.history())?
+        };
+        let work = chainwork::add_work(&self.work, &step)?;
+        let (changes, shielded) = self.stage_values(view, height)?;
+        // The first Kamata block starts with an empty parent registry. Every
+        // later block must process expiries and queues, even without node txs.
+        let nodes = if pre_kamata(height) {
+            let reward = view.transactions().first().ok_or(Error::Corrupt)?;
+            payments::check_static(view.raw(), reward, height, changes.fees)?;
+            None
+        } else {
+            let staged = nodecheck::stage_block(view, height, &self.coins, &self.nodes)?;
+            if staged.fees() != changes.fees { return Err(Error::Corrupt); }
+            Some(staged)
+        };
+        let transparent::Changes { delta, .. } = changes;
+        let undo = reversal::encode(
+            &delta, height, shielded.as_ref().map(|s| &s.undo), nodes.as_ref().map(|n| n.undo()),
+        )?;
+        let ancestor = Ancestor { height, id: h.id, prev: h.prev, time: h.time, bits: h.bits };
+        let dropped = if self.previous.len() == WINDOW {
+            self.previous.last().copied()
+        } else {
+            None
+        };
+        let state = seal(&self.state, &self.work, dropped, ancestor, &work, &undo);
+        Ok(Extension {
+            raw: view.raw(), ancestor, work, parent_state: self.state, state, undo, delta, shielded, nodes,
+        })
+    }
+
+    fn dropped_header<S: undoref::CoinSource>(&self, source: &S)
+        -> Result<Option<Ancestor>, Error>
+    {
+        let Some(height) = self.tip.height.checked_sub(61) else { return Ok(None); };
+        let oldest = self.previous.last().ok_or(Error::Corrupt)?;
+        let parent = source.ancestor_block(height).map_err(undoref::classify_archive_error)?;
+        if parent.height != height || oldest.prev != parent.block_id
+            || height.checked_add(1) != Some(oldest.height) {
+            return Err(Error::Corrupt);
+        }
+        let view = block::decode(&parent.raw).map_err(undoref::classify_archive_error)?;
+        let h = view.header();
+        if h.id != parent.block_id { return Err(Error::Corrupt); }
+        Ok(Some(Ancestor { height, id: h.id, prev: h.prev, time: h.time, bits: h.bits }))
+    }
+
+    /// Undo precisely one authenticated tip, including no-op transitions.
+    /// A source supplies data, never the verdict. The seal authenticates the
+    /// parent state, accumulated work, eviction and byte-exact reversal.
+    pub fn rewind<S: undoref::CoinSource>(
+        &mut self, undo_bytes: &[u8], parent_state: &[u8; 32], parent_work: &[u8; 32],
+        source: &S,
+    ) -> Result<(), Error> {
+        if self.tip.height == 0 { return Err(Error::Stale); }
+        let parent = self.previous.get(1).copied().ok_or(Error::Corrupt)?;
+        if parent.height.checked_add(1) != Some(self.tip.height)
+            || parent.id != self.tip.prev || source.tip_height() != parent.height {
+            return Err(Error::Corrupt);
+        }
+        let dropped = self.dropped_header(source)?;
+        let actual = seal(parent_state, parent_work, dropped, self.tip, &self.work, undo_bytes);
+        if actual != self.state { return Err(Error::Corrupt); }
+        let reversal = reversal::decode(undo_bytes, self.tip.height, source)?;
+        if reversal.nodes.is_some() == pre_kamata(self.tip.height) { return Err(Error::Corrupt); }
+        if self.previous.len() < 2 { return Err(Error::Corrupt); }
+        let coins = self.coins.prepare_disconnect(reversal.coins)?;
+        let nodes = match reversal.nodes {
+            None => None,
+            Some(saved) => Some(self.nodes.prepare_disconnect(saved)
+                .map_err(undoref::classify_archive_error)?),
+        };
+        if let Some(saved) = reversal.shielded.as_ref() {
+            self.shielded.disconnect(saved).map_err(undoref::classify_archive_error)?;
+        }
+        if let Some(change) = nodes { change.commit(); }
+        coins.commit();
+        let _ = self.previous.remove(0);
+        if let Some(old) = dropped { self.previous.push(old); }
+        self.tip = parent;
+        self.work = *parent_work;
+        self.state = *parent_state;
+        Ok(())
+    }
+
+    /// No mutation can precede the parent, state and generation checks.
+    /// Reserve any additional header space before applying the atomic delta.
+    pub fn apply(&mut self, next: Extension<'_>) -> Result<(), Error> {
+        if next.ancestor.prev != self.tip.id || next.parent_state != self.state
+            || self.tip.height.checked_add(1) != Some(next.ancestor.height) {
+            return Err(Error::Stale);
+        }
+        if self.previous.is_empty() || self.previous.len() > WINDOW { return Err(Error::Corrupt); }
+        if window_room(self.previous.len()) {
+            self.previous.try_reserve(1).map_err(|_| Error::Temporary)?;
+        }
+        if next.nodes.is_some() == pre_kamata(next.ancestor.height) { return Err(Error::Corrupt); }
+        let coins = self.coins.prepare_delta(next.delta)?;
+        let nodes = match next.nodes.as_ref() {
+            None => None,
+            Some(change) => Some(change.prepare(&mut self.nodes)?),
+        };
+        // Both exclusive plans are abandoned if the final fallible step fails.
+        if let Some(change) = next.shielded.as_ref() {
+            self.shielded.apply(change)?;
+        }
+        if let Some(change) = nodes { change.commit(); }
+        coins.commit();
+        if !window_room(self.previous.len()) { let _ = self.previous.pop(); }
+        self.previous.insert(0, next.ancestor);
+        self.tip = next.ancestor;
+        self.state = next.state;
+        self.work = next.work;
+        Ok(())
+    }
+}
+
+#[test]
+fn exact_origin_and_missing_first_body_are_distinct() {
+    let raw = genesis::block().unwrap();
+    let zero = crate::origin(&raw).unwrap();
+    let state = Chain::new(&zero).unwrap();
+    let first = hexcodec::decode(samples::FIRST, 1487).unwrap();
+    let (h, step) = block::inspect_pow_child(&first, 0, 2_000_000_000, state.history()).unwrap();
+    assert_eq!(h.id, hexcodec::from_display(samples::FIRST_ID).unwrap());
+    assert!(chainwork::cmp_lt(&state.work(), &chainwork::add_work(&state.work(), &step).unwrap()));
+    assert!(matches!(block::decode(&first), Err(Error::Incomplete)));
+    let repeated = block::decode(&raw).unwrap();
+    assert!(matches!(state.stage(&repeated, 2_000_000_000), Err(Error::Stale)));
+    assert_eq!(state.tip().height, 0);
+    assert_eq!(state.state(), zero.state());
+    assert_eq!(state.commitments().unwrap(), zero.commitments());
+    assert_eq!(state.totals(), UtxoTotals::empty());
+}
+
+#[test]
+fn supported_heights_and_history_boundary() {
+    assert!(!pre_kamata(0));
+    assert!(pre_kamata(1));
+    assert!(!enforce_sapling(249_999));
+    assert!(enforce_sapling(250_000));
+    assert!(pre_kamata(557_999));
+    assert!(!pre_kamata(558_000));
+    assert!(!pre_kamata(params::PON_HEIGHT));
+    assert!(window_room(60));
+    assert!(!window_room(61));
+}
+
+#[test]
+fn undo_authenticates_omitted_header_and_parent_fields() {
+    let raw = genesis::block().unwrap();
+    let ready = crate::origin(&raw).unwrap();
+    let mut chain = Chain::new(&ready).unwrap();
+    let tip = chain.tip();
+    let work = chain.work();
+    let state = chain.state();
+    let bytes = [1, 1, 61, 0, 0, 0, 0];
+    let mark = seal(&state, &work, Some(tip), tip, &work, &bytes);
+    let mut changed = tip;
+    changed.bits ^= 1;
+    assert_ne!(mark, seal(&state, &work, Some(changed), tip, &work, &bytes));
+    assert_ne!(mark, seal(&state, &work, None, tip, &work, &bytes));
+    assert_ne!(mark, seal(&state, &[0; 32], Some(tip), tip, &work, &bytes));
+    assert_ne!(mark, seal(&[0; 32], &work, Some(tip), tip, &work, &bytes));
+    assert_ne!(mark, seal(&state, &work, Some(tip), tip, &work, &[0]));
+    let source = undoref::VerifiedSnapshot::new();
+    assert_eq!(chain.rewind(&bytes, &state, &work, &source), Err(Error::Stale));
+    assert_eq!(chain.tip().id, tip.id);
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct MissingAncestor {
+    fault: Option<Error>,
+    origin: [u8; 32],
+}
+
+#[cfg(test)]
+impl undoref::CoinSource for MissingAncestor {
+    fn tip_height(&self) -> u32 { 60 }
+
+    fn ancestor_block(&self, height: u32) -> Result<undoref::AncestorBlock, Error> {
+        if let Some(err) = self.fault { return Err(err); }
+        Ok(undoref::AncestorBlock { height, block_id: self.origin, raw: vec![0, 1, 2] })
+    }
+}
+
+#[test]
+fn missing_eviction_is_storage_failure_and_never_a_consensus_verdict() {
+    let raw = genesis::block().unwrap();
+    let zero = crate::origin(&raw).unwrap();
+    let mut chain = Chain::new(&zero).unwrap();
+    let origin = chain.tip.id;
+    // Exercise the window boundary inside the module. This synthetic history
+    // has no valid seal and can never authorize a successful rewind.
+    chain.previous.clear();
+    let mut tip = chain.tip;
+    for h in 1..=61u32 {
+        tip.prev = tip.id;
+        tip.id[0] = u8::try_from(h).unwrap();
+        tip.height = h;
+        chain.previous.insert(0, tip);
+    }
+    chain.tip = tip;
+    let old = chain.state();
+    let work = chain.work();
+    for (fault, expected) in [
+        (None, Error::Corrupt),
+        (Some(Error::Incomplete), Error::Corrupt),
+        (Some(Error::Invalid), Error::Corrupt),
+        (Some(Error::Temporary), Error::Temporary),
+        (Some(Error::Unsupported), Error::Unsupported),
+    ] {
+        let source = MissingAncestor { fault, origin };
+        assert_eq!(chain.rewind(&[], &old, &work, &source), Err(expected));
+        assert_eq!(chain.tip().height, 61);
+        assert_eq!(chain.tip().id, tip.id);
+        assert_eq!(chain.history().len(), WINDOW);
+        assert_eq!(chain.state(), old);
+    }
+}

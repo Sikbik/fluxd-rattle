@@ -1,0 +1,276 @@
+//! Block and transaction transparent UTXO staging.
+//!
+//! Combines pure consensus predicates from `rules` with bounded overlay
+//! mechanics from `overlay`. The result is a transparent staging report only.
+
+use std::collections::BTreeSet;
+
+use outcome::Error;
+
+use crate::overlay::{BlockUndo, UtxoDelta, UtxoOverlay, UtxoView};
+use crate::rules::{
+    Coin, OutPoint, OverlayLimits, check_coin_spend_rules, checked_add_money,
+    is_genesis_excluded, money_range, should_insert_output, transparent_fee,
+};
+
+/// Transparent transaction output passed to UTXO staging.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct TxOutput {
+    pub value: i64,
+    pub script_pubkey: Vec<u8>,
+}
+
+impl TxOutput {
+    #[total]
+    pub fn new(value: i64, script_pubkey: Vec<u8>) -> TxOutput {
+        TxOutput {
+            value,
+            script_pubkey,
+        }
+    }
+}
+
+/// Transparent transaction view for ordered UTXO state transitions.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockTx {
+    pub txid: [u8; 32],
+    pub coinbase: bool,
+    pub inputs: Vec<OutPoint>,
+    pub outputs: Vec<TxOutput>,
+    /// Enforce `value_in >= value_out` for purely transparent non-coinbase
+    /// transactions. Set `false` for coinbases or shielded transactions whose
+    /// full value balance is verified by the shielded verifier.
+    pub enforce_transparent_balance: bool,
+}
+
+/// Accounting summary produced when staging one transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxUtxoSummary {
+    pub txid: [u8; 32],
+    pub inputs_spent: usize,
+    pub outputs_inserted: usize,
+    pub outputs_omitted: usize,
+    pub value_in: i64,
+    pub value_out: i64,
+    pub spent_coinbase: bool,
+}
+
+/// Result of staging all transparent UTXO mutations for one block.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockUtxoReport {
+    pub height: u32,
+    pub tx_summaries: Vec<TxUtxoSummary>,
+    /// Cumulative transparent input value across all transactions in this block.
+    /// Uses `i128` because same-block spend chains may legitimately move the same
+    /// coins multiple times in one block while live supply stays `<= MAX_MONEY`.
+    pub total_value_in: i128,
+    /// Cumulative transparent output value across all transactions in this block.
+    pub total_value_out: i128,
+    pub delta: UtxoDelta,
+    pub undo: BlockUndo,
+}
+
+/// Atomically stage one transaction's transparent UTXO spends and creations.
+///
+/// Any failure rolls the overlay back to its exact pre-call checkpoint.
+#[total]
+pub fn stage_tx<V: UtxoView>(
+    overlay: &mut UtxoOverlay,
+    base: &V,
+    height: u32,
+    tx: &BlockTx,
+) -> Result<TxUtxoSummary, Error> {
+    let cp = overlay.checkpoint();
+    match stage_tx_inner(overlay, base, height, tx) {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            let _ = overlay.rollback_to(cp);
+            Err(err)
+        }
+    }
+}
+
+#[total]
+fn stage_tx_inner<V: UtxoView>(
+    overlay: &mut UtxoOverlay,
+    base: &V,
+    height: u32,
+    tx: &BlockTx,
+) -> Result<TxUtxoSummary, Error> {
+    if tx.coinbase && !tx.inputs.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if !is_genesis_excluded(height) && overlay.has_unspent_txid(base, &tx.txid)? {
+        return Err(Error::Invalid);
+    }
+
+    let (inputs_spent, value_in, spent_coinbase) =
+        stage_tx_inputs(overlay, base, height, tx)?;
+    let (outputs_inserted, outputs_omitted, value_out) =
+        stage_tx_outputs(overlay, base, height, tx)?;
+
+    if !tx.coinbase && tx.enforce_transparent_balance {
+        let _ = transparent_fee(value_in, value_out)?;
+    }
+
+    Ok(TxUtxoSummary {
+        txid: tx.txid,
+        inputs_spent,
+        outputs_inserted,
+        outputs_omitted,
+        value_in,
+        value_out,
+        spent_coinbase,
+    })
+}
+
+#[total]
+fn stage_tx_inputs<V: UtxoView>(
+    overlay: &mut UtxoOverlay,
+    base: &V,
+    height: u32,
+    tx: &BlockTx,
+) -> Result<(usize, i64, bool), Error> {
+    if tx.coinbase {
+        return Ok((0, 0, false));
+    }
+    let mut inputs_spent: usize = 0;
+    let mut value_in: i64 = 0;
+    let mut spent_coinbase = false;
+    for input in tx.inputs.iter() {
+        if input.is_null() {
+            return Err(Error::Invalid);
+        }
+        let spent = overlay.spend(base, *input)?;
+        check_coin_spend_rules(&spent, height)?;
+        if spent.coinbase {
+            spent_coinbase = true;
+        }
+        value_in = checked_add_money(value_in, spent.value)?;
+        let Some(next_spent) = inputs_spent.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        inputs_spent = next_spent;
+    }
+    Ok((inputs_spent, value_in, spent_coinbase))
+}
+
+#[total]
+fn stage_tx_outputs<V: UtxoView>(
+    overlay: &mut UtxoOverlay,
+    base: &V,
+    height: u32,
+    tx: &BlockTx,
+) -> Result<(usize, usize, i64), Error> {
+    let mut outputs_inserted: usize = 0;
+    let mut outputs_omitted: usize = 0;
+    let mut value_out: i64 = 0;
+    let mut next_index: Option<u32> = Some(0);
+
+    for output in tx.outputs.iter() {
+        let Some(index) = next_index else {
+            return Err(Error::Limit);
+        };
+        next_index = index.checked_add(1);
+
+        if !money_range(output.value) {
+            return Err(Error::Invalid);
+        }
+        value_out = checked_add_money(value_out, output.value)?;
+        let coin = Coin::new(
+            output.value,
+            output.script_pubkey.clone(),
+            height,
+            tx.coinbase,
+        );
+        if should_insert_output(height, &coin)? {
+            overlay.create(base, OutPoint::new(tx.txid, index), coin)?;
+            let Some(next_ins) = outputs_inserted.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            outputs_inserted = next_ins;
+        } else {
+            let Some(next_omit) = outputs_omitted.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            outputs_omitted = next_omit;
+        }
+    }
+    Ok((outputs_inserted, outputs_omitted, value_out))
+}
+
+/// Stage all transparent UTXO mutations for an ordered block against `base`.
+///
+/// Enforces coinbase placement, intra-block txid uniqueness, BIP30 duplicate
+/// prevention, genesis exclusion, unspendable pruning, coinbase maturity,
+/// same-block spends, monetary bounds, and overlay limits.
+///
+/// Does not verify scripts, sighashes, shielded pools, FluxNode state, block
+/// headers, or block subsidy.
+#[total]
+pub fn stage_block<V: UtxoView>(
+    base: &V,
+    height: u32,
+    txs: &[BlockTx],
+    limits: OverlayLimits,
+) -> Result<BlockUtxoReport, Error> {
+    check_block_tx_layout(txs)?;
+
+    let mut overlay = UtxoOverlay::for_block(base, limits)?;
+    if !is_genesis_excluded(height) {
+        for tx in txs.iter() {
+            if overlay.has_unspent_txid(base, &tx.txid)? {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+
+    let mut tx_summaries = Vec::with_capacity(txs.len());
+    let mut total_value_in: i128 = 0;
+    let mut total_value_out: i128 = 0;
+    for tx in txs.iter() {
+        let summary = stage_tx(&mut overlay, base, height, tx)?;
+        let Some(next_in) = total_value_in.checked_add(summary.value_in as i128) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_out) = total_value_out.checked_add(summary.value_out as i128) else {
+            return Err(Error::Limit);
+        };
+        total_value_in = next_in;
+        total_value_out = next_out;
+        tx_summaries.push(summary);
+    }
+
+    overlay.check_final_total()?;
+    let delta = overlay.fold_delta();
+    let undo = overlay.build_undo(height);
+    Ok(BlockUtxoReport {
+        height,
+        tx_summaries,
+        total_value_in,
+        total_value_out,
+        delta,
+        undo,
+    })
+}
+
+#[total]
+fn check_block_tx_layout(txs: &[BlockTx]) -> Result<(), Error> {
+    let Some((coinbase_tx, rest_txs)) = txs.split_first() else {
+        return Err(Error::Invalid);
+    };
+    if !coinbase_tx.coinbase {
+        return Err(Error::Invalid);
+    }
+    let mut seen_txids: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let _ = seen_txids.insert(coinbase_tx.txid);
+    for tx in rest_txs.iter() {
+        if tx.coinbase {
+            return Err(Error::Invalid);
+        }
+        if !seen_txids.insert(tx.txid) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}

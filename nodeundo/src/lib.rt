@@ -1,0 +1,1509 @@
+//! Canonical, versioned, bounded reversible codec for `fluxnode::BlockUndo`.
+//!
+//! Layout for format version 1 (`"FLXN"`):
+//!   magic[4]         = "FLXN" ([0x46, 0x4c, 0x58, 0x4e])
+//!   version[1]       = 1u8 (FORMAT_VERSION; any other value -> Unsupported)
+//!   header_flags[1]  = 0u8 (HEADER_FLAGS_NONE; any nonzero bit -> Unsupported)
+//!   height[4]        = block height u32 little-endian
+//!   record_count     = canonical `//wire` CompactSize (0..=MAX_RECORDS)
+//!   records[count]   = strictly ascending by `fluxnode::OutPointKey`:
+//!     collateral[36]   = raw 32-byte hash + u32 LE index (non-null)
+//!     entry_flags[1]   = 1=Created, 2=Deleted, 3=Updated (0->Malformed, >=4->Unsupported)
+//!     before?          = FluxnodeRecord (present iff Deleted or Updated)
+//!     expected_after?  = FluxnodeRecord (present iff Created or Updated; must differ from before)
+//!   delegate_count   = canonical `//wire` CompactSize (0..=MAX_DELEGATES)
+//!   delegates[count] = strictly ascending by `fluxnode::OutPointKey`:
+//!     collateral[36]   = raw 32-byte hash + u32 LE index (non-null)
+//!     entry_flags[1]   = 1=Created, 2=Deleted, 3=Updated (0->Malformed, >=4->Unsupported)
+//!     before?          = StoredDelegates (present iff Deleted or Updated)
+//!     expected_after?  = StoredDelegates (present iff Created or Updated; must differ from before)
+//!
+//! FluxnodeRecord:
+//!   record_flags[1]       = bits 0..=1: status (1=Started, 2=DosProtection, 3=Confirmed)
+//!                           bits 2..=3: tier (1=Cumulus, 2=Nimbus, 3=Stratus)
+//!                           bit 4: has_collateral_pubkey
+//!                           bit 5: has_p2sh_redeem_script (exactly one of bits 4,5 set)
+//!                           bits 6..=7: reserved (must be 0; >=64 -> Unsupported)
+//!   start_height          = canonical CompactSize (u32)
+//!   confirmed_height      = canonical CompactSize (u32; >0 iff status==Confirmed)
+//!   last_confirmed_height = canonical CompactSize (u32)
+//!   last_paid_height      = canonical CompactSize (u32)
+//!   collateral_value      = canonical CompactSize (0..=44_000_000_000_000_000)
+//!   tx_version            = canonical CompactSize (5 or 6; others -> Unsupported)
+//!   flux_tx_version       = canonical CompactSize (0 for v5; {1,257} v6 normal; {2,258} v6 p2sh)
+//!   operator_pubkey       = CompactSize len (<=65) + canonical CPubKey bytes
+//!   collateral_or_p2sh    = CompactSize len + canonical CPubKey (<=65) or P2SH script (1..=10_000)
+//!   ip                    = CompactSize len (<=60) + exact raw IP bytes (lossless)
+//!
+//! StoredDelegates:
+//!   version[1]            = 1u8 (DELEGATE_INITIAL_VERSION; !=1 -> Unsupported)
+//!   key_count             = canonical CompactSize (1..=4)
+//!   keys[key_count]       = CompactSize len (33) + compressed CPubKey (0x02/0x03)
+//!
+//! This crate encodes and decodes local FluxNode undo data only. Decoding an undo
+//! payload conveys no consensus validity or tip publication authority, and storage
+//! or codec failures never emit `Error::Invalid`.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use fluxnode::{
+    BlockOp, BlockUndo, CollateralInfo, DelegateUndo, FluxnodeRecord, FluxnodeState, KAMATA_HEIGHT,
+    NodeStatus, OutPointKey, RecordUndo, StartInput, StateLimits, StoredDelegates, Tier,
+    V1_COLLATERAL_CUMULUS, is_canonical_cpubkey, is_compressed_cpubkey, is_null_outpoint,
+};
+use outcome::Error;
+use transaction::{DELEGATE_INITIAL_VERSION, FLUXNODE_TX_VERSION, OutPoint};
+
+/// Four-byte magic identifying a canonical FluxNode undo payload (`"FLXN"`).
+pub const PAYLOAD_MAGIC: [u8; 4] = [0x46, 0x4c, 0x58, 0x4e];
+/// Current FluxNode undo payload format version.
+pub const FORMAT_VERSION: u8 = 1;
+/// Reserved header flags value; any nonzero bit fails closed as `Error::Unsupported`.
+pub const HEADER_FLAGS_NONE: u8 = 0;
+
+/// Maximum encoded FluxNode undo payload bytes (matches `segment::MAX_UNDO_BYTES`).
+pub const MAX_UNDO_BYTES: usize = 8_000_000;
+/// Fixed header bytes: magic(4) + version(1) + header_flags(1) + height(4).
+pub const FIXED_HEADER_BYTES: usize = 10;
+/// Minimum encoded payload bytes (empty records and empty delegates).
+pub const MIN_UNDO_BYTES: usize = 12;
+/// Fixed wire width of one `transaction::OutPoint` (32-byte raw hash + 4-byte LE index).
+pub const OUTPOINT_BYTES: usize = 36;
+
+/// Maximum serialized `CPubKey` bytes (matches `fluxnode::MAX_CPUBKEY_BYTES`).
+pub const MAX_CPUBKEY_BYTES: usize = 65;
+/// Maximum P2SH redeem script bytes (matches `fluxnode::MAX_REDEEM_SCRIPT_BYTES`).
+pub const MAX_REDEEM_SCRIPT_BYTES: usize = 10_000;
+/// Maximum raw confirm IP bytes (matches `fluxnode::CONFIRM_MAX_IP_V2`).
+pub const MAX_IP_BYTES: usize = 60;
+/// Maximum delegate starting keys per outpoint (matches `fluxnode::MAX_DELEGATE_PUBKEYS`).
+pub const MAX_DELEGATE_PUBKEYS: usize = 4;
+/// Exact wire length of one compressed delegate `CPubKey`.
+pub const COMPRESSED_PUBKEY_BYTES: usize = 33;
+/// Exact encoded bytes of one delegate key: CompactSize(33)(1) + key(33).
+pub const ENCODED_DELEGATE_KEY_BYTES: usize = 34;
+
+/// Minimum encoded bytes for one `FluxnodeRecord`.
+pub const MIN_RECORD_BYTES: usize = 11;
+/// Minimum encoded bytes for one `RecordUndo` (36 outpoint + 1 tag + 11 record).
+pub const MIN_RECORD_UNDO_BYTES: usize = 48;
+/// Minimum encoded bytes for one `StoredDelegates` (1 version + 1 count + 34 key).
+pub const MIN_DELEGATES_BYTES: usize = 36;
+/// Minimum encoded bytes for one `DelegateUndo` (36 outpoint + 1 tag + 36 delegates).
+pub const MIN_DELEGATE_UNDO_BYTES: usize = 73;
+
+/// Tight physical ceiling of `RecordUndo` entries fitting within `MAX_UNDO_BYTES`.
+pub const MAX_RECORDS: usize = 166_666;
+/// Tight physical ceiling of `DelegateUndo` entries fitting within `MAX_UNDO_BYTES`.
+pub const MAX_DELEGATES: usize = 109_588;
+
+const MAX_MONEY_U64: u64 = 44_000_000_000_000_000;
+
+/// Non-empty reversible transition kind for one `RecordUndo` or `DelegateUndo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// Entry created by the block (`before: None`, `expected_after: Some`).
+    Created,
+    /// Prior entry removed by the block (`before: Some`, `expected_after: None`).
+    Deleted,
+    /// Prior entry mutated by the block (`before: Some`, `expected_after: Some`, distinct).
+    Updated,
+}
+
+/// Unpacked canonical metadata flags from a 1-byte `FluxnodeRecord` descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordFlags {
+    pub status: NodeStatus,
+    pub tier: Tier,
+    pub has_collateral_pubkey: bool,
+    pub has_p2sh_redeem_script: bool,
+}
+
+#[derive(Drop)]
+struct DecodedRecordFields {
+    status: NodeStatus,
+    tier: Tier,
+    start_height: u32,
+    confirmed_height: u32,
+    last_confirmed_height: u32,
+    last_paid_height: u32,
+    collateral_value: i64,
+    tx_version: u32,
+    flux_tx_version: i32,
+    operator_pubkey: Vec<u8>,
+    collateral_pubkey: Option<Vec<u8>>,
+    p2sh_redeem_script: Option<Vec<u8>>,
+    ip: Vec<u8>,
+}
+
+// ---- Pure proved format, flags, sizing and pre-allocation rules
+
+/// Verify that the payload format version is supported.
+#[total]
+pub fn check_version(version: u8) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_version version }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if version == FORMAT_VERSION {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Verify that reserved header flags are zero.
+#[total]
+pub fn check_header_flags(flags: u8) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_header_flags flags }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if flags == HEADER_FLAGS_NONE {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Verify that a `StoredDelegates` version is supported.
+#[total]
+pub fn check_delegate_version(version: u8) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_delegate_version version }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if version == DELEGATE_INITIAL_VERSION {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Canonical Bitcoin/Flux CompactSize width in bytes for `value`.
+#[total]
+pub fn compact_len(value: u64) -> usize
+    ensures exact { result ≡ specs.compact_len value }
+    ensures bounds { (1 ≤ result) × (result ≤ 9) }
+{
+    if value < 253 {
+        1
+    } else if value <= 65_535 {
+        3
+    } else if value <= 4_294_967_295 {
+        5
+    } else {
+        9
+    }
+}
+
+/// Encode a canonical 1-byte transition kind tag (`1..=3`).
+#[total]
+pub fn encode_transition_tag(kind: TransitionKind) -> u8
+    ensures { result ≡ specs.transition_tag kind }
+{
+    match kind {
+        TransitionKind::Created => 1,
+        TransitionKind::Deleted => 2,
+        TransitionKind::Updated => 3,
+    }
+}
+
+/// Decode and validate a 1-byte transition kind tag.
+/// Rejects `0` as `Malformed` and reserved bits (`>= 4`) as `Unsupported`.
+#[total]
+pub fn decode_transition_tag(raw: u8) -> Result<TransitionKind, Error>
+    ensures exact { result ≡ specs.decode_transition_tag raw }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if raw >= 4 {
+        return Err(Error::Unsupported);
+    }
+    if raw == 1 {
+        Ok(TransitionKind::Created)
+    } else if raw == 2 {
+        Ok(TransitionKind::Deleted)
+    } else if raw == 3 {
+        Ok(TransitionKind::Updated)
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+/// Pack canonical `FluxnodeRecord` metadata flags into one byte (`21..=47` valid subset of `0..64`).
+#[total]
+pub fn encode_record_flags(flags: RecordFlags) -> Result<u8, Error>
+    ensures exact { result ≡ specs.encode_record_flags flags }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let valid_key_src = (flags.has_collateral_pubkey && !flags.has_p2sh_redeem_script)
+        || (!flags.has_collateral_pubkey && flags.has_p2sh_redeem_script);
+    if !valid_key_src {
+        return Err(Error::Malformed);
+    }
+    let s: u8 = match flags.status {
+        NodeStatus::Started => 1,
+        NodeStatus::DosProtection => 2,
+        NodeStatus::Confirmed => 3,
+    };
+    let t: u8 = match flags.tier {
+        Tier::Cumulus => 4,
+        Tier::Nimbus => 8,
+        Tier::Stratus => 12,
+    };
+    let c: u8 = if flags.has_collateral_pubkey { 16 } else { 0 };
+    let p: u8 = if flags.has_p2sh_redeem_script { 32 } else { 0 };
+    Ok(((s + t) + c) + p)
+}
+
+/// Unpack and validate a 1-byte `FluxnodeRecord` descriptor.
+/// Rejects reserved bits (`>= 64`) as `Unsupported` and invalid status/tier/key-source bits as `Malformed`.
+#[total]
+pub fn decode_record_flags(raw: u8) -> Result<RecordFlags, Error>
+    ensures exact { result ≡ specs.decode_record_flags raw }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if raw >= 64 {
+        return Err(Error::Unsupported);
+    }
+    let s = raw % 4;
+    let t = (raw / 4) % 4;
+    let has_cpk = (raw / 16) % 2 == 1;
+    let has_p2sh = (raw / 32) % 2 == 1;
+    let valid_key_src = (has_cpk && !has_p2sh) || (!has_cpk && has_p2sh);
+    if (s == 0 || t == 0) || !valid_key_src {
+        return Err(Error::Malformed);
+    }
+    let status = if s == 1 {
+        NodeStatus::Started
+    } else if s == 2 {
+        NodeStatus::DosProtection
+    } else {
+        NodeStatus::Confirmed
+    };
+    let tier = if t == 1 {
+        Tier::Cumulus
+    } else if t == 2 {
+        Tier::Nimbus
+    } else {
+        Tier::Stratus
+    };
+    Ok(RecordFlags {
+        status,
+        tier,
+        has_collateral_pubkey: has_cpk,
+        has_p2sh_redeem_script: has_p2sh,
+    })
+}
+
+/// Enforce `confirmed_height > 0` iff `status == NodeStatus::Confirmed`,
+/// matching `FluxnodeState` payee index invariants.
+#[total]
+pub fn check_record_heights(status: NodeStatus, confirmed_height: u32) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_record_heights status confirmed_height }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match status {
+        NodeStatus::Confirmed => {
+            if confirmed_height == 0 {
+                Err(Error::Malformed)
+            } else {
+                Ok(())
+            }
+        }
+        NodeStatus::Started | NodeStatus::DosProtection => {
+            if confirmed_height == 0 {
+                Ok(())
+            } else {
+                Err(Error::Malformed)
+            }
+        }
+    }
+}
+
+/// Validate `(tx_version, flux_tx_version)` consistency with Normal vs P2SH key source.
+/// Unknown transaction versions and unknown v6 feature bits fail closed with `Error::Unsupported`.
+#[total]
+pub fn check_record_tx_versions(
+    tx_version: u32,
+    flux_tx_version: i32,
+    has_cpk: bool,
+    has_p2sh: bool,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_record_tx_versions tx_version flux_tx_version has_cpk has_p2sh
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let valid_key_src = (has_cpk && !has_p2sh) || (!has_cpk && has_p2sh);
+    if !valid_key_src {
+        return Err(Error::Malformed);
+    }
+    if tx_version == 5 {
+        if flux_tx_version == 0 && has_cpk {
+            return Ok(());
+        }
+        return Err(Error::Malformed);
+    }
+    if tx_version == 6 {
+        if flux_tx_version < 0 {
+            return Err(Error::Unsupported);
+        }
+        if flux_tx_version == 1 || flux_tx_version == 257 {
+            if has_cpk {
+                return Ok(());
+            }
+            return Err(Error::Malformed);
+        }
+        if flux_tx_version == 2 || flux_tx_version == 258 {
+            if has_p2sh {
+                return Ok(());
+            }
+            return Err(Error::Malformed);
+        }
+        if ((flux_tx_version == 0 || flux_tx_version == 3) || flux_tx_version == 256)
+            || flux_tx_version == 259
+        {
+            return Err(Error::Malformed);
+        }
+        return Err(Error::Unsupported);
+    }
+    Err(Error::Unsupported)
+}
+
+/// Exact encoded byte width of one `FluxnodeRecord`'s flags and scalar fields.
+#[total]
+pub fn record_scalars_encoded_len(
+    start_height: u32,
+    confirmed_height: u32,
+    last_confirmed_height: u32,
+    last_paid_height: u32,
+    collateral_value: u64,
+    tx_version: u32,
+    flux_tx_version: u32,
+) -> Result<usize, Error>
+    ensures exact {
+        result ≡ specs.record_scalars_encoded_len
+            start_height confirmed_height last_confirmed_height last_paid_height
+            collateral_value tx_version flux_tx_version
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if collateral_value > MAX_MONEY_U64 {
+        return Err(Error::Malformed);
+    }
+    let c_start = compact_len(start_height as u64);
+    let c_conf = compact_len(confirmed_height as u64);
+    let c_last_conf = compact_len(last_confirmed_height as u64);
+    let c_last_paid = compact_len(last_paid_height as u64);
+    let c_val = compact_len(collateral_value);
+    let c_txv = compact_len(tx_version as u64);
+    let c_fv = compact_len(flux_tx_version as u64);
+    Ok(((((((1 + c_start) + c_conf) + c_last_conf) + c_last_paid) + c_val) + c_txv) + c_fv)
+}
+
+/// Exact encoded byte width of one `FluxnodeRecord`'s variable-length byte fields.
+#[total]
+pub fn record_payloads_encoded_len(
+    operator_pubkey_len: usize,
+    has_p2sh: bool,
+    key_or_script_len: usize,
+    ip_len: usize,
+) -> Result<usize, Error>
+    ensures exact {
+        result ≡ specs.record_payloads_encoded_len
+            operator_pubkey_len has_p2sh key_or_script_len ip_len
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if operator_pubkey_len > MAX_CPUBKEY_BYTES {
+        return Err(Error::Limit);
+    }
+    if has_p2sh {
+        if key_or_script_len == 0 {
+            return Err(Error::Malformed);
+        }
+        if key_or_script_len > MAX_REDEEM_SCRIPT_BYTES {
+            return Err(Error::Limit);
+        }
+    } else if key_or_script_len > MAX_CPUBKEY_BYTES {
+        return Err(Error::Limit);
+    }
+    if ip_len > MAX_IP_BYTES {
+        return Err(Error::Limit);
+    }
+    let c_opk = compact_len(operator_pubkey_len as u64);
+    let c_ks = compact_len(key_or_script_len as u64);
+    let c_ip = compact_len(ip_len as u64);
+    Ok(((((c_opk + operator_pubkey_len) + c_ks) + key_or_script_len) + c_ip) + ip_len)
+}
+
+/// Exact encoded byte width of one `StoredDelegates` payload (`36..=138` bytes).
+#[total]
+pub fn delegates_encoded_len(key_count: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.delegates_encoded_len key_count }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if key_count == 0 {
+        return Err(Error::Malformed);
+    }
+    if key_count > MAX_DELEGATE_PUBKEYS {
+        return Err(Error::Limit);
+    }
+    Ok(2 + (key_count * ENCODED_DELEGATE_KEY_BYTES))
+}
+
+/// Verify that `record_count` stays within `MAX_RECORDS` and fits in `remaining` bytes
+/// (including at least 1 trailing byte for `delegate_count`) before allocating.
+#[total]
+pub fn check_records_fit(record_count: usize, remaining: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_records_fit record_count remaining }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if record_count > MAX_RECORDS {
+        return Err(Error::Limit);
+    }
+    if remaining < (record_count * MIN_RECORD_UNDO_BYTES) + 1 {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+/// Verify that `delegate_count` stays within `MAX_DELEGATES` and fits in `remaining` bytes
+/// before allocating.
+#[total]
+pub fn check_delegates_fit(delegate_count: usize, remaining: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_delegates_fit delegate_count remaining }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if delegate_count > MAX_DELEGATES {
+        return Err(Error::Limit);
+    }
+    if remaining < delegate_count * MIN_DELEGATE_UNDO_BYTES {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+/// Verify that `key_count` is `1..=MAX_DELEGATE_PUBKEYS` and fits in `remaining` bytes
+/// before allocating.
+#[total]
+pub fn check_delegate_keys_fit(key_count: usize, remaining: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_delegate_keys_fit key_count remaining }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if key_count == 0 {
+        return Err(Error::Malformed);
+    }
+    if key_count > MAX_DELEGATE_PUBKEYS {
+        return Err(Error::Limit);
+    }
+    if remaining < key_count * ENCODED_DELEGATE_KEY_BYTES {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+// ---- Checked error, wire, budget and allocation helpers
+
+#[total]
+fn non_invalid(err: Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+#[total]
+fn checked_add_len(left: usize, right: usize) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(Error::Limit),
+    }
+}
+
+#[total]
+fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u8(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u32(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_hash(bytes: &[u8], cursor: &mut usize) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_hash(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::take(bytes, cursor, len) {
+        Ok(slice) => Ok(slice),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_compact(bytes: &[u8], cursor: &mut usize) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::compact(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_compact_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw = read_compact(bytes, cursor)?;
+    match u32::try_from(raw) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Malformed),
+    }
+}
+
+#[total]
+fn read_count(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok n ↦ n ≤ limit
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match wire::count(bytes, cursor, limit) {
+        Ok(n) => {
+            if n > limit {
+                return Err(Error::Limit);
+            }
+            Ok(n)
+        }
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn reserve_bytes_exact(out: &mut Vec<u8>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_records(out: &mut Vec<RecordUndo>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_delegates(out: &mut Vec<DelegateUndo>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_keys(out: &mut Vec<Vec<u8>>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn copy_bytes(src: &[u8]) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut out = Vec::new();
+    if out.try_reserve_exact(src.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    if out.try_extend_from_copies(src).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(out)
+}
+
+#[total]
+fn write_byte(out: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let next = checked_add_len(out.len(), 1)?;
+    if next > limit {
+        return Err(Error::Limit);
+    }
+    match out.try_push(byte) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn write_bytes(out: &mut Vec<u8>, slice: &[u8], limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let next = checked_add_len(out.len(), slice.len())?;
+    if next > limit {
+        return Err(Error::Limit);
+    }
+    match out.try_extend_from_copies(slice) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn write_compact(out: &mut Vec<u8>, value: u64, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let width = compact_len(value);
+    let next = checked_add_len(out.len(), width)?;
+    if next > limit {
+        return Err(Error::Limit);
+    }
+    if out.try_reserve(width).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, value);
+    Ok(())
+}
+
+#[total]
+fn write_var_bytes(out: &mut Vec<u8>, slice: &[u8], limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    write_compact(out, slice.len() as u64, limit)?;
+    write_bytes(out, slice, limit)
+}
+
+#[total]
+fn write_outpoint(out: &mut Vec<u8>, collateral: OutPoint, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    write_bytes(out, collateral.hash.as_slice(), limit)?;
+    write_bytes(out, collateral.index.to_le_bytes().as_slice(), limit)
+}
+
+#[total]
+fn push_record(out: &mut Vec<RecordUndo>, entry: RecordUndo) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(entry) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn push_delegate(out: &mut Vec<DelegateUndo>, entry: DelegateUndo) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(entry) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn push_key(out: &mut Vec<Vec<u8>>, key: Vec<u8>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(key) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+// ---- Pass 1: validation and exact byte-length measurement without allocations
+
+#[total]
+fn measure_record(key: OutPointKey, rec: &FluxnodeRecord) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if rec.collateral_key() != key {
+        return Err(Error::Malformed);
+    }
+    let has_cpk = rec.collateral_pubkey.is_some();
+    let has_p2sh = rec.p2sh_redeem_script.is_some();
+    let _ = encode_record_flags(RecordFlags {
+        status: rec.status,
+        tier: rec.tier,
+        has_collateral_pubkey: has_cpk,
+        has_p2sh_redeem_script: has_p2sh,
+    })?;
+    check_record_heights(rec.status, rec.confirmed_height)?;
+    check_record_tx_versions(rec.tx_version, rec.flux_tx_version, has_cpk, has_p2sh)?;
+
+    let col_val = match u64::try_from(rec.collateral_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    let fv_u32 = match u32::try_from(rec.flux_tx_version) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Unsupported),
+    };
+    let scalars_len = record_scalars_encoded_len(
+        rec.start_height,
+        rec.confirmed_height,
+        rec.last_confirmed_height,
+        rec.last_paid_height,
+        col_val,
+        rec.tx_version,
+        fv_u32,
+    )?;
+
+    if rec.operator_pubkey.len() > MAX_CPUBKEY_BYTES {
+        return Err(Error::Limit);
+    }
+    if !is_canonical_cpubkey(rec.operator_pubkey.as_slice()) {
+        return Err(Error::Malformed);
+    }
+    let key_or_script_len = match (rec.collateral_pubkey.as_ref(), rec.p2sh_redeem_script.as_ref()) {
+        (Some(cpk), None) => {
+            if cpk.len() > MAX_CPUBKEY_BYTES {
+                return Err(Error::Limit);
+            }
+            if !is_canonical_cpubkey(cpk.as_slice()) {
+                return Err(Error::Malformed);
+            }
+            cpk.len()
+        }
+        (None, Some(rs)) => {
+            if rs.is_empty() {
+                return Err(Error::Malformed);
+            }
+            if rs.len() > MAX_REDEEM_SCRIPT_BYTES {
+                return Err(Error::Limit);
+            }
+            rs.len()
+        }
+        _ => return Err(Error::Malformed),
+    };
+    let payloads_len = record_payloads_encoded_len(
+        rec.operator_pubkey.len(),
+        has_p2sh,
+        key_or_script_len,
+        rec.ip.len(),
+    )?;
+    checked_add_len(scalars_len, payloads_len)
+}
+
+#[total]
+fn measure_record_undo(key: OutPointKey, entry: &RecordUndo) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let prefix = checked_add_len(OUTPOINT_BYTES, 1)?;
+    match (entry.before.as_ref(), entry.expected_after.as_ref()) {
+        (None, None) => Err(Error::Malformed),
+        (None, Some(after)) => {
+            let after_len = measure_record(key, after)?;
+            checked_add_len(prefix, after_len)
+        }
+        (Some(before), None) => {
+            let before_len = measure_record(key, before)?;
+            checked_add_len(prefix, before_len)
+        }
+        (Some(before), Some(after)) => {
+            if before == after {
+                return Err(Error::Malformed);
+            }
+            let before_len = measure_record(key, before)?;
+            let after_len = measure_record(key, after)?;
+            let with_before = checked_add_len(prefix, before_len)?;
+            checked_add_len(with_before, after_len)
+        }
+    }
+}
+
+#[total]
+fn measure_stored_delegates(del: &StoredDelegates) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_delegate_version(del.version)?;
+    let encoded_len = delegates_encoded_len(del.keys.len())?;
+    for key in del.keys.as_slice().iter() {
+        if key.len() > MAX_CPUBKEY_BYTES {
+            return Err(Error::Limit);
+        }
+        if !is_compressed_cpubkey(key.as_slice()) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(encoded_len)
+}
+
+#[total]
+fn measure_delegate_undo(entry: &DelegateUndo) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let prefix = checked_add_len(OUTPOINT_BYTES, 1)?;
+    match (entry.before.as_ref(), entry.expected_after.as_ref()) {
+        (None, None) => Err(Error::Malformed),
+        (None, Some(after)) => {
+            let after_len = measure_stored_delegates(after)?;
+            checked_add_len(prefix, after_len)
+        }
+        (Some(before), None) => {
+            let before_len = measure_stored_delegates(before)?;
+            checked_add_len(prefix, before_len)
+        }
+        (Some(before), Some(after)) => {
+            if before == after {
+                return Err(Error::Malformed);
+            }
+            let before_len = measure_stored_delegates(before)?;
+            let after_len = measure_stored_delegates(after)?;
+            let with_before = checked_add_len(prefix, before_len)?;
+            checked_add_len(with_before, after_len)
+        }
+    }
+}
+
+#[total]
+fn measure_and_validate(undo: &BlockUndo) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok len ↦ (12 ≤ len) × (len ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let rec_count = undo.records.len();
+    let del_count = undo.delegates.len();
+    if rec_count > MAX_RECORDS || del_count > MAX_DELEGATES {
+        return Err(Error::Limit);
+    }
+    let with_rec_count = checked_add_len(FIXED_HEADER_BYTES, compact_len(rec_count as u64))?;
+    let mut total_len = checked_add_len(with_rec_count, compact_len(del_count as u64))?;
+    if total_len > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+
+    let mut prev_rec_key: Option<OutPointKey> = None;
+    for entry in undo.records.as_slice().iter() {
+        if is_null_outpoint(entry.collateral) {
+            return Err(Error::Malformed);
+        }
+        let key = OutPointKey::from_outpoint(entry.collateral);
+        if let Some(prev) = prev_rec_key {
+            if key <= prev {
+                return Err(Error::Malformed);
+            }
+        }
+        prev_rec_key = Some(key);
+        let entry_len = measure_record_undo(key, entry)?;
+        total_len = checked_add_len(total_len, entry_len)?;
+        if total_len > MAX_UNDO_BYTES {
+            return Err(Error::Limit);
+        }
+    }
+
+    let mut prev_del_key: Option<OutPointKey> = None;
+    for entry in undo.delegates.as_slice().iter() {
+        if is_null_outpoint(entry.collateral) {
+            return Err(Error::Malformed);
+        }
+        let key = OutPointKey::from_outpoint(entry.collateral);
+        if let Some(prev) = prev_del_key {
+            if key <= prev {
+                return Err(Error::Malformed);
+            }
+        }
+        prev_del_key = Some(key);
+        let entry_len = measure_delegate_undo(entry)?;
+        total_len = checked_add_len(total_len, entry_len)?;
+        if total_len > MAX_UNDO_BYTES {
+            return Err(Error::Limit);
+        }
+    }
+
+    if total_len < MIN_UNDO_BYTES {
+        return Err(Error::Malformed);
+    }
+    if total_len > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(total_len)
+}
+
+/// Validate `undo` and return its exact canonical encoded byte length (`12..=8_000_000`).
+#[total]
+pub fn encoded_len(undo: &BlockUndo) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok len ↦ (12 ≤ len) × (len ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    measure_and_validate(undo)
+}
+
+// ---- Pass 2: exact bounded canonical encoder (never truncates)
+
+#[total]
+fn write_record(out: &mut Vec<u8>, rec: &FluxnodeRecord, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let has_cpk = rec.collateral_pubkey.is_some();
+    let has_p2sh = rec.p2sh_redeem_script.is_some();
+    let flags_byte = encode_record_flags(RecordFlags {
+        status: rec.status,
+        tier: rec.tier,
+        has_collateral_pubkey: has_cpk,
+        has_p2sh_redeem_script: has_p2sh,
+    })?;
+    let col_val = match u64::try_from(rec.collateral_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    let fv_u32 = match u32::try_from(rec.flux_tx_version) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Unsupported),
+    };
+
+    write_byte(out, flags_byte, limit)?;
+    write_compact(out, rec.start_height as u64, limit)?;
+    write_compact(out, rec.confirmed_height as u64, limit)?;
+    write_compact(out, rec.last_confirmed_height as u64, limit)?;
+    write_compact(out, rec.last_paid_height as u64, limit)?;
+    write_compact(out, col_val, limit)?;
+    write_compact(out, rec.tx_version as u64, limit)?;
+    write_compact(out, fv_u32 as u64, limit)?;
+    write_var_bytes(out, rec.operator_pubkey.as_slice(), limit)?;
+    match (rec.collateral_pubkey.as_ref(), rec.p2sh_redeem_script.as_ref()) {
+        (Some(cpk), None) => write_var_bytes(out, cpk.as_slice(), limit)?,
+        (None, Some(rs)) => write_var_bytes(out, rs.as_slice(), limit)?,
+        _ => return Err(Error::Malformed),
+    }
+    write_var_bytes(out, rec.ip.as_slice(), limit)
+}
+
+#[total]
+fn write_record_undo(out: &mut Vec<u8>, entry: &RecordUndo, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    write_outpoint(out, entry.collateral, limit)?;
+    match (entry.before.as_ref(), entry.expected_after.as_ref()) {
+        (None, None) => Err(Error::Malformed),
+        (None, Some(after)) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Created), limit)?;
+            write_record(out, after, limit)
+        }
+        (Some(before), None) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Deleted), limit)?;
+            write_record(out, before, limit)
+        }
+        (Some(before), Some(after)) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Updated), limit)?;
+            write_record(out, before, limit)?;
+            write_record(out, after, limit)
+        }
+    }
+}
+
+#[total]
+fn write_stored_delegates(
+    out: &mut Vec<u8>,
+    del: &StoredDelegates,
+    limit: usize,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    write_byte(out, del.version, limit)?;
+    write_compact(out, del.keys.len() as u64, limit)?;
+    for key in del.keys.as_slice().iter() {
+        write_var_bytes(out, key.as_slice(), limit)?;
+    }
+    Ok(())
+}
+
+#[total]
+fn write_delegate_undo(out: &mut Vec<u8>, entry: &DelegateUndo, limit: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    write_outpoint(out, entry.collateral, limit)?;
+    match (entry.before.as_ref(), entry.expected_after.as_ref()) {
+        (None, None) => Err(Error::Malformed),
+        (None, Some(after)) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Created), limit)?;
+            write_stored_delegates(out, after, limit)
+        }
+        (Some(before), None) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Deleted), limit)?;
+            write_stored_delegates(out, before, limit)
+        }
+        (Some(before), Some(after)) => {
+            write_byte(out, encode_transition_tag(TransitionKind::Updated), limit)?;
+            write_stored_delegates(out, before, limit)?;
+            write_stored_delegates(out, after, limit)
+        }
+    }
+}
+
+/// Encode a `fluxnode::BlockUndo` into its canonical, versioned, bounded byte representation.
+///
+/// Validates strict `OutPointKey` ordering, non-null outpoints, non-noop transitions,
+/// record and delegate invariants, and the `MAX_UNDO_BYTES` (8,000,000) ceiling before
+/// allocating and again during encoding. Never truncates and never returns `Error::Invalid`.
+#[total]
+pub fn encode(undo: &BlockUndo) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (12 ≤ length bytes) × (length bytes ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let total_len = measure_and_validate(undo)?;
+    let mut out = Vec::new();
+    reserve_bytes_exact(&mut out, total_len)?;
+
+    write_bytes(&mut out, PAYLOAD_MAGIC.as_slice(), total_len)?;
+    write_byte(&mut out, FORMAT_VERSION, total_len)?;
+    write_byte(&mut out, HEADER_FLAGS_NONE, total_len)?;
+    write_bytes(&mut out, undo.height.to_le_bytes().as_slice(), total_len)?;
+
+    write_compact(&mut out, undo.records.len() as u64, total_len)?;
+    for entry in undo.records.as_slice().iter() {
+        write_record_undo(&mut out, entry, total_len)?;
+    }
+
+    write_compact(&mut out, undo.delegates.len() as u64, total_len)?;
+    for entry in undo.delegates.as_slice().iter() {
+        write_delegate_undo(&mut out, entry, total_len)?;
+    }
+
+    if out.len() != total_len {
+        return Err(Error::Corrupt);
+    }
+    if out.len() < MIN_UNDO_BYTES {
+        return Err(Error::Malformed);
+    }
+    if out.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+// ---- Bounded canonical decoder
+
+/// Construct a `fluxnode::FluxnodeRecord` shell bound to `collateral` through
+/// `fluxnode`'s stable public state-transition API without modifying `//fluxnode`.
+#[total]
+fn make_record_shell(collateral: OutPoint) -> Result<FluxnodeRecord, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if is_null_outpoint(collateral) {
+        return Err(Error::Malformed);
+    }
+    let mut state = FluxnodeState::new(StateLimits {
+        max_nodes: 1,
+        max_delegates: 0,
+        max_bytes: 1_024,
+        max_block_ops: 1,
+        max_block_spends: 0,
+    });
+    let op = BlockOp::Start(StartInput {
+        collateral,
+        collateral_info: CollateralInfo {
+            value: V1_COLLATERAL_CUMULUS,
+            height: 0,
+            available: true,
+        },
+        tx_version: FLUXNODE_TX_VERSION,
+        flux_tx_version: 0,
+        operator_pubkey: Vec::new(),
+        collateral_pubkey: Some(Vec::new()),
+        p2sh_redeem_script: None,
+        using_delegates: false,
+        delegates: None,
+    });
+    let ops = [op];
+    let (mut block_undo, _) = match state.connect_block(KAMATA_HEIGHT, ops.as_slice()) {
+        Ok(pair) => pair,
+        Err(err) => return Err(non_invalid(err)),
+    };
+    let Some(entry) = block_undo.records.pop() else {
+        return Err(Error::Corrupt);
+    };
+    let RecordUndo {
+        collateral: _,
+        before: _,
+        expected_after,
+    } = entry;
+    let Some(record) = expected_after else {
+        return Err(Error::Corrupt);
+    };
+    if record.collateral_key() != OutPointKey::from_outpoint(collateral) {
+        return Err(Error::Corrupt);
+    }
+    Ok(record)
+}
+
+#[total]
+fn fill_record_shell(mut shell: FluxnodeRecord, fields: DecodedRecordFields) -> FluxnodeRecord {
+    let DecodedRecordFields {
+        status,
+        tier,
+        start_height,
+        confirmed_height,
+        last_confirmed_height,
+        last_paid_height,
+        collateral_value,
+        tx_version,
+        flux_tx_version,
+        operator_pubkey,
+        collateral_pubkey,
+        p2sh_redeem_script,
+        ip,
+    } = fields;
+    shell.status = status;
+    shell.tier = tier;
+    shell.start_height = start_height;
+    shell.confirmed_height = confirmed_height;
+    shell.last_confirmed_height = last_confirmed_height;
+    shell.last_paid_height = last_paid_height;
+    shell.collateral_value = collateral_value;
+    shell.tx_version = tx_version;
+    shell.flux_tx_version = flux_tx_version;
+    shell.operator_pubkey = operator_pubkey;
+    shell.collateral_pubkey = collateral_pubkey;
+    shell.p2sh_redeem_script = p2sh_redeem_script;
+    shell.ip = ip;
+    shell
+}
+
+#[total]
+fn decode_outpoint(bytes: &[u8], cursor: &mut usize) -> Result<OutPoint, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let hash = read_hash(bytes, cursor)?;
+    let index = read_u32(bytes, cursor)?;
+    let collateral = OutPoint { hash, index };
+    if is_null_outpoint(collateral) {
+        return Err(Error::Malformed);
+    }
+    Ok(collateral)
+}
+
+#[total]
+fn decode_record_fields(bytes: &[u8], cursor: &mut usize) -> Result<DecodedRecordFields, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw_flags = read_u8(bytes, cursor)?;
+    let flags = decode_record_flags(raw_flags)?;
+    let start_height = read_compact_u32(bytes, cursor)?;
+    let confirmed_height = read_compact_u32(bytes, cursor)?;
+    let last_confirmed_height = read_compact_u32(bytes, cursor)?;
+    let last_paid_height = read_compact_u32(bytes, cursor)?;
+    check_record_heights(flags.status, confirmed_height)?;
+
+    let raw_val = read_compact(bytes, cursor)?;
+    if raw_val > MAX_MONEY_U64 {
+        return Err(Error::Malformed);
+    }
+    let collateral_value = match i64::try_from(raw_val) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+
+    let tx_version = read_compact_u32(bytes, cursor)?;
+    let raw_fv = read_compact(bytes, cursor)?;
+    let flux_tx_version = match i32::try_from(raw_fv) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    check_record_tx_versions(
+        tx_version,
+        flux_tx_version,
+        flags.has_collateral_pubkey,
+        flags.has_p2sh_redeem_script,
+    )?;
+
+    let opk_len = read_count(bytes, cursor, MAX_CPUBKEY_BYTES)?;
+    let opk_slice = take(bytes, cursor, opk_len)?;
+    if !is_canonical_cpubkey(opk_slice) {
+        return Err(Error::Malformed);
+    }
+    let operator_pubkey = copy_bytes(opk_slice)?;
+
+    let (collateral_pubkey, p2sh_redeem_script) = if flags.has_p2sh_redeem_script {
+        let rs_len = read_count(bytes, cursor, MAX_REDEEM_SCRIPT_BYTES)?;
+        if rs_len == 0 {
+            return Err(Error::Malformed);
+        }
+        let rs_slice = take(bytes, cursor, rs_len)?;
+        (None, Some(copy_bytes(rs_slice)?))
+    } else {
+        let cpk_len = read_count(bytes, cursor, MAX_CPUBKEY_BYTES)?;
+        let cpk_slice = take(bytes, cursor, cpk_len)?;
+        if !is_canonical_cpubkey(cpk_slice) {
+            return Err(Error::Malformed);
+        }
+        (Some(copy_bytes(cpk_slice)?), None)
+    };
+
+    let ip_len = read_count(bytes, cursor, MAX_IP_BYTES)?;
+    let ip_slice = take(bytes, cursor, ip_len)?;
+    let ip = copy_bytes(ip_slice)?;
+
+    Ok(DecodedRecordFields {
+        status: flags.status,
+        tier: flags.tier,
+        start_height,
+        confirmed_height,
+        last_confirmed_height,
+        last_paid_height,
+        collateral_value,
+        tx_version,
+        flux_tx_version,
+        operator_pubkey,
+        collateral_pubkey,
+        p2sh_redeem_script,
+        ip,
+    })
+}
+
+#[total]
+fn decode_record_undo(
+    bytes: &[u8],
+    cursor: &mut usize,
+    prev_key: &mut Option<OutPointKey>,
+) -> Result<RecordUndo, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let collateral = decode_outpoint(bytes, cursor)?;
+    let key = OutPointKey::from_outpoint(collateral);
+    if let Some(prev) = *prev_key {
+        if key <= prev {
+            return Err(Error::Malformed);
+        }
+    }
+    *prev_key = Some(key);
+
+    let raw_tag = read_u8(bytes, cursor)?;
+    let kind = decode_transition_tag(raw_tag)?;
+    let (before, expected_after) = match kind {
+        TransitionKind::Created => {
+            let after_fields = decode_record_fields(bytes, cursor)?;
+            let shell = make_record_shell(collateral)?;
+            (None, Some(fill_record_shell(shell, after_fields)))
+        }
+        TransitionKind::Deleted => {
+            let before_fields = decode_record_fields(bytes, cursor)?;
+            let shell = make_record_shell(collateral)?;
+            (Some(fill_record_shell(shell, before_fields)), None)
+        }
+        TransitionKind::Updated => {
+            let before_fields = decode_record_fields(bytes, cursor)?;
+            let after_fields = decode_record_fields(bytes, cursor)?;
+            let before_shell = make_record_shell(collateral)?;
+            let after_shell = before_shell.clone();
+            let before_rec = fill_record_shell(before_shell, before_fields);
+            let after_rec = fill_record_shell(after_shell, after_fields);
+            if before_rec == after_rec {
+                return Err(Error::Malformed);
+            }
+            (Some(before_rec), Some(after_rec))
+        }
+    };
+    Ok(RecordUndo {
+        collateral,
+        before,
+        expected_after,
+    })
+}
+
+#[total]
+fn decode_stored_delegates(bytes: &[u8], cursor: &mut usize) -> Result<StoredDelegates, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let version = read_u8(bytes, cursor)?;
+    check_delegate_version(version)?;
+    let key_count = read_count(bytes, cursor, MAX_DELEGATE_PUBKEYS)?;
+    let Some(remaining) = bytes.len().checked_sub(*cursor) else {
+        return Err(Error::Incomplete);
+    };
+    check_delegate_keys_fit(key_count, remaining)?;
+
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    reserve_keys(&mut keys, key_count)?;
+    for _ in 0..key_count {
+        let key_len = read_count(bytes, cursor, MAX_CPUBKEY_BYTES)?;
+        if key_len != COMPRESSED_PUBKEY_BYTES {
+            return Err(Error::Malformed);
+        }
+        let key_slice = take(bytes, cursor, key_len)?;
+        if !is_compressed_cpubkey(key_slice) {
+            return Err(Error::Malformed);
+        }
+        push_key(&mut keys, copy_bytes(key_slice)?)?;
+    }
+    Ok(StoredDelegates { version, keys })
+}
+
+#[total]
+fn decode_delegate_undo(
+    bytes: &[u8],
+    cursor: &mut usize,
+    prev_key: &mut Option<OutPointKey>,
+) -> Result<DelegateUndo, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let collateral = decode_outpoint(bytes, cursor)?;
+    let key = OutPointKey::from_outpoint(collateral);
+    if let Some(prev) = *prev_key {
+        if key <= prev {
+            return Err(Error::Malformed);
+        }
+    }
+    *prev_key = Some(key);
+
+    let raw_tag = read_u8(bytes, cursor)?;
+    let kind = decode_transition_tag(raw_tag)?;
+    let (before, expected_after) = match kind {
+        TransitionKind::Created => (None, Some(decode_stored_delegates(bytes, cursor)?)),
+        TransitionKind::Deleted => (Some(decode_stored_delegates(bytes, cursor)?), None),
+        TransitionKind::Updated => {
+            let before_del = decode_stored_delegates(bytes, cursor)?;
+            let after_del = decode_stored_delegates(bytes, cursor)?;
+            if before_del == after_del {
+                return Err(Error::Malformed);
+            }
+            (Some(before_del), Some(after_del))
+        }
+    };
+    Ok(DelegateUndo {
+        collateral,
+        before,
+        expected_after,
+    })
+}
+
+/// Decode a canonical, versioned, bounded `fluxnode::BlockUndo` payload.
+///
+/// Enforces `MAX_UNDO_BYTES` (8,000,000), exact byte consumption, canonical `//wire`
+/// CompactSize, strict ascending `OutPointKey` ordering, non-noop transitions, record
+/// and delegate invariants, and checked bounds before every allocation. Never emits
+/// `Error::Invalid`.
+#[total]
+pub fn decode(bytes: &[u8]) -> Result<BlockUndo, Error>
+    ensures {
+        elim result [
+            | Ok undo ↦
+                (length undo.records ≤ 166666)
+                × (length undo.delegates ≤ 109588)
+                × (12 ≤ length bytes.now)
+                × (length bytes.now ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if bytes.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut cursor: usize = 0;
+    let magic = take(bytes, &mut cursor, 4)?;
+    if magic != PAYLOAD_MAGIC.as_slice() {
+        return Err(Error::Malformed);
+    }
+    let version = read_u8(bytes, &mut cursor)?;
+    check_version(version)?;
+    let header_flags = read_u8(bytes, &mut cursor)?;
+    check_header_flags(header_flags)?;
+    let height = read_u32(bytes, &mut cursor)?;
+
+    let record_count = read_count(bytes, &mut cursor, MAX_RECORDS)?;
+    let Some(rem_records) = bytes.len().checked_sub(cursor) else {
+        return Err(Error::Incomplete);
+    };
+    check_records_fit(record_count, rem_records)?;
+
+    let mut records: Vec<RecordUndo> = Vec::new();
+    reserve_records(&mut records, record_count)?;
+    let mut prev_rec_key: Option<OutPointKey> = None;
+    for _ in 0..record_count {
+        let entry = decode_record_undo(bytes, &mut cursor, &mut prev_rec_key)?;
+        push_record(&mut records, entry)?;
+    }
+
+    let delegate_count = read_count(bytes, &mut cursor, MAX_DELEGATES)?;
+    let Some(rem_delegates) = bytes.len().checked_sub(cursor) else {
+        return Err(Error::Incomplete);
+    };
+    check_delegates_fit(delegate_count, rem_delegates)?;
+
+    let mut delegates: Vec<DelegateUndo> = Vec::new();
+    reserve_delegates(&mut delegates, delegate_count)?;
+    let mut prev_del_key: Option<OutPointKey> = None;
+    for _ in 0..delegate_count {
+        let entry = decode_delegate_undo(bytes, &mut cursor, &mut prev_del_key)?;
+        push_delegate(&mut delegates, entry)?;
+    }
+
+    if cursor < MIN_UNDO_BYTES || cursor != bytes.len() {
+        return Err(Error::Malformed);
+    }
+    if bytes.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    if records.len() > MAX_RECORDS || delegates.len() > MAX_DELEGATES {
+        return Err(Error::Limit);
+    }
+    Ok(BlockUndo {
+        height,
+        records,
+        delegates,
+    })
+}
+
+#[cfg(test)]
+mod tests;
