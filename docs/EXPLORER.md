@@ -86,3 +86,5 @@ bazel-bin/liveprobe/liveprobe_runner "$rpcport" 5500 5000 25 < "$corpus/blocks.d
 ```
 
 The last two numbers limit the batch count and set the gap in milliseconds. The probe checks ordered IDs, agreement between tip fields, exact raw blocks, future-height errors and peer status. The fixture is a straight chain, so the probe also requires monotonic heights. A genuine reorganization can reduce height. This test exercises the local HTTP client and server. It does not establish compatibility with an independently running indexer.
+
+The probe reports nearest-rank p50, p95, p99 and maximum latencies in nanoseconds for TCP connection, request and response transfer, and client-side verification. Each sample covers a whole mixed batch. The observed interval between tip changes includes the probe's polling gap and response time. It can span several publications. A run with no observed change reports no interval.

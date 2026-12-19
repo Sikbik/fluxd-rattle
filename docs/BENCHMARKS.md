@@ -13,6 +13,31 @@ The initial engineering goal is to beat the strict Rust median by at least 20% w
 
 The [historical Rust measurements](https://github.com/Sikbik/fluxd-rust/blob/d8c2e40ca283ad463db83e248f93909326da63ba/docs/BENCHMARKS.md) used different validation workloads and final heights. Rerun the comparison. Count transactions, script checks, proofs and bytes per interval to explain expensive stretches, especially heights one to two million and the transition to PoN.
 
+## Measure from a fresh archive on loopback
+
+Build the proved targets, then start a new fixture peer in a separate terminal for each trial. Set `corpus` to the verified directory described in [the replay procedure](REPLAY.md). This example uses height 5,500, a height with a complete reference row.
+
+```sh
+bazel build //fixturepeer:fixturepeer_runner //syncbench:syncbench_runner
+bazel-bin/fixturepeer/fixturepeer_runner 0 5500 default < "$corpus/blocks.dat"
+```
+
+Set `ports` to the printed port, or a comma-separated list of up to 16 distinct ports for a multi-peer run. The input files are concatenated without a delimiter.
+
+```sh
+trial="$(mktemp -d)"
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
+```
+
+The runner refuses an existing output directory. Use a target between 1 and 5,500 and mode `full` or `compact`. To exercise missing-transaction requests, use a peer in mode `compact` or `compact-fallback` with a `compact` client.
+
+* `sync_stats` starts before opening the production loopback session and includes the handshake, genesis download, full verification, durable publication and a checked explorer batch. The batch reads the raw block, decoded transactions, best hash and chain information in process. The timer stops after the session returns with the same receipt. Peer startup, public discovery and HTTP transport are outside this interval.
+* `recover_stats` measures reopening, replaying and checking the new archive. After this step the runner reads the reference files. `verify_stats` measures the independent read-only comparison. Check the input digests, row count, target hash, work and state fields in `pinned` and `state`. A height absent from the table has no independent Rust state row at that height.
+* Wall time uses the monotonic clock. User and system CPU cover the client process and its threads. Peak resident memory is the process high-water mark in KiB through the end of each phase. The input and output counters are Linux `getrusage` block operations. Measure physical device traffic separately. The [live explorer probe](EXPLORER.md) measures authenticated HTTP while publication continues.
+
+These trials compare Rattle revisions or settings under a fixed workload. The pinned Rust mainnet daemon filters loopback peers, attempts seed discovery and initializes a wallet in its RPC build. Its shielded verifier also skips historical PHGR proof checks. These differences prevent a matched end-to-end Rust comparison with this fixture and these operating constraints. The Rust state rows remain useful for checking the result.
+
 ## Separate workloads
 
 | Experiment | What it isolates | Required observations |

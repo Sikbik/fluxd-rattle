@@ -1,0 +1,360 @@
+//! Deterministic concurrent loopback HTTP regression helpers for `explorer::Live`
+//! and `rpcserve::serve_with`, reusing public `//indexercases` validators.
+#![targets("x86_64-linux")]
+
+use archive::Summary;
+use explorer::Live;
+use http::{ContentType, ExpectedAuth, Status};
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread::Thread;
+use std::time::{Duration, Instant};
+
+// Synthetic test-only credentials (never production secrets, never logged or echoed).
+pub const SYNTHETIC_AUTH: &str = "Basic bGl2ZWNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMQ==";
+pub const SYNTHETIC_SECRET_B64: &str = "bGl2ZWNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMQ==";
+pub const SYNTHETIC_WRONG_AUTH: &str = "Basic bGl2ZWNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMg==";
+pub const SYNTHETIC_WRONG_SECRET_B64: &str = "bGl2ZWNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMg==";
+pub const PHASE_TIMEOUT_MS: u64 = 5_000;
+pub const SESSION_TIMEOUT_MS: u64 = 15_000;
+pub const PROBE_IDS: [&str; 12] = [
+    "\"cnt\"", "0", "-3", "\"bh1\"", "\"bh2\"", "7",
+    "\"raw0\"", "\"blk1\"", "\"raw2\"", "null", "\"net\"", "\"err\"",
+];
+
+#[total]
+pub fn is_live_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_live_outcome err }
+{
+    match err {
+        Error::Incomplete | Error::Malformed | Error::NonCanonical | Error::Limit
+        | Error::Unsupported | Error::Stale | Error::Temporary | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+#[total]
+pub(crate) fn sanitize_outcome(err: Error) -> Error
+    ensures { specs.is_live_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete, Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical, Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported, Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary, Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+#[total]
+pub fn tip_monotone(prev: u32, curr: u32, max_tip: u32) -> bool
+    ensures { result ≡ specs.tip_monotone prev curr max_tip }
+{ prev <= curr && curr <= max_tip }
+#[total]
+pub fn confirmations_at(height: u32, tip: u32) -> Option<u64>
+    ensures { result ≡ specs.confirmations_at height tip }
+{ if height > tip { None } else { Some((tip - height) as u64 + 1) } }
+#[total]
+pub fn has_next_hash(height: u32, tip: u32) -> bool
+    ensures { result ≡ specs.has_next_hash height tip }
+{ height < tip }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetExpect { pub connections: u32, pub ipv4: bool, pub ipv6: bool }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchVerdict { Tip(u32), Retryable(i32) }
+#[derive(Clone, Copy)]
+pub struct Fixture<'a> { pub raws: [&'a [u8]; 3], pub first_hex: &'a [u8], pub second_hex: &'a [u8], pub tx1_hex: &'a [u8] }
+#[derive(Drop)]
+struct GateState { stage: u32, aborted: bool, waiters: Vec<Thread> }
+#[derive(Drop)]
+pub struct Gate { inner: Mutex<GateState> }
+impl Gate {
+    pub fn new() -> Gate { Gate { inner: Mutex::new(GateState { stage: 0, aborted: false, waiters: Vec::new() }) } }
+    pub fn stage(&self) -> u32 { let g = self.inner.lock(); g.stage }
+    fn update(&self, next: Option<u32>, bump: bool, abort: bool) {
+        let ws = {
+            let mut g = self.inner.lock();
+            if let Some(n) = next { if g.stage < n { g.stage = n; } }
+            if bump { g.stage = g.stage.saturating_add(1); }
+            if abort { g.aborted = true; }
+            std::mem::replace(&mut g.waiters, Vec::new())
+        };
+        for t in ws.as_slice() { t.unpark(); }
+    }
+    pub fn advance(&self, next: u32) { self.update(Some(next), false, false); }
+    pub fn bump(&self) { self.update(None, true, false); }
+    pub fn abort(&self) { self.update(None, false, true); }
+    fn track(ws: &mut Vec<Thread>) {
+        let cur = std::thread::current();
+        for t in ws.as_slice() { if t.id() == cur.id() { return; } }
+        let _ = ws.try_push(cur);
+    }
+    #[unconfined]
+    pub fn wait_for(&self, target: u32, end: Instant) -> Result<(), Error> {
+        loop {
+            { let mut g = self.inner.lock(); if g.stage >= target { return Ok(()); } if g.aborted { return Err(Error::Temporary); } Gate::track(&mut g.waiters); }
+            std::thread::park_timeout(remaining(end)?);
+        }
+    }
+    pub fn wait_change(&self, seen: u32, max_wait: Duration) {
+        { let mut g = self.inner.lock(); if g.stage != seen || g.aborted { return; } Gate::track(&mut g.waiters); }
+        std::thread::park_timeout(max_wait);
+    }
+}
+pub(crate) fn ps(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> { out.try_extend_from_copies(bytes).map_err(|_| Error::Temporary) }
+fn push_int(out: &mut Vec<u8>, neg: bool, value: u64) -> Result<(), Error> {
+    if neg { out.try_push(b'-').map_err(|_| Error::Temporary)?; }
+    if value == 0 { return out.try_push(b'0').map_err(|_| Error::Temporary); }
+    let (mut rev, mut len, mut v) = ([b'0'; 20], 0usize, value);
+    for i in 0usize..20 {
+        if v == 0 { break; }
+        let d = (v % 10) as u8;
+        if let Some(s) = rev.as_mut_slice().get_mut(i) { *s = b'0' + d; }
+        v = v / 10; len = i.saturating_add(1);
+    }
+    let mut rem = len;
+    for _ in 0usize..20 {
+        if rem == 0 { break; }
+        rem = rem.saturating_sub(1);
+        if let Some(&b) = rev.as_slice().get(rem) { out.try_push(b).map_err(|_| Error::Temporary)?; }
+    }
+    Ok(())
+}
+fn has_part(hay: &[u8], pre: &[u8], val: &[u8], suf: &[u8], start: usize) -> Result<bool, Error> {
+    let mut b = Vec::new(); ps(&mut b, pre)?; ps(&mut b, val)?; ps(&mut b, suf)?;
+    Ok(indexercases::find_subslice(hay, b.as_slice(), start).is_some())
+}
+fn has_num(hay: &[u8], pre: &[u8], neg: bool, val: u64, suf: &[u8], start: usize) -> Result<bool, Error> {
+    let mut b = Vec::new(); ps(&mut b, pre)?; push_int(&mut b, neg, val)?; ps(&mut b, suf)?;
+    Ok(indexercases::find_subslice(hay, b.as_slice(), start).is_some())
+}
+#[unconfined]
+pub fn remaining(end: Instant) -> Result<Duration, Error> {
+    let left = end.saturating_duration_since(Instant::try_now().map_err(|_| Error::Temporary)?);
+    if left.is_zero() { return Err(Error::Temporary); }
+    Ok(left)
+}
+fn min_dur(a: Duration, b: Duration) -> Duration { if a < b { a } else { b } }
+fn earlier(a: Instant, b: Instant) -> Instant { if a < b { a } else { b } }
+#[unconfined]
+pub fn start_loopback() -> Result<(TcpListener, SocketAddr, ExpectedAuth<'static>, Instant), Error> {
+    let l = rpcserve::bind_loopback(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).map_err(sanitize_outcome)?;
+    let addr = l.local_addr().map_err(|_| Error::Temporary)?;
+    if !indexercases::is_loopback_ipv4_socket(addr) { return Err(Error::Limit); }
+    Ok((l, addr, ExpectedAuth::new(SYNTHETIC_AUTH.as_bytes()).map_err(sanitize_outcome)?, rpcserve::deadline(Duration::from_millis(SESSION_TIMEOUT_MS)).map_err(sanitize_outcome)?))
+}
+pub fn build_post(port: u16, auth: Option<&[u8]>, body: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    ps(&mut out, b"POST / HTTP/1.1\r\nHost: 127.0.0.1:".as_slice())?; push_int(&mut out, false, port as u64)?;
+    ps(&mut out, b"\r\nContent-Type: application/json\r\n".as_slice())?;
+    if let Some(a) = auth { ps(&mut out, b"Authorization: ".as_slice())?; ps(&mut out, a)?; ps(&mut out, b"\r\n".as_slice())?; }
+    ps(&mut out, b"Content-Length: ".as_slice())?; push_int(&mut out, false, body.len() as u64)?;
+    ps(&mut out, b"\r\nConnection: close\r\n\r\n".as_slice())?; ps(&mut out, body)?; Ok(out)
+}
+
+pub fn check_http_response<'a>(wire: &'a [u8], allowed: &[Status], expected_ct: ContentType) -> Result<(Status, &'a [u8]), Error> {
+    if wire.is_empty() || wire.len() > indexercases::MAX_WIRE_RESPONSE_BYTES
+        || indexercases::find_subslice(wire, SYNTHETIC_SECRET_B64.as_bytes(), 0).is_some()
+        || indexercases::find_subslice(wire, SYNTHETIC_WRONG_SECRET_B64.as_bytes(), 0).is_some() { return Err(Error::Corrupt); }
+    let head_end = indexercases::find_subslice(wire, b"\r\n\r\n".as_slice(), 0).ok_or(Error::Malformed)?.checked_add(4).ok_or(Error::Limit)?;
+    let (head, body) = (wire.get(..head_end).ok_or(Error::Corrupt)?, wire.get(head_end..).ok_or(Error::Corrupt)?);
+    let mut matched: Option<Status> = None;
+    for &st in allowed {
+        let mut line = Vec::new(); ps(&mut line, b"HTTP/1.1 ".as_slice())?; ps(&mut line, st.status_line().as_bytes())?; ps(&mut line, b"\r\n".as_slice())?;
+        if head.starts_with(line.as_slice()) { matched = Some(st); break; }
+    }
+    let status = matched.ok_or(Error::Corrupt)?;
+    if !has_part(head, b"\r\nContent-Type: ".as_slice(), expected_ct.as_str().as_bytes(), b"\r\n".as_slice(), 0)?
+        || !has_num(head, b"\r\nContent-Length: ".as_slice(), false, body.len() as u64, b"\r\n".as_slice(), 0)?
+        || !head.ends_with(b"Connection: close\r\n\r\n".as_slice())
+        || (status == Status::Unauthorized && !has_part(head, b"\r\nWWW-Authenticate: ".as_slice(), http::WWW_AUTHENTICATE_JSONRPC.as_bytes(), b"\r\n".as_slice(), 0)?) { return Err(Error::Corrupt); }
+    Ok((status, body))
+}
+#[unconfined]
+pub fn post_loopback(addr: SocketAddr, wire_req: &[u8], allowed: &[Status], expected_ct: ContentType, wake: &Gate, end: Instant) -> Result<(Status, Vec<u8>), Error> {
+    let max_wire = indexercases::MAX_WIRE_RESPONSE_BYTES;
+    if !indexercases::is_loopback_ipv4_socket(addr) || !indexercases::is_valid_phase_timeout(PHASE_TIMEOUT_MS) || !indexercases::is_valid_wire_budget(max_wire) { return Err(Error::Limit); }
+    let phase = Duration::from_millis(PHASE_TIMEOUT_MS);
+    let mut sock = TcpStream::connect_timeout(&addr, min_dur(phase, remaining(end)?)).map_err(|_| Error::Temporary)?;
+    wake.bump();
+    if !indexercases::is_ipv4_loopback_peer(sock.local_addr().map_err(|_| Error::Temporary)?) || !indexercases::is_loopback_ipv4_socket(sock.peer_addr().map_err(|_| Error::Temporary)?) { let _ = sock.shutdown(Shutdown::Both); return Err(Error::Limit); }
+    let _ = sock.set_nodelay(true);
+    let (mut rem, w_end) = (wire_req, earlier(rpcserve::deadline(phase)?, end));
+    while !rem.is_empty() {
+        sock.set_write_timeout(Some(remaining(w_end)?)).map_err(|_| Error::Temporary)?;
+        match sock.write(rem) { Ok(0) => return Err(Error::Temporary), Ok(n) => { rem = rem.get(n..).ok_or(Error::Temporary)?; }, Err(e) => if e.kind() != io::ErrorKind::Interrupted { return Err(Error::Temporary); }, }
+    }
+    let (mut wire_resp, mut buf, r_end) = (Vec::new(), [0u8; 8_192], earlier(rpcserve::deadline(phase)?, end));
+    loop {
+        sock.set_read_timeout(Some(remaining(r_end)?)).map_err(|_| Error::Temporary)?;
+        match sock.read(buf.as_mut_slice()) {
+            Ok(0) => break,
+            Ok(n) => { let got = buf.as_slice().get(..n).ok_or(Error::Temporary)?; if wire_resp.len().checked_add(got.len()).ok_or(Error::Limit)? > max_wire { return Err(Error::Limit); } ps(&mut wire_resp, got)?; },
+            Err(e) => if e.kind() != io::ErrorKind::Interrupted { return Err(Error::Temporary); },
+        }
+    }
+    let (status, slice) = check_http_response(wire_resp.as_slice(), allowed, expected_ct)?;
+    let mut body = Vec::new(); ps(&mut body, slice)?; Ok((status, body))
+}
+#[unconfined]
+pub fn serve_live_loop(live: &Live, listener: &TcpListener, auth: &ExpectedAuth<'_>, max_conns: usize, done: &AtomicBool, wake: &Gate, end: Instant) -> Result<usize, Error> {
+    let base_cfg = rpcserve::Config::default_explorer();
+    if !rpcserve::config_valid(&base_cfg) || max_conns == 0 || !indexercases::is_loopback_ipv4_socket(listener.local_addr().map_err(|_| Error::Temporary)?) { return Err(Error::Limit); }
+    listener.set_nonblocking(true).map_err(|_| Error::Temporary)?;
+    let mut served: usize = 0;
+    while served < max_conns {
+        let seen = wake.stage();
+        match listener.accept() {
+            Ok((sock, peer)) => {
+                if !indexercases::is_ipv4_loopback_peer(peer) || sock.set_nonblocking(false).is_err() { let _ = sock.shutdown(Shutdown::Both); return Err(Error::Limit); }
+                let (left, mut cfg) = (remaining(end)?, base_cfg);
+                cfg.read_timeout = min_dur(base_cfg.read_timeout, left); cfg.write_timeout = min_dur(base_cfg.write_timeout, left);
+                let _ = rpcserve::serve_with(live, sock, auth, cfg).map_err(sanitize_outcome)?;
+                served = served.checked_add(1).ok_or(Error::Limit)?;
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => { if done.load(Ordering::Acquire) { break; } wake.wait_change(seen, min_dur(remaining(end)?, Duration::from_millis(20))); }
+                _ => return Err(Error::Temporary),
+            },
+        }
+    }
+    Ok(served)
+}
+pub fn build_probe_batch(first_hex: &[u8], second_hex: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    ps(&mut out, b"[{\"id\":\"cnt\",\"method\":\"getblockcount\",\"params\":[]},{\"id\":0,\"method\":\"getbestblockhash\",\"params\":[]},{\"id\":-3,\"method\":\"getblockchaininfo\",\"params\":[]},{\"id\":\"bh1\",\"method\":\"getblockhash\",\"params\":[1]},{\"id\":\"bh2\",\"method\":\"getblockhash\",\"params\":[2]},{\"id\":7,\"method\":\"getblockheader\",\"params\":[\"".as_slice())?;
+    ps(&mut out, params::GENESIS_HASH_HEX.as_bytes())?; ps(&mut out, b"\",true]},{\"id\":\"raw0\",\"method\":\"getblock\",\"params\":[0,0]},{\"id\":\"blk1\",\"method\":\"getblock\",\"params\":[\"".as_slice())?;
+    ps(&mut out, first_hex)?; ps(&mut out, b"\",2]},{\"id\":\"raw2\",\"method\":\"getblock\",\"params\":[\"".as_slice())?;
+    ps(&mut out, second_hex)?; ps(&mut out, b"\",0]},{\"id\":null,\"method\":\"listfluxnodes\",\"params\":[]},{\"id\":\"net\",\"method\":\"getnetworkinfo\",\"params\":[]},{\"id\":\"err\",\"method\":\"getrawtransaction\",\"params\":[\"".as_slice())?;
+    ps(&mut out, first_hex)?; ps(&mut out, b"\"]}]".as_slice())?; Ok(out)
+}
+fn id_at(idx: usize) -> Result<&'static [u8], Error> { match PROBE_IDS.as_slice().get(idx) { Some(&s) => Ok(s.as_bytes()), None => Err(Error::Corrupt) } }
+fn item_at<'a>(items: &[&'a [u8]], idx: usize) -> Result<&'a [u8], Error> { match items.get(idx) { Some(&s) => Ok(s), None => Err(Error::Corrupt) } }
+pub fn split_batch_items<'a>(reply: &'a [u8], ids: &[&str]) -> Result<Vec<&'a [u8]>, Error> {
+    if ids.is_empty() || reply.len() < 2 || reply.first() != Some(&b'[') || reply.last() != Some(&b']') { return Err(Error::Corrupt); }
+    let (mut out, mut start) = (Vec::new(), 1usize);
+    for idx in 0..ids.len() {
+        let id = match ids.get(idx) { Some(&s) => s.as_bytes(), None => return Err(Error::Corrupt) };
+        if !reply.get(start..).ok_or(Error::Corrupt)?.starts_with(b"{\"result\":".as_slice()) { return Err(Error::Corrupt); }
+        let (is_last, mut marker) = (idx.checked_add(1) == Some(ids.len()), Vec::new());
+        ps(&mut marker, b",\"id\":".as_slice())?; ps(&mut marker, id)?; ps(&mut marker, if is_last { b"}]".as_slice() } else { b"},{\"result\":".as_slice() })?;
+        let pos = indexercases::find_subslice(reply, marker.as_slice(), start).ok_or(Error::Corrupt)?;
+        let end = pos.checked_add(id.len().checked_add(7).ok_or(Error::Limit)?).ok_or(Error::Limit)?;
+        if is_last && end.checked_add(1) != Some(reply.len()) { return Err(Error::Corrupt); }
+        out.try_push(reply.get(start..end).ok_or(Error::Corrupt)?).map_err(|_| Error::Temporary)?;
+        if !is_last { start = end.checked_add(1).ok_or(Error::Limit)?; }
+    }
+    Ok(out)
+}
+
+fn extract_ok<'a>(item: &'a [u8], id: &[u8]) -> Result<&'a [u8], Error> {
+    let (pre, mut suf) = (b"{\"result\":".as_slice(), Vec::new());
+    ps(&mut suf, b",\"error\":null,\"id\":".as_slice())?; ps(&mut suf, id)?; ps(&mut suf, b"}".as_slice())?;
+    if item.len() <= pre.len().checked_add(suf.len()).ok_or(Error::Limit)? || !item.starts_with(pre) || !item.ends_with(suf.as_slice()) { return Err(Error::Corrupt); }
+    item.get(pre.len()..item.len().checked_sub(suf.len()).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)
+}
+fn extract_ok_str<'a>(item: &'a [u8], id: &[u8]) -> Result<&'a [u8], Error> {
+    let res = extract_ok(item, id)?;
+    if res.len() < 2 || res.first() != Some(&b'"') || res.last() != Some(&b'"') { return Err(Error::Corrupt); }
+    res.get(1..res.len().checked_sub(1).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)
+}
+fn check_err(item: &[u8], id: &[u8], code: i32) -> Result<(), Error> {
+    let (mut pre, mut suf) = (Vec::new(), Vec::new());
+    ps(&mut pre, b"{\"result\":null,\"error\":{\"code\":".as_slice())?; push_int(&mut pre, code.is_negative(), code.unsigned_abs() as u64)?;
+    ps(&mut pre, b",\"message\":\"".as_slice())?; ps(&mut suf, b"\"},\"id\":".as_slice())?; ps(&mut suf, id)?; ps(&mut suf, b"}".as_slice())?;
+    if item.len() < pre.len().checked_add(suf.len()).ok_or(Error::Limit)? || !item.starts_with(pre.as_slice()) || !item.ends_with(suf.as_slice()) { return Err(Error::Corrupt); }
+    Ok(())
+}
+fn check_next(obj: &[u8], h: u32, tip_h: u32, next_hex: &[u8]) -> Result<(), Error> {
+    if has_next_hash(h, tip_h) { if !has_part(obj, b",\"nextblockhash\":\"".as_slice(), next_hex, b"\"}".as_slice(), 0)? { return Err(Error::Corrupt); } }
+    else if indexercases::find_subslice(obj, b"\"nextblockhash\"".as_slice(), 0).is_some() { return Err(Error::Corrupt); }
+    Ok(())
+}
+fn check_raw_item(item: &[u8], id: &[u8], active: bool, expected: &[u8]) -> Result<(), Error> {
+    if !active { return check_err(item, id, rpc::RPC_INVALID_ADDRESS_OR_KEY); }
+    if hexcodec::decode(extract_ok_str(item, id)?, params::MAX_BLOCK_BYTES).map_err(sanitize_outcome)?.as_slice() != expected { return Err(Error::Corrupt); }
+    Ok(())
+}
+fn check_hash_item(item: &[u8], id: &[u8], active: bool, expected: &[u8]) -> Result<(), Error> {
+    if !active { return check_err(item, id, rpc::RPC_INVALID_PARAMETER); }
+    if extract_ok_str(item, id)? != expected { return Err(Error::Corrupt); }
+    Ok(())
+}
+fn check_chain_and_net(info_item: &[u8], net_item: &[u8], tip: &Summary, nets: &[NetExpect], target: u32) -> Result<(), Error> {
+    let (info, h, mut pre) = (extract_ok(info_item, b"-3".as_slice())?, tip.head.height, Vec::new());
+    ps(&mut pre, b"{\"chain\":\"main\",\"blocks\":".as_slice())?; push_int(&mut pre, false, h as u64)?; ps(&mut pre, b",\"headers\":".as_slice())?;
+    if !info.starts_with(pre.as_slice()) { return Err(Error::Corrupt); }
+    let comma = indexercases::find_subslice(info, b",".as_slice(), pre.len()).ok_or(Error::Corrupt)?;
+    let _ = indexercases::parse_bounded_u32(info.get(pre.len()..comma).ok_or(Error::Corrupt)?, h, if h > target { h } else { target })?;
+    let b = tip.balances;
+    let supply = b.transparent.checked_add(b.sprout.checked_add(b.sapling).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+    let (tip_hex, work_hex, sup_z) = (indexercases::display_hash(&tip.head.tip), indexercases::display_hash(&tip.head.work), rpc::format_zatoshi(supply));
+    if !has_part(info, b",\"bestblockhash\":\"".as_slice(), tip_hex.as_bytes(), b"\",\"difficulty\":".as_slice(), comma)?
+        || !has_num(info, b",\"mediantime\":".as_slice(), false, tip.median as u64, b",\"verificationprogress\":".as_slice(), comma)?
+        || !has_part(info, b",\"initialblockdownload\":".as_slice(), b"true,".as_slice(), b"".as_slice(), comma)?
+        || !has_part(info, b",\"chainwork\":\"".as_slice(), work_hex.as_bytes(), b"\",\"pruned\":false,".as_slice(), comma)?
+        || !has_num(info, b"\"size_on_disk\":".as_slice(), false, tip.committed_bytes, b",\"commitments\":".as_slice(), comma)?
+        || !has_num(info, b"\"chainValueZat\":".as_slice(), b.transparent.is_negative(), b.transparent.unsigned_abs(), b"}".as_slice(), comma)?
+        || !has_part(info, b",\"total_supply\":".as_slice(), sup_z.as_bytes(), b",\"total_supply_zat\":".as_slice(), comma)?
+        || !has_num(info, b",\"total_supply_zat\":".as_slice(), supply.is_negative(), supply.unsigned_abs(), b",\"softforks\":[".as_slice(), comma)?
+        || !has_num(info, b"\"bip34\",\"version\":2,\"enforce\":{\"status\":false,\"found\":".as_slice(), false, indexercases::softfork_found_count(h) as u64, b",".as_slice(), comma)?
+        || indexercases::next_block_branch_id(h) != 0 || params::branch_id(h) != 0 || !info.ends_with(b",\"consensus\":{\"chaintip\":\"00000000\",\"nextblock\":\"00000000\"}}".as_slice()) { return Err(Error::Corrupt); }
+    let (net, mut base) = (extract_ok(net_item, b"\"net\"".as_slice())?, Vec::new());
+    ps(&mut base, b"{\"version\":".as_slice())?; push_int(&mut base, false, indexercases::OFFLINE_CLIENT_VERSION as u64)?;
+    ps(&mut base, b",\"subversion\":\"".as_slice())?; ps(&mut base, peer::DEFAULT_USER_AGENT)?;
+    ps(&mut base, b"\",\"protocolversion\":".as_slice())?; push_int(&mut base, peer::PROTOCOL_VERSION.is_negative(), peer::PROTOCOL_VERSION.unsigned_abs() as u64)?;
+    ps(&mut base, b",\"localservices\":\"0000000000000000\",\"localservicesnames\":[],\"timeoffset\":0,\"connections\":".as_slice())?;
+    if !net.starts_with(base.as_slice()) || indexercases::find_subslice(net, b"{\"name\":\"onion\",\"limited\":true,\"reachable\":false,\"proxy\":\"\"}],\"relayfee\":0.00000000,\"localaddresses\":[],\"local_onion\":null,\"warnings\":\"\"}".as_slice(), base.len()).is_none() { return Err(Error::Corrupt); }
+    for &exp in nets {
+        let s4 = if exp.ipv4 { b"\",\"limited\":false,\"reachable\":true,\"proxy\":\"\"}".as_slice() } else { b"\",\"limited\":true,\"reachable\":false,\"proxy\":\"\"}".as_slice() };
+        let s6 = if exp.ipv6 { b"\",\"limited\":false,\"reachable\":true,\"proxy\":\"\"}".as_slice() } else { b"\",\"limited\":true,\"reachable\":false,\"proxy\":\"\"}".as_slice() };
+        if has_num(net, b"\"connections\":".as_slice(), false, exp.connections as u64, b",\"networks\":[".as_slice(), 0)?
+            && has_part(net, b"{\"name\":\"".as_slice(), b"ipv4".as_slice(), s4, 0)? && has_part(net, b"{\"name\":\"".as_slice(), b"ipv6".as_slice(), s6, 0)? { return Ok(()); }
+    }
+    Err(Error::Corrupt)
+}
+pub fn verify_probe_batch(reply: &[u8], tips: &[Summary], nets: &[NetExpect], fx: Fixture<'_>, target: u32, allow_retry: bool) -> Result<BatchVerdict, Error> {
+    let items = split_batch_items(reply, PROBE_IDS.as_slice())?;
+    let s = items.as_slice();
+    let item0 = item_at(s, 0)?;
+    if item0.starts_with(b"{\"result\":null,\"error\":".as_slice()) {
+        if !allow_retry || indexercases::count_subslice(reply, b"\"error\":null".as_slice()) != 0 { return Err(Error::Corrupt); }
+        let code = if check_err(item0, id_at(0)?, rpc::RPC_INVALID_ADDRESS_OR_KEY).is_ok() { rpc::RPC_INVALID_ADDRESS_OR_KEY }
+            else if check_err(item0, id_at(0)?, rpc::RPC_IN_WARMUP).is_ok() { rpc::RPC_IN_WARMUP } else { return Err(Error::Corrupt); };
+        for idx in 1usize..11 { check_err(item_at(s, idx)?, id_at(idx)?, code)?; }
+        if check_err(item_at(s, 11)?, id_at(11)?, rpc::RPC_METHOD_NOT_FOUND).is_err() && check_err(item_at(s, 11)?, id_at(11)?, code).is_err() { return Err(Error::Corrupt); }
+        return Ok(BatchVerdict::Retryable(code));
+    }
+    let tip_h = indexercases::parse_bounded_u32(extract_ok(item0, id_at(0)?)?, 0, 2)?;
+    let mut found: Option<Summary> = None;
+    for &cand in tips { if cand.head.height == tip_h { found = Some(cand); break; } }
+    let (tip, gen_hex) = (found.ok_or(Error::Corrupt)?, params::GENESIS_HASH_HEX.as_bytes());
+    if extract_ok_str(item_at(s, 1)?, id_at(1)?)? != indexercases::display_hash(&tip.head.tip).as_bytes() { return Err(Error::Corrupt); }
+    check_hash_item(item_at(s, 3)?, id_at(3)?, 1 <= tip_h, fx.first_hex)?;
+    check_hash_item(item_at(s, 4)?, id_at(4)?, 2 <= tip_h, fx.second_hex)?;
+    let hdr = extract_ok(item_at(s, 5)?, id_at(5)?)?;
+    if !has_part(hdr, b"{\"hash\":\"".as_slice(), gen_hex, b"\",\"confirmations\":".as_slice(), 0)?
+        || !has_num(hdr, b"\"confirmations\":".as_slice(), false, confirmations_at(0, tip_h).ok_or(Error::Corrupt)?, b",\"height\":0,".as_slice(), 0)? { return Err(Error::Corrupt); }
+    check_next(hdr, 0, tip_h, fx.first_hex)?;
+    check_raw_item(item_at(s, 6)?, id_at(6)?, true, *fx.raws.as_slice().get(0).ok_or(Error::Corrupt)?)?;
+    if 1 <= tip_h {
+        let (raw1, blk1) = (*fx.raws.as_slice().get(1).ok_or(Error::Corrupt)?, extract_ok(item_at(s, 7)?, id_at(7)?)?);
+        if !has_part(blk1, b"{\"hash\":\"".as_slice(), fx.first_hex, b"\",\"confirmations\":".as_slice(), 0)?
+            || !has_num(blk1, b"\"confirmations\":".as_slice(), false, confirmations_at(1, tip_h).ok_or(Error::Corrupt)?, b",\"size\":".as_slice(), 0)?
+            || !has_num(blk1, b"\"size\":".as_slice(), false, raw1.len() as u64, b",\"height\":1,".as_slice(), 0)?
+            || !has_part(blk1, b"\"tx\":[{\"txid\":\"".as_slice(), fx.tx1_hex, b"\"".as_slice(), 0)?
+            || !has_part(blk1, b",\"previousblockhash\":\"".as_slice(), gen_hex, b"\"".as_slice(), 0)? { return Err(Error::Corrupt); }
+        check_next(blk1, 1, tip_h, fx.second_hex)?;
+    } else { check_err(item_at(s, 7)?, id_at(7)?, rpc::RPC_INVALID_ADDRESS_OR_KEY)?; }
+    check_raw_item(item_at(s, 8)?, id_at(8)?, 2 <= tip_h, *fx.raws.as_slice().get(2).ok_or(Error::Corrupt)?)?;
+    if extract_ok(item_at(s, 9)?, id_at(9)?)? != b"[]".as_slice() { return Err(Error::Corrupt); }
+    check_chain_and_net(item_at(s, 2)?, item_at(s, 10)?, &tip, nets, target)?;
+    check_err(item_at(s, 11)?, id_at(11)?, rpc::RPC_METHOD_NOT_FOUND)?;
+    Ok(BatchVerdict::Tip(tip_h))
+}
+
+#[cfg(test)]
+mod tests;

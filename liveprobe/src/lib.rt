@@ -14,9 +14,17 @@
 
 mod client;
 mod corpus;
+mod metrics;
 mod reply;
 
 pub use corpus::Corpus;
+pub use metrics::{
+    LatencySeries, LatencySummary, MAX_LATENCY_SAMPLES, METRICS_CLOCK_LABEL,
+    METRICS_PHASES_LABEL, METRICS_RANK_LABEL, METRICS_WORK_LABEL, PercentileRanks, ProbeMetrics,
+    TipChangeSummary, TipChangeTracker, elapsed_nanos, format_metrics_line, is_ordered_summary,
+    is_valid_percentile, is_valid_sample_count, max_u128, nearest_rank_index, percentile_ranks,
+    summarize_latencies,
+};
 
 use outcome::Error;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -491,6 +499,7 @@ pub struct ProbeReport {
     pub total_response_bytes: usize,
     pub network_checks: u32,
     pub future_errors_verified: u32,
+    pub metrics: ProbeMetrics,
 }
 
 // ---- Shared bounded byte and canonical integer helpers
@@ -530,6 +539,38 @@ pub(crate) fn push_u64_decimal(out: &mut Vec<u8>, value: u64) -> Result<(), Erro
     }
     let mut rem = rlen;
     for _ in 0usize..20 {
+        if rem == 0 {
+            break;
+        }
+        rem = rem.saturating_sub(1);
+        if let Some(&digit) = rev.as_slice().get(rem) {
+            push_byte(out, digit)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn push_u128_decimal(out: &mut Vec<u8>, value: u128) -> Result<(), Error> {
+    let mut rev = [b'0'; 40];
+    let mut rlen: usize = 0;
+    if value == 0 {
+        rlen = 1;
+    } else {
+        let mut v = value;
+        for i in 0usize..40 {
+            if v == 0 {
+                break;
+            }
+            let digit = (v % 10) as u8;
+            if let Some(slot) = rev.as_mut_slice().get_mut(i) {
+                *slot = b'0' + digit;
+            }
+            v = v / 10;
+            rlen = i.saturating_add(1);
+        }
+    }
+    let mut rem = rlen;
+    for _ in 0usize..40 {
         if rem == 0 {
             break;
         }
@@ -656,7 +697,7 @@ pub fn parse_cli_args(args: &[&[u8]]) -> Result<CliAction, Error> {
 
 // ---- Main bounded loopback probe driver
 
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 struct ProbeState {
     batches: u32,
     calls: usize,
@@ -667,12 +708,19 @@ struct ProbeState {
     total_response_bytes: usize,
     network_checks: u32,
     future_errors_verified: u32,
+    connect_samples: LatencySeries,
+    req_resp_samples: LatencySeries,
+    verify_samples: LatencySeries,
+    tip_tracker: TipChangeTracker,
 }
 
 impl ProbeState {
     #[total]
-    fn new() -> ProbeState {
-        ProbeState {
+    fn new(max_batches: usize) -> Result<ProbeState, Error> {
+        let connect_samples = LatencySeries::with_cap(max_batches)?;
+        let req_resp_samples = LatencySeries::with_cap(max_batches)?;
+        let verify_samples = LatencySeries::with_cap(max_batches)?;
+        Ok(ProbeState {
             batches: 0,
             calls: 0,
             distinct_tips: 0,
@@ -682,7 +730,11 @@ impl ProbeState {
             total_response_bytes: 0,
             network_checks: 0,
             future_errors_verified: 0,
-        }
+            connect_samples,
+            req_resp_samples,
+            verify_samples,
+            tip_tracker: TipChangeTracker::new(),
+        })
     }
 
     #[total]
@@ -703,36 +755,118 @@ impl ProbeState {
         &mut self,
         tip_height: u32,
         target: u32,
+        observed_at_ns: u128,
     ) -> Result<(), ProbeFailure> {
-        match self.last_height {
-            None => {
-                if tip_height > target {
-                    return Err(self.fail(
-                        Stage::Consistency,
-                        Error::Corrupt,
-                        "observed tip height exceeded target height",
-                    ));
-                }
-                self.first_height = Some(tip_height);
-                self.last_height = Some(tip_height);
-                self.distinct_tips = 1;
-                Ok(())
-            }
-            Some(prev) => {
-                if !is_monotonic_step(prev, tip_height, target) {
-                    return Err(self.fail(
-                        Stage::Consistency,
-                        Error::Corrupt,
-                        "observed tip height violated straight-chain monotonicity or target bound",
-                    ));
-                }
-                if tip_height > prev {
-                    self.last_height = Some(tip_height);
-                    self.distinct_tips = self.distinct_tips.saturating_add(1);
-                }
-                Ok(())
-            }
+        if let Err(err) = self.tip_tracker.record(tip_height, target, observed_at_ns) {
+            let detail = match err {
+                Error::Temporary => "monotonic clock regressed between verified batches",
+                Error::Limit => "distinct tip counter overflow",
+                _ => match self.last_height {
+                    None => "observed tip height exceeded target height",
+                    Some(_) => {
+                        "observed tip height violated straight-chain monotonicity or target bound"
+                    }
+                },
+            };
+            return Err(self.fail(Stage::Consistency, err, detail));
         }
+        if self.first_height.is_none() {
+            self.first_height = Some(tip_height);
+        }
+        self.last_height = Some(tip_height);
+        self.distinct_tips = self.tip_tracker.distinct_tips();
+        Ok(())
+    }
+
+    fn record_verified_latencies(
+        &mut self,
+        connect_ns: u128,
+        req_resp_ns: u128,
+        verify_ns: u128,
+    ) -> Result<(), ProbeFailure> {
+        if let Err(err) = self.connect_samples.record(connect_ns) {
+            return Err(self.fail(
+                Stage::BatchReply,
+                err,
+                "failed recording verified connect latency sample",
+            ));
+        }
+        if let Err(err) = self.req_resp_samples.record(req_resp_ns) {
+            return Err(self.fail(
+                Stage::BatchReply,
+                err,
+                "failed recording verified request+response latency sample",
+            ));
+        }
+        if let Err(err) = self.verify_samples.record(verify_ns) {
+            return Err(self.fail(
+                Stage::BatchReply,
+                err,
+                "failed recording verified client-verification latency sample",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finalize_metrics(&self) -> Result<ProbeMetrics, ProbeFailure> {
+        let connect = match self.connect_samples.summarize() {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(self.fail(
+                    Stage::BatchReply,
+                    err,
+                    "failed summarizing verified connect latencies",
+                ));
+            }
+        };
+        let request_response = match self.req_resp_samples.summarize() {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(self.fail(
+                    Stage::BatchReply,
+                    err,
+                    "failed summarizing verified request+response latencies",
+                ));
+            }
+        };
+        let verify = match self.verify_samples.summarize() {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(self.fail(
+                    Stage::BatchReply,
+                    err,
+                    "failed summarizing verified client-verification latencies",
+                ));
+            }
+        };
+        let expected_samples = self.batches as usize;
+        if connect.count() != expected_samples
+            || request_response.count() != expected_samples
+            || verify.count() != expected_samples
+        {
+            return Err(self.fail(
+                Stage::BatchReply,
+                Error::Corrupt,
+                "verified latency sample count disagreed with completed batch count",
+            ));
+        }
+        let tips = self.tip_tracker.summary();
+        if tips.distinct_tips != self.distinct_tips
+            || (tips.tip_changes == 0) != tips.max_interval_ns.is_none()
+        {
+            return Err(self.fail(
+                Stage::Consistency,
+                Error::Corrupt,
+                "published-tip change summary inconsistent with observed distinct tips",
+            ));
+        }
+        Ok(ProbeMetrics {
+            connect,
+            request_response,
+            verify,
+            tip_changes: tips.tip_changes,
+            max_tip_change_interval_ns: tips.max_interval_ns,
+        })
     }
 }
 
@@ -742,6 +876,7 @@ fn execute_one_batch(
     config: ProbeConfig,
     addr: SocketAddr,
     timeouts: client::ClientTimeouts,
+    clock_origin: std::time::Instant,
     session_end: std::time::Instant,
     state: &mut ProbeState,
 ) -> Result<Option<ProbeReport>, ProbeFailure> {
@@ -814,6 +949,16 @@ fn execute_one_batch(
     state.total_request_bytes = state.total_request_bytes.saturating_add(req_len);
     state.total_response_bytes = state.total_response_bytes.saturating_add(wire_reply.wire_bytes);
 
+    let reply_verify_start = match metrics::read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            return Err(state.fail(
+                Stage::BatchReply,
+                err,
+                "failed reading monotonic clock before batch verification",
+            ));
+        }
+    };
     let obs = match reply::verify_probe_batch_reply(
         wire_reply.body.as_slice(),
         &planned,
@@ -823,12 +968,57 @@ fn execute_one_batch(
         Ok(o) => o,
         Err((stage, err, detail)) => return Err(state.fail(stage, err, detail)),
     };
+    let reply_verify_end = match metrics::read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            return Err(state.fail(
+                Stage::BatchReply,
+                err,
+                "failed reading monotonic clock after batch verification",
+            ));
+        }
+    };
+    let reply_verify_ns = match metrics::elapsed_nanos(reply_verify_start, reply_verify_end) {
+        Ok(ns) => ns,
+        Err(err) => {
+            return Err(state.fail(
+                Stage::BatchReply,
+                err,
+                "monotonic clock regressed during batch verification",
+            ));
+        }
+    };
+    let verify_ns = match wire_reply.http_verify_ns.checked_add(reply_verify_ns) {
+        Some(ns) => ns,
+        None => {
+            return Err(state.fail(
+                Stage::BatchReply,
+                Error::Limit,
+                "verification latency sum overflowed u128",
+            ));
+        }
+    };
+    let observed_at_ns = match metrics::elapsed_nanos(clock_origin, wire_reply.response_at) {
+        Ok(ns) => ns,
+        Err(err) => {
+            return Err(state.fail(
+                Stage::Consistency,
+                err,
+                "monotonic clock regressed relative to probe start",
+            ));
+        }
+    };
 
-    state.record_tip(obs.tip_height, target)?;
+    state.record_tip(obs.tip_height, target, observed_at_ns)?;
     if obs.network_checked {
         state.network_checks = state.network_checks.saturating_add(1);
     }
     state.future_errors_verified = state.future_errors_verified.saturating_add(obs.future_errors);
+    state.record_verified_latencies(
+        wire_reply.connect_ns,
+        wire_reply.request_response_ns,
+        verify_ns,
+    )?;
 
     if let Some(target_raw_bytes) = obs.target_raw_bytes {
         if is_target_complete(obs.tip_height, target, true) {
@@ -836,6 +1026,7 @@ fn execute_one_batch(
                 Some(h) => h,
                 None => obs.tip_height,
             };
+            let probe_metrics = state.finalize_metrics()?;
             return Ok(Some(ProbeReport {
                 port: config.port(),
                 target,
@@ -850,6 +1041,7 @@ fn execute_one_batch(
                 total_response_bytes: state.total_response_bytes,
                 network_checks: state.network_checks,
                 future_errors_verified: state.future_errors_verified,
+                metrics: probe_metrics,
             }));
         }
     }
@@ -892,7 +1084,21 @@ fn sleep_gap_bounded(
 /// failure, timeout, byte-cap breach, or unreached target.
 #[unconfined]
 pub fn run_probe(corpus: &Corpus, config: ProbeConfig) -> Result<ProbeReport, ProbeFailure> {
-    let mut state = ProbeState::new();
+    let mut state = match ProbeState::new(config.max_batches() as usize) {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(ProbeFailure::new(
+                Stage::CliArgs,
+                err,
+                0,
+                0,
+                0,
+                None,
+                None,
+                "failed initializing bounded latency storage",
+            ));
+        }
+    };
     if corpus.target() != config.target() {
         return Err(state.fail(
             Stage::Corpus,
@@ -908,9 +1114,26 @@ pub fn run_probe(corpus: &Corpus, config: ProbeConfig) -> Result<ProbeReport, Pr
             "refused non-loopback or zero-port endpoint",
         ));
     }
-    let session_end = match client::deadline(Duration::from_millis(config.session_timeout_ms())) {
-        Ok(end) => end,
-        Err(err) => return Err(state.fail(Stage::Connect, err, "failed computing session deadline")),
+    let clock_origin = match metrics::read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            return Err(state.fail(
+                Stage::Connect,
+                err,
+                "failed reading monotonic clock at probe start",
+            ));
+        }
+    };
+    let session_end = match clock_origin.checked_add(Duration::from_millis(config.session_timeout_ms()))
+    {
+        Some(end) => end,
+        None => {
+            return Err(state.fail(
+                Stage::Connect,
+                Error::Limit,
+                "failed computing session deadline",
+            ));
+        }
     };
     let timeouts = client::ClientTimeouts {
         connect_ms: config.connect_timeout_ms(),
@@ -921,9 +1144,15 @@ pub fn run_probe(corpus: &Corpus, config: ProbeConfig) -> Result<ProbeReport, Pr
 
     let max_batches = config.max_batches();
     while state.batches < max_batches {
-        if let Some(report) =
-            execute_one_batch(corpus, config, addr, timeouts, session_end, &mut state)?
-        {
+        if let Some(report) = execute_one_batch(
+            corpus,
+            config,
+            addr,
+            timeouts,
+            clock_origin,
+            session_end,
+            &mut state,
+        )? {
             return Ok(report);
         }
         if state.batches == max_batches {

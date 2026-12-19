@@ -1,0 +1,734 @@
+//! Repeatable one-process loopback sync measurement, terminal-once observer,
+//! separate verified `Archive::recover` replay sample, and post-sync pinned
+//! `//chainreplay` read-only verification.
+
+use crate::{
+    BenchFailure, BenchStage, FULL_CORPUS_BYTES, ObserverAction, SyncHeight, SyncMode,
+    TargetReadReport, check_abs_dir_path, decide_observer_action, is_full_corpus_len,
+    is_valid_loopback_port, is_valid_peer_count, verify_target_explorer_reads,
+};
+use archive::Archive;
+use chainreplay::{ArchiveSnapshot, BlockIndex, ReadOnlySummary, StrictStateTable};
+use ingest::{Connections, Observer, SyncReport};
+use manifest::Receipt;
+use outcome::Error;
+use processstats::Usage;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::RefPath;
+use std::sync::Mutex;
+
+const O_NOFOLLOW: i32 = 0o400000;
+const O_DIRECTORY: i32 = 0o200000;
+
+/// Observer summary proving target reads executed once without double-reading on
+/// terminal duplicate callbacks.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ObserverSummary {
+    pub callbacks: u64,
+    pub target_read_calls: u64,
+    pub terminal_duplicates: u64,
+    pub target_read: TargetReadReport,
+}
+
+/// Complete Stage 1 sync measurement from before `ingest::open_loopback` through
+/// observer verified target RPC reads and clean `SyncSession::run` completion.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct SyncSample {
+    pub target: SyncHeight,
+    pub mode: SyncMode,
+    pub peer_count: usize,
+    pub usage: Usage,
+    pub report: SyncReport,
+    pub observer: ObserverSummary,
+}
+
+/// Complete Stage 2 separate verified `Archive::recover` replay and tip check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoverSample {
+    pub usage: Usage,
+    pub receipt: Receipt,
+    pub committed_bytes: u64,
+    pub tip_raw_bytes: usize,
+    pub snapshot: ArchiveSnapshot,
+}
+
+/// Complete Stage 3 post-sync pinned read-only verification against `//chainreplay`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedVerifySample {
+    pub usage: Usage,
+    pub blocks_sha256: [u8; 32],
+    pub tsv_sha256: [u8; 32],
+    pub readonly: ReadOnlySummary,
+}
+
+#[total]
+fn classify_path_io_error(kind: io::ErrorKind, raw: Option<i32>) -> Error {
+    if matches!(raw, Some(40)) {
+        return Error::Corrupt;
+    }
+    match kind {
+        io::ErrorKind::NotFound
+        | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => Error::Malformed,
+        io::ErrorKind::AlreadyExists => Error::Stale,
+        _ => Error::Temporary,
+    }
+}
+
+/// Refuse any invalid, relative, symlinked-parent, or already-existing path
+/// before opening loopback connections. Leaves directory creation to
+/// `ingest::open_loopback` -> `Archive::create`.
+#[unconfined]
+pub fn ensure_fresh_dir(path: RefPath<'_>) -> Result<(), BenchFailure> {
+    if let Err(err) = check_abs_dir_path(path) {
+        return Err(BenchFailure::at(
+            BenchStage::FreshDir,
+            err,
+            "fresh archive path must be absolute without . or .. segments",
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err(BenchFailure::at(
+            BenchStage::FreshDir,
+            Error::Malformed,
+            "fresh archive path has no parent directory",
+        ));
+    };
+    let mut parent_opts = OpenOptions::new();
+    parent_opts
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let parent_file = match parent_opts.open(parent) {
+        Ok(file) => file,
+        Err(err) => {
+            return Err(BenchFailure::at(
+                BenchStage::FreshDir,
+                classify_path_io_error(err.kind(), err.raw_os_error()),
+                "parent directory missing, not a directory, or final symlink",
+            ));
+        }
+    };
+    let _ = parent_file.close();
+
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(BenchFailure::at(
+            BenchStage::FreshDir,
+            Error::Stale,
+            "target archive directory already exists",
+        )),
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(BenchFailure::at(
+                    BenchStage::FreshDir,
+                    classify_path_io_error(err.kind(), err.raw_os_error()),
+                    "failed inspecting target archive path",
+                ))
+            }
+        }
+    }
+}
+
+fn validate_ports_slice(ports: &[u16]) -> Result<(), BenchFailure> {
+    if !is_valid_peer_count(ports.len()) {
+        return Err(BenchFailure::at(
+            BenchStage::CliArgs,
+            Error::Limit,
+            "loopback peer port count must be in 1..=16",
+        ));
+    }
+    for idx in 0usize..ports.len() {
+        let Some(&port) = ports.get(idx) else {
+            return Err(BenchFailure::at(
+                BenchStage::CliArgs,
+                Error::Corrupt,
+                "port index out of bounds",
+            ));
+        };
+        if !is_valid_loopback_port(port) {
+            return Err(BenchFailure::at(
+                BenchStage::CliArgs,
+                Error::Malformed,
+                "loopback port must be nonzero",
+            ));
+        }
+        if let Some(prefix) = ports.get(..idx) {
+            for &prev in prefix {
+                if prev == port {
+                    return Err(BenchFailure::at(
+                        BenchStage::CliArgs,
+                        Error::Malformed,
+                        "duplicate loopback peer port",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- Terminal-once observer preventing double-reads on duplicate terminal callbacks
+
+#[derive(Drop)]
+struct ObserverState {
+    callbacks: u64,
+    target_read_calls: u64,
+    terminal_duplicates: u64,
+    done: bool,
+    result: Option<Result<TargetReadReport, Error>>,
+}
+
+/// Production `ingest::Observer` executing verified explorer raw + decoded v2 +
+/// chaininfo + bestblockhash reads exactly once when committed height reaches
+/// `target`. Subsequent duplicate terminal callbacks confirm in-memory head
+/// equality without re-reading disk or rerunning RPC.
+#[derive(Drop)]
+pub struct TargetObserver {
+    target: u32,
+    state: Mutex<ObserverState>,
+}
+
+impl TargetObserver {
+    pub fn new(target: u32) -> TargetObserver {
+        TargetObserver {
+            target,
+            state: Mutex::new(ObserverState {
+                callbacks: 0,
+                target_read_calls: 0,
+                terminal_duplicates: 0,
+                done: false,
+                result: None,
+            }),
+        }
+    }
+
+    pub fn finish(self) -> Result<ObserverSummary, BenchFailure> {
+        let TargetObserver { target: _, state } = self;
+        let ObserverState {
+            callbacks,
+            target_read_calls,
+            terminal_duplicates,
+            done,
+            result,
+        } = state.into_inner();
+
+        if !done {
+            return Err(BenchFailure::at(
+                BenchStage::ObserverRead,
+                Error::Incomplete,
+                "observer never observed committed target height",
+            ));
+        }
+        let Some(outcome) = result else {
+            return Err(BenchFailure::at(
+                BenchStage::ObserverRead,
+                Error::Incomplete,
+                "observer recorded no target verification result",
+            ));
+        };
+        let target_read = match outcome {
+            Ok(report) => report,
+            Err(err) => {
+                return Err(BenchFailure::at(
+                    BenchStage::ObserverRead,
+                    err,
+                    "observer target explorer verification failed",
+                ));
+            }
+        };
+        if target_read_calls != 1 {
+            return Err(BenchFailure::at(
+                BenchStage::ObserverRead,
+                Error::Corrupt,
+                "observer target read count was not exactly 1",
+            ));
+        }
+        Ok(ObserverSummary {
+            callbacks,
+            target_read_calls,
+            terminal_duplicates,
+            target_read,
+        })
+    }
+}
+
+impl Observer for TargetObserver {
+    #[unconfined]
+    fn committed(&self, store: &Archive, _network: Connections) {
+        let already_done = {
+            let mut guard = self.state.lock();
+            guard.callbacks = guard.callbacks.saturating_add(1);
+            guard.done
+        };
+        let head = match store.head() {
+            Ok(h) => h,
+            Err(err) => {
+                let mut guard = self.state.lock();
+                if guard.done {
+                    guard.terminal_duplicates = guard.terminal_duplicates.saturating_add(1);
+                    let had_ok = matches!(&guard.result, Some(Ok(_)));
+                    if had_ok {
+                        guard.result = Some(Err(err));
+                    }
+                } else {
+                    guard.done = true;
+                    guard.result = Some(Err(err));
+                }
+                return;
+            }
+        };
+
+        match decide_observer_action(head.height, self.target, already_done) {
+            ObserverAction::SkipIntermediate => {}
+            ObserverAction::SkipDuplicate => {
+                let mut guard = self.state.lock();
+                guard.terminal_duplicates = guard.terminal_duplicates.saturating_add(1);
+                let mismatch = match &guard.result {
+                    Some(Ok(recorded)) => head != recorded.receipt,
+                    _ => false,
+                };
+                if mismatch {
+                    guard.result = Some(Err(Error::Stale));
+                }
+            }
+            ObserverAction::VerifyTarget => {
+                let verified = verify_target_explorer_reads(store, self.target, head);
+                let mut guard = self.state.lock();
+                guard.target_read_calls = guard.target_read_calls.saturating_add(1);
+                guard.done = true;
+                guard.result = Some(verified);
+            }
+            ObserverAction::RejectOvershoot => {
+                let mut guard = self.state.lock();
+                guard.done = true;
+                guard.result = Some(Err(Error::Corrupt));
+            }
+        }
+    }
+}
+
+// ---- Stage 1: Exact production loopback sync + verified target explorer reads
+
+/// Measure one fresh loopback sync using exact `ingest::open_loopback` and
+/// `SyncSession::run(&TargetObserver)`. Times from before session opening through
+/// verified observer raw/decoded/chaininfo/besthash reads at `target` and
+/// successful session return.
+#[unconfined]
+pub fn measure_loopback_sync(
+    dir: RefPath<'_>,
+    ports: &[u16],
+    target: SyncHeight,
+    mode: SyncMode,
+) -> Result<SyncSample, BenchFailure> {
+    ensure_fresh_dir(dir)?;
+    validate_ports_slice(ports)?;
+
+    let start_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::OpenSession,
+            err,
+            "processstats::snapshot failed before open_loopback",
+        )
+    })?;
+
+    let mut session = ingest::open_loopback(dir, ports, target.value(), mode.is_compact())
+        .map_err(|err| {
+            BenchFailure::at(
+                BenchStage::OpenSession,
+                err,
+                "ingest::open_loopback failed",
+            )
+        })?;
+
+    let origin_head = session.archive_mut().head().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::OpenSession,
+            err,
+            "Archive::head failed after open_loopback",
+        )
+    })?;
+    if origin_head.height != 0 || origin_head.sequence != 1 {
+        return Err(BenchFailure::at(
+            BenchStage::OpenSession,
+            Error::Stale,
+            "sync session did not initialize a fresh genesis archive",
+        ));
+    }
+
+    let observer = TargetObserver::new(target.value());
+    let report = session
+        .run(&observer)
+        .map_err(|err| BenchFailure::at(BenchStage::SyncRun, err, "SyncSession::run failed"))?;
+
+    let obs = observer.finish()?;
+    if report.tip.height != target.value() || report.tip != obs.target_read.receipt {
+        return Err(BenchFailure::at(
+            BenchStage::ObserverRead,
+            Error::Corrupt,
+            "SyncSession returned tip disagreed with observer verified receipt",
+        ));
+    }
+
+    let end_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::SyncRun,
+            err,
+            "processstats::snapshot failed after SyncSession::run",
+        )
+    })?;
+    let usage = end_usage.since(start_usage).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::SyncRun,
+            err,
+            "processstats::Usage::since failed for sync sample",
+        )
+    })?;
+
+    Ok(SyncSample {
+        target,
+        mode,
+        peer_count: ports.len(),
+        usage,
+        report,
+        observer: obs,
+    })
+}
+
+// ---- Stage 2: Separate verified Archive::recover reopen and replay sample
+
+/// Separately time reopening the synced archive via `Archive::recover`, full
+/// committed replay, snapshot check, and exact tip receipt and raw byte parity.
+#[unconfined]
+pub fn measure_recover_archive(
+    dir: RefPath<'_>,
+    sync: &SyncSample,
+) -> Result<RecoverSample, BenchFailure> {
+    if let Err(err) = check_abs_dir_path(dir) {
+        return Err(BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "invalid archive path for recovery",
+        ));
+    }
+
+    let start_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "processstats::snapshot failed before Archive::recover",
+        )
+    })?;
+
+    let recovered = Archive::recover(dir).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "Archive::recover failed after sync",
+        )
+    })?;
+    recovered.check_snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::check_snapshot failed",
+        )
+    })?;
+
+    let head = recovered.head().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::head failed",
+        )
+    })?;
+    if head != sync.report.tip {
+        return Err(BenchFailure::at(
+            BenchStage::RecoverArchive,
+            Error::Corrupt,
+            "recovered Archive::head receipt disagreed with synced tip",
+        ));
+    }
+
+    let indexed = recovered.at_height(sync.target.value()).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::at_height failed at target",
+        )
+    })?;
+    if indexed != sync.report.tip {
+        return Err(BenchFailure::at(
+            BenchStage::RecoverArchive,
+            Error::Corrupt,
+            "recovered Archive::at_height receipt disagreed with synced tip",
+        ));
+    }
+
+    let found_height = recovered.height_of(&sync.report.tip.tip).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::height_of failed for synced tip",
+        )
+    })?;
+    if found_height != Some(sync.target.value()) {
+        return Err(BenchFailure::at(
+            BenchStage::RecoverArchive,
+            Error::Corrupt,
+            "recovered Archive::height_of disagreed with target height",
+        ));
+    }
+
+    let tip_raw = recovered.read_tip().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::read_tip failed",
+        )
+    })?;
+    if tip_raw.as_slice() != sync.observer.target_read.raw_block.as_slice() {
+        return Err(BenchFailure::at(
+            BenchStage::RecoverArchive,
+            Error::Corrupt,
+            "recovered tip raw bytes disagreed with observer verified getblock(0)",
+        ));
+    }
+
+    let committed_bytes = recovered.committed_bytes().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "recovered Archive::committed_bytes failed",
+        )
+    })?;
+    let snapshot = chainreplay::capture_snapshot(&recovered, chainreplay::Stage::RecoverState)
+        .map_err(|f| BenchFailure::from_replay(BenchStage::RecoverArchive, f))?;
+    let tip_raw_bytes = tip_raw.len();
+
+    std::mem::drop(recovered);
+
+    let end_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "processstats::snapshot failed after Archive::recover",
+        )
+    })?;
+    let usage = end_usage.since(start_usage).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::RecoverArchive,
+            err,
+            "processstats::Usage::since failed for recover sample",
+        )
+    })?;
+
+    Ok(RecoverSample {
+        usage,
+        receipt: head,
+        committed_bytes,
+        tip_raw_bytes,
+        snapshot,
+    })
+}
+
+// ---- Stage 3: Post-sync pinned chainreplay read-only gates and exact byte checks
+
+#[unconfined]
+fn verify_parts_inner(
+    dir: RefPath<'_>,
+    sync: &SyncSample,
+    recover: &RecoverSample,
+    blocks_dat: &[u8],
+    block_index: &BlockIndex,
+    blocks_sha256: [u8; 32],
+    tsv: &StrictStateTable,
+    tsv_sha256: [u8; 32],
+    start_usage: Usage,
+) -> Result<PinnedVerifySample, BenchFailure> {
+    let expected_tip_raw = block_index
+        .slice(blocks_dat, sync.target.value())
+        .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+    if sync.observer.target_read.raw_block.as_slice() != expected_tip_raw {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            Error::Corrupt,
+            "observer getblock(0) raw bytes disagreed with pinned blocks.dat at target",
+        ));
+    }
+
+    let replay_target = sync.target.to_replay_target().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "failed converting target height for chainreplay",
+        )
+    })?;
+    let readonly = chainreplay::check_existing_archive_readonly_from_parts(
+        dir,
+        replay_target,
+        Some((blocks_dat, block_index, blocks_sha256)),
+        tsv,
+        tsv_sha256,
+    )
+    .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+
+    if readonly.blocks_sha256 != Some(blocks_sha256) {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            Error::Corrupt,
+            "read-only gate did not verify full blocks.dat digest",
+        ));
+    }
+    if readonly.blocks_checked != sync.target.block_count() {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            Error::Corrupt,
+            "read-only gate did not verify all 0..=target blocks",
+        ));
+    }
+    chainreplay::compare_snapshots(
+        &recover.snapshot,
+        &readonly.tip_snapshot,
+        chainreplay::Stage::ReadOnlyState,
+    )
+    .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+
+    if readonly.tip_snapshot.height != sync.report.tip.height
+        || readonly.tip_snapshot.tip_id != sync.report.tip.tip
+        || readonly.tip_snapshot.work != sync.report.tip.work
+        || readonly.tip_snapshot.state_seal != sync.report.tip.state
+    {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            Error::Corrupt,
+            "read-only tip snapshot disagreed with synced receipt",
+        ));
+    }
+
+    let end_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "processstats::snapshot failed after read-only verification",
+        )
+    })?;
+    let usage = end_usage.since(start_usage).map_err(|err| {
+        BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "processstats::Usage::since failed for verification sample",
+        )
+    })?;
+
+    Ok(PinnedVerifySample {
+        usage,
+        blocks_sha256,
+        tsv_sha256,
+        readonly,
+    })
+}
+
+/// Post-sync read-only verification against pre-parsed `blocks.dat` and
+/// `strict-state.tsv` parts (used by both the pinned full-corpus gate and
+/// bounded unit tests on public samples).
+#[unconfined]
+pub fn verify_parts_post_sync(
+    dir: RefPath<'_>,
+    sync: &SyncSample,
+    recover: &RecoverSample,
+    blocks_dat: &[u8],
+    block_index: &BlockIndex,
+    blocks_sha256: [u8; 32],
+    tsv: &StrictStateTable,
+    tsv_sha256: [u8; 32],
+) -> Result<PinnedVerifySample, BenchFailure> {
+    if let Err(err) = check_abs_dir_path(dir) {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "invalid archive path for read-only verification",
+        ));
+    }
+    let start_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "processstats::snapshot failed before read-only verification",
+        )
+    })?;
+    verify_parts_inner(
+        dir,
+        sync,
+        recover,
+        blocks_dat,
+        block_index,
+        blocks_sha256,
+        tsv,
+        tsv_sha256,
+        start_usage,
+    )
+}
+
+/// Post-sync full pinned gate: requires exact concatenated `blocks.dat` +
+/// `strict-state.tsv` (`25,880,129` bytes, never TSV-only), pins both SHA-256
+/// digests, verifies all 5,501 block frames and 147 state rows, runs
+/// `chainreplay::check_existing_archive_readonly_from_parts`, and enforces exact
+/// tip/raw byte and snapshot parity across sync, recover, and read-only stages.
+#[unconfined]
+pub fn verify_pinned_post_sync(
+    dir: RefPath<'_>,
+    sync: &SyncSample,
+    recover: &RecoverSample,
+    stdin_bytes: &[u8],
+) -> Result<PinnedVerifySample, BenchFailure> {
+    if let Err(err) = check_abs_dir_path(dir) {
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "invalid archive path for pinned verification",
+        ));
+    }
+    let start_usage = processstats::snapshot().map_err(|err| {
+        BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "processstats::snapshot failed before pinned verification",
+        )
+    })?;
+
+    if !is_full_corpus_len(stdin_bytes.len()) {
+        let err = if stdin_bytes.len() < FULL_CORPUS_BYTES {
+            Error::Incomplete
+        } else {
+            Error::Limit
+        };
+        return Err(BenchFailure::at(
+            BenchStage::PinnedVerify,
+            err,
+            "post-sync stdin must be exact concatenated blocks.dat + strict-state.tsv",
+        ));
+    }
+
+    let slices = chainreplay::verify_corpus_bytes(stdin_bytes)
+        .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+    let block_index =
+        chainreplay::index_blocks_dat(slices.blocks_dat, chainreplay::CORPUS_BLOCK_COUNT)
+            .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+    let tsv = chainreplay::parse_strict_state_tsv(slices.tsv_text, true)
+        .map_err(|f| BenchFailure::from_replay(BenchStage::PinnedVerify, f))?;
+
+    verify_parts_inner(
+        dir,
+        sync,
+        recover,
+        slices.blocks_dat,
+        &block_index,
+        slices.blocks_sha256,
+        &tsv,
+        slices.tsv_sha256,
+        start_usage,
+    )
+}

@@ -1,0 +1,1039 @@
+//! Target-height JSON-RPC batch construction and strict RFC 8259 reply
+//! verification for `getblockchaininfo`, `getbestblockhash`, raw `getblock`
+//! (verbosity 0), and decoded `getblock` (verbosity 2).
+//!
+//! Uses a bounded iterative JSON scanner with zero recursion, verifies exact
+//! JSON-RPC IDs, rejects any non-null RPC error, rejects duplicate checked
+//! keys and trailing bytes, and cross-checks decoded hash, height, size,
+//! confirmations, Merkle root, chainwork, and every transaction ID against the
+//! raw block and committed archive receipt.
+
+use crate::{MAX_JSON_DEPTH, RPC_BATCH_ITEMS, is_rpc_reply_count};
+use archive::Archive;
+use manifest::Receipt;
+use outcome::Error;
+use std::time::Instant;
+
+/// Canonical JSON-RPC ID token for `getblockchaininfo`.
+pub const RPC_ID_CHAININFO: &[u8] = b"\"chaininfo\"";
+/// Canonical JSON-RPC ID token for `getbestblockhash`.
+pub const RPC_ID_BESTHASH: &[u8] = b"\"besthash\"";
+/// Canonical JSON-RPC ID token for raw `getblock` (verbosity 0).
+pub const RPC_ID_RAW_BLOCK: &[u8] = b"\"raw\"";
+/// Canonical JSON-RPC ID token for decoded `getblock` (verbosity 2).
+pub const RPC_ID_DECODED_BLOCK: &[u8] = b"\"decoded\"";
+
+/// Verified contents extracted from the 4-item target explorer JSON-RPC batch.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct VerifiedRpcBatch {
+    pub raw_block: Vec<u8>,
+    pub raw_block_sha256: [u8; 32],
+    pub decoded_reply_bytes: usize,
+    pub total_reply_bytes: usize,
+    pub tx_count: usize,
+}
+
+/// Complete target explorer read verification result captured by `TargetObserver`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct TargetReadReport {
+    pub receipt: Receipt,
+    pub raw_block: Vec<u8>,
+    pub raw_block_sha256: [u8; 32],
+    pub raw_block_len: usize,
+    pub decoded_reply_bytes: usize,
+    pub total_reply_bytes: usize,
+    pub tx_count: usize,
+    pub read_ns: u128,
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    out.try_extend_from_copies(bytes)
+        .map_err(|_| Error::Temporary)
+}
+
+fn push_decimal_u32(out: &mut Vec<u8>, mut value: u32) -> Result<(), Error> {
+    if value == 0 {
+        return out.try_push(b'0').map_err(|_| Error::Temporary);
+    }
+    let mut rev = [0u8; 10];
+    let mut len: usize = 0;
+    while value > 0 {
+        let digit = (value % 10) as u8;
+        let Some(slot) = rev.as_mut_slice().get_mut(len) else {
+            return Err(Error::Corrupt);
+        };
+        *slot = b'0'.saturating_add(digit);
+        len = len.saturating_add(1);
+        value = value / 10;
+    }
+    while len > 0 {
+        len = len.saturating_sub(1);
+        let Some(&b) = rev.as_slice().get(len) else {
+            return Err(Error::Corrupt);
+        };
+        out.try_push(b).map_err(|_| Error::Temporary)?;
+    }
+    Ok(())
+}
+
+/// Build the 4-item JSON-RPC batch querying `getblockchaininfo`,
+/// `getbestblockhash`, raw `getblock [target, 0]`, and decoded `getblock [target, 2]`.
+pub fn build_target_rpc_batch(target_height: u32) -> Result<Vec<u8>, Error> {
+    let mut req = Vec::new();
+    req.try_reserve_exact(256).map_err(|_| Error::Temporary)?;
+    push_bytes(
+        &mut req,
+        b"[{\"id\":\"chaininfo\",\"method\":\"getblockchaininfo\",\"params\":[]},{\"id\":\"besthash\",\"method\":\"getbestblockhash\",\"params\":[]},{\"id\":\"raw\",\"method\":\"getblock\",\"params\":[".as_slice(),
+    )?;
+    push_decimal_u32(&mut req, target_height)?;
+    push_bytes(
+        &mut req,
+        b",0]},{\"id\":\"decoded\",\"method\":\"getblock\",\"params\":[".as_slice(),
+    )?;
+    push_decimal_u32(&mut req, target_height)?;
+    push_bytes(&mut req, b",2]}]".as_slice())?;
+    Ok(req)
+}
+
+// ---- Bounded iterative RFC 8259 JSON cursor
+
+#[total]
+fn is_ws(byte: u8) -> bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d
+}
+
+#[total]
+fn is_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+#[total]
+fn is_lower_hex(byte: u8) -> bool {
+    is_digit(byte) || (byte >= b'a' && byte <= b'f')
+}
+
+#[total]
+fn is_hex(byte: u8) -> bool {
+    is_lower_hex(byte) || (byte >= b'A' && byte <= b'F')
+}
+
+#[total]
+fn is_simple_escape(byte: u8) -> bool {
+    byte == b'"'
+        || byte == b'\\'
+        || byte == b'/'
+        || byte == b'b'
+        || byte == b'f'
+        || byte == b'n'
+        || byte == b'r'
+        || byte == b't'
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JsonString<'a> {
+    raw: &'a [u8],
+    inner: &'a [u8],
+    has_escape: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipContainer {
+    Array,
+    Object,
+}
+
+#[derive(Clone, Copy)]
+struct JsonCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    #[total]
+    fn new(bytes: &'a [u8]) -> JsonCursor<'a> {
+        JsonCursor { bytes, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Result<(), Error> {
+        let Some(next) = self.pos.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        if next > self.bytes.len() {
+            return Err(Error::Incomplete);
+        }
+        self.pos = next;
+        Ok(())
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if !is_ws(b) {
+                break;
+            }
+            match self.pos.checked_add(1) {
+                Some(next) => self.pos = next,
+                None => break,
+            }
+        }
+    }
+
+    fn expect_eof(&mut self) -> Result<(), Error> {
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(actual) if actual == expected => self.advance(),
+            Some(_) => Err(Error::Malformed),
+            None => Err(Error::Incomplete),
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &[u8]) -> Result<(), Error> {
+        self.skip_ws();
+        for &expected in literal {
+            match self.peek() {
+                Some(actual) if actual == expected => self.advance()?,
+                Some(_) => return Err(Error::Malformed),
+                None => return Err(Error::Incomplete),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_string(&mut self) -> Result<JsonString<'a>, Error> {
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek() {
+            Some(b'"') => self.advance()?,
+            Some(_) => return Err(Error::Malformed),
+            None => return Err(Error::Incomplete),
+        }
+        let inner_start = self.pos;
+        let mut has_escape = false;
+        loop {
+            let Some(b) = self.peek() else {
+                return Err(Error::Incomplete);
+            };
+            if b == b'"' {
+                let inner_end = self.pos;
+                self.advance()?;
+                let end = self.pos;
+                let raw = self.bytes.get(start..end).ok_or(Error::Malformed)?;
+                let inner = self
+                    .bytes
+                    .get(inner_start..inner_end)
+                    .ok_or(Error::Malformed)?;
+                if std::str::from_utf8(inner).is_err() {
+                    return Err(Error::Malformed);
+                }
+                return Ok(JsonString {
+                    raw,
+                    inner,
+                    has_escape,
+                });
+            }
+            if b == b'\\' {
+                has_escape = true;
+                self.advance()?;
+                let Some(esc) = self.peek() else {
+                    return Err(Error::Incomplete);
+                };
+                if is_simple_escape(esc) {
+                    self.advance()?;
+                } else if esc == b'u' {
+                    self.advance()?;
+                    for _ in 0usize..4 {
+                        let Some(hex) = self.peek() else {
+                            return Err(Error::Incomplete);
+                        };
+                        if !is_hex(hex) {
+                            return Err(Error::Malformed);
+                        }
+                        self.advance()?;
+                    }
+                } else {
+                    return Err(Error::Malformed);
+                }
+            } else if b < 0x20 {
+                return Err(Error::Malformed);
+            } else {
+                self.advance()?;
+            }
+        }
+    }
+
+    fn read_number_raw(&mut self) -> Result<&'a [u8], Error> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.advance()?;
+        }
+        match self.peek() {
+            None => return Err(Error::Incomplete),
+            Some(b'0') => {
+                self.advance()?;
+                if let Some(next) = self.peek() {
+                    if is_digit(next) {
+                        return Err(Error::NonCanonical);
+                    }
+                }
+            }
+            Some(b) if b >= b'1' && b <= b'9' => {
+                self.advance()?;
+                while let Some(next) = self.peek() {
+                    if !is_digit(next) {
+                        break;
+                    }
+                    self.advance()?;
+                }
+            }
+            Some(_) => return Err(Error::Malformed),
+        }
+        if self.peek() == Some(b'.') {
+            self.advance()?;
+            let mut frac_digits: usize = 0;
+            while let Some(next) = self.peek() {
+                if !is_digit(next) {
+                    break;
+                }
+                self.advance()?;
+                frac_digits = frac_digits.saturating_add(1);
+            }
+            if frac_digits == 0 {
+                return Err(Error::Malformed);
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.advance()?;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.advance()?;
+            }
+            let mut exp_digits: usize = 0;
+            while let Some(next) = self.peek() {
+                if !is_digit(next) {
+                    break;
+                }
+                self.advance()?;
+                exp_digits = exp_digits.saturating_add(1);
+            }
+            if exp_digits == 0 {
+                return Err(Error::Malformed);
+            }
+        }
+        self.bytes.get(start..self.pos).ok_or(Error::Malformed)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, Error> {
+        let raw = self.read_number_raw()?;
+        if raw.is_empty() {
+            return Err(Error::Malformed);
+        }
+        if raw.len() > 20 {
+            return Err(Error::Limit);
+        }
+        let mut acc: u64 = 0;
+        for &byte in raw {
+            if byte < b'0' || byte > b'9' {
+                return Err(Error::Malformed);
+            }
+            let digit = (byte - b'0') as u64;
+            let mul = acc.checked_mul(10).ok_or(Error::Limit)?;
+            acc = mul.checked_add(digit).ok_or(Error::Limit)?;
+        }
+        Ok(acc)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, Error> {
+        let value = self.read_u64()?;
+        u32::try_from(value).map_err(|_| Error::Limit)
+    }
+
+    fn read_usize(&mut self) -> Result<usize, Error> {
+        let value = self.read_u64()?;
+        usize::try_from(value).map_err(|_| Error::Limit)
+    }
+
+    fn read_id_token(&mut self) -> Result<&'a [u8], Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => Ok(self.read_string()?.raw),
+            Some(b'n') => {
+                let start = self.pos;
+                self.expect_literal(b"null".as_slice())?;
+                self.bytes.get(start..self.pos).ok_or(Error::Malformed)
+            }
+            Some(b'-') => self.read_number_raw(),
+            Some(b) if is_digit(b) => self.read_number_raw(),
+            Some(_) => Err(Error::Malformed),
+            None => Err(Error::Incomplete),
+        }
+    }
+
+    fn skip_value(&mut self, max_depth: usize) -> Result<(), Error> {
+        let mut stack: Vec<SkipContainer> = Vec::new();
+        stack
+            .try_reserve_exact(max_depth)
+            .map_err(|_| Error::Temporary)?;
+
+        loop {
+            self.skip_ws();
+            let Some(b) = self.peek() else {
+                return Err(Error::Incomplete);
+            };
+            if b == b'{' {
+                if stack.len() >= max_depth {
+                    return Err(Error::Limit);
+                }
+                self.advance()?;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.advance()?;
+                } else {
+                    let _ = self.read_string()?;
+                    self.expect_byte(b':')?;
+                    stack
+                        .try_push(SkipContainer::Object)
+                        .map_err(|_| Error::Temporary)?;
+                    continue;
+                }
+            } else if b == b'[' {
+                if stack.len() >= max_depth {
+                    return Err(Error::Limit);
+                }
+                self.advance()?;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.advance()?;
+                } else {
+                    stack
+                        .try_push(SkipContainer::Array)
+                        .map_err(|_| Error::Temporary)?;
+                    continue;
+                }
+            } else if b == b'"' {
+                let _ = self.read_string()?;
+            } else if b == b't' {
+                self.expect_literal(b"true".as_slice())?;
+            } else if b == b'f' {
+                self.expect_literal(b"false".as_slice())?;
+            } else if b == b'n' {
+                self.expect_literal(b"null".as_slice())?;
+            } else if b == b'-' || is_digit(b) {
+                let _ = self.read_number_raw()?;
+            } else {
+                return Err(Error::Malformed);
+            }
+
+            let mut need_next = false;
+            while let Some(top) = stack.pop() {
+                self.skip_ws();
+                match top {
+                    SkipContainer::Array => match self.peek() {
+                        Some(b',') => {
+                            self.advance()?;
+                            stack
+                                .try_push(SkipContainer::Array)
+                                .map_err(|_| Error::Temporary)?;
+                            need_next = true;
+                            break;
+                        }
+                        Some(b']') => {
+                            self.advance()?;
+                        }
+                        None => return Err(Error::Incomplete),
+                        Some(_) => return Err(Error::Malformed),
+                    },
+                    SkipContainer::Object => match self.peek() {
+                        Some(b',') => {
+                            self.advance()?;
+                            let _ = self.read_string()?;
+                            self.expect_byte(b':')?;
+                            stack
+                                .try_push(SkipContainer::Object)
+                                .map_err(|_| Error::Temporary)?;
+                            need_next = true;
+                            break;
+                        }
+                        Some(b'}') => {
+                            self.advance()?;
+                        }
+                        None => return Err(Error::Incomplete),
+                        Some(_) => return Err(Error::Malformed),
+                    },
+                }
+            }
+            if !need_next {
+                return Ok(());
+            }
+        }
+    }
+}
+
+// ---- Canonical hex hash decoding
+
+fn decode_display_hash_str(text: JsonString<'_>) -> Result<[u8; 32], Error> {
+    if text.has_escape || text.inner.len() != 64 {
+        return Err(Error::Malformed);
+    }
+    for &byte in text.inner {
+        if !is_lower_hex(byte) {
+            if byte >= b'A' && byte <= b'F' {
+                return Err(Error::NonCanonical);
+            }
+            return Err(Error::Malformed);
+        }
+    }
+    hexcodec::from_display(text.inner)
+}
+
+// ---- JSON-RPC batch reply envelope and method result verifiers
+
+fn parse_rpc_reply_item<'a>(
+    cursor: &mut JsonCursor<'a>,
+    expected_id: &[u8],
+) -> Result<&'a [u8], Error> {
+    cursor.expect_byte(b'{')?;
+    cursor.skip_ws();
+    if cursor.peek() == Some(b'}') {
+        return Err(Error::Malformed);
+    }
+
+    let mut result_slice: Option<&'a [u8]> = None;
+    let mut saw_error = false;
+    let mut error_is_null = false;
+    let mut id_token: Option<&'a [u8]> = None;
+    let mut saw_jsonrpc = false;
+
+    loop {
+        let key = cursor.read_string()?;
+        if key.has_escape {
+            return Err(Error::Malformed);
+        }
+        cursor.expect_byte(b':')?;
+        cursor.skip_ws();
+
+        if key.inner == b"result".as_slice() {
+            if result_slice.is_some() {
+                return Err(Error::Malformed);
+            }
+            let start = cursor.pos;
+            cursor.skip_value(MAX_JSON_DEPTH)?;
+            let end = cursor.pos;
+            result_slice = Some(cursor.bytes.get(start..end).ok_or(Error::Malformed)?);
+        } else if key.inner == b"error".as_slice() {
+            if saw_error {
+                return Err(Error::Malformed);
+            }
+            saw_error = true;
+            if cursor.peek() == Some(b'n') {
+                cursor.expect_literal(b"null".as_slice())?;
+                error_is_null = true;
+            } else {
+                cursor.skip_value(MAX_JSON_DEPTH)?;
+                error_is_null = false;
+            }
+        } else if key.inner == b"id".as_slice() {
+            if id_token.is_some() {
+                return Err(Error::Malformed);
+            }
+            id_token = Some(cursor.read_id_token()?);
+        } else if key.inner == b"jsonrpc".as_slice() {
+            if saw_jsonrpc {
+                return Err(Error::Malformed);
+            }
+            saw_jsonrpc = true;
+            let _ = cursor.read_string()?;
+        } else {
+            return Err(Error::Malformed);
+        }
+
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b',') => cursor.advance()?,
+            Some(b'}') => {
+                cursor.advance()?;
+                break;
+            }
+            None => return Err(Error::Incomplete),
+            Some(_) => return Err(Error::Malformed),
+        }
+    }
+
+    if !saw_error {
+        return Err(Error::Malformed);
+    }
+    if !error_is_null {
+        return Err(Error::Corrupt);
+    }
+    let Some(actual_id) = id_token else {
+        return Err(Error::Malformed);
+    };
+    if actual_id != expected_id {
+        return Err(Error::Malformed);
+    }
+    let Some(result) = result_slice else {
+        return Err(Error::Malformed);
+    };
+    if result == b"null".as_slice() {
+        return Err(Error::Malformed);
+    }
+    Ok(result)
+}
+
+fn parse_batch_four<'a>(reply_bytes: &'a [u8]) -> Result<[&'a [u8]; RPC_BATCH_ITEMS], Error> {
+    let mut cursor = JsonCursor::new(reply_bytes);
+    cursor.expect_byte(b'[')?;
+    let expected_ids: [&[u8]; RPC_BATCH_ITEMS] = [
+        RPC_ID_CHAININFO,
+        RPC_ID_BESTHASH,
+        RPC_ID_RAW_BLOCK,
+        RPC_ID_DECODED_BLOCK,
+    ];
+    let mut results: [&'a [u8]; RPC_BATCH_ITEMS] = [b"".as_slice(); RPC_BATCH_ITEMS];
+    let mut count: usize = 0;
+
+    for idx in 0usize..RPC_BATCH_ITEMS {
+        let Some(&expected_id) = expected_ids.as_slice().get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let item = parse_rpc_reply_item(&mut cursor, expected_id)?;
+        let Some(slot) = results.as_mut_slice().get_mut(idx) else {
+            return Err(Error::Corrupt);
+        };
+        *slot = item;
+        count = count.checked_add(1).ok_or(Error::Limit)?;
+        cursor.skip_ws();
+        if idx < 3 {
+            cursor.expect_byte(b',')?;
+        } else {
+            cursor.expect_byte(b']')?;
+        }
+    }
+    cursor.expect_eof()?;
+    if !is_rpc_reply_count(count) {
+        return Err(Error::Corrupt);
+    }
+    Ok(results)
+}
+
+fn verify_chaininfo_result(
+    result_json: &[u8],
+    expected_height: u32,
+    expected_tip: [u8; 32],
+    expected_work: [u8; 32],
+) -> Result<(), Error> {
+    let mut cursor = JsonCursor::new(result_json);
+    cursor.expect_byte(b'{')?;
+    cursor.skip_ws();
+    if cursor.peek() == Some(b'}') {
+        return Err(Error::Malformed);
+    }
+
+    let mut saw_chain = false;
+    let mut saw_blocks = false;
+    let mut saw_headers = false;
+    let mut saw_best = false;
+    let mut saw_work = false;
+
+    loop {
+        let key = cursor.read_string()?;
+        if key.has_escape {
+            return Err(Error::Malformed);
+        }
+        cursor.expect_byte(b':')?;
+
+        if key.inner == b"chain".as_slice() {
+            if saw_chain {
+                return Err(Error::Malformed);
+            }
+            let chain = cursor.read_string()?;
+            if chain.has_escape || chain.inner != b"main".as_slice() {
+                return Err(Error::Corrupt);
+            }
+            saw_chain = true;
+        } else if key.inner == b"blocks".as_slice() {
+            if saw_blocks {
+                return Err(Error::Malformed);
+            }
+            if cursor.read_u32()? != expected_height {
+                return Err(Error::Corrupt);
+            }
+            saw_blocks = true;
+        } else if key.inner == b"headers".as_slice() {
+            if saw_headers {
+                return Err(Error::Malformed);
+            }
+            if cursor.read_u32()? != expected_height {
+                return Err(Error::Corrupt);
+            }
+            saw_headers = true;
+        } else if key.inner == b"bestblockhash".as_slice() {
+            if saw_best {
+                return Err(Error::Malformed);
+            }
+            let hash = decode_display_hash_str(cursor.read_string()?)?;
+            if hash != expected_tip {
+                return Err(Error::Corrupt);
+            }
+            saw_best = true;
+        } else if key.inner == b"chainwork".as_slice() {
+            if saw_work {
+                return Err(Error::Malformed);
+            }
+            let work = decode_display_hash_str(cursor.read_string()?)?;
+            if work != expected_work {
+                return Err(Error::Corrupt);
+            }
+            saw_work = true;
+        } else {
+            cursor.skip_value(MAX_JSON_DEPTH)?;
+        }
+
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b',') => cursor.advance()?,
+            Some(b'}') => {
+                cursor.advance()?;
+                break;
+            }
+            None => return Err(Error::Incomplete),
+            Some(_) => return Err(Error::Malformed),
+        }
+    }
+    cursor.expect_eof()?;
+    if !saw_chain || !saw_blocks || !saw_headers || !saw_best || !saw_work {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+fn verify_besthash_result(result_json: &[u8], expected_tip: [u8; 32]) -> Result<(), Error> {
+    let mut cursor = JsonCursor::new(result_json);
+    let hash = decode_display_hash_str(cursor.read_string()?)?;
+    cursor.expect_eof()?;
+    if hash != expected_tip {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+fn verify_raw_block_result(result_json: &[u8], expected_tip: [u8; 32]) -> Result<Vec<u8>, Error> {
+    let mut cursor = JsonCursor::new(result_json);
+    let hex_str = cursor.read_string()?;
+    cursor.expect_eof()?;
+    if hex_str.has_escape || hex_str.inner.is_empty() || hex_str.inner.len() % 2 != 0 {
+        return Err(Error::Malformed);
+    }
+    let max_hex_len = params::MAX_BLOCK_BYTES.checked_mul(2).ok_or(Error::Limit)?;
+    if hex_str.inner.len() > max_hex_len {
+        return Err(Error::Limit);
+    }
+    for &byte in hex_str.inner {
+        if !is_lower_hex(byte) {
+            if byte >= b'A' && byte <= b'F' {
+                return Err(Error::NonCanonical);
+            }
+            return Err(Error::Malformed);
+        }
+    }
+    let raw = hexcodec::decode(hex_str.inner, params::MAX_BLOCK_BYTES)?;
+    let view = block::decode(raw.as_slice())?;
+    if view.header().id != expected_tip {
+        return Err(Error::Corrupt);
+    }
+    Ok(raw)
+}
+
+/// Extract the top-level `"txid"` from one transaction JSON object in `getblock`
+/// verbosity 2 while skipping nested objects/arrays such as `"vin": [{"txid": ...}]`.
+pub(crate) fn extract_tx_object_txid(tx_json: &[u8]) -> Result<[u8; 32], Error> {
+    let mut cursor = JsonCursor::new(tx_json);
+    let id = parse_tx_object_txid(&mut cursor)?;
+    cursor.expect_eof()?;
+    Ok(id)
+}
+
+fn parse_tx_object_txid(cursor: &mut JsonCursor<'_>) -> Result<[u8; 32], Error> {
+    cursor.expect_byte(b'{')?;
+    cursor.skip_ws();
+    if cursor.peek() == Some(b'}') {
+        return Err(Error::Malformed);
+    }
+
+    let mut found_txid: Option<[u8; 32]> = None;
+    loop {
+        let key = cursor.read_string()?;
+        if key.has_escape {
+            return Err(Error::Malformed);
+        }
+        cursor.expect_byte(b':')?;
+
+        if key.inner == b"txid".as_slice() {
+            if found_txid.is_some() {
+                return Err(Error::Malformed);
+            }
+            found_txid = Some(decode_display_hash_str(cursor.read_string()?)?);
+        } else {
+            cursor.skip_value(MAX_JSON_DEPTH)?;
+        }
+
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b',') => cursor.advance()?,
+            Some(b'}') => {
+                cursor.advance()?;
+                break;
+            }
+            None => return Err(Error::Incomplete),
+            Some(_) => return Err(Error::Malformed),
+        }
+    }
+    found_txid.ok_or(Error::Incomplete)
+}
+
+fn verify_decoded_tx_array(
+    cursor: &mut JsonCursor<'_>,
+    expected_txs: &[transaction::Transaction],
+) -> Result<usize, Error> {
+    cursor.expect_byte(b'[')?;
+    cursor.skip_ws();
+    if cursor.peek() == Some(b']') {
+        return Err(Error::Corrupt);
+    }
+
+    let mut tx_idx: usize = 0;
+    loop {
+        let actual_txid = parse_tx_object_txid(cursor)?;
+        let Some(expected_tx) = expected_txs.get(tx_idx) else {
+            return Err(Error::Corrupt);
+        };
+        if actual_txid != expected_tx.id {
+            return Err(Error::Corrupt);
+        }
+        tx_idx = tx_idx.checked_add(1).ok_or(Error::Limit)?;
+
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b',') => cursor.advance()?,
+            Some(b']') => {
+                cursor.advance()?;
+                break;
+            }
+            None => return Err(Error::Incomplete),
+            Some(_) => return Err(Error::Malformed),
+        }
+    }
+
+    if tx_idx != expected_txs.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(tx_idx)
+}
+
+fn verify_decoded_block_v2_result(
+    result_json: &[u8],
+    expected_height: u32,
+    expected_tip: [u8; 32],
+    expected_work: [u8; 32],
+    raw_block: &[u8],
+) -> Result<usize, Error> {
+    let view = block::decode(raw_block)?;
+    if view.header().id != expected_tip {
+        return Err(Error::Corrupt);
+    }
+    let expected_merkle = view.header().merkle;
+    let expected_txs = view.transactions();
+    if expected_txs.is_empty() {
+        return Err(Error::Corrupt);
+    }
+
+    let mut cursor = JsonCursor::new(result_json);
+    cursor.expect_byte(b'{')?;
+    cursor.skip_ws();
+    if cursor.peek() == Some(b'}') {
+        return Err(Error::Malformed);
+    }
+
+    let mut saw_hash = false;
+    let mut saw_height = false;
+    let mut saw_size = false;
+    let mut saw_confirmations = false;
+    let mut saw_merkle = false;
+    let mut saw_work = false;
+    let mut checked_tx_count: Option<usize> = None;
+
+    loop {
+        let key = cursor.read_string()?;
+        if key.has_escape {
+            return Err(Error::Malformed);
+        }
+        cursor.expect_byte(b':')?;
+
+        if key.inner == b"hash".as_slice() {
+            if saw_hash {
+                return Err(Error::Malformed);
+            }
+            let hash = decode_display_hash_str(cursor.read_string()?)?;
+            if hash != expected_tip {
+                return Err(Error::Corrupt);
+            }
+            saw_hash = true;
+        } else if key.inner == b"height".as_slice() {
+            if saw_height {
+                return Err(Error::Malformed);
+            }
+            if cursor.read_u32()? != expected_height {
+                return Err(Error::Corrupt);
+            }
+            saw_height = true;
+        } else if key.inner == b"size".as_slice() {
+            if saw_size {
+                return Err(Error::Malformed);
+            }
+            if cursor.read_usize()? != raw_block.len() {
+                return Err(Error::Corrupt);
+            }
+            saw_size = true;
+        } else if key.inner == b"confirmations".as_slice() {
+            if saw_confirmations {
+                return Err(Error::Malformed);
+            }
+            if cursor.read_u64()? != 1 {
+                return Err(Error::Corrupt);
+            }
+            saw_confirmations = true;
+        } else if key.inner == b"merkleroot".as_slice() {
+            if saw_merkle {
+                return Err(Error::Malformed);
+            }
+            let merkle = decode_display_hash_str(cursor.read_string()?)?;
+            if merkle != expected_merkle {
+                return Err(Error::Corrupt);
+            }
+            saw_merkle = true;
+        } else if key.inner == b"chainwork".as_slice() {
+            if saw_work {
+                return Err(Error::Malformed);
+            }
+            let work = decode_display_hash_str(cursor.read_string()?)?;
+            if work != expected_work {
+                return Err(Error::Corrupt);
+            }
+            saw_work = true;
+        } else if key.inner == b"tx".as_slice() {
+            if checked_tx_count.is_some() {
+                return Err(Error::Malformed);
+            }
+            let count = verify_decoded_tx_array(&mut cursor, expected_txs)?;
+            checked_tx_count = Some(count);
+        } else {
+            cursor.skip_value(MAX_JSON_DEPTH)?;
+        }
+
+        cursor.skip_ws();
+        match cursor.peek() {
+            Some(b',') => cursor.advance()?,
+            Some(b'}') => {
+                cursor.advance()?;
+                break;
+            }
+            None => return Err(Error::Incomplete),
+            Some(_) => return Err(Error::Malformed),
+        }
+    }
+    cursor.expect_eof()?;
+
+    if !saw_hash || !saw_height || !saw_size || !saw_confirmations || !saw_merkle || !saw_work {
+        return Err(Error::Incomplete);
+    }
+    let Some(tx_count) = checked_tx_count else {
+        return Err(Error::Incomplete);
+    };
+    Ok(tx_count)
+}
+
+/// Strictly verify a complete 4-item JSON-RPC batch reply produced for
+/// `build_target_rpc_batch(expected_height)` against `expected_tip` and `expected_work`.
+pub fn verify_target_rpc_batch_reply(
+    reply_bytes: &[u8],
+    expected_height: u32,
+    expected_tip: [u8; 32],
+    expected_work: [u8; 32],
+) -> Result<VerifiedRpcBatch, Error> {
+    let items = parse_batch_four(reply_bytes)?;
+    let chaininfo_json = items[0];
+    let besthash_json = items[1];
+    let raw_block_json = items[2];
+    let decoded_block_json = items[3];
+
+    verify_chaininfo_result(chaininfo_json, expected_height, expected_tip, expected_work)?;
+    verify_besthash_result(besthash_json, expected_tip)?;
+    let raw_block = verify_raw_block_result(raw_block_json, expected_tip)?;
+    let tx_count = verify_decoded_block_v2_result(
+        decoded_block_json,
+        expected_height,
+        expected_tip,
+        expected_work,
+        raw_block.as_slice(),
+    )?;
+    let raw_block_sha256 = digest::sha256(raw_block.as_slice());
+
+    Ok(VerifiedRpcBatch {
+        raw_block,
+        raw_block_sha256,
+        decoded_reply_bytes: decoded_block_json.len(),
+        total_reply_bytes: reply_bytes.len(),
+        tx_count,
+    })
+}
+
+/// Execute the production `explorer::respond` 4-item target batch against the
+/// committed archive snapshot and verify all replies at exact `target_height`.
+#[unconfined]
+pub fn verify_target_explorer_reads(
+    store: &Archive,
+    target_height: u32,
+    head: Receipt,
+) -> Result<TargetReadReport, Error> {
+    if head.height != target_height {
+        return Err(Error::Stale);
+    }
+    let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let request = build_target_rpc_batch(target_height)?;
+    let reply = explorer::respond(store, request.as_slice(), rpc::DEFAULT_MAX_RESPONSE_BYTES)?;
+    let verified =
+        verify_target_rpc_batch_reply(reply.as_slice(), target_height, head.tip, head.work)?;
+    let end = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let read_ns = match end.checked_duration_since(start) {
+        Some(dur) => dur.as_nanos(),
+        None => return Err(Error::Temporary),
+    };
+    let VerifiedRpcBatch {
+        raw_block,
+        raw_block_sha256,
+        decoded_reply_bytes,
+        total_reply_bytes,
+        tx_count,
+    } = verified;
+    let raw_block_len = raw_block.len();
+    Ok(TargetReadReport {
+        receipt: head,
+        raw_block,
+        raw_block_sha256,
+        raw_block_len,
+        decoded_reply_bytes,
+        total_reply_bytes,
+        tx_count,
+        read_ns,
+    })
+}

@@ -1,0 +1,570 @@
+//! Pure Rattle one-process loopback sync measurement harness over exact
+//! production `//ingest`, `//archive`, `//explorer`, `//chainreplay`, and
+//! `//processstats` interfaces.
+//!
+//! Measures one fresh disposable loopback sync from before `ingest::open_loopback`
+//! through the observer's verified raw `getblock` (verbosity 0), decoded `getblock`
+//! (verbosity 2), `getblockchaininfo`, and `getbestblockhash` checks at exact
+//! target height (`1..=5500`) and clean `SyncSession::run` completion.
+//!
+//! Separate post-sync stages measure verified `Archive::recover` replay and then
+//! consume concatenated pinned `blocks.dat` + `strict-state.tsv` via `//chainreplay`
+//! read-only checks for full pinned gates and exact tip/raw byte equality.
+//!
+//! Peer serving is external and untimed. No trusted state, no verification bypass,
+//! no non-loopback input, no secrets, and no speedup claims.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+mod measure;
+mod rpcverify;
+
+pub use measure::{
+    ObserverSummary, PinnedVerifySample, RecoverSample, SyncSample, TargetObserver,
+    ensure_fresh_dir, measure_loopback_sync, measure_recover_archive, verify_parts_post_sync,
+    verify_pinned_post_sync,
+};
+pub use rpcverify::{
+    RPC_ID_BESTHASH, RPC_ID_CHAININFO, RPC_ID_DECODED_BLOCK, RPC_ID_RAW_BLOCK, TargetReadReport,
+    VerifiedRpcBatch, build_target_rpc_batch, verify_target_explorer_reads,
+    verify_target_rpc_batch_reply,
+};
+
+use chainreplay::{ReplayFailure, TargetHeight};
+use outcome::Error;
+use std::path::{Component, RefPath};
+
+/// Minimum inclusive target height for loopback sync benchmarking.
+pub const MIN_TARGET_HEIGHT: u32 = 1;
+/// Maximum inclusive target height matching pinned `flux-0-5500` corpus.
+pub const MAX_TARGET_HEIGHT: u32 = 5_500;
+/// Minimum configured loopback peers.
+pub const MIN_PEERS: usize = 1;
+/// Maximum configured loopback peers (parity with `ingest::MAX_LINKS`).
+pub const MAX_PEERS: usize = 16;
+/// Minimum allowed loopback TCP port.
+pub const MIN_LOOPBACK_PORT: u16 = 1;
+/// Maximum allowed loopback TCP port.
+pub const MAX_LOOPBACK_PORT: u16 = 65_535;
+/// Maximum byte length of `PORT[,PORT...]` (`16 * 5 + 15`).
+pub const MAX_PORTS_ARG_BYTES: usize = 95;
+/// Exact item count in the target verification JSON-RPC batch.
+pub const RPC_BATCH_ITEMS: usize = 4;
+/// Maximum JSON container depth permitted while parsing/skipping RPC replies.
+pub const MAX_JSON_DEPTH: usize = 32;
+/// Exact pinned concatenated `blocks.dat` + `strict-state.tsv` byte length
+/// (parity with `chainreplay::TOTAL_CORPUS_BYTES`).
+pub const FULL_CORPUS_BYTES: usize = 25_880_129;
+
+/// Loopback wire body transfer mode passed to `ingest::open_loopback`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Ordinary full `block` requests (`compact = false`).
+    Full,
+    /// Opt-in low-bandwidth BIP 152 v1 compact block requests (`compact = true`).
+    Compact,
+}
+
+impl SyncMode {
+    #[total]
+    pub fn is_compact(self) -> bool
+        ensures { result ≡ specs.mode_is_compact self }
+    {
+        match self {
+            SyncMode::Full => false,
+            SyncMode::Compact => true,
+        }
+    }
+
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncMode::Full => "full",
+            SyncMode::Compact => "compact",
+        }
+    }
+}
+
+/// Deterministic decision for one `ingest::Observer::committed` callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObserverAction {
+    /// Committed height is still strictly below target: record callback only.
+    SkipIntermediate,
+    /// Committed height reached exact target for the first time: run verified reads once.
+    VerifyTarget,
+    /// Terminal verification already ran: confirm head identity without double-reading.
+    SkipDuplicate,
+    /// Committed height exceeded target: fail closed.
+    RejectOvershoot,
+}
+
+/// Execution stage reported on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchStage {
+    CliArgs,
+    FreshDir,
+    OpenSession,
+    SyncRun,
+    ObserverRead,
+    RecoverArchive,
+    StdinRead,
+    PinnedVerify,
+}
+
+impl BenchStage {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            BenchStage::CliArgs => "cli_args",
+            BenchStage::FreshDir => "fresh_dir",
+            BenchStage::OpenSession => "open_session",
+            BenchStage::SyncRun => "sync_run",
+            BenchStage::ObserverRead => "observer_read",
+            BenchStage::RecoverArchive => "recover_archive",
+            BenchStage::StdinRead => "stdin_read",
+            BenchStage::PinnedVerify => "pinned_verify",
+        }
+    }
+}
+
+/// Structured failure identifying stage, `outcome::Error`, detail, and optional
+/// underlying `chainreplay::ReplayFailure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchFailure {
+    pub stage: BenchStage,
+    pub error: Error,
+    pub detail: &'static str,
+    pub replay_failure: Option<ReplayFailure>,
+}
+
+impl BenchFailure {
+    #[total]
+    pub fn at(stage: BenchStage, error: Error, detail: &'static str) -> BenchFailure {
+        BenchFailure {
+            stage,
+            error,
+            detail,
+            replay_failure: None,
+        }
+    }
+
+    #[total]
+    pub fn from_replay(stage: BenchStage, failure: ReplayFailure) -> BenchFailure {
+        BenchFailure {
+            stage,
+            error: failure.error,
+            detail: failure.detail,
+            replay_failure: Some(failure),
+        }
+    }
+}
+
+// ---- Pure proved predicates matching specs/Lib.antt
+
+#[total]
+pub fn is_harness_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_harness_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+pub fn is_valid_sync_height(height: u32) -> bool
+    ensures { result ≡ specs.valid_sync_height height }
+{
+    height >= MIN_TARGET_HEIGHT && height <= MAX_TARGET_HEIGHT
+}
+
+#[total]
+pub fn is_valid_peer_count(count: usize) -> bool
+    ensures { result ≡ specs.valid_peer_count count }
+{
+    count >= MIN_PEERS && count <= MAX_PEERS
+}
+
+#[total]
+pub fn is_valid_loopback_port(port: u16) -> bool
+    ensures { result ≡ specs.valid_loopback_port port }
+{
+    port >= MIN_LOOPBACK_PORT && port <= MAX_LOOPBACK_PORT
+}
+
+#[total]
+pub fn is_full_corpus_len(bytes: usize) -> bool
+    ensures { result ≡ specs.full_corpus_len bytes }
+{
+    bytes == FULL_CORPUS_BYTES
+}
+
+#[total]
+pub fn is_rpc_reply_count(count: usize) -> bool
+    ensures { result ≡ specs.rpc_reply_count_ok count }
+{
+    count == RPC_BATCH_ITEMS
+}
+
+/// Proved observer transition rule ensuring terminal duplicate callbacks never double-read.
+#[total]
+pub fn decide_observer_action(
+    tip_height: u32,
+    target_height: u32,
+    already_done: bool,
+) -> ObserverAction
+    ensures { result ≡ specs.observer_action tip_height target_height already_done }
+{
+    if already_done {
+        return ObserverAction::SkipDuplicate;
+    }
+    if tip_height < target_height {
+        return ObserverAction::SkipIntermediate;
+    }
+    if tip_height == target_height {
+        return ObserverAction::VerifyTarget;
+    }
+    ObserverAction::RejectOvershoot
+}
+
+// ---- Proved bounded target height (`1..=5500`)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncHeight {
+    height: u32,
+    ghost in_range: { (1 ≤ height) × (height ≤ 5500) },
+}
+
+impl SyncHeight {
+    #[total]
+    pub fn new(height: u32) -> Result<SyncHeight, Error>
+        ensures {
+            elim result [
+                | Ok target ↦ (target.height ≡ height) × (1 ≤ height) × (height ≤ 5500)
+                | Err err ↦ err ≢ Invalid
+            ]
+        }
+    {
+        if height < MIN_TARGET_HEIGHT {
+            return Err(Error::Malformed);
+        }
+        if height > MAX_TARGET_HEIGHT {
+            return Err(Error::Limit);
+        }
+        Ok(SyncHeight { height })
+    }
+
+    #[total]
+    pub fn value(self) -> u32
+        ensures { (result ≡ self.height) × (1 ≤ result) × (result ≤ 5500) }
+    {
+        self.height
+    }
+
+    #[total]
+    pub fn block_count(self) -> usize
+        ensures {
+            (result ≡ specs.prefix_block_count self.height) × (2 ≤ result) × (result ≤ 5501)
+        }
+    {
+        (self.height as usize) + 1
+    }
+
+    #[total]
+    pub fn to_replay_target(self) -> Result<TargetHeight, Error> {
+        TargetHeight::new(self.height)
+    }
+}
+
+// ---- Strict CLI and input parsing (loopback ports only, no external addresses)
+
+/// Parsed CLI command for `syncbench_runner`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Help,
+    Run {
+        fresh_dir: &'a str,
+        ports: Vec<u16>,
+        target: SyncHeight,
+        mode: SyncMode,
+    },
+}
+
+/// Strictly parse a canonical unsigned decimal `u32` within `[min, max]`.
+pub fn parse_bounded_u32(arg: &[u8], min: u32, max: u32) -> Result<u32, Error>
+    ensures {
+        elim result [
+            | Ok value ↦ (min ≤ value) × (value ≤ max)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if arg.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if arg.len() > 10 {
+        return Err(Error::Limit);
+    }
+    if arg.len() > 1 {
+        if let Some(&first) = arg.first() {
+            if first == b'0' {
+                return Err(Error::NonCanonical);
+            }
+        }
+    }
+    let mut acc: u32 = 0;
+    for &byte in arg {
+        if byte < b'0' || byte > b'9' {
+            return Err(Error::Malformed);
+        }
+        let digit = (byte - b'0') as u32;
+        let Some(mul) = acc.checked_mul(10) else {
+            return Err(Error::Limit);
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return Err(Error::Limit);
+        };
+        acc = sum;
+    }
+    if acc < min {
+        return Err(Error::Malformed);
+    }
+    if acc > max {
+        return Err(Error::Limit);
+    }
+    Ok(acc)
+}
+
+/// Strictly parse a target height in `1..=5500`.
+pub fn parse_sync_height(arg: &[u8]) -> Result<SyncHeight, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let height = parse_bounded_u32(arg, MIN_TARGET_HEIGHT, MAX_TARGET_HEIGHT)?;
+    SyncHeight::new(height)
+}
+
+/// Strictly parse one nonzero canonical decimal TCP port (`1..=65535`).
+/// Refuses hostnames, IP literals, colons, signs, leading zeros, and port 0.
+pub fn parse_loopback_port(arg: &[u8]) -> Result<u16, Error>
+    ensures {
+        elim result [
+            | Ok port ↦ (1 ≤ port) × (port ≤ 65535)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let value = parse_bounded_u32(arg, 1, 65_535)?;
+    let port = value as u16;
+    Ok(port)
+}
+
+/// Strictly parse `PORT[,PORT...]`: 1 to 16 distinct nonzero decimal loopback ports.
+/// Refuses every non-loopback address, hostname, IP:port string, duplicate, or empty entry.
+pub fn parse_ports(arg: &[u8]) -> Result<Vec<u16>, Error>
+    ensures {
+        elim result [
+            | Ok ports ↦ (1 ≤ length ports) × (length ports ≤ 16)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if arg.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if arg.len() > MAX_PORTS_ARG_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut ports: Vec<u16> = Vec::new();
+    let mut seg_start: usize = 0;
+
+    for idx in 0usize..arg.len() {
+        if matches!(arg.get(idx), Some(&b',')) {
+            let Some(item) = arg.get(seg_start..idx) else {
+                return Err(Error::Malformed);
+            };
+            if ports.len() >= MAX_PEERS {
+                return Err(Error::Limit);
+            }
+            let port = parse_loopback_port(item)?;
+            for &existing in ports.as_slice() {
+                if existing == port {
+                    return Err(Error::Malformed);
+                }
+            }
+            if ports.try_push(port).is_err() {
+                return Err(Error::Temporary);
+            }
+            let Some(next) = idx.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            seg_start = next;
+        }
+    }
+
+    let Some(last_item) = arg.get(seg_start..) else {
+        return Err(Error::Malformed);
+    };
+    if ports.len() >= MAX_PEERS {
+        return Err(Error::Limit);
+    }
+    let last_port = parse_loopback_port(last_item)?;
+    for &existing in ports.as_slice() {
+        if existing == last_port {
+            return Err(Error::Malformed);
+        }
+    }
+    if ports.try_push(last_port).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    if ports.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if ports.len() > MAX_PEERS {
+        return Err(Error::Limit);
+    }
+    Ok(ports)
+}
+
+/// Strictly parse exact mode token `full` or `compact`.
+#[total]
+pub fn parse_sync_mode(arg: &[u8]) -> Result<SyncMode, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if arg == b"full".as_slice() {
+        return Ok(SyncMode::Full);
+    }
+    if arg == b"compact".as_slice() {
+        return Ok(SyncMode::Compact);
+    }
+    Err(Error::Malformed)
+}
+
+/// Validate an absolute non-root directory path with no NUL bytes or `.`/`..` segments.
+pub fn check_abs_dir_path(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::Malformed);
+    }
+    for &byte in bytes {
+        if byte == 0 {
+            return Err(Error::Malformed);
+        }
+    }
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(Error::Malformed);
+    }
+    let mut seg_start: usize = 0;
+    for idx in 0usize..bytes.len() {
+        if matches!(bytes.get(idx), Some(&b'/')) {
+            if let Some(seg) = bytes.get(seg_start..idx) {
+                if seg == b".".as_slice() || seg == b"..".as_slice() {
+                    return Err(Error::Malformed);
+                }
+            }
+            let Some(next) = idx.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            seg_start = next;
+        }
+    }
+    if let Some(last_seg) = bytes.get(seg_start..) {
+        if last_seg == b".".as_slice() || last_seg == b"..".as_slice() {
+            return Err(Error::Malformed);
+        }
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parse an absolute UTF-8 non-root directory path with no NUL or `.`/`..`.
+pub fn parse_abs_dir_str(bytes: &[u8]) -> Result<&str, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if bytes.is_empty() {
+        return Err(Error::Malformed);
+    }
+    for &byte in bytes {
+        if byte == 0 {
+            return Err(Error::Malformed);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Malformed);
+    };
+    check_abs_dir_path(RefPath::new(text))?;
+    Ok(text)
+}
+
+#[total]
+fn is_help_flag(arg: &[u8]) -> bool {
+    arg == b"--help".as_slice() || arg == b"-h".as_slice()
+}
+
+/// Parse CLI arguments:
+/// `--help` | `-h` | `FRESH_ABSOLUTE_DIR PORT[,PORT...] HEIGHT MODE`.
+pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if args.is_empty() || args.len() > 4 {
+        return Err(Error::Malformed);
+    }
+    let Some(&a0) = args.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if is_help_flag(a0) {
+        if args.len() == 1 {
+            return Ok(CliAction::Help);
+        }
+        return Err(Error::Malformed);
+    }
+    if args.len() != 4 {
+        return Err(Error::Malformed);
+    }
+    let Some(&a1) = args.get(1) else {
+        return Err(Error::Malformed);
+    };
+    let Some(&a2) = args.get(2) else {
+        return Err(Error::Malformed);
+    };
+    let Some(&a3) = args.get(3) else {
+        return Err(Error::Malformed);
+    };
+    let fresh_dir = parse_abs_dir_str(a0)?;
+    let ports = parse_ports(a1)?;
+    let target = parse_sync_height(a2)?;
+    let mode = parse_sync_mode(a3)?;
+    Ok(CliAction::Run {
+        fresh_dir,
+        ports,
+        target,
+        mode,
+    })
+}
+
+#[cfg(test)]
+mod tests;

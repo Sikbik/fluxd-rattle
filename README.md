@@ -81,6 +81,8 @@ Use `short-headers` to limit the fixture peer to seven headers per response or `
 
 For Flux compact-body interoperability, start a fixture peer with mode `compact` or `compact-fallback` and run `sync-compact DIR PORT[,PORT...] HEIGHT` on loopback. This opts into low-bandwidth `sendcmpct` v1. A peer that does not negotiate it receives full-block requests. The client reconstructs candidates from prefilled and requested transactions, then applies the same block checks as `sync-peers`. A declined compact request, a collision or insufficient savings triggers a full-block request. This node has no mempool, so public sync uses full blocks by default.
 
+For a [timed loopback trial](docs/BENCHMARKS.md#measure-from-a-fresh-archive-on-loopback), use `syncbench_runner` with a fresh directory. It verifies raw and decoded reads at the target, times recovery separately and checks the result against the pinned corpus.
+
 ## Outbound mainnet modes
 
 Two commands opt into public networking. Both take an absolute archive path and a target height, use the same validation and publication path as the loopback pool and stop at the requested height. A fresh directory is created only after genesis verifies. Recovery at the target height exits without contacting a resolver or peer.
