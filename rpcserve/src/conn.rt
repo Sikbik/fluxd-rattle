@@ -1,0 +1,301 @@
+//! Bounded loopback TCP I/O helpers with absolute read/write deadlines and
+//! immediate wiping of header buffers that carried request credentials.
+
+use http::{ExpectedAuth, HttpError, Limits};
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::time::{Duration, Instant};
+
+use super::is_loopback_addr;
+
+const READ_CHUNK_BYTES: usize = 4_096;
+
+#[derive(Drop)]
+pub(crate) enum HeadRead {
+    Ready {
+        head_buf: Vec<u8>,
+        head_len: usize,
+        content_length: usize,
+    },
+    Rejected {
+        err: HttpError,
+        bytes_read: usize,
+    },
+    EmptyEof,
+    Truncated,
+}
+
+/// Overwrites temporary header/read buffers with zeros before dropping so
+/// client credentials are not retained in memory past authentication.
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
+    let zero = std::hint::black_box(0u8);
+    let mut acc: u8 = 0;
+    for i in 0..buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = zero;
+            acc = acc | *slot;
+        }
+    }
+    let _ = std::hint::black_box(acc);
+}
+
+#[unconfined]
+pub(crate) fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+#[unconfined]
+pub(crate) fn close_socket(socket: &TcpStream) {
+    let _ = socket.shutdown(Shutdown::Write);
+}
+
+/// Enforces loopback-only endpoints on both sides of an accepted TCP connection.
+#[unconfined]
+pub(crate) fn verify_loopback_socket(socket: &TcpStream) -> Result<(), Error> {
+    let local = socket.local_addr().map_err(|_| Error::Temporary)?;
+    let peer = socket.peer_addr().map_err(|_| Error::Temporary)?;
+    if !is_loopback_addr(local) || !is_loopback_addr(peer) {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+/// Reads at most `limits.max_header_bytes` under `end`, parsing and authenticating
+/// the HTTP/1.1 request head via `//http` before any body buffer is allocated.
+#[unconfined]
+pub(crate) fn read_head_deadline(
+    socket: &mut TcpStream,
+    expected_auth: &ExpectedAuth<'_>,
+    limits: Limits,
+    end: Instant,
+) -> Result<HeadRead, Error> {
+    let mut head_buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+
+    loop {
+        let space = match limits.max_header_bytes.checked_sub(head_buf.len()) {
+            Some(rem) => rem,
+            None => 0,
+        };
+        if space == 0 {
+            let bytes_read = head_buf.len();
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Ok(HeadRead::Rejected {
+                err: HttpError::new(
+                    http::ErrorKind::HeaderTooLarge,
+                    "HTTP request headers exceed byte limit",
+                ),
+                bytes_read,
+            });
+        }
+
+        let left = match remaining(end) {
+            Ok(d) => d,
+            Err(err) => {
+                wipe_bytes(head_buf.as_mut_slice());
+                wipe_bytes(chunk.as_mut_slice());
+                return Err(err);
+            }
+        };
+        if socket.set_read_timeout(Some(left)).is_err() {
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Err(Error::Temporary);
+        }
+
+        let to_read = if space < READ_CHUNK_BYTES {
+            space
+        } else {
+            READ_CHUNK_BYTES
+        };
+        let Some(dest) = chunk.as_mut_slice().get_mut(..to_read) else {
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Err(Error::Temporary);
+        };
+
+        let got_len = match socket.read(dest) {
+            Ok(0) => {
+                let empty = head_buf.is_empty();
+                wipe_bytes(head_buf.as_mut_slice());
+                wipe_bytes(chunk.as_mut_slice());
+                if empty {
+                    return Ok(HeadRead::EmptyEof);
+                }
+                return Ok(HeadRead::Truncated);
+            }
+            Ok(n) => n,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                wipe_bytes(head_buf.as_mut_slice());
+                wipe_bytes(chunk.as_mut_slice());
+                return Err(Error::Temporary);
+            }
+        };
+
+        if got_len > to_read {
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Err(Error::Temporary);
+        }
+        let Some(got) = chunk.as_slice().get(..got_len) else {
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Err(Error::Temporary);
+        };
+        if head_buf.try_extend_from_copies(got).is_err() {
+            wipe_bytes(head_buf.as_mut_slice());
+            wipe_bytes(chunk.as_mut_slice());
+            return Err(Error::Temporary);
+        }
+
+        let decoded = match http::decode_head(head_buf.as_slice(), expected_auth, limits) {
+            Ok(head) => Ok((head.head_len, head.content_length)),
+            Err(err) => Err(err),
+        };
+        match decoded {
+            Ok((head_len, content_length)) => {
+                wipe_bytes(chunk.as_mut_slice());
+                return Ok(HeadRead::Ready {
+                    head_buf,
+                    head_len,
+                    content_length,
+                });
+            }
+            Err(err) => {
+                if !err.is_incomplete() {
+                    let bytes_read = head_buf.len();
+                    wipe_bytes(head_buf.as_mut_slice());
+                    wipe_bytes(chunk.as_mut_slice());
+                    return Ok(HeadRead::Rejected { err, bytes_read });
+                }
+            }
+        }
+    }
+}
+
+#[unconfined]
+pub(crate) fn read_exact_deadline(
+    socket: &mut TcpStream,
+    mut dest: &mut [u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !dest.is_empty() {
+        let left = remaining(end)?;
+        socket.set_read_timeout(Some(left)).map_err(|_| Error::Temporary)?;
+        match socket.read(dest) {
+            Ok(0) => return Err(Error::Incomplete),
+            Ok(n) => {
+                let Some((_, rest)) = dest.split_at_mut_checked(n) else {
+                    return Err(Error::Temporary);
+                };
+                dest = rest;
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Allocates the exact authenticated `content_length` body buffer (never exceeding
+/// `max_body_bytes`), copies any body prefix already buffered with the headers,
+/// immediately wipes and drops `head_buf`, and reads any remaining bytes under `end`.
+/// Any pipelined bytes beyond `head_len + content_length` are discarded.
+#[unconfined]
+pub(crate) fn read_body_deadline(
+    socket: &mut TcpStream,
+    mut head_buf: Vec<u8>,
+    head_len: usize,
+    content_length: usize,
+    max_body_bytes: usize,
+    end: Instant,
+) -> Result<Vec<u8>, Error> {
+    if content_length > max_body_bytes {
+        wipe_bytes(head_buf.as_mut_slice());
+        return Err(Error::Limit);
+    }
+    let Some(already_available) = head_buf.len().checked_sub(head_len) else {
+        wipe_bytes(head_buf.as_mut_slice());
+        return Err(Error::Malformed);
+    };
+    let prefix_len = if already_available < content_length {
+        already_available
+    } else {
+        content_length
+    };
+    let Some(prefix_end) = head_len.checked_add(prefix_len) else {
+        wipe_bytes(head_buf.as_mut_slice());
+        return Err(Error::Limit);
+    };
+
+    let mut body: Vec<u8> = Vec::new();
+    if content_length > 0 {
+        if body.try_reserve_exact(content_length).is_err() {
+            wipe_bytes(head_buf.as_mut_slice());
+            return Err(Error::Temporary);
+        }
+    }
+    if prefix_len > 0 {
+        let Some(prefix) = head_buf.as_slice().get(head_len..prefix_end) else {
+            wipe_bytes(head_buf.as_mut_slice());
+            return Err(Error::Malformed);
+        };
+        if body.try_extend_from_copies(prefix).is_err() {
+            wipe_bytes(head_buf.as_mut_slice());
+            return Err(Error::Temporary);
+        }
+    }
+
+    wipe_bytes(head_buf.as_mut_slice());
+    std::mem::drop(head_buf);
+
+    if prefix_len < content_length {
+        body.try_resize(content_length, 0u8).map_err(|_| Error::Temporary)?;
+        let Some(tail) = body.as_mut_slice().get_mut(prefix_len..) else {
+            return Err(Error::Temporary);
+        };
+        read_exact_deadline(socket, tail, end)?;
+    }
+
+    if body.len() != content_length {
+        return Err(Error::Temporary);
+    }
+    Ok(body)
+}
+
+#[unconfined]
+pub(crate) fn write_all_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let left = remaining(end)?;
+        socket.set_write_timeout(Some(left)).map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Temporary)?;
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}

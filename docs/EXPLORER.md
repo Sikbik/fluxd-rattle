@@ -1,0 +1,38 @@
+# Read-only explorer interface
+
+Start from a [verified archive](REPLAY.md). The two commands below open a shared read lock and replay the entire committed history from genesis. Each batch reads one active branch and tip. Finish the offline reader before resuming a writer on the same directory.
+
+```sh
+bazel build //:fluxd_rattle
+printf '%s\n' '[{"id":"tip","method":"getblockchaininfo","params":[]},{"id":2,"method":"getblock","params":["0",2]}]' |
+  bazel-bin/fluxd_rattle query "$archive"
+bazel-bin/fluxd_rattle serve "$archive" 16124 100 < "$protected_header_file"
+```
+
+The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
+
+## Methods
+
+| Method | Parameters and behavior |
+| --- | --- |
+| `getblockcount`, `getbestblockhash` | No arguments. Return connected height and the display hash of that tip. |
+| `getblockchaininfo` | No arguments. Reports active work, height, branch IDs, commitments, pool amounts and supply. The offline reader conservatively reports initial download. |
+| `getblockhash` | Integer height. Only active heights resolve. |
+| `getblockheader` | Display hash and optional boolean verbosity. False returns the exact raw header in hex. |
+| `getblock` | Height, canonical decimal height string or display hash. A 64-character hex string selects a hash. Verbosity 0 returns raw bytes as hex, 1 returns transaction IDs and 2 returns decoded transactions. False and true also select 0 and 1. |
+| `getnetworkinfo` | Describes the offline reader. No peer connections, advertised services or transaction relay. |
+| `listfluxnodes` | Optional filter. Uses the active registry, collateral and block times from the same generation. |
+
+Match a supply reading to both height and best block hash. Use integer zatoshis. A historical block includes its end-of-block Sprout anchor, Sprout and Sapling balance changes and the two balances at that block. The active tip's transparent balance is available in `getblockchaininfo`. The server preserves raw wire bytes even where a signature is excluded from the block ID. A query checks the exact block record against its checksum from verified replay. Recovery and disconnection check the full record pair including undo.
+
+Request bodies are limited to 256 KiB. A batch has at most 100 items and the response budget is 64 MiB. Match by the original JSON IDs. Retry a batch-size error in smaller groups, preserving the expected hash. Re-resolve an orphaned hash against the new active chain. Use groups of up to 15 raw blocks for the largest mainnet bodies. Unknown methods return an error. General transaction lookup, the mempool, spending indexes, wallet calls and subscriptions are unavailable.
+
+## Offline checks
+
+```sh
+bazel test //rpc:rpc_test //http:http_test //explorer:explorer_test //rpcserve:rpcserve_test
+bazel build //explorerbench:explorerbench_runner
+bazel-bin/explorerbench/explorerbench_runner "$archive" 5301 5500 100 1 6 1
+```
+
+The runner accepts a range of 1 to 200 blocks and separates archive open time from query time. The 5,301 through 5,500 run compared single replies with batches of 100 hashes, headers and decoded blocks, groups of 15 raw blocks and mixed metadata calls. It also checked smaller retries under a tight byte budget. The HTTP tests use disposable two-block archives, real loopback sockets and synthetic authorization. Neither check establishes compatibility with a deployed indexer.

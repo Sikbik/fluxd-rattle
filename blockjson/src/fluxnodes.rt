@@ -1,0 +1,436 @@
+//! Bounded read-only JSON serializer for Flux `listfluxnodes` /
+//! `viewdeterministicfluxnodelist` matching pinned `fluxd-rust` d8c2e40
+//! (`crates/node/src/rpc.rs:24470-24600`), cross-checked against Flux C++ v9.1.0
+//! (`src/rpc/fluxnode.cpp:1501-1626`).
+//!
+//! Recorded Rust d8c2e40 vs C++ v9.1.0 differences:
+//! - `collateral`: follows Rust `format_outpoint` (`"<64-hex>:<index>"`), matching
+//!   `blockjson` PoN header collateral formatting; C++ emits `"COutPoint(<64-hex>, <index>)"`.
+//! - `outidx`: follows Rust numeric JSON integer (`u32`); C++ `GetTxIndex()` emits a string.
+//! - `network`: follows Rust `fluxnode_network_info` (`"ipv4"`, `"ipv6"`, `"onion"`,
+//!   `"unknown"`, or `""` when trimmed IP is empty); C++ `GetNetworkName` emits `""` for
+//!   unroutable or unparseable hosts.
+//! - Legacy V5 P2SH `payment_address`: uses `payments::extract_destination_script`,
+//!   following C++ `GetFluxNodeP2SHDestination` (`ExtractDestination`) which canonicalizes
+//!   bare P2PK collateral scripts to `t1...` P2PKH addresses; Rust `script_pubkey_to_address`
+//!   handles P2PKH/P2SH only.
+//! - Non-UTF-8 raw IP wire bytes on emitted records fail closed with `Error::Unsupported`
+//!   rather than silently corrupting UTF-8 JSON output.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use fluxnode::{
+    CONFIRM_MAX_IP_V2, FluxnodeRecord, FluxnodeState, MAX_CPUBKEY_BYTES, NodeStatus, Tier,
+    v6_has_normal_bit, v6_has_p2sh_bit,
+};
+use outcome::Error;
+use payments::{
+    FluxnodePayeeSource, derive_fluxnode_payee_script, extract_destination_script,
+    is_legacy_p2sh_pubkey,
+};
+use transaction::{FLUXNODE_TX_UPGRADEABLE_VERSION, FLUXNODE_TX_VERSION};
+use utxo::UtxoView;
+
+use crate::script_json::encode_payee_address;
+use crate::writer::{JsonWriter, format_display_hash_buf, hex_lower_nibble};
+use crate::{filter_len_allowed, fluxnode_tier_scan_limit, height_has_timestamp};
+
+/// Pure read-only active-chain header timestamp lookup by block height.
+///
+/// Implementations must propagate read or storage integrity failures via `Err`
+/// rather than returning zero or consensus rejection.
+pub trait HeaderTimes {
+    fn at_height(&self, height: u32) -> Result<u32, Error>;
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let Some(end_idx) = limit.checked_add(1) else {
+        return false;
+    };
+    for i in 0..end_idx {
+        let Some(end) = i.checked_add(needle.len()) else {
+            return false;
+        };
+        if let Some(window) = haystack.get(i..end) {
+            if window == needle {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_ascii_digits(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Network classification matching Rust `fluxnode_network_info` (`rpc.rs:41627-41667`).
+fn classify_network(address: &str) -> &'static [u8] {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return b"".as_slice();
+    }
+
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return match sock.ip() {
+            IpAddr::V4(_) => b"ipv4".as_slice(),
+            IpAddr::V6(_) => b"ipv6".as_slice(),
+        };
+    }
+
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => trimmed,
+        }
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && all_ascii_digits(port.as_bytes()) {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if host.ends_with(".onion") {
+        b"onion".as_slice()
+    } else if host.parse::<Ipv4Addr>().is_ok() {
+        b"ipv4".as_slice()
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        b"ipv6".as_slice()
+    } else {
+        b"unknown".as_slice()
+    }
+}
+
+fn tier_label(tier: Tier) -> &'static [u8] {
+    match tier {
+        Tier::Cumulus => b"CUMULUS".as_slice(),
+        Tier::Nimbus => b"NIMBUS".as_slice(),
+        Tier::Stratus => b"STRATUS".as_slice(),
+    }
+}
+
+fn format_hex_130(bytes: &[u8]) -> Result<([u8; 130], usize), Error> {
+    if bytes.len() > MAX_CPUBKEY_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let mut out = [b'0'; 130];
+    let mut len: usize = 0;
+    for &b in bytes {
+        let Some(slot0) = out.as_mut_slice().get_mut(len) else {
+            return Err(Error::Corrupt);
+        };
+        *slot0 = hex_lower_nibble(b / 16);
+        let Some(next1) = len.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(slot1) = out.as_mut_slice().get_mut(next1) else {
+            return Err(Error::Corrupt);
+        };
+        *slot1 = hex_lower_nibble(b % 16);
+        let Some(next2) = next1.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        len = next2;
+    }
+    Ok((out, len))
+}
+
+fn derive_payment_address<V: UtxoView>(
+    rec: &FluxnodeRecord,
+    coins: &V,
+) -> Result<([u8; 40], usize), Error> {
+    if rec.tx_version == FLUXNODE_TX_UPGRADEABLE_VERSION && v6_has_p2sh_bit(rec.flux_tx_version) {
+        if rec.collateral_pubkey.is_some() {
+            return Err(Error::Corrupt);
+        }
+        let Some(rs) = rec.p2sh_redeem_script.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        let payee = match derive_fluxnode_payee_script(FluxnodePayeeSource::UpgradedP2sh {
+            redeem_script: rs.as_slice(),
+        }) {
+            Ok(script) => script,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        return encode_payee_address(&payee);
+    }
+
+    if rec.tx_version == FLUXNODE_TX_VERSION {
+        if rec.flux_tx_version != 0 || rec.p2sh_redeem_script.is_some() {
+            return Err(Error::Corrupt);
+        }
+    } else if rec.tx_version == FLUXNODE_TX_UPGRADEABLE_VERSION {
+        if !v6_has_normal_bit(rec.flux_tx_version) || rec.p2sh_redeem_script.is_some() {
+            return Err(Error::Corrupt);
+        }
+    } else {
+        return Err(Error::Corrupt);
+    }
+
+    let Some(cpk) = rec.collateral_pubkey.as_ref() else {
+        return Err(Error::Corrupt);
+    };
+
+    if is_legacy_p2sh_pubkey(cpk.as_slice()) {
+        if rec.tx_version != FLUXNODE_TX_VERSION {
+            return Err(Error::Corrupt);
+        }
+        let op = rec.collateral();
+        let utxo_op = utxo::OutPoint::new(op.hash, op.index);
+        let Some(coin) = coins.get_coin(&utxo_op)? else {
+            return Ok(([0u8; 40], 0));
+        };
+        if !utxo::money_range(coin.value) {
+            return Err(Error::Corrupt);
+        }
+        let Some(payee) = extract_destination_script(coin.script_pubkey.as_slice()) else {
+            return Ok(([0u8; 40], 0));
+        };
+        return encode_payee_address(&payee);
+    }
+
+    let payee = match derive_fluxnode_payee_script(FluxnodePayeeSource::Normal {
+        collateral_pubkey: cpk.as_slice(),
+    }) {
+        Ok(script) => script,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    encode_payee_address(&payee)
+}
+
+fn matches_filter(
+    needle: &[u8],
+    txhash: &[u8],
+    pubkey_hex: &[u8],
+    ip: &[u8],
+    payment_address: &[u8],
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    contains_bytes(txhash, needle)
+        || contains_bytes(pubkey_hex, needle)
+        || contains_bytes(ip, needle)
+        || contains_bytes(payment_address, needle)
+}
+
+fn write_fluxnode_entry(
+    w: &mut JsonWriter,
+    rec: &FluxnodeRecord,
+    txhash: &[u8],
+    pubkey_hex: &[u8],
+    payment_address: &[u8],
+    network: &[u8],
+    active_since: Option<u32>,
+    last_paid: Option<u32>,
+    rank: usize,
+) -> Result<(), Error> {
+    let op = rec.collateral();
+    w.begin_object()?;
+    w.field_key(true, b"collateral".as_slice())?;
+    w.write_colon_outpoint(&op.hash, op.index)?;
+    w.field_str_literal(false, b"txhash".as_slice(), txhash)?;
+    w.field_u32(false, b"outidx".as_slice(), op.index)?;
+    w.field_escaped_str(false, b"ip".as_slice(), rec.ip.as_slice())?;
+    w.field_str_literal(false, b"network".as_slice(), network)?;
+    w.field_u32(false, b"added_height".as_slice(), rec.start_height)?;
+    w.field_u32(false, b"confirmed_height".as_slice(), rec.confirmed_height)?;
+    w.field_u32(
+        false,
+        b"last_confirmed_height".as_slice(),
+        rec.last_confirmed_height,
+    )?;
+    w.field_u32(false, b"last_paid_height".as_slice(), rec.last_paid_height)?;
+    w.field_str_literal(false, b"tier".as_slice(), tier_label(rec.tier))?;
+    w.field_str_literal(false, b"payment_address".as_slice(), payment_address)?;
+    w.field_str_literal(false, b"pubkey".as_slice(), pubkey_hex)?;
+
+    w.field_key(false, b"activesince".as_slice())?;
+    if let Some(ts) = active_since {
+        w.write_u32_str(ts)?;
+    } else {
+        w.write_u32(0)?;
+    }
+
+    w.field_key(false, b"lastpaid".as_slice())?;
+    if let Some(ts) = last_paid {
+        w.write_u32_str(ts)?;
+    } else {
+        w.write_u32(0)?;
+    }
+
+    if rec.collateral_value > 0 {
+        w.field_money_str(false, b"amount".as_slice(), rec.collateral_value)?;
+    }
+    w.field_usize(false, b"rank".as_slice(), rank)?;
+    w.end_object()
+}
+
+fn append_tier<V: UtxoView, H: HeaderTimes>(
+    w: &mut JsonWriter,
+    first_item: &mut bool,
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    tier: Tier,
+    needle: &[u8],
+    max_bytes: usize,
+) -> Result<(), Error> {
+    let tier_count = state.tier_confirmed_count(tier);
+    let has_filter = !needle.is_empty();
+    let Some(scan_limit) = fluxnode_tier_scan_limit(tier_count, has_filter, max_bytes) else {
+        return Err(Error::Limit);
+    };
+    if scan_limit == 0 {
+        return Ok(());
+    }
+
+    let queue = state.tier_payment_queue(tier, scan_limit)?;
+    if queue.len() != scan_limit {
+        return Err(Error::Corrupt);
+    }
+
+    for rank in 0..queue.len() {
+        let Some(&entry) = queue.as_slice().get(rank) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(rec) = state.get_record(&entry.collateral) else {
+            return Err(Error::Corrupt);
+        };
+        if rec.collateral() != entry.collateral
+            || rec.status != NodeStatus::Confirmed
+            || rec.tier != tier
+            || rec.confirmed_height == 0
+            || rec.confirmed_height != entry.confirmed_height
+            || rec.last_paid_height != entry.last_paid_height
+            || rec.ip.len() > CONFIRM_MAX_IP_V2
+            || rec.operator_pubkey.len() > MAX_CPUBKEY_BYTES
+            || rec.collateral_value < 0
+            || rec.collateral_value > rpc::MAX_MONEY_ZATOSHIS
+        {
+            return Err(Error::Corrupt);
+        }
+
+        let txhash_buf = format_display_hash_buf(&entry.collateral.hash);
+        let (pubkey_buf, pubkey_len) = format_hex_130(rec.operator_pubkey.as_slice())?;
+        let Some(pubkey_hex) = pubkey_buf.as_slice().get(..pubkey_len) else {
+            return Err(Error::Corrupt);
+        };
+        let (addr_buf, addr_len) = derive_payment_address(rec, coins)?;
+        let Some(payment_address) = addr_buf.as_slice().get(..addr_len) else {
+            return Err(Error::Corrupt);
+        };
+
+        if !matches_filter(
+            needle,
+            txhash_buf.as_slice(),
+            pubkey_hex,
+            rec.ip.as_slice(),
+            payment_address,
+        ) {
+            continue;
+        }
+
+        let Ok(ip_str) = std::str::from_utf8(rec.ip.as_slice()) else {
+            return Err(Error::Unsupported);
+        };
+        let network = classify_network(ip_str);
+
+        let active_since = if height_has_timestamp(rec.start_height, height) {
+            Some(times.at_height(rec.start_height)?)
+        } else {
+            None
+        };
+        let last_paid = if height_has_timestamp(rec.last_paid_height, height) {
+            Some(times.at_height(rec.last_paid_height)?)
+        } else {
+            None
+        };
+
+        if !*first_item {
+            w.comma()?;
+        }
+        *first_item = false;
+        write_fluxnode_entry(
+            w,
+            rec,
+            txhash_buf.as_slice(),
+            pubkey_hex,
+            payment_address,
+            network,
+            active_since,
+            last_paid,
+            rank,
+        )?;
+    }
+
+    if scan_limit < tier_count {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+pub(crate) fn build_fluxnodes_json<V: UtxoView, H: HeaderTimes>(
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    filter: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    if max_bytes < 2 {
+        return Err(Error::Limit);
+    }
+    let needle = match filter {
+        Some(f) => {
+            if !filter_len_allowed(f.len()) {
+                return Err(Error::Limit);
+            }
+            if std::str::from_utf8(f).is_err() {
+                return Err(Error::Malformed);
+            }
+            f
+        }
+        None => b"".as_slice(),
+    };
+
+    let base_gen = coins.generation();
+    let mut w = JsonWriter::new(max_bytes)?;
+    w.begin_array()?;
+    let mut first_item = true;
+    let tiers = [Tier::Cumulus, Tier::Nimbus, Tier::Stratus];
+    for &tier in tiers.as_slice() {
+        append_tier(
+            &mut w,
+            &mut first_item,
+            state,
+            coins,
+            times,
+            height,
+            tier,
+            needle,
+            max_bytes,
+        )?;
+    }
+    w.end_array()?;
+    if coins.generation() != base_gen {
+        return Err(Error::Stale);
+    }
+    w.finish()
+}

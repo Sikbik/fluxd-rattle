@@ -40,9 +40,20 @@ The separate replacement exercise requires a target of at least five. At target 
 
 The [recovery tests](../crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
 
+## Independent proof checks
+
+The [historical proof runner](../phgrbench/src/lib.rt) accepts the pinned block file alone. The first pass checks each JoinSplit twice, once as recorded and once with the low bit of its first anchor byte flipped. The timed pass repeats the original proofs. This isolates public proof verification from signature checks and ledger connection.
+
+```sh
+bazel build //phgrbench:phgrbench_runner
+bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
+```
+
+The run through 5,500 found 2,760 transactions with historical proofs in 1,811 blocks. All 2,903 original proofs passed and all 2,903 altered anchors failed. See the [feature map](FEATURES.md) for the stricter historical verification rule.
+
 ## Observed result at height 5,500
 
-The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts.
+The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts. The history check includes the Sprout root and each shielded balance at the sampled height. A separate [loopback sync](../README.md#run-a-loopback-sync) using three peers in `reversed-ping`, `default` and `ping` modes reached the same state. The client grouped the 5,500 blocks after genesis into 172 durable publications, with at most 32 blocks per group.
 
 | Field | Value |
 | --- | --- |

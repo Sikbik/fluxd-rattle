@@ -2,9 +2,11 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Loopback development checkpoint.** The CLI validates genesis, syncs from explicitly configured loopback peers and verifies committed history on restart. The [offline replay](docs/REPLAY.md) through Flux mainnet height 5,500 checked 5,501 blocks and 11,141 transactions against 147 reference states. Historical Sprout proofs begin at height 110. This prefix stops before Acadia, FluxNode activation and PoN. Public discovery, sustained mainnet operation and explorer serving are still in development.
+**Development checkpoint.** The CLI syncs from explicit loopback peers, replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
-We use [fluxd-rust as the engineering and performance baseline](docs/FEATURES.md). Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
+The connector also implements Sapling, FluxNode and PoN checks. The continuous fixture ends before those activations. Public network discovery, serving during sync, end-to-end validation of later eras and performance parity remain open.
+
+The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
 [Implementation plan](docs/PLAN.md) · [Performance protocol](docs/BENCHMARKS.md) · [Fixture manifest](testdata/fluxd-rust.sha256)
 
@@ -35,7 +37,22 @@ bazel-bin/fluxd_rattle rules 2020000
 
 The last command should print `mainnet height=2020000 consensus=PoN reorg_limit=5000`. The limit is a rejection threshold based on the active tip. An unsigned decimal height is required.
 
-While the compiler builds, `bazel build --nobuild //:fluxd_rattle //:cli_test //params:params_test` checks target analysis only. Passing analysis says nothing about compilation, proofs or runtime behavior.
+Use an empty scratch location for the offline archive checks. The initialization command requires an absolute path that does not exist. Recovery validates committed records before removing any uncommitted tail.
+
+```sh
+scratch="$(mktemp -d)"
+bazel-bin/fluxd_rattle genesis
+bazel-bin/fluxd_rattle init "$scratch/archive"
+bazel-bin/fluxd_rattle recover "$scratch/archive"
+printf '%s\n' '[{"id":1,"method":"getblockcount","params":[]},{"id":2,"method":"getblockhash","params":[0]}]' |
+  bazel-bin/fluxd_rattle query "$scratch/archive"
+```
+
+The `query` command takes a shared read lock, replays the committed chain and leaves uncommitted tails untouched. The `recover` command takes the writer lock and may clean up uncommitted tails after verified replay. To submit a complete, unframed mainnet block extending the verified tip, run `bazel-bin/fluxd_rattle append "$scratch/archive" < block.bin`. An isolated historical fixture with a missing parent cannot be appended.
+
+The `serve DIR PORT CONNECTIONS` command reads a single `Basic <token>` authorization value from standard input up to EOF. Supply it from a protected file or a pipe. An optional final LF or CRLF is accepted. The server binds only to `127.0.0.1` and handles one HTTP POST per connection, with five seconds to read and ten seconds to write. The count (1 to 65,535) includes rejected connections. All requests see the same generation. This command holds a shared archive lock while waiting for clients, so close the server before resuming writes.
+
+While the compiler builds, `bazel build --nobuild //...` checks target analysis only. Passing analysis says nothing about compilation, proofs or runtime behavior.
 
 ## Run a loopback sync
 
@@ -58,8 +75,6 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
 
 The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command groups contiguous bodies, checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
 
-For offline maintenance, `genesis` checks the embedded block, `init NEW_DIR` creates an archive at genesis and `append DIR` takes one raw block on standard input. Use absolute paths in a disposable directory. `recover DIR` replays committed history under the writer lock before it repairs any uncommitted tail.
-
 ## Check the reference inputs
 
 The manifest identifies 25 upstream files, including raw headers and blocks, script cases, shielded verification vectors and verifying keys. From the project root, check a clean export of the pinned Rust source in an empty directory. Set `FLUXD_RUST` to a local clone containing the commit.
@@ -73,9 +88,7 @@ manifest="$PWD/testdata/fluxd-rust.sha256"
 (cd "$ref" && sha256sum --check --strict "$manifest")
 ```
 
-These inputs are for offline comparison. Runtime validation must work with no reference checkout, remote RPC, trusted snapshot or verification bypass.
-
-With the verified export above, run the bounded replay from the project root.
+After building the compiler, use the same export for the offline replay.
 
 ```sh
 bazel build //replay
@@ -83,7 +96,9 @@ cat "$ref/crates/pow/tests/vectors/mainnet_headers.txt" \
     "$ref/crates/node/tests/vectors/historical_blocks.txt" | bazel-bin/replay/replay
 ```
 
-The runner checks both input digests and verifies the header IDs, Equihash solutions and per-block work. It also checks each historical block's Merkle root, transaction context, transport framing and segment round trip. Only height 1 has a complete parent history in this sample.
+The replay tool expects exactly these two files in order and verifies their lengths and SHA-256 digests. The sparse corpus supplies a full parent history only at height one. At later heights the tool can check isolated proofs and commitments, but it cannot establish chain validity, connect state or authorize publication.
+
+These inputs are for offline comparison. Runtime validation must work with no reference checkout, remote RPC, trusted snapshot or verification bypass.
 
 The script runner checks all five pinned JSON corpora with public signature verification. Each cached ZIP 143 or ZIP 243 digest is bound to one transaction and its original bytes. Use the same export for the reference cases.
 

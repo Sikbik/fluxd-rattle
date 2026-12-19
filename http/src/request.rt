@@ -1,0 +1,1006 @@
+//! Bounded HTTP/1.1 loopback `POST /` request head parser.
+//!
+//! Performs zero heap allocation, rejects bare CR/LF, obs-fold, `Transfer-Encoding`,
+//! ambiguous framing, non-loopback `Host`, browser-originated `Origin` and
+//! `Sec-Fetch-*` headers (fail-closed compared to pinned `fluxd-rust` `d8c2e40`
+//! `crates/node/src/rpc.rs:42047-42130`), browser-form `Content-Type` values,
+//! unsupported methods/paths/versions, and unauthorized requests prior to
+//! inspecting or allocating any request body.
+
+use super::{
+    ErrorKind, ExpectedAuth, Limits, client_policy_decision, framing_decision, is_ascii_digit,
+    is_header_value_byte, is_ows, is_tchar, is_vchar,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawError {
+    pub(crate) kind: ErrorKind,
+    pub(crate) message: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RawHead<'a> {
+    pub(crate) head_len: usize,
+    pub(crate) header_count: usize,
+    pub(crate) content_length: usize,
+    pub(crate) host: &'a [u8],
+    pub(crate) content_type: Option<&'a [u8]>,
+    pub(crate) client_close: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DecimalCheck {
+    Valid(usize),
+    Overflow,
+    NonCanonical,
+    Malformed,
+    Ambiguous,
+}
+
+fn raw_err(kind: ErrorKind, message: &'static str) -> RawError {
+    RawError { kind, message }
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    let Some(head) = haystack.get(..prefix.len()) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(prefix)
+}
+
+fn find_byte(slice: &[u8], start: usize, needle: u8) -> Option<usize> {
+    if start > slice.len() {
+        return None;
+    }
+    for i in start..slice.len() {
+        if let Some(&b) = slice.get(i) {
+            if b == needle {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn trim_ows<'a>(slice: &'a [u8]) -> &'a [u8] {
+    let mut start: usize = 0;
+    while start < slice.len() {
+        match slice.get(start) {
+            Some(&b) if is_ows(b) => match start.checked_add(1) {
+                Some(next) => start = next,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    let mut end: usize = slice.len();
+    while end > start {
+        let Some(prev) = end.checked_sub(1) else {
+            break;
+        };
+        match slice.get(prev) {
+            Some(&b) if is_ows(b) => end = prev,
+            _ => break,
+        }
+    }
+    match slice.get(start..end) {
+        Some(trimmed) => trimmed,
+        None => &[],
+    }
+}
+
+/// Locates the end of the HTTP head (`\r\n\r\n` inclusive) within `max_header_bytes`.
+/// Rejects NUL bytes, bare LF, bare CR, and empty request lines immediately.
+fn find_head_end(input: &[u8], max_header_bytes: usize) -> Result<usize, RawError> {
+    let scan_limit = if input.len() < max_header_bytes {
+        input.len()
+    } else {
+        max_header_bytes
+    };
+
+    for i in 0..scan_limit {
+        let Some(&b) = input.get(i) else {
+            break;
+        };
+        if b == 0x00 {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "NUL byte in HTTP request head",
+            ));
+        }
+        if b == b'\n' {
+            let Some(prev_idx) = i.checked_sub(1) else {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "bare LF in HTTP request head",
+                ));
+            };
+            if input.get(prev_idx) != Some(&b'\r') {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "bare LF in HTTP request head",
+                ));
+            }
+            if i == 1 {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "empty HTTP request line",
+                ));
+            }
+            if let Some(p3) = i.checked_sub(3) {
+                if let Some(p2) = i.checked_sub(2) {
+                    if input.get(p3) == Some(&b'\r') && input.get(p2) == Some(&b'\n') {
+                        let Some(head_len) = i.checked_add(1) else {
+                            return Err(raw_err(
+                                ErrorKind::HeaderTooLarge,
+                                "HTTP request headers exceed byte limit",
+                            ));
+                        };
+                        return Ok(head_len);
+                    }
+                }
+            }
+        } else if b == b'\r' {
+            if let Some(next_idx) = i.checked_add(1) {
+                if let Some(&next_b) = input.get(next_idx) {
+                    if next_b != b'\n' {
+                        return Err(raw_err(
+                            ErrorKind::MalformedSyntax,
+                            "bare CR in HTTP request head",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if input.len() >= max_header_bytes {
+        return Err(raw_err(
+            ErrorKind::HeaderTooLarge,
+            "HTTP request headers exceed byte limit",
+        ));
+    }
+    Err(raw_err(
+        ErrorKind::IncompleteInput,
+        "incomplete HTTP request headers",
+    ))
+}
+
+fn all_tchar(slice: &[u8]) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    for &b in slice {
+        if !is_tchar(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_vchar(slice: &[u8]) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    for &b in slice {
+        if !is_vchar(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_header_value_bytes(slice: &[u8]) -> bool {
+    for &b in slice {
+        if !is_header_value_byte(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_http_version_syntax(version: &[u8]) -> bool {
+    if version.len() != 8 {
+        return false;
+    }
+    if !version.starts_with(b"HTTP/".as_slice()) {
+        return false;
+    }
+    let Some(&major) = version.get(5) else {
+        return false;
+    };
+    let Some(&dot) = version.get(6) else {
+        return false;
+    };
+    let Some(&minor) = version.get(7) else {
+        return false;
+    };
+    is_ascii_digit(major) && dot == b'.' && is_ascii_digit(minor)
+}
+
+fn parse_request_line(line: &[u8]) -> Result<(), RawError> {
+    if line.is_empty() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "empty HTTP request line",
+        ));
+    }
+    let Some(sp1) = find_byte(line, 0, b' ') else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    if sp1 == 0 {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "leading space in HTTP request line",
+        ));
+    }
+    let Some(after_sp1) = sp1.checked_add(1) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    let Some(sp2) = find_byte(line, after_sp1, b' ') else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    if sp2 == after_sp1 {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "extra space in HTTP request line",
+        ));
+    }
+    let Some(after_sp2) = sp2.checked_add(1) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    if after_sp2 >= line.len() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "missing HTTP version in request line",
+        ));
+    }
+    if find_byte(line, after_sp2, b' ').is_some() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "extra whitespace in HTTP request line",
+        ));
+    }
+
+    let Some(method) = line.get(..sp1) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    let Some(target) = line.get(after_sp1..sp2) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    let Some(version) = line.get(after_sp2..) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+
+    if !all_tchar(method) || !all_vchar(target) || !all_vchar(version) {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "invalid characters in HTTP request line",
+        ));
+    }
+    if !is_http_version_syntax(version) {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "invalid HTTP version syntax",
+        ));
+    }
+    if version != b"HTTP/1.1".as_slice() {
+        return Err(raw_err(
+            ErrorKind::UnsupportedVersion,
+            "only HTTP/1.1 is supported",
+        ));
+    }
+    if method != b"POST".as_slice() {
+        return Err(raw_err(
+            ErrorKind::UnsupportedMethod,
+            "JSON-RPC endpoint accepts only POST requests",
+        ));
+    }
+    if target == b"/".as_slice() {
+        return Ok(());
+    }
+    if target.get(0) == Some(&b'/') {
+        return Err(raw_err(
+            ErrorKind::UnsupportedTarget,
+            "JSON-RPC endpoint serves only root /",
+        ));
+    }
+    Err(raw_err(
+        ErrorKind::MalformedSyntax,
+        "invalid HTTP request target form",
+    ))
+}
+
+fn check_content_length_bytes(raw: &[u8]) -> DecimalCheck {
+    if raw.is_empty() {
+        return DecimalCheck::Malformed;
+    }
+    for &b in raw {
+        if b == b',' {
+            return DecimalCheck::Ambiguous;
+        }
+        if !is_ascii_digit(b) {
+            return DecimalCheck::Malformed;
+        }
+    }
+    if raw.len() > 1 && raw.get(0) == Some(&b'0') {
+        return DecimalCheck::NonCanonical;
+    }
+    let mut acc: usize = 0;
+    for &b in raw {
+        let Some(digit_u8) = b.checked_sub(b'0') else {
+            return DecimalCheck::Malformed;
+        };
+        let digit = digit_u8 as usize;
+        let Some(mul) = acc.checked_mul(10) else {
+            return DecimalCheck::Overflow;
+        };
+        let Some(next) = mul.checked_add(digit) else {
+            return DecimalCheck::Overflow;
+        };
+        acc = next;
+    }
+    DecimalCheck::Valid(acc)
+}
+
+fn is_ascii_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+}
+
+fn is_host_name_char(b: u8) -> bool {
+    is_ascii_digit(b)
+        || (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || b == b'.'
+        || b == b'-'
+}
+
+fn validate_port(port_bytes: &[u8]) -> Result<(), RawError> {
+    if port_bytes.is_empty() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "empty port in Host header",
+        ));
+    }
+    for &b in port_bytes {
+        if !is_ascii_digit(b) {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid port in Host header",
+            ));
+        }
+    }
+    if port_bytes.len() > 1 && port_bytes.get(0) == Some(&b'0') {
+        return Err(raw_err(
+            ErrorKind::NonCanonicalNumber,
+            "non-canonical leading zero in Host port",
+        ));
+    }
+    let mut port: u32 = 0;
+    for &b in port_bytes {
+        let Some(digit_u8) = b.checked_sub(b'0') else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid port in Host header",
+            ));
+        };
+        let digit = digit_u8 as u32;
+        let Some(mul) = port.checked_mul(10) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "port out of range in Host header",
+            ));
+        };
+        let Some(next) = mul.checked_add(digit) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "port out of range in Host header",
+            ));
+        };
+        port = next;
+    }
+    if port == 0 || port > 65_535 {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "port out of range in Host header",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `Host` syntax and checks whether the authority is an exact loopback
+/// target (`127.0.0.1`, case-insensitive `localhost`, or bracketed `[::1]`) with
+/// an optional canonical port (`1..=65535`).
+///
+/// Intentional differences from pinned `fluxd-rust` `d8c2e40`
+/// (`crates/node/src/dashboard.rs:271-313`): omits `0.0.0.0`/`::` and arbitrary
+/// bound-IP fallbacks because `fluxd-rattle` binds loopback-only, requires
+/// brackets around IPv6 literals, rejects empty `Host` and malformed ports as
+/// `MalformedSyntax`, and rejects leading-zero ports as `NonCanonicalNumber`.
+fn check_loopback_host(host: &[u8]) -> Result<bool, RawError> {
+    if host.is_empty() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "empty Host header",
+        ));
+    }
+    if host.get(0) == Some(&b'[') {
+        let Some(close) = find_byte(host, 1, b']') else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "unclosed IPv6 literal in Host header",
+            ));
+        };
+        let Some(inner) = host.get(1..close) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid IPv6 literal in Host header",
+            ));
+        };
+        if inner.is_empty() {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "empty IPv6 literal in Host header",
+            ));
+        }
+        for &b in inner {
+            if !is_ascii_hex_digit(b) && b != b':' && b != b'.' {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "invalid character in IPv6 Host header",
+                ));
+            }
+        }
+        let Some(after_idx) = close.checked_add(1) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid Host header",
+            ));
+        };
+        let Some(after) = host.get(after_idx..) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid Host header",
+            ));
+        };
+        if !after.is_empty() {
+            if after.get(0) != Some(&b':') {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "invalid suffix after IPv6 Host literal",
+                ));
+            }
+            let Some(port_bytes) = after.get(1..) else {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "empty port in Host header",
+                ));
+            };
+            validate_port(port_bytes)?;
+        }
+        if inner == b"::1".as_slice() {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let host_only = match find_byte(host, 0, b':') {
+        Some(colon) => {
+            let Some(port_start) = colon.checked_add(1) else {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "invalid Host header",
+                ));
+            };
+            let Some(port_bytes) = host.get(port_start..) else {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "empty port in Host header",
+                ));
+            };
+            validate_port(port_bytes)?;
+            match host.get(..colon) {
+                Some(name) => name,
+                None => {
+                    return Err(raw_err(
+                        ErrorKind::MalformedSyntax,
+                        "invalid Host header",
+                    ));
+                }
+            }
+        }
+        None => host,
+    };
+
+    if host_only.is_empty() {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "empty host in Host header",
+        ));
+    }
+    for &b in host_only {
+        if !is_host_name_char(b) {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid character in Host header",
+            ));
+        }
+    }
+    if host_only == b"127.0.0.1".as_slice()
+        || host_only.eq_ignore_ascii_case(b"localhost".as_slice())
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn validate_content_type(raw: &[u8]) -> Result<(), RawError> {
+    let media_raw = match find_byte(raw, 0, b';') {
+        Some(semi) => match raw.get(..semi) {
+            Some(prefix) => prefix,
+            None => &[],
+        },
+        None => raw,
+    };
+    let media = trim_ows(media_raw);
+    if media.eq_ignore_ascii_case(b"application/json".as_slice())
+        || media.eq_ignore_ascii_case(b"application/json-rpc".as_slice())
+        || media.eq_ignore_ascii_case(b"application/jsonrequest".as_slice())
+    {
+        return Ok(());
+    }
+    Err(raw_err(
+        ErrorKind::UnsupportedContentType,
+        "Content-Type must be application/json",
+    ))
+}
+
+fn inspect_connection_header(
+    value: &[u8],
+    client_close: &mut bool,
+    has_upgrade: &mut bool,
+) -> Result<(), RawError> {
+    let mut pos: usize = 0;
+    while pos < value.len() {
+        let end = match find_byte(value, pos, b',') {
+            Some(comma) => comma,
+            None => value.len(),
+        };
+        let Some(segment) = value.get(pos..end) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "malformed Connection header",
+            ));
+        };
+        let token = trim_ows(segment);
+        if !token.is_empty() {
+            if !all_tchar(token) {
+                return Err(raw_err(
+                    ErrorKind::MalformedSyntax,
+                    "invalid token in Connection header",
+                ));
+            }
+            if token.eq_ignore_ascii_case(b"close".as_slice()) {
+                *client_close = true;
+            } else if token.eq_ignore_ascii_case(b"upgrade".as_slice()) {
+                *has_upgrade = true;
+            }
+        }
+        if end >= value.len() {
+            break;
+        }
+        let Some(next) = end.checked_add(1) else {
+            break;
+        };
+        pos = next;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ScannedHeaders<'a> {
+    header_count: usize,
+    host: Option<&'a [u8]>,
+    authorization: Option<&'a [u8]>,
+    content_type: Option<&'a [u8]>,
+    content_length_raw: Option<&'a [u8]>,
+    content_length_count: usize,
+    has_transfer_encoding: bool,
+    has_content_encoding: bool,
+    has_expect: bool,
+    has_upgrade: bool,
+    has_origin: bool,
+    has_sec_fetch_site: bool,
+    has_other_sec_fetch: bool,
+    client_close: bool,
+}
+
+impl<'a> ScannedHeaders<'a> {
+    fn empty() -> ScannedHeaders<'a> {
+        ScannedHeaders {
+            header_count: 0,
+            host: None,
+            authorization: None,
+            content_type: None,
+            content_length_raw: None,
+            content_length_count: 0,
+            has_transfer_encoding: false,
+            has_content_encoding: false,
+            has_expect: false,
+            has_upgrade: false,
+            has_origin: false,
+            has_sec_fetch_site: false,
+            has_other_sec_fetch: false,
+            client_close: false,
+        }
+    }
+}
+
+fn parse_header_line<'a>(
+    line: &'a [u8],
+    state: &mut ScannedHeaders<'a>,
+) -> Result<(), RawError> {
+    let Some(&first_byte) = line.get(0) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "empty HTTP header line",
+        ));
+    };
+    if is_ows(first_byte) {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "obsolete HTTP header folding rejected",
+        ));
+    }
+
+    let Some(colon) = find_byte(line, 0, b':') else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "HTTP header missing colon",
+        ));
+    };
+    let Some(val_start) = colon.checked_add(1) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP header line",
+        ));
+    };
+    let Some(name) = line.get(..colon) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP header name",
+        ));
+    };
+    let Some(raw_value) = line.get(val_start..) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP header value",
+        ));
+    };
+
+    if !all_tchar(name) {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "invalid HTTP header name",
+        ));
+    }
+    if !all_header_value_bytes(raw_value) {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "invalid byte in HTTP header value",
+        ));
+    }
+    let value = trim_ows(raw_value);
+
+    if name.eq_ignore_ascii_case(b"transfer-encoding".as_slice()) {
+        state.has_transfer_encoding = true;
+    } else if name.eq_ignore_ascii_case(b"content-length".as_slice()) {
+        state.content_length_count = state.content_length_count.saturating_add(1);
+        if state.content_length_count == 1 {
+            state.content_length_raw = Some(value);
+        }
+    } else if name.eq_ignore_ascii_case(b"host".as_slice()) {
+        if state.host.is_some() {
+            return Err(raw_err(
+                ErrorKind::AmbiguousFraming,
+                "duplicate Host header",
+            ));
+        }
+        state.host = Some(value);
+    } else if name.eq_ignore_ascii_case(b"authorization".as_slice()) {
+        if state.authorization.is_some() {
+            return Err(raw_err(
+                ErrorKind::AmbiguousFraming,
+                "duplicate Authorization header",
+            ));
+        }
+        state.authorization = Some(value);
+    } else if name.eq_ignore_ascii_case(b"content-type".as_slice()) {
+        if state.content_type.is_some() {
+            return Err(raw_err(
+                ErrorKind::AmbiguousFraming,
+                "duplicate Content-Type header",
+            ));
+        }
+        state.content_type = Some(value);
+    } else if name.eq_ignore_ascii_case(b"content-encoding".as_slice()) {
+        state.has_content_encoding = true;
+    } else if name.eq_ignore_ascii_case(b"expect".as_slice()) {
+        state.has_expect = true;
+    } else if name.eq_ignore_ascii_case(b"upgrade".as_slice()) {
+        state.has_upgrade = true;
+    } else if name.eq_ignore_ascii_case(b"origin".as_slice()) {
+        // Sticky flag prevents duplicate Origin headers from overwriting earlier values.
+        state.has_origin = true;
+    } else if name.eq_ignore_ascii_case(b"sec-fetch-site".as_slice()) {
+        // Sticky flag prevents duplicate Sec-Fetch-Site headers from overwriting earlier values.
+        state.has_sec_fetch_site = true;
+    } else if starts_with_ignore_ascii_case(name, b"sec-fetch-".as_slice()) {
+        state.has_other_sec_fetch = true;
+    } else if name.eq_ignore_ascii_case(b"connection".as_slice()) {
+        inspect_connection_header(value, &mut state.client_close, &mut state.has_upgrade)?;
+    }
+    Ok(())
+}
+
+fn scan_headers<'a>(
+    header_block: &'a [u8],
+    max_headers: usize,
+) -> Result<ScannedHeaders<'a>, RawError> {
+    let mut state = ScannedHeaders::empty();
+    let mut cursor: usize = 0;
+    while cursor < header_block.len() {
+        let Some(cr) = find_byte(header_block, cursor, b'\r') else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "unterminated HTTP header line",
+            ));
+        };
+        let Some(next_cursor) = cr.checked_add(2) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "malformed HTTP header line",
+            ));
+        };
+        if next_cursor > header_block.len() {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "unterminated HTTP header line",
+            ));
+        }
+        let Some(next_count) = state.header_count.checked_add(1) else {
+            return Err(raw_err(
+                ErrorKind::TooManyHeaders,
+                "HTTP request exceeds header count limit",
+            ));
+        };
+        if next_count > max_headers {
+            return Err(raw_err(
+                ErrorKind::TooManyHeaders,
+                "HTTP request exceeds header count limit",
+            ));
+        }
+        state.header_count = next_count;
+        let Some(line) = header_block.get(cursor..cr) else {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "malformed HTTP header line",
+            ));
+        };
+        cursor = next_cursor;
+        parse_header_line(line, &mut state)?;
+    }
+    Ok(state)
+}
+
+fn validate_head_semantics<'a>(
+    head_len: usize,
+    scanned: ScannedHeaders<'a>,
+    expected_auth: &ExpectedAuth<'_>,
+    limits: Limits,
+) -> Result<RawHead<'a>, RawError> {
+    if let Err(kind) = framing_decision(scanned.has_transfer_encoding, scanned.content_length_count) {
+        let message = match kind {
+            ErrorKind::AmbiguousFraming => "ambiguous HTTP request framing",
+            ErrorKind::UnsupportedTransferEncoding => "Transfer-Encoding is not supported",
+            ErrorKind::MissingContentLength => "Content-Length header is required",
+            _ => "invalid HTTP framing",
+        };
+        return Err(raw_err(kind, message));
+    }
+
+    let Some(cl_raw) = scanned.content_length_raw else {
+        return Err(raw_err(
+            ErrorKind::MissingContentLength,
+            "Content-Length header is required",
+        ));
+    };
+    let parsed_cl = check_content_length_bytes(cl_raw);
+    match parsed_cl {
+        DecimalCheck::Ambiguous => {
+            return Err(raw_err(
+                ErrorKind::AmbiguousFraming,
+                "ambiguous comma-delimited Content-Length",
+            ));
+        }
+        DecimalCheck::Malformed => {
+            return Err(raw_err(
+                ErrorKind::MalformedSyntax,
+                "invalid Content-Length value",
+            ));
+        }
+        DecimalCheck::NonCanonical => {
+            return Err(raw_err(
+                ErrorKind::NonCanonicalNumber,
+                "non-canonical leading zero in Content-Length",
+            ));
+        }
+        DecimalCheck::Valid(_) | DecimalCheck::Overflow => {}
+    }
+
+    if scanned.has_upgrade {
+        return Err(raw_err(
+            ErrorKind::UnsupportedUpgrade,
+            "HTTP protocol upgrade is not supported",
+        ));
+    }
+    if scanned.has_expect {
+        return Err(raw_err(
+            ErrorKind::UnsupportedExpect,
+            "Expect header is not supported",
+        ));
+    }
+    if scanned.has_content_encoding {
+        return Err(raw_err(
+            ErrorKind::UnsupportedContentType,
+            "Content-Encoding is not supported",
+        ));
+    }
+
+    let Some(host_val) = scanned.host else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "missing required Host header",
+        ));
+    };
+    let host_allowed = check_loopback_host(host_val)?;
+    if let Err(kind) = client_policy_decision(
+        host_allowed,
+        scanned.has_sec_fetch_site,
+        scanned.has_origin,
+        scanned.has_other_sec_fetch,
+    ) {
+        let message = match kind {
+            ErrorKind::ForbiddenHost => "non-loopback Host header rejected",
+            ErrorKind::ForbiddenOrigin => {
+                if scanned.has_sec_fetch_site {
+                    "Sec-Fetch-Site browser request rejected"
+                } else if scanned.has_origin {
+                    "Origin header rejected on loopback RPC"
+                } else {
+                    "Sec-Fetch browser request rejected"
+                }
+            }
+            _ => "forbidden HTTP client request",
+        };
+        return Err(raw_err(kind, message));
+    }
+
+    if let Some(ct_val) = scanned.content_type {
+        validate_content_type(ct_val)?;
+    }
+
+    let Some(auth_val) = scanned.authorization else {
+        return Err(raw_err(
+            ErrorKind::AuthRejected,
+            "missing Authorization header",
+        ));
+    };
+    if !expected_auth.matches(auth_val) {
+        return Err(raw_err(
+            ErrorKind::AuthRejected,
+            "authorization rejected",
+        ));
+    }
+
+    let content_length = match parsed_cl {
+        DecimalCheck::Valid(len) => len,
+        _ => {
+            return Err(raw_err(
+                ErrorKind::BodyTooLarge,
+                "HTTP request body exceeds byte limit",
+            ));
+        }
+    };
+    if content_length > limits.max_body_bytes {
+        return Err(raw_err(
+            ErrorKind::BodyTooLarge,
+            "HTTP request body exceeds byte limit",
+        ));
+    }
+    if head_len.checked_add(content_length).is_none() {
+        return Err(raw_err(
+            ErrorKind::BodyTooLarge,
+            "HTTP request total length overflow",
+        ));
+    }
+
+    Ok(RawHead {
+        head_len,
+        header_count: scanned.header_count,
+        content_length,
+        host: host_val,
+        content_type: scanned.content_type,
+        client_close: scanned.client_close,
+    })
+}
+
+pub(crate) fn parse_head_raw<'a>(
+    input: &'a [u8],
+    expected_auth: &ExpectedAuth<'_>,
+    limits: Limits,
+) -> Result<RawHead<'a>, RawError> {
+    let head_len = find_head_end(input, limits.max_header_bytes)?;
+    let Some(head_slice) = input.get(..head_len) else {
+        return Err(raw_err(
+            ErrorKind::IncompleteInput,
+            "incomplete HTTP request headers",
+        ));
+    };
+    let Some(first_cr) = find_byte(head_slice, 0, b'\r') else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    let Some(req_line) = head_slice.get(..first_cr) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request line",
+        ));
+    };
+    parse_request_line(req_line)?;
+
+    let Some(headers_start) = first_cr.checked_add(2) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request headers",
+        ));
+    };
+    let Some(headers_end) = head_len.checked_sub(2) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request headers",
+        ));
+    };
+    let Some(header_block) = head_slice.get(headers_start..headers_end) else {
+        return Err(raw_err(
+            ErrorKind::MalformedSyntax,
+            "malformed HTTP request headers",
+        ));
+    };
+
+    let scanned = scan_headers(header_block, limits.max_headers)?;
+    validate_head_semantics(head_len, scanned, expected_auth, limits)
+}
