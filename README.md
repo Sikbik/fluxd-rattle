@@ -2,7 +2,9 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Development scaffold.** The source currently implements an offline mainnet rules inspector with parameter contracts and boundary tests. It cannot sync, persist blocks or serve RPC. Do not deploy it or point it at a live node's data directory.
+**Offline development checkpoint.** The command line inspects mainnet rules. The libraries reconstruct genesis and check block framing, transaction structure, proof of work, retargeting and chainwork. The replay tool checks eight standalone headers and four historical blocks from the pinned Rust node. These sparse fixtures cannot establish a valid chain. This version cannot sync, maintain chain state or serve RPC.
+
+We use fluxd-rust for engineering and performance comparisons. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior.
 
 [Implementation plan](docs/PLAN.md) · [Performance protocol](docs/BENCHMARKS.md) · [Fixture manifest](testdata/fluxd-rust.sha256)
 
@@ -49,6 +51,16 @@ manifest="$PWD/testdata/fluxd-rust.sha256"
 ```
 
 These inputs are for offline comparison. Runtime validation must work with no reference checkout, remote RPC, trusted snapshot or verification bypass.
+
+With the verified export above, run the bounded replay from the project root.
+
+```sh
+bazel build //replay
+cat "$ref/crates/pow/tests/vectors/mainnet_headers.txt" \
+    "$ref/crates/node/tests/vectors/historical_blocks.txt" | bazel-bin/replay/replay
+```
+
+The runner checks both input digests and verifies the header IDs, Equihash solutions and per-block work. It also checks each historical block's Merkle root, transaction context, transport framing and segment round trip. Only height 1 has a complete parent history in this sample.
 
 ## Trust and readiness
 

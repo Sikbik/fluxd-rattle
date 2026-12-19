@@ -1,0 +1,784 @@
+//! Versioned, bounded, checksummed raw block and undo record codec.
+//!
+//! Layout for format version 1:
+//!   magic[4]       = "FLXS" ([0x46, 0x4c, 0x58, 0x53])
+//!   version[2]     = 1u16 (little endian)
+//!   kind[1]        = 1u8 (Block) or 2u8 (Undo)
+//!   flags[1]       = 0u8 (reserved, must be 0)
+//!   network[4]     = explicit network magic (mainnet uses params::MESSAGE_START)
+//!   height[4]      = block height u32 (little endian)
+//!   block_id[32]   = block hash in raw wire/digest byte order
+//!   payload_len    = canonical CompactSize via wire
+//!   payload[len]   = raw block or undo bytes (zero-copy view on read)
+//!   checksum[32]   = digest::sha256d over all preceding bytes of this record
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid, Temporary };
+
+use outcome::Error;
+use std::io::ErrorKind;
+
+pub const RECORD_MAGIC: [u8; 4] = [0x46, 0x4c, 0x58, 0x53];
+pub const FORMAT_VERSION: u16 = 1;
+pub const RECORD_FLAGS_NONE: u8 = 0;
+pub const KIND_BLOCK: u8 = 1;
+pub const KIND_UNDO: u8 = 2;
+pub const HEADER_FIXED_BYTES: usize = 48;
+pub const CHECKSUM_BYTES: usize = 32;
+pub const MIN_RECORD_BYTES: usize = 81;
+pub const MAX_BLOCK_BYTES: usize = 2_000_000;
+pub const MAX_UNDO_BYTES: usize = 8_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    Block,
+    Undo,
+}
+
+/// Explicit record identity. Hashes stay in raw wire/digest byte order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub network: [u8; 4],
+    pub height: u32,
+    pub block_id: [u8; 32],
+}
+
+impl Identity {
+    #[total]
+    pub fn new(network: [u8; 4], height: u32, block_id: [u8; 32]) -> Identity {
+        Identity {
+            network,
+            height,
+            block_id,
+        }
+    }
+
+    #[total]
+    pub fn mainnet(height: u32, block_id: [u8; 32]) -> Identity {
+        Identity {
+            network: params::MESSAGE_START,
+            height,
+            block_id,
+        }
+    }
+}
+
+/// Zero-copy view of one checksum-verified segment record.
+/// Offsets `start` and `end` are end-exclusive byte positions in the input slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordView<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub version: u16,
+    pub kind: RecordKind,
+    pub identity: Identity,
+    pub payload: &'a [u8],
+    pub checksum: [u8; 32],
+}
+
+/// Classification of bytes beyond a verified committed boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailStatus {
+    /// Segment ends exactly at the committed boundary.
+    Clean,
+    /// Trailing bytes end in a truncated record that can be discarded on recovery.
+    IncompleteTail,
+    /// Trailing bytes hold complete valid uncommitted records with no truncated suffix.
+    CompleteUncommitted,
+    /// Trailing bytes after the committed boundary contain torn or corrupt data.
+    CorruptTail,
+}
+
+/// Result of checking committed records and classifying any uncommitted tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub committed_records: usize,
+    pub committed_end: usize,
+    pub valid_end: usize,
+    pub tail_bytes: usize,
+    pub tail: TailStatus,
+}
+
+#[total]
+pub fn version_supported(version: u16) -> bool
+    ensures { result ≡ specs.version_ok version }
+{
+    version == FORMAT_VERSION
+}
+
+#[total]
+pub fn record_kind_code(kind: RecordKind) -> u8
+    ensures { result ≡ specs.kind_code kind }
+{
+    match kind {
+        RecordKind::Block => KIND_BLOCK,
+        RecordKind::Undo => KIND_UNDO,
+    }
+}
+
+#[total]
+pub fn decode_kind(tag: u8) -> Result<RecordKind, Error>
+    ensures { result ≡ specs.kind_of tag }
+{
+    if tag == KIND_BLOCK {
+        Ok(RecordKind::Block)
+    } else if tag == KIND_UNDO {
+        Ok(RecordKind::Undo)
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+#[total]
+pub fn payload_length_allowed(kind: RecordKind, len: usize) -> bool
+    ensures { result ≡ specs.payload_ok kind len }
+{
+    match kind {
+        RecordKind::Block => params::block_length_allowed(len),
+        RecordKind::Undo => len <= MAX_UNDO_BYTES,
+    }
+}
+
+#[total]
+pub fn compact_encoded_len(len: usize) -> usize
+    ensures { result ≡ specs.compact_len len }
+{
+    if len < 253 {
+        1
+    } else if len <= 65_535 {
+        3
+    } else if len <= 4_294_967_295 {
+        5
+    } else {
+        9
+    }
+}
+
+#[total]
+pub fn encoded_record_len(kind: RecordKind, payload_len: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.encoded_len_spec kind payload_len }
+{
+    match kind {
+        RecordKind::Block => {
+            if payload_len == 0 {
+                return Err(Error::Malformed);
+            }
+            if payload_len > MAX_BLOCK_BYTES {
+                return Err(Error::Limit);
+            }
+        }
+        RecordKind::Undo => {
+            if payload_len > MAX_UNDO_BYTES {
+                return Err(Error::Limit);
+            }
+        }
+    }
+    let compact = compact_encoded_len(payload_len);
+    Ok(HEADER_FIXED_BYTES + compact + payload_len + CHECKSUM_BYTES)
+}
+
+/// Promote failures inside a committed extent to corruption while preserving
+/// unknown format versions and temporary failures.
+#[total]
+pub fn classify_committed_error(err: Error) -> Error
+    ensures { result ≡ specs.committed_error err }
+{
+    match err {
+        Error::Unsupported => Error::Unsupported,
+        Error::Temporary => Error::Temporary,
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Stale
+        | Error::Corrupt
+        | Error::Invalid => Error::Corrupt,
+    }
+}
+
+/// Map storage I/O failures without misclassifying them as consensus rejection.
+#[total]
+pub fn classify_io_error(io_kind: ErrorKind, committed: bool) -> Error
+    ensures never_consensus_invalid { result ≢ Invalid }
+{
+    match io_kind {
+        ErrorKind::UnexpectedEof => {
+            if committed {
+                Error::Corrupt
+            } else {
+                Error::Incomplete
+            }
+        }
+        ErrorKind::Unsupported => Error::Unsupported,
+        ErrorKind::InvalidData => {
+            if committed {
+                Error::Corrupt
+            } else {
+                Error::Malformed
+            }
+        }
+        _ => Error::Temporary,
+    }
+}
+
+/// Reserve output capacity without aborting, mapping allocation refusal to Temporary.
+#[total]
+pub fn reserve_bytes(out: &mut Vec<u8>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_temporary { (err : _) → result ≡ Err err → err ≡ Temporary }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn same_kind(left: RecordKind, right: RecordKind) -> bool
+    ensures { (result ≡ true → left ≡ right) × (result ≡ false → left ≢ right) }
+{
+    match (left, right) {
+        (RecordKind::Block, RecordKind::Block) => true,
+        (RecordKind::Undo, RecordKind::Undo) => true,
+        (RecordKind::Block, RecordKind::Undo) => false,
+        (RecordKind::Undo, RecordKind::Block) => false,
+    }
+}
+
+#[total]
+fn check_payload_length(kind: RecordKind, payload_len: usize) -> Result<(), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ specs.payload_ok kind payload_len ≡ true
+          | Err _ ↦ specs.payload_ok kind payload_len ≡ false
+        ]
+    }
+{
+    match kind {
+        RecordKind::Block => {
+            if payload_len == 0 {
+                Err(Error::Malformed)
+            } else if payload_len > MAX_BLOCK_BYTES {
+                Err(Error::Limit)
+            } else {
+                Ok(())
+            }
+        }
+        RecordKind::Undo => {
+            if payload_len > MAX_UNDO_BYTES {
+                Err(Error::Limit)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[total]
+fn encode_fixed_header(kind: RecordKind, identity: &Identity) -> [u8; HEADER_FIXED_BYTES] {
+    let ver = FORMAT_VERSION.to_le_bytes();
+    let kind_byte = record_kind_code(kind);
+    let net = identity.network;
+    let h = identity.height.to_le_bytes();
+    let id = identity.block_id;
+    [
+        RECORD_MAGIC[0],
+        RECORD_MAGIC[1],
+        RECORD_MAGIC[2],
+        RECORD_MAGIC[3],
+        ver[0],
+        ver[1],
+        kind_byte,
+        RECORD_FLAGS_NONE,
+        net[0],
+        net[1],
+        net[2],
+        net[3],
+        h[0],
+        h[1],
+        h[2],
+        h[3],
+        id[0],
+        id[1],
+        id[2],
+        id[3],
+        id[4],
+        id[5],
+        id[6],
+        id[7],
+        id[8],
+        id[9],
+        id[10],
+        id[11],
+        id[12],
+        id[13],
+        id[14],
+        id[15],
+        id[16],
+        id[17],
+        id[18],
+        id[19],
+        id[20],
+        id[21],
+        id[22],
+        id[23],
+        id[24],
+        id[25],
+        id[26],
+        id[27],
+        id[28],
+        id[29],
+        id[30],
+        id[31],
+    ]
+}
+
+fn encode_record_prefix(
+    kind: RecordKind,
+    identity: &Identity,
+    payload_len: usize,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok prefix ↦ length prefix ≡ 48 + specs.compact_len payload_len
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let expected_len = HEADER_FIXED_BYTES + compact_encoded_len(payload_len);
+    let mut prefix = Vec::new();
+    reserve_bytes(&mut prefix, HEADER_FIXED_BYTES + 9)?;
+    let header = encode_fixed_header(kind, identity);
+    match prefix.try_extend_from_copies(header.as_slice()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    wire::put_compact(&mut prefix, payload_len as u64);
+    if prefix.len() != expected_len {
+        return Err(Error::Malformed);
+    }
+    Ok(prefix)
+}
+
+/// Append one canonical, versioned, checksummed record to `out`.
+/// On error, `out` is left unchanged.
+pub fn append_record(
+    out: &mut Vec<u8>,
+    kind: RecordKind,
+    identity: &Identity,
+    payload: &[u8],
+) -> Result<(), Error>
+    ensures length_on_ok {
+        result ≡ Ok tt → length out.new ≡ length out.old + specs.record_len (length payload.now)
+    }
+    ensures unchanged_on_err { (err : _) → result ≡ Err err → out.new ≡ out.old }
+{
+    let total_len = encoded_record_len(kind, payload.len())?;
+    let prefix = encode_record_prefix(kind, identity, payload.len())?;
+    reserve_bytes(out, total_len)?;
+
+    let start = out.len();
+    match out.try_extend_from_copies(prefix.as_slice()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    match out.try_extend_from_copies(payload) {
+        Ok(()) => {}
+        Err(_) => {
+            out.truncate(start);
+            return Err(Error::Temporary);
+        }
+    }
+
+    let checksum = match out.as_slice().get(start..) {
+        Some(covered) => Some(digest::sha256d(covered)),
+        None => None,
+    };
+    let Some(checksum) = checksum else {
+        out.truncate(start);
+        return Err(Error::Temporary);
+    };
+
+    match out.try_extend_from_copies(checksum.as_slice()) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            out.truncate(start);
+            Err(Error::Temporary)
+        }
+    }
+}
+
+/// Append one mainnet raw block record for offline replay or segment storage.
+pub fn append_block(
+    out: &mut Vec<u8>,
+    height: u32,
+    id: &[u8; 32],
+    raw: &[u8],
+) -> Result<(), Error>
+    ensures length_on_ok {
+        result ≡ Ok tt → length out.new ≡ length out.old + specs.record_len (length raw.now)
+    }
+    ensures unchanged_on_err { (err : _) → result ≡ Err err → out.new ≡ out.old }
+{
+    let identity = Identity::mainnet(height, *id);
+    append_record(out, RecordKind::Block, &identity, raw)
+}
+
+/// Append one mainnet undo record.
+pub fn append_undo(
+    out: &mut Vec<u8>,
+    height: u32,
+    id: &[u8; 32],
+    raw: &[u8],
+) -> Result<(), Error>
+    ensures length_on_ok {
+        result ≡ Ok tt → length out.new ≡ length out.old + specs.record_len (length raw.now)
+    }
+    ensures unchanged_on_err { (err : _) → result ≡ Err err → out.new ≡ out.old }
+{
+    let identity = Identity::mainnet(height, *id);
+    append_record(out, RecordKind::Undo, &identity, raw)
+}
+
+#[total]
+fn check_magic_prefix(bytes: &[u8], start: usize) -> Result<(), Error> {
+    if start > bytes.len() {
+        return Err(Error::Malformed);
+    }
+    let Some(rest) = bytes.get(start..) else {
+        return Err(Error::Malformed);
+    };
+    if rest.is_empty() {
+        return Err(Error::Incomplete);
+    }
+    if let Some(&b0) = rest.get(0) {
+        if b0 != RECORD_MAGIC[0] {
+            return Err(Error::Corrupt);
+        }
+    }
+    if let Some(&b1) = rest.get(1) {
+        if b1 != RECORD_MAGIC[1] {
+            return Err(Error::Corrupt);
+        }
+    }
+    if let Some(&b2) = rest.get(2) {
+        if b2 != RECORD_MAGIC[2] {
+            return Err(Error::Corrupt);
+        }
+    }
+    if let Some(&b3) = rest.get(3) {
+        if b3 != RECORD_MAGIC[3] {
+            return Err(Error::Corrupt);
+        }
+    }
+    if rest.len() < 4 {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+/// Read one checksum-verified zero-copy record starting at `*pos`.
+/// Leaves `*pos` unchanged on any error.
+pub fn read_record<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<RecordView<'a>, Error>
+    ensures {
+        elim result [
+          | Ok view ↦
+              (pos.old < pos.new) × (pos.new ≤ length bytes.now)
+              × (view.start ≡ pos.old) × (view.end ≡ pos.new)
+              × (view.version ≡ 1)
+              × (specs.payload_ok view.kind (length view.payload.now) ≡ true)
+          | Err _ ↦ pos.new ≡ pos.old
+        ]
+    }
+{
+    let start = *pos;
+    check_magic_prefix(bytes, start)?;
+
+    let mut cursor = start;
+    let magic = wire::take(bytes, &mut cursor, 4)?;
+    if magic != RECORD_MAGIC.as_slice() {
+        return Err(Error::Corrupt);
+    }
+
+    let version = wire::read_u16(bytes, &mut cursor)?;
+    let kind_raw = wire::read_u8(bytes, &mut cursor)?;
+    let flags = wire::read_u8(bytes, &mut cursor)?;
+    let net_slice = wire::take(bytes, &mut cursor, 4)?;
+    let Some(net_arr) = net_slice.as_array::<4>() else {
+        return Err(Error::Malformed);
+    };
+    let network = *net_arr;
+    let height = wire::read_u32(bytes, &mut cursor)?;
+    let block_id = wire::read_hash(bytes, &mut cursor)?;
+
+    let payload_len = wire::count(bytes, &mut cursor, MAX_UNDO_BYTES)?;
+    if kind_raw == KIND_BLOCK && payload_len > MAX_BLOCK_BYTES {
+        let needed = match payload_len.checked_add(CHECKSUM_BYTES) {
+            Some(total) => total,
+            None => return Err(Error::Limit),
+        };
+        if bytes.len().saturating_sub(cursor) < needed {
+            return Err(Error::Limit);
+        }
+    }
+
+    let payload = wire::take(bytes, &mut cursor, payload_len)?;
+    if payload.len() != payload_len {
+        return Err(Error::Malformed);
+    }
+    let payload_end = cursor;
+    let checksum = wire::read_hash(bytes, &mut cursor)?;
+
+    let Some(covered) = bytes.get(start..payload_end) else {
+        return Err(Error::Corrupt);
+    };
+    if digest::sha256d(covered) != checksum {
+        return Err(Error::Corrupt);
+    }
+
+    // The fixed envelope is common to every version. Only a valid checksum
+    // distinguishes an unknown version from a damaged version byte.
+    if !version_supported(version) || flags != RECORD_FLAGS_NONE {
+        return Err(Error::Unsupported);
+    }
+    let kind = decode_kind(kind_raw)?;
+    check_payload_length(kind, payload.len())?;
+
+    if cursor <= start || cursor > bytes.len() {
+        return Err(Error::Corrupt);
+    }
+
+    *pos = cursor;
+    Ok(RecordView {
+        start,
+        end: cursor,
+        version,
+        kind,
+        identity: Identity {
+            network,
+            height,
+            block_id,
+        },
+        payload,
+        checksum,
+    })
+}
+
+/// Read one zero-copy record and require exact kind and identity match.
+/// Leaves `*pos` unchanged on any error or mismatch.
+pub fn read_expected<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    kind: RecordKind,
+    expected: &Identity,
+) -> Result<RecordView<'a>, Error>
+    ensures {
+        elim result [
+          | Ok view ↦
+              (pos.old < pos.new) × (pos.new ≤ length bytes.now)
+              × (view.start ≡ pos.old) × (view.end ≡ pos.new)
+              × (view.version ≡ 1)
+              × (view.kind ≡ kind)
+              × (view.identity.height ≡ expected.now.height)
+              × (specs.payload_ok view.kind (length view.payload.now) ≡ true)
+          | Err _ ↦ pos.new ≡ pos.old
+        ]
+    }
+{
+    let mut cursor = *pos;
+    let view = read_record(bytes, &mut cursor)?;
+    if !same_kind(view.kind, kind)
+        || view.identity.height != expected.height
+        || view.identity.network != expected.network
+        || view.identity.block_id != expected.block_id
+    {
+        return Err(Error::Corrupt);
+    }
+    *pos = cursor;
+    Ok(view)
+}
+
+/// Read one mainnet raw block record as a zero-copy slice for offline replay.
+/// Leaves `*pos` unchanged on any error or identity mismatch.
+pub fn read_block<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    height: u32,
+    id: &[u8; 32],
+) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+          | Ok payload ↦
+              (pos.old < pos.new) × (pos.new ≤ length bytes.now)
+              × (specs.block_payload_ok (length payload.now) ≡ true)
+          | Err _ ↦ pos.new ≡ pos.old
+        ]
+    }
+{
+    let expected = Identity::mainnet(height, *id);
+    let view = read_expected(bytes, pos, RecordKind::Block, &expected)?;
+    Ok(view.payload)
+}
+
+/// Read one mainnet undo record as a zero-copy slice.
+/// Leaves `*pos` unchanged on any error or identity mismatch.
+pub fn read_undo<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    height: u32,
+    id: &[u8; 32],
+) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+          | Ok payload ↦
+              (pos.old < pos.new) × (pos.new ≤ length bytes.now)
+              × (specs.undo_payload_ok (length payload.now) ≡ true)
+          | Err _ ↦ pos.new ≡ pos.old
+        ]
+    }
+{
+    let expected = Identity::mainnet(height, *id);
+    let view = read_expected(bytes, pos, RecordKind::Undo, &expected)?;
+    Ok(view.payload)
+}
+
+/// Read one record from the committed prefix `0..committed_end`.
+/// Any truncation, framing defect or wrong network inside the committed prefix
+/// is reported as `Error::Corrupt`; unknown versions stay `Error::Unsupported`.
+pub fn read_committed_record<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    committed_end: usize,
+    expected_network: &[u8; 4],
+) -> Result<RecordView<'a>, Error>
+    ensures {
+        elim result [
+          | Ok view ↦
+              (pos.old < pos.new) × (pos.new ≤ committed_end) × (committed_end ≤ length bytes.now)
+              × (view.start ≡ pos.old) × (view.end ≡ pos.new)
+              × (view.version ≡ 1)
+              × (specs.payload_ok view.kind (length view.payload.now) ≡ true)
+          | Err _ ↦ pos.new ≡ pos.old
+        ]
+    }
+{
+    if committed_end > bytes.len() {
+        return Err(Error::Corrupt);
+    }
+    let start = *pos;
+    if start > committed_end {
+        return Err(Error::Malformed);
+    }
+    if start == committed_end {
+        return Err(Error::Incomplete);
+    }
+    let (committed, _) = bytes.split_at(committed_end);
+    let mut cursor = start;
+    match read_record(committed, &mut cursor) {
+        Ok(view) => {
+            if view.identity.network != *expected_network || cursor > committed_end {
+                return Err(Error::Corrupt);
+            }
+            *pos = cursor;
+            Ok(view)
+        }
+        Err(err) => Err(classify_committed_error(err)),
+    }
+}
+
+fn verify_committed_prefix(
+    committed: &[u8],
+    expected_network: &[u8; 4],
+) -> Result<usize, Error> {
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while pos < committed.len() {
+        let view = match read_record(committed, &mut pos) {
+            Ok(view) => view,
+            Err(err) => return Err(classify_committed_error(err)),
+        };
+        if view.identity.network != *expected_network {
+            return Err(Error::Corrupt);
+        }
+        match count.checked_add(1) {
+            Some(next) => count = next,
+            None => return Err(Error::Limit),
+        }
+    }
+    Ok(count)
+}
+
+fn scan_tail(
+    bytes: &[u8],
+    pos: &mut usize,
+    expected_network: &[u8; 4],
+) -> Result<TailStatus, Error> {
+    while *pos < bytes.len() {
+        let before = *pos;
+        match read_record(bytes, pos) {
+            Ok(view) => {
+                if view.identity.network != *expected_network {
+                    *pos = before;
+                    return Ok(TailStatus::CorruptTail);
+                }
+            }
+            Err(Error::Incomplete) => return Ok(TailStatus::IncompleteTail),
+            Err(Error::Unsupported) => return Err(Error::Unsupported),
+            Err(Error::Temporary) => return Err(Error::Temporary),
+            Err(_) => return Ok(TailStatus::CorruptTail),
+        }
+    }
+    Ok(TailStatus::CompleteUncommitted)
+}
+
+/// Verify all committed records in `0..committed_end` and classify any trailing
+/// uncommitted bytes after `committed_end`.
+pub fn scan_segment(
+    bytes: &[u8],
+    committed_end: usize,
+    expected_network: &[u8; 4],
+) -> Result<ScanSummary, Error>
+    ensures {
+        elim result [
+          | Ok summary ↦
+              (summary.committed_end ≡ committed_end)
+              × (committed_end ≤ summary.valid_end)
+              × (summary.valid_end ≤ length bytes.now)
+              × (summary.committed_end + summary.tail_bytes ≡ length bytes.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if committed_end > bytes.len() {
+        return Err(Error::Corrupt);
+    }
+    let (committed, _) = bytes.split_at(committed_end);
+    let committed_records = verify_committed_prefix(committed, expected_network)?;
+    let tail_bytes = bytes.len() - committed_end;
+    if tail_bytes == 0 {
+        return Ok(ScanSummary {
+            committed_records,
+            committed_end,
+            valid_end: committed_end,
+            tail_bytes: 0,
+            tail: TailStatus::Clean,
+        });
+    }
+
+    let mut tail_pos = committed_end;
+    let tail = scan_tail(bytes, &mut tail_pos, expected_network)?;
+    if tail_pos < committed_end || tail_pos > bytes.len() {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(ScanSummary {
+        committed_records,
+        committed_end,
+        valid_end: tail_pos,
+        tail_bytes,
+        tail,
+    })
+}
+
+#[cfg(test)]
+mod tests;
