@@ -1,0 +1,635 @@
+//! Strict bounded RFC 8259 JSON cursor and exact-range integer parsers for
+//! offline script, transaction, and sighash fixture corpora.
+
+use outcome::Error;
+
+use crate::{
+    fits_i32_mag, fits_i64_mag, fits_prevout_index_mag, fits_u32_mag, is_json_ws,
+};
+
+/// Maximum raw byte length of a single JSON string (sufficient for a full
+/// `MAX_BLOCK_BYTES` transaction hex string).
+pub(crate) const MAX_JSON_STRING_BYTES: usize = 4_000_000;
+const MAX_JSON_NUMBER_BYTES: usize = 64;
+const MAX_SKIP_DEPTH: usize = 32;
+
+/// Zero-copy borrowed JSON string slice, falling back to an owned buffer only
+/// when escape decoding is required.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) enum JsonText<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> JsonText<'a> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            JsonText::Borrowed(slice) => *slice,
+            JsonText::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerKind {
+    Array,
+    Object,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerPhase {
+    ExpectFirst,
+    ExpectAfterValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SkipFrame {
+    kind: ContainerKind,
+    phase: ContainerPhase,
+}
+
+fn advance(pos: usize) -> Result<usize, Error> {
+    pos.checked_add(1).ok_or(Error::Limit)
+}
+
+fn is_ascii_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+fn hex_nibble(byte: u8) -> Option<u32> {
+    if byte >= b'0' && byte <= b'9' {
+        return Some((byte - b'0') as u32);
+    }
+    if byte >= b'a' && byte <= b'f' {
+        return Some(((byte - b'a') + 10) as u32);
+    }
+    if byte >= b'A' && byte <= b'F' {
+        return Some(((byte - b'A') + 10) as u32);
+    }
+    None
+}
+
+fn push_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
+    if out.try_push(byte).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn push_utf8(out: &mut Vec<u8>, cp: u32) -> Result<(), Error> {
+    if cp < 0x80 {
+        return push_byte(out, cp as u8);
+    }
+    if cp < 0x800 {
+        push_byte(out, (0xc0u32 + (cp / 64)) as u8)?;
+        return push_byte(out, (0x80u32 + (cp % 64)) as u8);
+    }
+    if cp < 0x1_0000 {
+        if cp >= 0xd800 && cp <= 0xdfff {
+            return Err(Error::Malformed);
+        }
+        push_byte(out, (0xe0u32 + (cp / 4096)) as u8)?;
+        push_byte(out, (0x80u32 + ((cp / 64) % 64)) as u8)?;
+        return push_byte(out, (0x80u32 + (cp % 64)) as u8);
+    }
+    if cp <= 0x10_ffff {
+        push_byte(out, (0xf0u32 + (cp / 262_144)) as u8)?;
+        push_byte(out, (0x80u32 + ((cp / 4096) % 64)) as u8)?;
+        push_byte(out, (0x80u32 + ((cp / 64) % 64)) as u8)?;
+        return push_byte(out, (0x80u32 + (cp % 64)) as u8);
+    }
+    Err(Error::Malformed)
+}
+
+fn read_hex4(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    let mut cur = *pos;
+    let mut acc = 0u32;
+    for _ in 0..4usize {
+        let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+        let nib = hex_nibble(byte).ok_or(Error::Malformed)?;
+        acc = acc.checked_mul(16).ok_or(Error::Malformed)?;
+        acc = acc.checked_add(nib).ok_or(Error::Malformed)?;
+        cur = advance(cur)?;
+    }
+    *pos = cur;
+    Ok(acc)
+}
+
+fn unescape_string(inner: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    if out.try_reserve_exact(inner.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut cur = 0usize;
+    while cur < inner.len() {
+        let byte = *inner.get(cur).ok_or(Error::Corrupt)?;
+        if byte != b'\\' {
+            push_byte(&mut out, byte)?;
+            cur = advance(cur)?;
+            continue;
+        }
+        cur = advance(cur)?;
+        let esc = *inner.get(cur).ok_or(Error::Incomplete)?;
+        cur = advance(cur)?;
+        match esc {
+            b'"' => push_byte(&mut out, b'"')?,
+            b'\\' => push_byte(&mut out, b'\\')?,
+            b'/' => push_byte(&mut out, b'/')?,
+            b'b' => push_byte(&mut out, 0x08)?,
+            b'f' => push_byte(&mut out, 0x0c)?,
+            b'n' => push_byte(&mut out, b'\n')?,
+            b'r' => push_byte(&mut out, b'\r')?,
+            b't' => push_byte(&mut out, b'\t')?,
+            b'u' => {
+                let first = read_hex4(inner, &mut cur)?;
+                if first >= 0xd800 && first <= 0xdbff {
+                    let slash = *inner.get(cur).ok_or(Error::Malformed)?;
+                    cur = advance(cur)?;
+                    let u_ch = *inner.get(cur).ok_or(Error::Malformed)?;
+                    cur = advance(cur)?;
+                    if slash != b'\\' || u_ch != b'u' {
+                        return Err(Error::Malformed);
+                    }
+                    let second = read_hex4(inner, &mut cur)?;
+                    if second < 0xdc00 || second > 0xdfff {
+                        return Err(Error::Malformed);
+                    }
+                    let hi = first - 0xd800;
+                    let lo = second - 0xdc00;
+                    let combined = 0x1_0000u32 + (hi * 1024) + lo;
+                    push_utf8(&mut out, combined)?;
+                } else if first >= 0xdc00 && first <= 0xdfff {
+                    return Err(Error::Malformed);
+                } else {
+                    push_utf8(&mut out, first)?;
+                }
+            }
+            _ => return Err(Error::Malformed),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    loop {
+        let Some(&byte) = bytes.get(*pos) else {
+            break;
+        };
+        if !is_json_ws(byte) {
+            break;
+        }
+        match pos.checked_add(1) {
+            Some(next) => *pos = next,
+            None => break,
+        }
+    }
+}
+
+pub(crate) fn peek_byte(bytes: &[u8], pos: usize) -> Option<u8> {
+    bytes.get(pos).copied()
+}
+
+pub(crate) fn expect_byte(bytes: &[u8], pos: &mut usize, expected: u8) -> Result<(), Error> {
+    skip_ws(bytes, pos);
+    let actual = *bytes.get(*pos).ok_or(Error::Incomplete)?;
+    if actual != expected {
+        return Err(Error::Malformed);
+    }
+    *pos = advance(*pos)?;
+    Ok(())
+}
+
+pub(crate) fn expect_end(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
+    skip_ws(bytes, pos);
+    if *pos != bytes.len() {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+fn expect_literal(bytes: &[u8], pos: &mut usize, literal: &[u8]) -> Result<(), Error> {
+    let mut cur = *pos;
+    for &expected in literal {
+        let actual = *bytes.get(cur).ok_or(Error::Incomplete)?;
+        if actual != expected {
+            return Err(Error::Malformed);
+        }
+        cur = advance(cur)?;
+    }
+    *pos = cur;
+    Ok(())
+}
+
+fn is_simple_escape(byte: u8) -> bool {
+    byte == b'"'
+        || byte == b'\\'
+        || byte == b'/'
+        || byte == b'b'
+        || byte == b'f'
+        || byte == b'n'
+        || byte == b'r'
+        || byte == b't'
+}
+
+pub(crate) fn scan_string<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+) -> Result<JsonText<'a>, Error> {
+    skip_ws(bytes, pos);
+    let start = *pos;
+    let first = *bytes.get(start).ok_or(Error::Incomplete)?;
+    if first != b'"' {
+        return Err(Error::Malformed);
+    }
+    let inner_start = advance(start)?;
+    let mut cur = inner_start;
+    let mut has_escape = false;
+
+    loop {
+        if cur.saturating_sub(inner_start) > MAX_JSON_STRING_BYTES {
+            return Err(Error::Limit);
+        }
+        let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+        if byte == b'"' {
+            let end = advance(cur)?;
+            let inner = bytes.get(inner_start..cur).ok_or(Error::Malformed)?;
+            if std::str::from_utf8(inner).is_err() {
+                return Err(Error::Malformed);
+            }
+            *pos = end;
+            if !has_escape {
+                return Ok(JsonText::Borrowed(inner));
+            }
+            let decoded = unescape_string(inner)?;
+            return Ok(JsonText::Owned(decoded));
+        }
+        if byte == b'\\' {
+            has_escape = true;
+            cur = advance(cur)?;
+            let esc = *bytes.get(cur).ok_or(Error::Incomplete)?;
+            if is_simple_escape(esc) {
+                cur = advance(cur)?;
+            } else if esc == b'u' {
+                cur = advance(cur)?;
+                for _ in 0..4usize {
+                    let h = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                    if hex_nibble(h).is_none() {
+                        return Err(Error::Malformed);
+                    }
+                    cur = advance(cur)?;
+                }
+            } else {
+                return Err(Error::Malformed);
+            }
+        } else if byte < 0x20 {
+            return Err(Error::Malformed);
+        } else {
+            cur = advance(cur)?;
+        }
+    }
+}
+
+fn scan_number_raw<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    allow_frac_exp: bool,
+) -> Result<&'a [u8], Error> {
+    skip_ws(bytes, pos);
+    let start = *pos;
+    let mut cur = start;
+
+    if let Some(&b'-') = bytes.get(cur) {
+        cur = advance(cur)?;
+    }
+
+    match bytes.get(cur) {
+        None => return Err(Error::Incomplete),
+        Some(&b'0') => {
+            cur = advance(cur)?;
+            if let Some(&next) = bytes.get(cur) {
+                if is_ascii_digit(next) {
+                    return Err(Error::Malformed);
+                }
+            }
+        }
+        Some(&d) => {
+            if d < b'1' || d > b'9' {
+                return Err(Error::Malformed);
+            }
+            cur = advance(cur)?;
+            loop {
+                let Some(&next) = bytes.get(cur) else {
+                    break;
+                };
+                if !is_ascii_digit(next) {
+                    break;
+                }
+                if cur.saturating_sub(start) >= MAX_JSON_NUMBER_BYTES {
+                    return Err(Error::Limit);
+                }
+                cur = advance(cur)?;
+            }
+        }
+    }
+
+    if let Some(&b'.') = bytes.get(cur) {
+        if !allow_frac_exp {
+            return Err(Error::Malformed);
+        }
+        cur = advance(cur)?;
+        let first_frac = *bytes.get(cur).ok_or(Error::Incomplete)?;
+        if !is_ascii_digit(first_frac) {
+            return Err(Error::Malformed);
+        }
+        cur = advance(cur)?;
+        loop {
+            let Some(&next) = bytes.get(cur) else {
+                break;
+            };
+            if !is_ascii_digit(next) {
+                break;
+            }
+            if cur.saturating_sub(start) >= MAX_JSON_NUMBER_BYTES {
+                return Err(Error::Limit);
+            }
+            cur = advance(cur)?;
+        }
+    }
+
+    let is_exp = match bytes.get(cur) {
+        Some(&b'e') | Some(&b'E') => true,
+        _ => false,
+    };
+    if is_exp {
+        if !allow_frac_exp {
+            return Err(Error::Malformed);
+        }
+        cur = advance(cur)?;
+        if let Some(&sign) = bytes.get(cur) {
+            if sign == b'+' || sign == b'-' {
+                cur = advance(cur)?;
+            }
+        }
+        let first_exp = *bytes.get(cur).ok_or(Error::Incomplete)?;
+        if !is_ascii_digit(first_exp) {
+            return Err(Error::Malformed);
+        }
+        cur = advance(cur)?;
+        loop {
+            let Some(&next) = bytes.get(cur) else {
+                break;
+            };
+            if !is_ascii_digit(next) {
+                break;
+            }
+            if cur.saturating_sub(start) >= MAX_JSON_NUMBER_BYTES {
+                return Err(Error::Limit);
+            }
+            cur = advance(cur)?;
+        }
+    }
+
+    if cur.saturating_sub(start) > MAX_JSON_NUMBER_BYTES {
+        return Err(Error::Limit);
+    }
+    let slice = bytes.get(start..cur).ok_or(Error::Malformed)?;
+    *pos = cur;
+    Ok(slice)
+}
+
+pub(crate) fn scan_int_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+    scan_number_raw(bytes, pos, false)
+}
+
+fn parse_sign_and_mag(raw: &[u8]) -> Result<(bool, u64), Error> {
+    let (negative, digits) = match raw.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        _ => (false, raw),
+    };
+    if digits.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let mut mag = 0u64;
+    for &byte in digits {
+        if !is_ascii_digit(byte) {
+            return Err(Error::Malformed);
+        }
+        let digit = byte.checked_sub(b'0').ok_or(Error::Malformed)? as u64;
+        mag = mag.checked_mul(10).ok_or(Error::Malformed)?;
+        mag = mag.checked_add(digit).ok_or(Error::Malformed)?;
+    }
+    Ok((negative, mag))
+}
+
+/// Parse an exact signed 32-bit decimal integer (`i32::MIN..=i32::MAX`).
+pub fn parse_i32_exact(raw: &[u8]) -> Result<i32, Error> {
+    let (negative, mag) = parse_sign_and_mag(raw)?;
+    if !fits_i32_mag(negative, mag) {
+        return Err(Error::Malformed);
+    }
+    if !negative {
+        if mag > 2_147_483_647 {
+            return Err(Error::Malformed);
+        }
+        return Ok(mag as i32);
+    }
+    if mag == 0 {
+        return Ok(0);
+    }
+    if mag == 2_147_483_648 {
+        return Ok(i32::MIN);
+    }
+    if mag > 2_147_483_647 {
+        return Err(Error::Malformed);
+    }
+    (mag as i32).checked_neg().ok_or(Error::Malformed)
+}
+
+/// Parse an exact unsigned 32-bit decimal integer (`0..=u32::MAX`).
+pub fn parse_u32_exact(raw: &[u8]) -> Result<u32, Error> {
+    let (negative, mag) = parse_sign_and_mag(raw)?;
+    if !fits_u32_mag(negative, mag) || mag > 4_294_967_295 {
+        return Err(Error::Malformed);
+    }
+    Ok(mag as u32)
+}
+
+/// Parse a transaction fixture prevout index (`i32::MIN..=u32::MAX`),
+/// preserving C++ `vinput[1].get_int()` two's-complement mapping for `-1` (`0xffff_ffff`).
+pub fn parse_prevout_index(raw: &[u8]) -> Result<u32, Error> {
+    let (negative, mag) = parse_sign_and_mag(raw)?;
+    if !fits_prevout_index_mag(negative, mag) {
+        return Err(Error::Malformed);
+    }
+    if !negative {
+        if mag > 4_294_967_295 {
+            return Err(Error::Malformed);
+        }
+        return Ok(mag as u32);
+    }
+    if mag == 0 {
+        return Ok(0);
+    }
+    if mag == 2_147_483_648 {
+        return Ok(i32::MIN.cast_unsigned());
+    }
+    if mag > 2_147_483_647 {
+        return Err(Error::Malformed);
+    }
+    let signed = (mag as i32).checked_neg().ok_or(Error::Malformed)?;
+    Ok(signed.cast_unsigned())
+}
+
+/// Parse an exact signed 64-bit decimal integer (`i64::MIN..=i64::MAX`).
+pub fn parse_i64_exact(raw: &[u8]) -> Result<i64, Error> {
+    let (negative, mag) = parse_sign_and_mag(raw)?;
+    if !fits_i64_mag(negative, mag) {
+        return Err(Error::Malformed);
+    }
+    if !negative {
+        if mag > 9_223_372_036_854_775_807 {
+            return Err(Error::Malformed);
+        }
+        return Ok(mag as i64);
+    }
+    if mag == 0 {
+        return Ok(0);
+    }
+    if mag == 9_223_372_036_854_775_808 {
+        return Ok(i64::MIN);
+    }
+    if mag > 9_223_372_036_854_775_807 {
+        return Err(Error::Malformed);
+    }
+    (mag as i64).checked_neg().ok_or(Error::Malformed)
+}
+
+/// Validate and skip one arbitrary JSON value iteratively within `MAX_SKIP_DEPTH`.
+pub(crate) fn skip_value(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
+    let mut cur = *pos;
+    let mut stack: Vec<SkipFrame> = Vec::new();
+    let mut expect_value = true;
+
+    loop {
+        if expect_value {
+            skip_ws(bytes, &mut cur);
+            let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+            if byte == b'[' || byte == b'{' {
+                let next_depth = stack.len().checked_add(1).ok_or(Error::Limit)?;
+                if next_depth > MAX_SKIP_DEPTH {
+                    return Err(Error::Limit);
+                }
+                cur = advance(cur)?;
+                let kind = if byte == b'[' {
+                    ContainerKind::Array
+                } else {
+                    ContainerKind::Object
+                };
+                let frame = SkipFrame {
+                    kind,
+                    phase: ContainerPhase::ExpectFirst,
+                };
+                if stack.try_push(frame).is_err() {
+                    return Err(Error::Temporary);
+                }
+                expect_value = false;
+            } else {
+                if byte == b'"' {
+                    let _ = scan_string(bytes, &mut cur)?;
+                } else if byte == b't' {
+                    expect_literal(bytes, &mut cur, b"true".as_slice())?;
+                } else if byte == b'f' {
+                    expect_literal(bytes, &mut cur, b"false".as_slice())?;
+                } else if byte == b'n' {
+                    expect_literal(bytes, &mut cur, b"null".as_slice())?;
+                } else if byte == b'-' || is_ascii_digit(byte) {
+                    let _ = scan_number_raw(bytes, &mut cur, true)?;
+                } else {
+                    return Err(Error::Malformed);
+                }
+                expect_value = false;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+        } else {
+            skip_ws(bytes, &mut cur);
+            let mut pop_frame = false;
+            {
+                let Some(top) = stack.as_mut_slice().last_mut() else {
+                    break;
+                };
+                match top.kind {
+                    ContainerKind::Array => match top.phase {
+                        ContainerPhase::ExpectFirst => {
+                            let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                            if byte == b']' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else {
+                                top.phase = ContainerPhase::ExpectAfterValue;
+                                expect_value = true;
+                            }
+                        }
+                        ContainerPhase::ExpectAfterValue => {
+                            let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                            if byte == b']' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if byte == b',' {
+                                cur = advance(cur)?;
+                                expect_value = true;
+                            } else {
+                                return Err(Error::Malformed);
+                            }
+                        }
+                    },
+                    ContainerKind::Object => match top.phase {
+                        ContainerPhase::ExpectFirst => {
+                            let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                            if byte == b'}' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if byte == b'"' {
+                                let _ = scan_string(bytes, &mut cur)?;
+                                expect_byte(bytes, &mut cur, b':')?;
+                                top.phase = ContainerPhase::ExpectAfterValue;
+                                expect_value = true;
+                            } else {
+                                return Err(Error::Malformed);
+                            }
+                        }
+                        ContainerPhase::ExpectAfterValue => {
+                            let byte = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                            if byte == b'}' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if byte == b',' {
+                                cur = advance(cur)?;
+                                skip_ws(bytes, &mut cur);
+                                let next = *bytes.get(cur).ok_or(Error::Incomplete)?;
+                                if next != b'"' {
+                                    return Err(Error::Malformed);
+                                }
+                                let _ = scan_string(bytes, &mut cur)?;
+                                expect_byte(bytes, &mut cur, b':')?;
+                                expect_value = true;
+                            } else {
+                                return Err(Error::Malformed);
+                            }
+                        }
+                    },
+                }
+            }
+            if pop_frame {
+                let _ = stack.pop();
+                if stack.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    *pos = cur;
+    Ok(())
+}

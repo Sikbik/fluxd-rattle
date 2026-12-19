@@ -62,6 +62,18 @@ cat "$ref/crates/pow/tests/vectors/mainnet_headers.txt" \
 
 The runner checks both input digests and verifies the header IDs, Equihash solutions and per-block work. It also checks each historical block's Merkle root, transaction context, transport framing and segment round trip. Only height 1 has a complete parent history in this sample.
 
+The script runner checks all five pinned JSON corpora with public signature verification. Each cached ZIP 143 or ZIP 243 digest is bound to one transaction and its original bytes. Use the same export for the reference cases.
+
+```sh
+bazel build //scriptcases:scriptcases_runner //zipbench:zipbench_runner
+vectors="$ref/crates/script/tests/vectors"
+cat "$vectors"/{sighash,tx_valid,tx_invalid,script_valid,script_invalid}.json |
+  bazel-bin/scriptcases/scriptcases_runner all
+bazel-bin/zipbench/zipbench_runner 500 6
+```
+
+Expect 500 digest cases, 86 transaction cases and 1,020 script cases. The benchmark alternates direct and shared transaction digests on four fixed inputs. Timings cover signature digest computation only.
+
 ## Trust and readiness
 
 [Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. No sync speedup has been established.

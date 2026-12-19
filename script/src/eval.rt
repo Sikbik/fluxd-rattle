@@ -1,0 +1,954 @@
+//! Pure Rattle Flux v9.1.0 transparent script interpreter and input verifier.
+//!
+//! Matches `fluxd/src/script/interpreter.cpp` and `fluxd-rust/crates/script/src/interpreter.rs`:
+//! resource limits, push decoding, disabled opcodes (including `OP_CODESEPARATOR`),
+//! conditionals, stack/numeric/hash ops, P2SH, BIP 65 CLTV, and standard verified
+//! `CHECKSIG` / `CHECKMULTISIG` via `//legacyhash`, `//sighash`, and `//secp`.
+
+use outcome::Error;
+use sighash::Precomputed;
+use transaction::Transaction;
+
+use crate::number::{
+    bool_to_vec, cast_to_bool, clamp_to_i32, copy_bytes, decode_script_num, encode_script_num,
+};
+use crate::opcodes::{
+    MAX_CLTV_NUM_BYTES, MAX_OPS_PER_SCRIPT, MAX_PUBKEYS_PER_MULTISIG, MAX_SCRIPT_ELEMENT_SIZE,
+    MAX_SCRIPT_NUM_BYTES, MAX_SCRIPT_SIZE, MAX_STACK_SIZE, OP_0NOTEQUAL, OP_1, OP_16, OP_1ADD,
+    OP_1NEGATE, OP_1SUB, OP_2DROP, OP_2DUP, OP_2OVER, OP_2ROT, OP_2SWAP, OP_3DUP, OP_ABS, OP_ADD,
+    OP_BOOLAND, OP_BOOLOR, OP_CHECKLOCKTIMEVERIFY, OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY,
+    OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_DEPTH, OP_DROP, OP_DUP, OP_ELSE, OP_ENDIF, OP_EQUAL,
+    OP_EQUALVERIFY, OP_FROMALTSTACK, OP_GREATERTHAN, OP_GREATERTHANOREQUAL, OP_HASH160, OP_HASH256,
+    OP_IF, OP_IFDUP, OP_LESSTHAN, OP_LESSTHANOREQUAL, OP_MAX, OP_MIN, OP_NEGATE, OP_NIP, OP_NOP,
+    OP_NOP1, OP_NOP3, OP_NOP10, OP_NOT, OP_NOTIF, OP_NUMEQUAL, OP_NUMEQUALVERIFY, OP_NUMNOTEQUAL,
+    OP_OVER, OP_PICK, OP_PUSHDATA4, OP_RETURN, OP_RIPEMD160, OP_ROLL, OP_ROT, OP_SHA1, OP_SHA256,
+    OP_SIZE, OP_SUB, OP_SWAP, OP_TOALTSTACK, OP_TUCK, OP_VERIFY, OP_WITHIN,
+    SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CLEANSTACK,
+    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS, SCRIPT_VERIFY_MINIMALDATA, SCRIPT_VERIFY_NULLDUMMY,
+    SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_SIGPUSHONLY, block_flags, check_minimal_push, get_op,
+    is_disabled_opcode, is_p2sh, is_push_only,
+};
+use crate::sigcheck::{SigContext, check_pubkey_encoding, check_signature_encoding};
+
+fn push_item(stack: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Result<(), Error> {
+    if stack.try_push(item).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn push_bool(stack: &mut Vec<Vec<u8>>, value: bool) -> Result<(), Error> {
+    let encoded = bool_to_vec(value)?;
+    push_item(stack, encoded)
+}
+
+fn push_num(stack: &mut Vec<Vec<u8>>, value: i64) -> Result<(), Error> {
+    let encoded = encode_script_num(value)?;
+    push_item(stack, encoded)
+}
+
+fn copy_stack_slot(stack: &Vec<Vec<u8>>, idx: usize) -> Result<Vec<u8>, Error> {
+    let slot = stack.as_slice().get(idx).ok_or(Error::Invalid)?;
+    copy_bytes(slot.as_slice())
+}
+
+fn clone_stack(stack: &Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, Error> {
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(stack.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for item in stack.as_slice() {
+        let cloned = copy_bytes(item.as_slice())?;
+        push_item(&mut copy, cloned)?;
+    }
+    Ok(copy)
+}
+
+fn top_is_true(stack: &Vec<Vec<u8>>) -> bool {
+    match stack.as_slice().last() {
+        Some(top) => cast_to_bool(top.as_slice()),
+        None => false,
+    }
+}
+
+fn swap_slots(stack: &mut Vec<Vec<u8>>, a: usize, b: usize) -> Result<(), Error> {
+    let slice = stack.as_mut_slice();
+    if a >= slice.len() || b >= slice.len() {
+        return Err(Error::Invalid);
+    }
+    slice.swap(a, b);
+    Ok(())
+}
+
+fn remove_slot(stack: &mut Vec<Vec<u8>>, idx: usize) -> Result<Vec<u8>, Error> {
+    if idx >= stack.len() {
+        return Err(Error::Invalid);
+    }
+    Ok(stack.remove(idx))
+}
+
+fn insert_slot(stack: &mut Vec<Vec<u8>>, idx: usize, item: Vec<u8>) -> Result<(), Error> {
+    if idx > stack.len() {
+        return Err(Error::Invalid);
+    }
+    if stack.try_insert(idx, item).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn push_usize_as_num(stack: &mut Vec<Vec<u8>>, value: usize) -> Result<(), Error> {
+    if value > (i64::MAX as usize) {
+        return Err(Error::Invalid);
+    }
+    push_num(stack, value as i64)
+}
+
+fn exec_conditional(
+    opcode: u8,
+    f_exec: bool,
+    stack: &mut Vec<Vec<u8>>,
+    vf_exec: &mut Vec<bool>,
+) -> Result<(), Error> {
+    if opcode == OP_IF || opcode == OP_NOTIF {
+        let mut branch = false;
+        if f_exec {
+            let top = stack.pop().ok_or(Error::Invalid)?;
+            branch = cast_to_bool(top.as_slice());
+            if opcode == OP_NOTIF {
+                branch = !branch;
+            }
+        }
+        if vf_exec.try_push(branch).is_err() {
+            return Err(Error::Temporary);
+        }
+        return Ok(());
+    }
+    if opcode == OP_ELSE {
+        let last = vf_exec.as_mut_slice().last_mut().ok_or(Error::Invalid)?;
+        *last = !*last;
+        return Ok(());
+    }
+    if opcode == OP_ENDIF {
+        let _ = vf_exec.pop().ok_or(Error::Invalid)?;
+        return Ok(());
+    }
+    // Includes OP_VERIF (0x65) and OP_VERNOTIF (0x66), invalid even when !f_exec.
+    Err(Error::Invalid)
+}
+
+fn exec_cltv(
+    flags: u32,
+    require_minimal: bool,
+    ctx: SigContext<'_>,
+    stack: &Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    if (flags & SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY) == 0 {
+        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    let top = stack.as_slice().last().ok_or(Error::Invalid)?;
+    let lock_time = decode_script_num(top.as_slice(), require_minimal, MAX_CLTV_NUM_BYTES)?;
+    if lock_time < 0 || !ctx.check_lock_time(lock_time) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn exec_stack_op(
+    opcode: u8,
+    require_minimal: bool,
+    stack: &mut Vec<Vec<u8>>,
+    altstack: &mut Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    match opcode {
+        OP_TOALTSTACK => {
+            let top = stack.pop().ok_or(Error::Invalid)?;
+            push_item(altstack, top)
+        }
+        OP_FROMALTSTACK => {
+            let top = altstack.pop().ok_or(Error::Invalid)?;
+            push_item(stack, top)
+        }
+        OP_2DROP => {
+            if stack.len() < 2 {
+                return Err(Error::Invalid);
+            }
+            let _ = stack.pop();
+            let _ = stack.pop();
+            Ok(())
+        }
+        OP_2DUP => {
+            let len = stack.len();
+            if len < 2 {
+                return Err(Error::Invalid);
+            }
+            let v1 = copy_stack_slot(stack, len - 2)?;
+            let v2 = copy_stack_slot(stack, len - 1)?;
+            push_item(stack, v1)?;
+            push_item(stack, v2)
+        }
+        OP_3DUP => {
+            let len = stack.len();
+            if len < 3 {
+                return Err(Error::Invalid);
+            }
+            let v1 = copy_stack_slot(stack, len - 3)?;
+            let v2 = copy_stack_slot(stack, len - 2)?;
+            let v3 = copy_stack_slot(stack, len - 1)?;
+            push_item(stack, v1)?;
+            push_item(stack, v2)?;
+            push_item(stack, v3)
+        }
+        OP_2OVER => {
+            let len = stack.len();
+            if len < 4 {
+                return Err(Error::Invalid);
+            }
+            let v1 = copy_stack_slot(stack, len - 4)?;
+            let v2 = copy_stack_slot(stack, len - 3)?;
+            push_item(stack, v1)?;
+            push_item(stack, v2)
+        }
+        OP_2ROT => {
+            let len = stack.len();
+            let start = len.checked_sub(6).ok_or(Error::Invalid)?;
+            let tail = stack.as_mut_slice().get_mut(start..len).ok_or(Error::Invalid)?;
+            if tail.len() < 2 {
+                return Err(Error::Invalid);
+            }
+            tail.rotate_left(2);
+            Ok(())
+        }
+        OP_2SWAP => {
+            let len = stack.len();
+            if len < 4 {
+                return Err(Error::Invalid);
+            }
+            swap_slots(stack, len - 4, len - 2)?;
+            swap_slots(stack, len - 3, len - 1)
+        }
+        OP_IFDUP => {
+            let dup = {
+                let top = stack.as_slice().last().ok_or(Error::Invalid)?;
+                if cast_to_bool(top.as_slice()) {
+                    Some(copy_bytes(top.as_slice())?)
+                } else {
+                    None
+                }
+            };
+            if let Some(item) = dup {
+                push_item(stack, item)?;
+            }
+            Ok(())
+        }
+        OP_DEPTH => push_usize_as_num(stack, stack.len()),
+        OP_DROP => {
+            let _ = stack.pop().ok_or(Error::Invalid)?;
+            Ok(())
+        }
+        OP_DUP => {
+            let len = stack.len();
+            if len < 1 {
+                return Err(Error::Invalid);
+            }
+            let top = copy_stack_slot(stack, len - 1)?;
+            push_item(stack, top)
+        }
+        OP_NIP => {
+            let len = stack.len();
+            if len < 2 {
+                return Err(Error::Invalid);
+            }
+            let _ = remove_slot(stack, len - 2)?;
+            Ok(())
+        }
+        OP_OVER => {
+            let len = stack.len();
+            if len < 2 {
+                return Err(Error::Invalid);
+            }
+            let v = copy_stack_slot(stack, len - 2)?;
+            push_item(stack, v)
+        }
+        OP_PICK | OP_ROLL => {
+            if stack.len() < 2 {
+                return Err(Error::Invalid);
+            }
+            let n = {
+                let top = stack.as_slice().last().ok_or(Error::Invalid)?;
+                clamp_to_i32(decode_script_num(
+                    top.as_slice(),
+                    require_minimal,
+                    MAX_SCRIPT_NUM_BYTES,
+                )?)
+            };
+            let _ = stack.pop();
+            if n < 0 {
+                return Err(Error::Invalid);
+            }
+            let offset = n as usize;
+            let len = stack.len();
+            if offset >= len {
+                return Err(Error::Invalid);
+            }
+            let idx = len - 1 - offset;
+            let elem = if opcode == OP_ROLL {
+                remove_slot(stack, idx)?
+            } else {
+                copy_stack_slot(stack, idx)?
+            };
+            push_item(stack, elem)
+        }
+        OP_ROT => {
+            let len = stack.len();
+            if len < 3 {
+                return Err(Error::Invalid);
+            }
+            swap_slots(stack, len - 3, len - 2)?;
+            swap_slots(stack, len - 2, len - 1)
+        }
+        OP_SWAP => {
+            let len = stack.len();
+            if len < 2 {
+                return Err(Error::Invalid);
+            }
+            swap_slots(stack, len - 2, len - 1)
+        }
+        OP_TUCK => {
+            let len = stack.len();
+            if len < 2 {
+                return Err(Error::Invalid);
+            }
+            let top = copy_stack_slot(stack, len - 1)?;
+            insert_slot(stack, len - 2, top)
+        }
+        OP_SIZE => {
+            let top_len = stack.as_slice().last().ok_or(Error::Invalid)?.len();
+            push_usize_as_num(stack, top_len)
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn exec_equal_op(opcode: u8, stack: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    if stack.len() < 2 {
+        return Err(Error::Invalid);
+    }
+    let v2 = stack.pop().ok_or(Error::Invalid)?;
+    let v1 = stack.pop().ok_or(Error::Invalid)?;
+    let equal = v1.as_slice() == v2.as_slice();
+    if opcode == OP_EQUALVERIFY {
+        if !equal {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    push_bool(stack, equal)
+}
+
+fn exec_unary_num(
+    opcode: u8,
+    require_minimal: bool,
+    stack: &mut Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    let n = {
+        let top = stack.as_slice().last().ok_or(Error::Invalid)?;
+        decode_script_num(top.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?
+    };
+    let out = match opcode {
+        OP_1ADD => n.checked_add(1).ok_or(Error::Invalid)?,
+        OP_1SUB => n.checked_sub(1).ok_or(Error::Invalid)?,
+        OP_NEGATE => n.checked_neg().ok_or(Error::Invalid)?,
+        OP_ABS => n.checked_abs().ok_or(Error::Invalid)?,
+        OP_NOT => if n == 0 { 1 } else { 0 },
+        OP_0NOTEQUAL => if n != 0 { 1 } else { 0 },
+        _ => return Err(Error::Invalid),
+    };
+    let _ = stack.pop();
+    push_num(stack, out)
+}
+
+fn exec_binary_num(
+    opcode: u8,
+    require_minimal: bool,
+    stack: &mut Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    let len = stack.len();
+    if len < 2 {
+        return Err(Error::Invalid);
+    }
+    let (n1, n2) = {
+        let s1 = stack.as_slice().get(len - 2).ok_or(Error::Invalid)?;
+        let s2 = stack.as_slice().get(len - 1).ok_or(Error::Invalid)?;
+        let a = decode_script_num(s1.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?;
+        let b = decode_script_num(s2.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?;
+        (a, b)
+    };
+    let out = match opcode {
+        OP_ADD => n1.checked_add(n2).ok_or(Error::Invalid)?,
+        OP_SUB => n1.checked_sub(n2).ok_or(Error::Invalid)?,
+        OP_BOOLAND => if n1 != 0 && n2 != 0 { 1 } else { 0 },
+        OP_BOOLOR => if n1 != 0 || n2 != 0 { 1 } else { 0 },
+        OP_NUMEQUAL | OP_NUMEQUALVERIFY => if n1 == n2 { 1 } else { 0 },
+        OP_NUMNOTEQUAL => if n1 != n2 { 1 } else { 0 },
+        OP_LESSTHAN => if n1 < n2 { 1 } else { 0 },
+        OP_GREATERTHAN => if n1 > n2 { 1 } else { 0 },
+        OP_LESSTHANOREQUAL => if n1 <= n2 { 1 } else { 0 },
+        OP_GREATERTHANOREQUAL => if n1 >= n2 { 1 } else { 0 },
+        OP_MIN => if n1 < n2 { n1 } else { n2 },
+        OP_MAX => if n1 > n2 { n1 } else { n2 },
+        _ => return Err(Error::Invalid),
+    };
+    let _ = stack.pop();
+    let _ = stack.pop();
+    if opcode == OP_NUMEQUALVERIFY {
+        if out == 0 {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    push_num(stack, out)
+}
+
+fn exec_within(require_minimal: bool, stack: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    let len = stack.len();
+    if len < 3 {
+        return Err(Error::Invalid);
+    }
+    let (x, min_v, max_v) = {
+        let sx = stack.as_slice().get(len - 3).ok_or(Error::Invalid)?;
+        let smin = stack.as_slice().get(len - 2).ok_or(Error::Invalid)?;
+        let smax = stack.as_slice().get(len - 1).ok_or(Error::Invalid)?;
+        let a = decode_script_num(sx.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?;
+        let b = decode_script_num(smin.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?;
+        let c = decode_script_num(smax.as_slice(), require_minimal, MAX_SCRIPT_NUM_BYTES)?;
+        (a, b, c)
+    };
+    let within = min_v <= x && x < max_v;
+    let _ = stack.pop();
+    let _ = stack.pop();
+    let _ = stack.pop();
+    push_bool(stack, within)
+}
+
+fn exec_hash_op(opcode: u8, stack: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    let data = stack.pop().ok_or(Error::Invalid)?;
+    let bytes = data.as_slice();
+    let out = match opcode {
+        OP_RIPEMD160 => {
+            let h = legacyhash::ripemd160(bytes);
+            copy_bytes(h.as_slice())?
+        }
+        OP_SHA1 => {
+            let h = legacyhash::sha1(bytes);
+            copy_bytes(h.as_slice())?
+        }
+        OP_SHA256 => {
+            let h = digest::sha256(bytes);
+            copy_bytes(h.as_slice())?
+        }
+        OP_HASH160 => {
+            let h = legacyhash::hash160(bytes);
+            copy_bytes(h.as_slice())?
+        }
+        OP_HASH256 => {
+            let h = digest::sha256d(bytes);
+            copy_bytes(h.as_slice())?
+        }
+        _ => return Err(Error::Invalid),
+    };
+    push_item(stack, out)
+}
+
+fn exec_checksig<'a>(
+    opcode: u8,
+    script: &[u8],
+    flags: u32,
+    ctx: SigContext<'a>,
+    precomputed: Option<&Precomputed<'a>>,
+    stack: &mut Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    let len = stack.len();
+    if len < 2 {
+        return Err(Error::Invalid);
+    }
+    let ok = {
+        let vch_sig = stack.as_slice().get(len - 2).ok_or(Error::Invalid)?;
+        let vch_pubkey = stack.as_slice().get(len - 1).ok_or(Error::Invalid)?;
+        check_signature_encoding(vch_sig.as_slice(), flags)?;
+        check_pubkey_encoding(vch_pubkey.as_slice(), flags)?;
+        ctx.check_sig_with(precomputed, vch_sig.as_slice(), vch_pubkey.as_slice(), script)?
+    };
+    let _ = stack.pop();
+    let _ = stack.pop();
+    if opcode == OP_CHECKSIGVERIFY {
+        if !ok {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    push_bool(stack, ok)
+}
+
+fn exec_checkmultisig<'a>(
+    opcode: u8,
+    script: &[u8],
+    flags: u32,
+    require_minimal: bool,
+    ctx: SigContext<'a>,
+    precomputed: Option<&Precomputed<'a>>,
+    n_op_count: &mut u32,
+    stack: &mut Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    let len = stack.len();
+    let mut i = 1usize;
+    if len < i {
+        return Err(Error::Invalid);
+    }
+    let keys_i32 = {
+        let keys_slot = stack.as_slice().get(len - i).ok_or(Error::Invalid)?;
+        clamp_to_i32(decode_script_num(
+            keys_slot.as_slice(),
+            require_minimal,
+            MAX_SCRIPT_NUM_BYTES,
+        )?)
+    };
+    if keys_i32 < 0 || keys_i32 > (MAX_PUBKEYS_PER_MULTISIG as i32) {
+        return Err(Error::Invalid);
+    }
+    let mut n_keys_count = keys_i32 as u32;
+    *n_op_count = n_op_count.checked_add(n_keys_count).ok_or(Error::Invalid)?;
+    if *n_op_count > MAX_OPS_PER_SCRIPT {
+        return Err(Error::Invalid);
+    }
+
+    i = i.checked_add(1).ok_or(Error::Invalid)?;
+    let mut ikey = i;
+    i = i.checked_add(n_keys_count as usize).ok_or(Error::Invalid)?;
+    if len < i {
+        return Err(Error::Invalid);
+    }
+
+    let sigs_i32 = {
+        let sigs_slot = stack.as_slice().get(len - i).ok_or(Error::Invalid)?;
+        clamp_to_i32(decode_script_num(
+            sigs_slot.as_slice(),
+            require_minimal,
+            MAX_SCRIPT_NUM_BYTES,
+        )?)
+    };
+    if sigs_i32 < 0 || sigs_i32 > keys_i32 {
+        return Err(Error::Invalid);
+    }
+    let mut n_sigs_count = sigs_i32 as u32;
+
+    i = i.checked_add(1).ok_or(Error::Invalid)?;
+    let mut isig = i;
+    i = i.checked_add(n_sigs_count as usize).ok_or(Error::Invalid)?;
+    if len < i {
+        return Err(Error::Invalid);
+    }
+
+    let mut success = true;
+    while success && n_sigs_count > 0 {
+        let sig_idx = len.checked_sub(isig).ok_or(Error::Invalid)?;
+        let key_idx = len.checked_sub(ikey).ok_or(Error::Invalid)?;
+        let vch_sig = stack.as_slice().get(sig_idx).ok_or(Error::Invalid)?;
+        let vch_pubkey = stack.as_slice().get(key_idx).ok_or(Error::Invalid)?;
+
+        check_signature_encoding(vch_sig.as_slice(), flags)?;
+        check_pubkey_encoding(vch_pubkey.as_slice(), flags)?;
+
+        let ok =
+            ctx.check_sig_with(precomputed, vch_sig.as_slice(), vch_pubkey.as_slice(), script)?;
+        if ok {
+            isig = isig.checked_add(1).ok_or(Error::Invalid)?;
+            n_sigs_count = n_sigs_count - 1;
+        }
+        ikey = ikey.checked_add(1).ok_or(Error::Invalid)?;
+        if n_keys_count == 0 {
+            return Err(Error::Invalid);
+        }
+        n_keys_count = n_keys_count - 1;
+        if n_sigs_count > n_keys_count {
+            success = false;
+        }
+    }
+
+    let pop_count = i.checked_sub(1).ok_or(Error::Invalid)?;
+    let new_len = len.checked_sub(pop_count).ok_or(Error::Invalid)?;
+    stack.truncate(new_len);
+
+    // Consume the historical extra dummy element (BIP 62 NULLDUMMY when flagged).
+    let dummy = stack.pop().ok_or(Error::Invalid)?;
+    if (flags & SCRIPT_VERIFY_NULLDUMMY) != 0 && !dummy.is_empty() {
+        return Err(Error::Invalid);
+    }
+
+    if opcode == OP_CHECKMULTISIGVERIFY {
+        if !success {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    push_bool(stack, success)
+}
+
+fn dispatch_exec_op<'a>(
+    opcode: u8,
+    script: &[u8],
+    flags: u32,
+    require_minimal: bool,
+    ctx: SigContext<'a>,
+    precomputed: Option<&Precomputed<'a>>,
+    n_op_count: &mut u32,
+    stack: &mut Vec<Vec<u8>>,
+    altstack: &mut Vec<Vec<u8>>,
+    vf_exec: &mut Vec<bool>,
+) -> Result<(), Error> {
+    if opcode == OP_1NEGATE || (opcode >= OP_1 && opcode <= OP_16) {
+        return push_num(stack, (opcode as i64) - 80);
+    }
+    if opcode >= OP_IF && opcode <= OP_ENDIF {
+        return exec_conditional(opcode, true, stack, vf_exec);
+    }
+    if opcode == OP_NOP {
+        return Ok(());
+    }
+    if opcode == OP_CHECKLOCKTIMEVERIFY {
+        return exec_cltv(flags, require_minimal, ctx, stack);
+    }
+    if opcode == OP_NOP1 || (opcode >= OP_NOP3 && opcode <= OP_NOP10) {
+        if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_NOPS) != 0 {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
+    }
+    if opcode == OP_VERIFY {
+        if top_is_true(stack) {
+            let _ = stack.pop();
+            return Ok(());
+        }
+        return Err(Error::Invalid);
+    }
+    if opcode == OP_RETURN {
+        return Err(Error::Invalid);
+    }
+    if (opcode >= OP_TOALTSTACK && opcode <= OP_TUCK) || opcode == OP_SIZE {
+        return exec_stack_op(opcode, require_minimal, stack, altstack);
+    }
+    if opcode == OP_EQUAL || opcode == OP_EQUALVERIFY {
+        return exec_equal_op(opcode, stack);
+    }
+    if opcode == OP_1ADD
+        || opcode == OP_1SUB
+        || opcode == OP_NEGATE
+        || opcode == OP_ABS
+        || opcode == OP_NOT
+        || opcode == OP_0NOTEQUAL
+    {
+        return exec_unary_num(opcode, require_minimal, stack);
+    }
+    if opcode == OP_ADD
+        || opcode == OP_SUB
+        || (opcode >= OP_BOOLAND && opcode <= OP_MAX)
+    {
+        return exec_binary_num(opcode, require_minimal, stack);
+    }
+    if opcode == OP_WITHIN {
+        return exec_within(require_minimal, stack);
+    }
+    if opcode >= OP_RIPEMD160 && opcode <= OP_HASH256 {
+        return exec_hash_op(opcode, stack);
+    }
+    if opcode == OP_CHECKSIG || opcode == OP_CHECKSIGVERIFY {
+        return exec_checksig(opcode, script, flags, ctx, precomputed, stack);
+    }
+    if opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY {
+        return exec_checkmultisig(
+            opcode,
+            script,
+            flags,
+            require_minimal,
+            ctx,
+            precomputed,
+            n_op_count,
+            stack,
+        );
+    }
+    Err(Error::Invalid)
+}
+
+fn eval_script_with<'a>(
+    script: &[u8],
+    stack: &mut Vec<Vec<u8>>,
+    flags: u32,
+    ctx: SigContext<'a>,
+    precomputed: Option<&Precomputed<'a>>,
+) -> Result<(), Error> {
+    if script.len() > MAX_SCRIPT_SIZE {
+        return Err(Error::Invalid);
+    }
+
+    let mut pc = 0usize;
+    let mut vf_exec: Vec<bool> = Vec::new();
+    let mut altstack: Vec<Vec<u8>> = Vec::new();
+    let mut n_op_count = 0u32;
+    let require_minimal = (flags & SCRIPT_VERIFY_MINIMALDATA) != 0;
+
+    while pc < script.len() {
+        let f_exec = !vf_exec.as_slice().contains(&false);
+
+        let (opcode, push_data) = get_op(script, &mut pc)?;
+        if push_data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+            return Err(Error::Invalid);
+        }
+
+        if opcode > OP_16 {
+            n_op_count = n_op_count.checked_add(1).ok_or(Error::Invalid)?;
+            if n_op_count > MAX_OPS_PER_SCRIPT {
+                return Err(Error::Invalid);
+            }
+        }
+
+        if is_disabled_opcode(opcode) {
+            return Err(Error::Invalid);
+        }
+
+        if f_exec && opcode <= OP_PUSHDATA4 {
+            if require_minimal && !check_minimal_push(push_data, opcode) {
+                return Err(Error::Invalid);
+            }
+            let copied = copy_bytes(push_data)?;
+            push_item(stack, copied)?;
+        } else if f_exec {
+            dispatch_exec_op(
+                opcode,
+                script,
+                flags,
+                require_minimal,
+                ctx,
+                precomputed,
+                &mut n_op_count,
+                stack,
+                &mut altstack,
+                &mut vf_exec,
+            )?;
+        } else if opcode >= OP_IF && opcode <= OP_ENDIF {
+            exec_conditional(opcode, false, stack, &mut vf_exec)?;
+        }
+
+        let total_stack = stack.len().checked_add(altstack.len()).ok_or(Error::Invalid)?;
+        if total_stack > MAX_STACK_SIZE {
+            return Err(Error::Invalid);
+        }
+    }
+
+    if !vf_exec.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+/// Evaluate one script byte slice onto `stack`, enforcing Flux v9.1.0 limits and semantics.
+pub fn eval_script(
+    script: &[u8],
+    stack: &mut Vec<Vec<u8>>,
+    flags: u32,
+    ctx: SigContext<'_>,
+) -> Result<(), Error> {
+    eval_script_with(script, stack, flags, ctx, None)
+}
+
+fn verify_script_with<'a>(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    ctx: SigContext<'a>,
+    precomputed: Option<&Precomputed<'a>>,
+) -> Result<(), Error> {
+    if (flags & SCRIPT_VERIFY_SIGPUSHONLY) != 0 && !is_push_only(script_sig) {
+        return Err(Error::Invalid);
+    }
+
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    eval_script_with(script_sig, &mut stack, flags, ctx, precomputed)?;
+
+    let mut stack_copy = if (flags & SCRIPT_VERIFY_P2SH) != 0 {
+        clone_stack(&stack)?
+    } else {
+        Vec::new()
+    };
+
+    eval_script_with(script_pubkey, &mut stack, flags, ctx, precomputed)?;
+    if !top_is_true(&stack) {
+        return Err(Error::Invalid);
+    }
+
+    if (flags & SCRIPT_VERIFY_P2SH) != 0 && is_p2sh(script_pubkey) {
+        if !is_push_only(script_sig) {
+            return Err(Error::Invalid);
+        }
+        std::mem::swap(&mut stack, &mut stack_copy);
+        let redeem_script = stack.pop().ok_or(Error::Invalid)?;
+        eval_script_with(redeem_script.as_slice(), &mut stack, flags, ctx, precomputed)?;
+        if !top_is_true(&stack) {
+            return Err(Error::Invalid);
+        }
+    }
+
+    if (flags & SCRIPT_VERIFY_CLEANSTACK) != 0 && stack.len() != 1 {
+        return Err(Error::Invalid);
+    }
+
+    Ok(())
+}
+
+/// Full Flux v9.1.0 `VerifyScript` (`interpreter.cpp:1343-1412`) with explicit flags and branch ID.
+pub fn verify_script(
+    raw: &[u8],
+    tx: &Transaction,
+    index: usize,
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    amount: i64,
+    flags: u32,
+    branch_id: u32,
+) -> Result<(), Error> {
+    if (flags & SCRIPT_VERIFY_CLEANSTACK) != 0 && (flags & SCRIPT_VERIFY_P2SH) == 0 {
+        return Err(Error::Malformed);
+    }
+    let precomputed = Precomputed::new(raw, tx)?;
+    let ctx = SigContext {
+        raw,
+        tx,
+        input_index: index,
+        amount,
+        branch_id,
+    };
+    verify_script_with(script_sig, script_pubkey, flags, ctx, Some(&precomputed))
+}
+
+/// Reusable single-transaction transparent script verifier backed by
+/// `//sighash::Precomputed`.
+///
+/// Constructing a `Verifier` validates transaction extents against `raw` and
+/// computes ZIP 143/243 transaction-wide sighash component digests once, then
+/// reuses them across all inputs, `scriptSig`/`scriptPubKey`, P2SH redeem
+/// scripts, and `OP_CHECKMULTISIG` checks for that transaction at `height`.
+/// All fields are private so callers cannot mix mismatched `raw`, `tx`,
+/// `Precomputed`, flags, or consensus branch ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verifier<'a> {
+    raw: &'a [u8],
+    tx: &'a Transaction,
+    precomputed: Precomputed<'a>,
+    height: u32,
+    flags: u32,
+    branch_id: u32,
+    ghost flags_match_height: { flags ≡ specs.block_flags height },
+    ghost branch_matches_height: { branch_id ≡ specs.verifier_branch_id height },
+}
+
+impl<'a> Verifier<'a> {
+    /// Validate transaction extents against `raw`, precompute ZIP 143/243
+    /// sighash component digests once, and bind mainnet block flags and
+    /// consensus branch ID for `height`.
+    pub fn new(raw: &'a [u8], tx: &'a Transaction, height: u32) -> Result<Verifier<'a>, Error>
+        ensures {
+            elim result [
+                | Ok v ↦
+                    (v.height ≡ height)
+                    × (v.flags ≡ specs.block_flags height)
+                    × (v.branch_id ≡ specs.verifier_branch_id height)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let precomputed = Precomputed::new(raw, tx)?;
+        let flags = block_flags(height);
+        let branch_id = params::branch_id(height);
+        Ok(Verifier {
+            raw,
+            tx,
+            precomputed,
+            height,
+            flags,
+            branch_id,
+        })
+    }
+
+    /// Consensus height bound to this verifier.
+    #[total]
+    pub fn height(&self) -> u32
+        ensures { result ≡ self.now.height }
+    {
+        self.height
+    }
+
+    /// Block verification flags bound to this verifier's height.
+    #[total]
+    pub fn flags(&self) -> u32
+        ensures { result ≡ specs.block_flags self.now.height }
+    {
+        self.flags
+    }
+
+    /// Consensus branch ID bound to this verifier's height.
+    #[total]
+    pub fn branch_id(&self) -> u32
+        ensures { result ≡ specs.verifier_branch_id self.now.height }
+    {
+        self.branch_id
+    }
+
+    /// Cached transaction-wide sighash component digests bound to this verifier.
+    #[total]
+    pub fn precomputed(&self) -> &Precomputed<'a> {
+        &self.precomputed
+    }
+
+    /// Verify transparent input `index` of the bound transaction against
+    /// `spent_script` and `amount`, reusing the precomputed sighash digests.
+    pub fn verify_input(
+        &self,
+        index: usize,
+        spent_script: &[u8],
+        amount: i64,
+    ) -> Result<(), Error> {
+        let input = self.tx.inputs.as_slice().get(index).ok_or(Error::Malformed)?;
+        let script_sig = input.script_sig.slice(self.raw).ok_or(Error::Incomplete)?;
+        let ctx = SigContext {
+            raw: self.raw,
+            tx: self.tx,
+            input_index: index,
+            amount,
+            branch_id: self.branch_id,
+        };
+        verify_script_with(
+            script_sig,
+            spent_script,
+            self.flags,
+            ctx,
+            Some(&self.precomputed),
+        )
+    }
+}
+
+/// Verify transparent input `index` of `tx` against `spent_script` and `amount`
+/// using the pinned Flux mainnet block flags (`P2SH | CHECKLOCKTIMEVERIFY` plus
+/// unconditional BIP 66 strict DER) and consensus branch ID for `height`.
+pub fn verify_input(
+    raw: &[u8],
+    tx: &Transaction,
+    index: usize,
+    spent_script: &[u8],
+    amount: i64,
+    height: u32,
+) -> Result<(), Error> {
+    let verifier = Verifier::new(raw, tx, height)?;
+    verifier.verify_input(index, spent_script, amount)
+}
