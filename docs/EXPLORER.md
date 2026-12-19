@@ -11,6 +11,8 @@ bazel-bin/fluxd_rattle serve "$archive" 16124 100 < "$protected_header_file"
 
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
+The server compares the complete authorization value, including the scheme, over 1,024 zero-padded byte positions and checks its length. A mismatch at any position fails authentication. The source uses a fixed iteration count. Machine-level timing has not been measured.
+
 ## Query a running sync
 
 Each command below starts a writer and a loopback HTTP listener in one process. Pick one command. Use a clean absolute directory for a new run or the directory of a previously verified archive to resume. The [network settings](../README.md) are the same as for the corresponding headless commands.
