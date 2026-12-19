@@ -1,6 +1,6 @@
 //! Fair polling of outbound peers. Only durable publication or a new
 //! contiguous replacement prefix in bounded scratch space renews progress.
-use crate::{Download, Link, Progress, archive_config, reject_response};
+use crate::{Download, Link, Progress, archive_config};
 use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
                     epoch, local_link, progress_deadline};
 use crate::outbound::{Dialer, PeerSource};
@@ -183,7 +183,16 @@ impl Pool {
             }
         }
         if self.peers.is_empty() { return Ok(()); }
-        let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
+        let mut selected = None;
+        for _ in 0..self.peers.len() {
+            let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
+            if self.peers.get(index).ok_or(Error::Corrupt)?.header_after <= now {
+                selected = Some(index);
+                break;
+            }
+            self.cursor = self.cursor.wrapping_add(1);
+        }
+        let Some(index) = selected else { return Ok(()); };
         let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
         let id = link.id();
         let end = transport::deadline(Duration::from_millis(HEADER_WAIT_MS))?;
@@ -226,14 +235,20 @@ impl Pool {
     /// If no supplier can fetch a competing root, temporarily set its
     /// uncommitted subtree aside. Never suppress an active-chain ancestor.
     fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
-        if let Some(root) = download.graph.best_branch_root()? {
+        let gap = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
+        let hash = download.queue.block_snapshot(gap).ok_or(Error::Corrupt)?.hash;
+        if matches!(&download.routing, Some(path) if path.lookup(&hash).is_some())
+            && download.graph.lookup(&hash).is_none() {
+            download.graph.defer_absent(&hash, now, HEADER_WAIT_MS)?;
+        } else if let Some(root) = download.graph.best_branch_root()? {
             let _ = download.graph.abandon_branch(&root.header.id, now, HEADER_WAIT_MS)?;
-        } else if download.routing.is_none() {
+        } else {
             return Ok(false);
         }
         self.replacement = None;
         download.retry_from_checked_headers()?;
         self.waiting = None;
+        self.cursor = self.cursor.wrapping_add(1);
         Ok(true)
     }
 
@@ -330,15 +345,24 @@ impl Pool {
                         self.waiting = None;
                         if n == 0 && download.stats().tracked_blocks == 0
                             && link.header_cursor == before {
-                            self.remove(download, index, Error::Incomplete)?;
+                            // Tolerate one delayed overlap. Old replies cannot
+                            // alternate cursors indefinitely or monopolize requests.
+                            link.header_misses = link.header_misses.saturating_add(1);
+                            self.cursor = self.cursor.wrapping_add(1);
+                            if link.header_misses >= 2 {
+                                self.remove(download, index, Error::Incomplete)?;
+                            }
+                        } else {
+                            link.header_misses = 0;
                         }
                     }
                 }
-                Ok(Progress::UnknownParent) => {
+                Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
                     // An unsolicited header can arrive ahead of its parent.
                     // Ask again from a checked locator, keeping the link.
                     if matches!(self.waiting, Some((sender, _)) if sender == id) {
                         self.waiting = None;
+                        link.header_after = now.saturating_add(250);
                         self.cursor = self.cursor.wrapping_add(1);
                     }
                 }
@@ -401,14 +425,7 @@ impl Pool {
         let result = if replace {
             self.replace(download, store)
         } else {
-            match download.commit_batch(store, PUBLICATION_BLOCKS, PUBLICATION_BYTES) {
-                Ok(Some(row)) => {
-                    let size = row.height.checked_sub(next).ok_or(Error::Corrupt)?;
-                    Ok(Step::Published(row, (size as usize).saturating_add(1)))
-                }
-                Ok(None) => Ok(Step::Idle),
-                Err(err) => Err(err),
-            }
+            download.commit_step(store, PUBLICATION_BLOCKS, PUBLICATION_BYTES)
         };
         self.account_local(start)?;
         match result {
@@ -430,7 +447,11 @@ impl Pool {
                 Ok(true)
             }
             Ok(Step::Idle) => Ok(false),
-            Ok(Step::Rejected { sender, hash: _, reason }) => {
+            Ok(Step::Rejected { sender, hash, reason }) => {
+                if reason == Error::Invalid {
+                    download.graph.defer_absent(&hash, self.ticks()?, HEADER_WAIT_MS)?;
+                }
+                self.cursor = self.cursor.wrapping_add(1);
                 self.last_error = reason;
                 self.report.requeued = self.report.requeued.saturating_add(1);
                 for index in 0..self.peers.len() {
@@ -442,15 +463,8 @@ impl Pool {
                 }
                 Ok(false)
             }
-            Err(err) => {
-                // Errors from scratch storage and other local checks have
-                // no connection to the peer that supplied this frame.
-                if replace || !reject_response(err) { return Err(err); }
-                download.require_anchor(store)?;
-                self.last_error = err;
-                self.report.requeued = self.report.requeued.saturating_add(1);
-                Ok(false)
-            }
+            // Local storage errors never identify a remote supplier.
+            Err(err) => Err(err),
         }
     }
 
@@ -522,6 +536,7 @@ impl Pool {
                         frames = 0;
                         continue;
                     }
+                    if download.stats().tracked_blocks == 0 { continue; }
                     // A timeout is retryable. While all eligible suppliers
                     // cool down, continue polling and enforce progress time.
                     if download.queue.frontier_retry_at(now).is_none() {
@@ -803,6 +818,53 @@ fn replacement_test_session(name: &str) -> (SyncSession, Download) {
 
 #[test]
 #[unconfined]
+fn invalid_hinted_child_releases_the_supplier_and_accepts_an_alternate() {
+    let (mut session, mut d) = replacement_test_session("bad-hint");
+    let head = session.store.head().unwrap();
+    let good = d.graph.best().header.id;
+    d.discard_invalid(&good).unwrap();
+    let _ = d.queue.remove_peer(44);
+    let (bad_link, _bad_wire) = crate::tests::pair(501);
+    let (other_link, _other_wire) = crate::tests::pair(502);
+    d.attach(&bad_link).unwrap();
+    d.attach(&other_link).unwrap();
+    session.pool.peers.push(bad_link);
+    session.pool.peers.push(other_link);
+
+    // Compact PoW hints do not check the solution. Keep the body and
+    // Merkle root intact so the ordered writer must issue the rejection.
+    let mut bytes = samples::second_block().unwrap();
+    *bytes.get_mut(1_486).unwrap() ^= 1;
+    let id = block::decode(&bytes).unwrap().header().id;
+    assert_ne!(good, id);
+    assert_eq!(d.enqueue(2, head.tip, id), Ok(true));
+    assert_eq!(d.queue.plan_for_peer(501, 0, 1).unwrap().len(), 1);
+    assert_eq!(d.deliver(501, bytes, 1), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(false));
+    assert_eq!(session.store.head(), Ok(head));
+    assert_eq!(session.pool.report.publications, 0);
+    assert_eq!(session.pool.report.disconnected, 1);
+    assert_eq!(session.pool.peers.first().unwrap().id(), 502);
+    assert!(d.queue.peer_snapshot(501).is_none());
+    assert!(d.graph.admission_deferred(&id));
+    assert!(!d.graph.admission_deferred(&good));
+    assert_eq!(d.stats().tracked_blocks, 0);
+    assert!(d.queue.verify_accounting());
+
+    let alternate = samples::second_block().unwrap();
+    let msg = peer::headers_message(&[alternate.get(..1_487).unwrap().to_vec()]).unwrap();
+    let batch = peer::decode_headers_payload(&msg.payload).unwrap();
+    assert_eq!(d.headers(&msg.payload, &batch, 2_000_000_000), Ok(Progress::Headers(1)));
+    assert_eq!(d.queue.plan_for_peer(502, 10, 1).unwrap().len(), 1);
+    assert_eq!(d.deliver(502, alternate, 11), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert_eq!(session.pool.report.publications, 1);
+    assert_eq!(session.store.head().unwrap().tip, good);
+    assert!(d.queue.verify_accounting());
+}
+
+#[test]
+#[unconfined]
 fn spooled_replacement_releases_memory_without_exposing_the_partial_branch() {
     let (mut session, mut d) = replacement_test_session("swap-stage");
     let initial = session.store.head().unwrap();
@@ -890,6 +952,12 @@ fn competing_work_is_required_before_scratch_and_invalid_children_can_be_replace
     // must not permanently poison a header id.
     d.discard_invalid(&good).unwrap();
     assert!(d.graph.lookup(&good).is_none());
+    assert_eq!(d.graph.defer_absent(&old.tip, 2, 7), Err(Error::Stale));
+    d.graph.defer_absent(&good, 2, 7).unwrap();
+    assert!(d.graph.admission_deferred(&good));
+    assert_eq!(d.graph.expire_abandoned(8), 0);
+    assert_eq!(d.graph.expire_abandoned(9), 1);
+    assert!(!d.graph.admission_deferred(&good));
     assert_eq!(d.connected().header.id, old.tip);
     assert_eq!(d.stats().tracked_blocks, 0);
     d.reset_to(1).unwrap();
