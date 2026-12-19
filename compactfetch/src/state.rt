@@ -1,0 +1,749 @@
+//! Bounded pending compact block reconstruction state machine.
+//!
+//! Maintains at most one pending context per requested block hash, bound to one
+//! `(peer, generation)` and expected ancestry. Rejects wrong peers and stale
+//! generations without disturbing active honest requests, and releases all
+//! retained bytes on completion, fallback, timeout, cancellation, or drift.
+
+use compact::{CompactBlock, LayoutStatus, ShortIdKeys};
+use outcome::Error;
+use std::collections::BTreeMap;
+
+use super::{
+    CompactStep, Config, ExpectedBlock, FallbackReason, FallbackRequest, FetchStats,
+    MAX_BLOCKTXN_PAYLOAD_CAP, MAX_COMPACT_PAYLOAD_CAP, MissingTxnRequest, PendingPhase,
+    PendingSnapshot, SlotExpectation, compactfetch_error, config_is_valid, deadline_expired,
+    era_matches_height, estimate_bandwidth, fits_budget, has_bandwidth_win, missing_count_allowed,
+    verify,
+};
+
+#[derive(Debug, Drop)]
+struct PendingBodyState {
+    cmpct_bytes: Vec<u8>,
+    header_sha256: [u8; 32],
+    total_tx_count: usize,
+    prefilled_count: usize,
+    short_k0: u64,
+    short_k1: u64,
+    requested_indexes: Vec<u16>,
+    short_slots: Vec<SlotExpectation>,
+}
+
+#[derive(Debug, Drop)]
+struct PendingContext {
+    expected: ExpectedBlock,
+    requested_at: u64,
+    deadline: u64,
+    retained_bytes: usize,
+    body: Option<PendingBodyState>,
+}
+
+/// Bounded non-mempool state tracking optional compact block body reconstruction.
+#[derive(Drop)]
+pub struct CompactFetch {
+    config: Config,
+    generation: u64,
+    pending: BTreeMap<[u8; 32], PendingContext>,
+    retained_bytes: usize,
+    completed_all_prefilled: u64,
+    completed_with_blocktxn: u64,
+    fallback_count: u64,
+}
+
+fn sum_prefilled_tx_bytes(cb: &CompactBlock<'_>) -> Option<usize> {
+    let mut sum: usize = 0;
+    for i in 0..cb.prefilled_txn.len() {
+        let raw_tx = cb.prefilled_tx_bytes(i)?;
+        sum = sum.checked_add(raw_tx.len())?;
+    }
+    Some(sum)
+}
+
+fn copy_bytes_fallible(src: &[u8]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok out ↦ length out ≡ length src.now
+          | Err err ↦ specs.is_compactfetch_error err ≡ true
+        ]
+    }
+{
+    let mut out: Vec<u8> = Vec::new();
+    match out.try_reserve_exact(src.len()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    match out.try_extend_from_copies(src) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+fn copy_u16s_fallible(src: &[u16]) -> Result<Vec<u16>, Error>
+    ensures {
+        elim result [
+          | Ok out ↦ length out ≡ length src.now
+          | Err err ↦ specs.is_compactfetch_error err ≡ true
+        ]
+    }
+{
+    let mut out: Vec<u16> = Vec::new();
+    match out.try_reserve_exact(src.len()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    match out.try_extend_from_copies(src) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+fn copy_short_slots_fallible(src: &[compact::ShortSlot]) -> Result<Vec<SlotExpectation>, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_compactfetch_error err ≡ true
+        ]
+    }
+{
+    let mut out: Vec<SlotExpectation> = Vec::new();
+    match out.try_reserve_exact(src.len()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    for slot in src {
+        match out.try_push(SlotExpectation {
+            abs_index: slot.abs_index,
+            short_id: slot.short_id,
+        }) {
+            Ok(()) => {}
+            Err(_) => return Err(Error::Temporary),
+        }
+    }
+    Ok(out)
+}
+
+impl CompactFetch {
+    /// Creates an empty bounded `CompactFetch` state anchored at `initial_generation`.
+    pub fn new(config: Config, initial_generation: u64) -> Result<CompactFetch, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if !config_is_valid(&config) {
+            return Err(Error::Limit);
+        }
+        Ok(CompactFetch {
+            config,
+            generation: initial_generation,
+            pending: BTreeMap::new(),
+            retained_bytes: 0,
+            completed_all_prefilled: 0,
+            completed_with_blocktxn: 0,
+            fallback_count: 0,
+        })
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    pub fn pending_count_for_peer(&self, peer: u64) -> usize {
+        let mut count: usize = 0;
+        for ctx in self.pending.values() {
+            if ctx.expected.peer == peer {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    pub fn stats(&self) -> FetchStats {
+        let mut awaiting_cmpct_blocks: usize = 0;
+        let mut awaiting_blocktxn_blocks: usize = 0;
+        for ctx in self.pending.values() {
+            if ctx.body.is_some() {
+                awaiting_blocktxn_blocks = awaiting_blocktxn_blocks.saturating_add(1);
+            } else {
+                awaiting_cmpct_blocks = awaiting_cmpct_blocks.saturating_add(1);
+            }
+        }
+        FetchStats {
+            generation: self.generation,
+            pending_blocks: self.pending.len(),
+            awaiting_cmpct_blocks,
+            awaiting_blocktxn_blocks,
+            retained_bytes: self.retained_bytes,
+            completed_all_prefilled: self.completed_all_prefilled,
+            completed_with_blocktxn: self.completed_with_blocktxn,
+            fallback_count: self.fallback_count,
+        }
+    }
+
+    pub fn pending_snapshot(&self, block_hash: &[u8; 32]) -> Option<PendingSnapshot> {
+        let ctx = self.pending.get(block_hash)?;
+        match ctx.body.as_ref() {
+            Some(body) => Some(PendingSnapshot {
+                expected: ctx.expected,
+                phase: PendingPhase::AwaitingBlockTxn,
+                header_sha256: Some(body.header_sha256),
+                total_tx_count: body.total_tx_count,
+                prefilled_count: body.prefilled_count,
+                missing_count: body.requested_indexes.len(),
+                retained_bytes: ctx.retained_bytes,
+                requested_at: ctx.requested_at,
+                deadline: ctx.deadline,
+            }),
+            None => Some(PendingSnapshot {
+                expected: ctx.expected,
+                phase: PendingPhase::AwaitingCompactBlock,
+                header_sha256: None,
+                total_tx_count: 0,
+                prefilled_count: 0,
+                missing_count: 0,
+                retained_bytes: ctx.retained_bytes,
+                requested_at: ctx.requested_at,
+                deadline: ctx.deadline,
+            }),
+        }
+    }
+
+    /// Advances to a strictly newer branch generation and purges all stale pending contexts.
+    pub fn advance_generation(&mut self, new_generation: u64) -> Result<usize, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if new_generation <= self.generation {
+            return Err(Error::Stale);
+        }
+        let cleared = self.pending.len();
+        self.pending.clear();
+        self.retained_bytes = 0;
+        self.generation = new_generation;
+        Ok(cleared)
+    }
+
+    /// Registers one specific outbound compact block request (`getdata(MSG_CMPCT_BLOCK = 11)`).
+    ///
+    /// Enforces exact generation match, at most one pending context per block hash,
+    /// global `max_pending_blocks`, and per-peer `max_pending_per_peer`.
+    pub fn register_request(&mut self, expected: ExpectedBlock, now: u64) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if expected.generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if expected.hash == expected.prev {
+            return Err(Error::Malformed);
+        }
+        if self.pending.contains_key(&expected.hash) {
+            return Err(Error::Stale);
+        }
+        if self.pending.len() >= self.config.max_pending_blocks {
+            return Err(Error::Limit);
+        }
+        if self.pending_count_for_peer(expected.peer) >= self.config.max_pending_per_peer {
+            return Err(Error::Limit);
+        }
+        let deadline = now.saturating_add(self.config.compact_timeout_ticks);
+        let ctx = PendingContext {
+            expected,
+            requested_at: now,
+            deadline,
+            retained_bytes: 0,
+            body: None,
+        };
+        match self.pending.try_put(expected.hash, ctx) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Error::Temporary),
+        }
+    }
+
+    fn remove_context(&mut self, block_hash: &[u8; 32]) -> Option<PendingContext> {
+        let ctx = self.pending.remove(block_hash)?;
+        self.retained_bytes = self.retained_bytes.saturating_sub(ctx.retained_bytes);
+        Some(ctx)
+    }
+
+    fn make_fallback(&mut self, expected: ExpectedBlock, reason: FallbackReason) -> CompactStep {
+        self.fallback_count = self.fallback_count.saturating_add(1);
+        CompactStep::FallbackToFullBlock(FallbackRequest {
+            generation: expected.generation,
+            peer: expected.peer,
+            height: expected.height,
+            block_hash: expected.hash,
+            prev: expected.prev,
+            reason,
+        })
+    }
+
+    /// Handles an inbound Flux `cmpctblock` payload from `(peer, generation)` at tick `now`.
+    ///
+    /// Rejects unsolicited blocks, wrong peers, and stale generations without touching
+    /// honest active contexts. Falls back to full-block fetch on duplicate `cmpctblock`,
+    /// short-ID collisions, too many missing transactions, no bandwidth win, byte budget
+    /// pressure, pinned header variant mismatch, or Merkle/structural failure.
+    pub fn on_cmpctblock(
+        &mut self,
+        peer: u64,
+        generation: u64,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<CompactStep, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if payload.len() > MAX_COMPACT_PAYLOAD_CAP {
+            return Err(Error::Limit);
+        }
+        let cb = match compact::decode_cmpctblock(payload) {
+            Ok(cb) => cb,
+            Err(err) => return Err(compactfetch_error(err)),
+        };
+        let (expected, deadline, already_awaiting_blocktxn) = match self.pending.get(&cb.header.id)
+        {
+            Some(ctx) => (ctx.expected, ctx.deadline, ctx.body.is_some()),
+            None => return Err(Error::Stale),
+        };
+        if expected.generation != generation || expected.peer != peer {
+            return Err(Error::Stale);
+        }
+        if deadline_expired(now, deadline) {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::TimedOut));
+        }
+        if cb.header.prev != expected.prev {
+            let _ = self.remove_context(&expected.hash);
+            return Err(Error::Stale);
+        }
+        if !era_matches_height(expected.height, cb.header.is_pon()) {
+            let _ = self.remove_context(&expected.hash);
+            return Err(Error::Malformed);
+        }
+        let Some(header_raw) = cb.header_bytes() else {
+            let _ = self.remove_context(&expected.hash);
+            return Err(Error::Malformed);
+        };
+        let header_sha256 = digest::sha256(header_raw);
+        if let Some(pinned_sha) = expected.expected_header_sha256 {
+            if header_sha256 != pinned_sha {
+                let _ = self.remove_context(&expected.hash);
+                return Ok(self.make_fallback(expected, FallbackReason::HeaderVariantMismatch));
+            }
+        }
+        if already_awaiting_blocktxn {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::DuplicateCompactBlock));
+        }
+        let plan = match compact::plan_compact_block(&cb) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = self.remove_context(&expected.hash);
+                return Err(compactfetch_error(err));
+            }
+        };
+        match plan.status {
+            LayoutStatus::CollisionFallback => {
+                let _ = self.remove_context(&expected.hash);
+                Ok(self.make_fallback(expected, FallbackReason::ShortIdCollision))
+            }
+            LayoutStatus::Complete => {
+                let _ = self.remove_context(&expected.hash);
+                match verify::assemble_and_verify_body(
+                    expected,
+                    header_sha256,
+                    plan.total_tx_count,
+                    &cb,
+                    None,
+                )? {
+                    Ok(reconstructed) => {
+                        self.completed_all_prefilled =
+                            self.completed_all_prefilled.saturating_add(1);
+                        Ok(CompactStep::Reconstructed(reconstructed))
+                    }
+                    Err(reason) => Ok(self.make_fallback(expected, reason)),
+                }
+            }
+            LayoutStatus::MissingTransactions => self.transition_to_blocktxn(
+                expected,
+                header_raw.len(),
+                header_sha256,
+                payload,
+                &cb,
+                plan,
+                now,
+            ),
+        }
+    }
+
+    fn transition_to_blocktxn(
+        &mut self,
+        expected: ExpectedBlock,
+        header_len: usize,
+        header_sha256: [u8; 32],
+        payload: &[u8],
+        cb: &CompactBlock<'_>,
+        plan: compact::CompactPlan,
+        now: u64,
+    ) -> Result<CompactStep, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        let missing_count = plan.missing_indexes.len();
+        if missing_count == 0 || missing_count != plan.short_slots.len() {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        }
+        if !missing_count_allowed(missing_count, self.config.max_missing_txs) {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::TooManyMissing));
+        }
+        if payload.len() > self.config.max_compact_block_bytes
+            || !fits_budget(self.retained_bytes, payload.len(), self.config.max_pending_bytes)
+        {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::ByteBudgetExceeded));
+        }
+        let req_opt = match plan.missing_request() {
+            Ok(opt) => opt,
+            Err(err) => {
+                let _ = self.remove_context(&expected.hash);
+                return Err(compactfetch_error(err));
+            }
+        };
+        let Some(req) = req_opt else {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        };
+        if let Err(err) =
+            compact::check_request_indexes(req.indexes.as_slice(), plan.total_tx_count)
+        {
+            let _ = self.remove_context(&expected.hash);
+            return Err(compactfetch_error(err));
+        }
+        let mut getblocktxn_payload: Vec<u8> = Vec::new();
+        if let Err(err) = compact::encode_getblocktxn(&req, &mut getblocktxn_payload) {
+            let _ = self.remove_context(&expected.hash);
+            return Err(compactfetch_error(err));
+        }
+        let Some(prefilled_tx_bytes) = sum_prefilled_tx_bytes(cb) else {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        };
+        let estimate = match estimate_bandwidth(
+            header_len,
+            plan.total_tx_count,
+            prefilled_tx_bytes,
+            missing_count,
+            getblocktxn_payload.len(),
+        ) {
+            Ok(est) => est,
+            Err(_) => {
+                let _ = self.remove_context(&expected.hash);
+                return Ok(self.make_fallback(expected, FallbackReason::NoBandwidthWin));
+            }
+        };
+        if !has_bandwidth_win(
+            estimate.full_fallback_bytes,
+            estimate.compact_followup_bytes,
+            self.config.min_bandwidth_win_bytes,
+        ) {
+            let _ = self.remove_context(&expected.hash);
+            return Ok(self.make_fallback(expected, FallbackReason::NoBandwidthWin));
+        }
+        let keys = match cb.short_id_keys() {
+            Ok(k) => k,
+            Err(err) => {
+                let _ = self.remove_context(&expected.hash);
+                return Err(compactfetch_error(err));
+            }
+        };
+        let cmpct_bytes = copy_bytes_fallible(payload)?;
+        let stored_indexes = copy_u16s_fallible(req.indexes.as_slice())?;
+        let short_slots = copy_short_slots_fallible(plan.short_slots.as_slice())?;
+        let retain_len = cmpct_bytes.len();
+
+        let Some(ctx_mut) = self.pending.get_mut(&expected.hash) else {
+            return Err(Error::Stale);
+        };
+        ctx_mut.deadline = now.saturating_add(self.config.blocktxn_timeout_ticks);
+        ctx_mut.retained_bytes = retain_len;
+        ctx_mut.body = Some(PendingBodyState {
+            cmpct_bytes,
+            header_sha256,
+            total_tx_count: plan.total_tx_count,
+            prefilled_count: cb.prefilled_txn.len(),
+            short_k0: keys.k0,
+            short_k1: keys.k1,
+            requested_indexes: stored_indexes,
+            short_slots,
+        });
+        self.retained_bytes = self.retained_bytes.saturating_add(retain_len);
+        Ok(CompactStep::RequestMissingTxns(MissingTxnRequest {
+            generation: expected.generation,
+            peer: expected.peer,
+            height: expected.height,
+            block_hash: expected.hash,
+            prev: expected.prev,
+            header_sha256,
+            indexes: req.indexes,
+            getblocktxn_payload,
+            estimate,
+        }))
+    }
+
+    /// Handles an inbound Flux `blocktxn` payload from `(peer, generation)` at tick `now`.
+    ///
+    /// Rejects unsolicited responses, premature responses before `cmpctblock`, wrong peers,
+    /// and stale generations without touching honest active contexts. Binds requested
+    /// indexes, short txids, exact bytes, Merkle root, and structural decode before returning
+    /// untrusted bytes for full verification.
+    pub fn on_blocktxn(
+        &mut self,
+        peer: u64,
+        generation: u64,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<CompactStep, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if payload.len() > MAX_BLOCKTXN_PAYLOAD_CAP {
+            return Err(Error::Limit);
+        }
+        let resp = match compact::decode_blocktxn(payload) {
+            Ok(r) => r,
+            Err(err) => return Err(compactfetch_error(err)),
+        };
+        let (expected, deadline, awaiting_blocktxn) = match self.pending.get(&resp.block_hash) {
+            Some(ctx) => (ctx.expected, ctx.deadline, ctx.body.is_some()),
+            None => return Err(Error::Stale),
+        };
+        if expected.generation != generation || expected.peer != peer || !awaiting_blocktxn {
+            return Err(Error::Stale);
+        }
+        let Some(ctx) = self.remove_context(&expected.hash) else {
+            return Err(Error::Stale);
+        };
+        if deadline_expired(now, deadline) {
+            return Ok(self.make_fallback(expected, FallbackReason::TimedOut));
+        }
+        let Some(body) = ctx.body else {
+            return Err(Error::Stale);
+        };
+        if resp.txn.len() != body.requested_indexes.len()
+            || body.requested_indexes.len() != body.short_slots.len()
+        {
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        }
+        let keys = ShortIdKeys {
+            k0: body.short_k0,
+            k1: body.short_k1,
+        };
+        for i in 0..resp.txn.len() {
+            let Some(tx) = resp.txn.as_slice().get(i) else {
+                return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+            };
+            let Some(slot_exp) = body.short_slots.as_slice().get(i) else {
+                return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+            };
+            let Some(&req_idx) = body.requested_indexes.as_slice().get(i) else {
+                return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+            };
+            if slot_exp.abs_index != req_idx
+                || compact::short_txid(keys, &tx.id) != slot_exp.short_id
+            {
+                return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+            }
+        }
+        let cb = match compact::decode_cmpctblock(body.cmpct_bytes.as_slice()) {
+            Ok(cb) => cb,
+            Err(_) => return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch)),
+        };
+        if cb.header.id != expected.hash || cb.header.prev != expected.prev {
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        }
+        let Some(hdr_raw) = cb.header_bytes() else {
+            return Ok(self.make_fallback(expected, FallbackReason::ContentMismatch));
+        };
+        if digest::sha256(hdr_raw) != body.header_sha256 {
+            return Ok(self.make_fallback(expected, FallbackReason::HeaderVariantMismatch));
+        }
+        match verify::assemble_and_verify_body(
+            expected,
+            body.header_sha256,
+            body.total_tx_count,
+            &cb,
+            Some((
+                &resp,
+                body.requested_indexes.as_slice(),
+                body.short_slots.as_slice(),
+                keys,
+            )),
+        )? {
+            Ok(reconstructed) => {
+                self.completed_with_blocktxn = self.completed_with_blocktxn.saturating_add(1);
+                Ok(CompactStep::Reconstructed(reconstructed))
+            }
+            Err(reason) => Ok(self.make_fallback(expected, reason)),
+        }
+    }
+
+    /// Cancels any pending compact context when a full `block` message arrives first.
+    pub fn on_full_block_delivered(&mut self, block_hash: &[u8; 32]) -> bool {
+        self.remove_context(block_hash).is_some()
+    }
+
+    /// Explicitly cancels a pending compact context and releases its retained bytes.
+    pub fn cancel_block(&mut self, block_hash: &[u8; 32]) -> bool {
+        self.remove_context(block_hash).is_some()
+    }
+
+    /// Records a `notfound` reply from `(peer, generation)` for `block_hash`.
+    /// Wrong peers or stale generations fail with `Error::Stale` without cancelling active work.
+    pub fn on_notfound(
+        &mut self,
+        peer: u64,
+        generation: u64,
+        block_hash: &[u8; 32],
+    ) -> Result<Option<FallbackRequest>, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        let expected = match self.pending.get(block_hash) {
+            Some(ctx) => ctx.expected,
+            None => return Ok(None),
+        };
+        if expected.generation != generation || expected.peer != peer {
+            return Err(Error::Stale);
+        }
+        let _ = self.remove_context(block_hash);
+        self.fallback_count = self.fallback_count.saturating_add(1);
+        Ok(Some(FallbackRequest {
+            generation: expected.generation,
+            peer: expected.peer,
+            height: expected.height,
+            block_hash: expected.hash,
+            prev: expected.prev,
+            reason: FallbackReason::PeerNotFound,
+        }))
+    }
+
+    /// Release retained bodies without allocating a list of fallback requests.
+    /// The download scheduler already holds all outstanding assignments.
+    pub fn discard_peer(&mut self, peer: u64) -> usize {
+        let mut count = 0usize;
+        for _ in 0..self.config.max_pending_per_peer {
+            let mut found = None;
+            for (hash, ctx) in self.pending.iter() {
+                if ctx.expected.peer == peer {
+                    found = Some(*hash);
+                    break;
+                }
+            }
+            let Some(hash) = found else { break; };
+            if self.remove_context(&hash).is_some() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// Drops all pending compact contexts owned by `peer` and returns full-block fallbacks.
+    pub fn remove_peer(&mut self, peer: u64) -> Vec<FallbackRequest> {
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        for (hash_ref, ctx) in self.pending.iter() {
+            if ctx.expected.peer == peer {
+                hashes.push(*hash_ref);
+            }
+        }
+        let mut out: Vec<FallbackRequest> = Vec::with_capacity(hashes.len());
+        for hash_ref in hashes.as_slice() {
+            if let Some(ctx) = self.remove_context(hash_ref) {
+                self.fallback_count = self.fallback_count.saturating_add(1);
+                out.push(FallbackRequest {
+                    generation: ctx.expected.generation,
+                    peer: ctx.expected.peer,
+                    height: ctx.expected.height,
+                    block_hash: ctx.expected.hash,
+                    prev: ctx.expected.prev,
+                    reason: FallbackReason::PeerDisconnected,
+                });
+            }
+        }
+        out
+    }
+
+    /// Expires all pending compact contexts with `now >= deadline` and returns full-block fallbacks.
+    pub fn expire(&mut self, now: u64) -> Vec<FallbackRequest> {
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        for (hash_ref, ctx) in self.pending.iter() {
+            if deadline_expired(now, ctx.deadline) {
+                hashes.push(*hash_ref);
+            }
+        }
+        let mut out: Vec<FallbackRequest> = Vec::with_capacity(hashes.len());
+        for hash_ref in hashes.as_slice() {
+            if let Some(ctx) = self.remove_context(hash_ref) {
+                self.fallback_count = self.fallback_count.saturating_add(1);
+                out.push(FallbackRequest {
+                    generation: ctx.expected.generation,
+                    peer: ctx.expected.peer,
+                    height: ctx.expected.height,
+                    block_hash: ctx.expected.hash,
+                    prev: ctx.expected.prev,
+                    reason: FallbackReason::TimedOut,
+                });
+            }
+        }
+        out
+    }
+}

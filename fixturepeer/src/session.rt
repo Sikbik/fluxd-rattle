@@ -1,10 +1,13 @@
-//! Pure inbound Flux v1 peer protocol state machine built on `//framing` and `//peer`.
+//! Pure inbound Flux v1 peer protocol state machine built on `//framing`, `//peer`,
+//! and `//compact`.
 //!
 //! Handles `version`/`verack`, benign Rust control frames (`sendaddrv2`, `sendheaders`,
 //! `sendcmpct`, `feefilter`, `getaddr`, `addr`, `addrv2`, `inv`, `notfound`, `alert`,
-//! `reject`), `getheaders`, `getdata`, `notfound`, and `ping`/`pong` over an indexed
-//! prefix `Corpus`. Performs no socket I/O and never emits consensus `Error::Invalid`.
+//! `reject`), `getheaders`, `getdata` (`MSG_BLOCK` and `MSG_CMPCT_BLOCK`), `cmpctblock`,
+//! `getblocktxn`, `blocktxn`, `notfound`, and `ping`/`pong` over an indexed prefix
+//! `Corpus`. Performs no socket I/O and never emits consensus `Error::Invalid`.
 
+use compact::SendCmpct;
 use framing::Command;
 use outcome::Error;
 use peer::{EncodedMessage, NetAddr, VersionPayload};
@@ -12,7 +15,7 @@ use std::collections::BTreeMap;
 
 use super::{
     CloseReason, Corpus, FaultKind, MAX_TRACKED_UNKNOWN_HASHES, PeerConfig, PeerMode, ServerPhase,
-    SessionStats, config_valid, sanitize_outcome, server_phase_allows,
+    SessionStats, classify_getdata_inv_kind, config_valid, sanitize_outcome, server_phase_allows,
 };
 
 /// Subversion string advertised by the local loopback fixture peer.
@@ -23,6 +26,8 @@ pub const DEFAULT_SERVER_NONCE: u64 = 0x464c_5558_4649_5831;
 pub const DEFAULT_PING_NONCE: u64 = 0x464c_5558_5049_4e47;
 /// Benign default `feefilter` floor matching `fluxd-rust` relay policy (zatoshis/kB).
 pub const DEFAULT_FEEFILTER_RATE: u64 = 1_000;
+/// Deterministic seed mixed into per-block BIP 152 `cmpctblock` nonces.
+pub const DEFAULT_COMPACT_NONCE_SEED: u64 = 0x464c_5558_434d_5043;
 
 /// Single outbound action scheduled by `PeerSession::on_message`.
 /// Block bodies are referenced by height to avoid duplicating raw block buffers.
@@ -36,12 +41,14 @@ pub enum Reply {
     DelayMs(u64),
 }
 
-/// Builds a 9-byte BIP 152 `sendcmpct` control message (`announce`, `version`).
+/// Builds a 9-byte BIP 152 `sendcmpct` control message (`announce`, `version`) via `//compact`.
 #[total]
 pub fn sendcmpct_message(high_bandwidth: bool, version: u64) -> EncodedMessage {
-    let mut payload = Vec::with_capacity(9);
-    payload.push(if high_bandwidth { 1 } else { 0 });
-    let bytes = version.to_le_bytes();
+    let bytes = compact::encode_sendcmpct_bytes(SendCmpct {
+        high_bandwidth,
+        version,
+    });
+    let mut payload = Vec::with_capacity(compact::SENDCMPCT_PAYLOAD_BYTES);
     payload.extend_from_bytes(bytes.as_slice());
     EncodedMessage {
         command: Command::SendCmpct,
@@ -74,6 +81,13 @@ fn push_reply(out: &mut Vec<Reply>, reply: Reply) -> Result<(), Error> {
     out.try_push(reply).map_err(|_| Error::Temporary)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoundItem {
+    height: u32,
+    compact: bool,
+    attempt: usize,
+}
+
 /// Pure single-connection inbound v1 peer session state machine.
 #[derive(Clone, Debug, Drop, PartialEq, Eq)]
 pub struct PeerSession {
@@ -86,16 +100,20 @@ pub struct PeerSession {
     client_start_height: i32,
     client_wants_addrv2: bool,
     client_prefers_headers: bool,
+    client_sendcmpct: Option<SendCmpct>,
     pending_ping: Option<u64>,
     handshake_frames: usize,
     block_requests: BTreeMap<u32, usize>,
     delivered_blocks: BTreeMap<u32, usize>,
+    compact_requested: BTreeMap<u32, usize>,
+    last_fallback_counts: BTreeMap<u32, usize>,
     unknown_requests: BTreeMap<[u8; 32], usize>,
     bad_body_sent: bool,
     last_headers_count: usize,
     last_notfound_count: usize,
     last_notfound_fault_count: usize,
     last_healthy_after_fault: Option<u32>,
+    last_blocktxn_tx_count: usize,
     stats: SessionStats,
 }
 
@@ -120,16 +138,20 @@ impl PeerSession {
             client_start_height: 0,
             client_wants_addrv2: false,
             client_prefers_headers: false,
+            client_sendcmpct: None,
             pending_ping: None,
             handshake_frames: 0,
             block_requests: BTreeMap::new(),
             delivered_blocks: BTreeMap::new(),
+            compact_requested: BTreeMap::new(),
+            last_fallback_counts: BTreeMap::new(),
             unknown_requests: BTreeMap::new(),
             bad_body_sent: false,
             last_headers_count: 0,
             last_notfound_count: 0,
             last_notfound_fault_count: 0,
             last_healthy_after_fault: None,
+            last_blocktxn_tx_count: 0,
             stats: SessionStats::empty(),
         })
     }
@@ -152,6 +174,10 @@ impl PeerSession {
 
     pub fn client_prefers_headers(&self) -> bool {
         self.client_prefers_headers
+    }
+
+    pub fn client_sendcmpct(&self) -> Option<SendCmpct> {
+        self.client_sendcmpct
     }
 
     pub fn pending_ping(&self) -> Option<u64> {
@@ -237,6 +263,41 @@ impl PeerSession {
         }
     }
 
+    fn record_full_fallback(&mut self, height: u32) -> Result<(), Error> {
+        if !self.mode.uses_compact_blocks() || !self.compact_requested.contains_key(&height) {
+            return Ok(());
+        }
+        let prev = match self.last_fallback_counts.get(&height) {
+            Some(&n) => n,
+            None => 0,
+        };
+        if self
+            .last_fallback_counts
+            .try_put(height, prev.saturating_add(1))
+            .is_err()
+        {
+            return Err(Error::Temporary);
+        }
+        self.stats.full_fallback_blocks_sent =
+            self.stats.full_fallback_blocks_sent.saturating_add(1);
+        Ok(())
+    }
+
+    fn rollback_full_fallback(&mut self, height: u32) {
+        if let Some(count) = self.last_fallback_counts.get_mut(&height) {
+            if *count > 0 {
+                *count = count.saturating_sub(1);
+                self.stats.full_fallback_blocks_sent =
+                    self.stats.full_fallback_blocks_sent.saturating_sub(1);
+            }
+        }
+    }
+
+    fn compact_nonce(&self, height: u32, attempt: usize) -> u64 {
+        let mix = (height as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.config.local_nonce ^ DEFAULT_COMPACT_NONCE_SEED ^ mix ^ (attempt as u64)
+    }
+
     /// Reverts outbound response counters for replies that never completed on the wire
     /// because the client closed the connection mid-batch or mid-delay.
     pub fn rollback_unsent(&mut self, unsent: &[Reply]) {
@@ -249,6 +310,7 @@ impl PeerSession {
                 Reply::BlockHeight(height) => {
                     self.stats.blocks_sent = self.stats.blocks_sent.saturating_sub(1);
                     self.rollback_delivered_height(*height);
+                    self.rollback_full_fallback(*height);
                     if self.last_healthy_after_fault == Some(*height) {
                         self.stats.healthy_after_fault_sent =
                             self.stats.healthy_after_fault_sent.saturating_sub(1);
@@ -262,6 +324,7 @@ impl PeerSession {
                 Reply::PartialBlockHeight { height, .. } => {
                     self.stats.blocks_sent = self.stats.blocks_sent.saturating_sub(1);
                     self.rollback_delivered_height(*height);
+                    self.rollback_full_fallback(*height);
                     self.stats.partial_frames_sent =
                         self.stats.partial_frames_sent.saturating_sub(1);
                     self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
@@ -277,6 +340,24 @@ impl PeerSession {
                             .headers_sent
                             .saturating_sub(self.last_headers_count);
                         self.last_headers_count = 0;
+                    }
+                    Command::CmpctBlock => {
+                        if self.mode.faults_compact_replies() {
+                            self.stats.faulty_cmpctblocks_sent =
+                                self.stats.faulty_cmpctblocks_sent.saturating_sub(1);
+                            self.stats.fault_count = self.stats.fault_count.saturating_sub(1);
+                        } else {
+                            self.stats.cmpctblocks_sent =
+                                self.stats.cmpctblocks_sent.saturating_sub(1);
+                        }
+                    }
+                    Command::BlockTxn => {
+                        self.stats.blocktxn_sent = self.stats.blocktxn_sent.saturating_sub(1);
+                        self.stats.blocktxn_txns_sent = self
+                            .stats
+                            .blocktxn_txns_sent
+                            .saturating_sub(self.last_blocktxn_tx_count);
+                        self.last_blocktxn_tx_count = 0;
                     }
                     Command::NotFound => {
                         self.stats.notfound_sent = self
@@ -296,10 +377,12 @@ impl PeerSession {
                     Command::Ping => {
                         self.stats.pings_sent = self.stats.pings_sent.saturating_sub(1);
                     }
-                    Command::SendAddrV2
-                    | Command::SendHeaders
-                    | Command::SendCmpct
-                    | Command::FeeFilter => {
+                    Command::SendCmpct => {
+                        self.stats.control_frames_sent =
+                            self.stats.control_frames_sent.saturating_sub(1);
+                        self.stats.sendcmpct_sent = self.stats.sendcmpct_sent.saturating_sub(1);
+                    }
+                    Command::SendAddrV2 | Command::SendHeaders | Command::FeeFilter => {
                         self.stats.control_frames_sent =
                             self.stats.control_frames_sent.saturating_sub(1);
                     }
@@ -475,20 +558,25 @@ impl PeerSession {
                 self.phase = ServerPhase::Ready;
                 self.stats.handshake_complete = true;
                 if self.mode.emits_rust_control_frames() {
-                    if peer::cmpheaders_negotiated(self.client_protocol) {
+                    if compact::sendcmpct_negotiated(self.client_protocol) {
                         if let Err(err) =
                             push_reply(&mut replies, Reply::Message(peer::sendheaders_message()))
                         {
                             return self.fail(err);
                         }
+                        let low_bw = SendCmpct::low_bandwidth_v1();
                         if let Err(err) = push_reply(
                             &mut replies,
-                            Reply::Message(sendcmpct_message(false, 1)),
+                            Reply::Message(sendcmpct_message(
+                                low_bw.high_bandwidth,
+                                low_bw.version,
+                            )),
                         ) {
                             return self.fail(err);
                         }
                         self.stats.control_frames_sent =
                             self.stats.control_frames_sent.saturating_add(2);
+                        self.stats.sendcmpct_sent = self.stats.sendcmpct_sent.saturating_add(1);
                     }
                     if let Err(err) = push_reply(
                         &mut replies,
@@ -556,6 +644,8 @@ impl PeerSession {
             Command::Pong => self.handle_pong(payload),
             Command::GetHeaders => self.handle_getheaders(corpus, payload),
             Command::GetData => self.handle_getdata(corpus, payload),
+            Command::GetBlockTxn => self.handle_getblocktxn(corpus, payload),
+            Command::SendCmpct => self.handle_sendcmpct(payload),
             Command::SendHeaders => {
                 if let Err(err) = peer::decode_sendheaders_payload(payload) {
                     return self.fail(err);
@@ -590,8 +680,7 @@ impl PeerSession {
                     self.stats.control_frames_received.saturating_add(1);
                 Ok(Vec::new())
             }
-            Command::SendCmpct
-            | Command::FeeFilter
+            Command::FeeFilter
             | Command::Addr
             | Command::AddrV2
             | Command::Inv
@@ -605,10 +694,110 @@ impl PeerSession {
                 Ok(Vec::new())
             }
             Command::Version | Command::Verack => self.fail(Error::Malformed),
-            Command::Headers | Command::CmpHeaders | Command::Block => {
-                self.fail(Error::Unsupported)
+            Command::Headers
+            | Command::CmpHeaders
+            | Command::Block
+            | Command::CmpctBlock
+            | Command::BlockTxn => self.fail(Error::Unsupported),
+        }
+    }
+
+    fn handle_sendcmpct(&mut self, payload: &[u8]) -> Result<Vec<Reply>, Error> {
+        let msg = match compact::decode_sendcmpct(payload) {
+            Ok(m) => m,
+            Err(err) => return self.fail(err),
+        };
+        self.stats.control_frames_received = self.stats.control_frames_received.saturating_add(1);
+        self.stats.sendcmpct_received = self.stats.sendcmpct_received.saturating_add(1);
+        if msg.is_supported_version() {
+            self.client_sendcmpct = Some(msg);
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_getblocktxn(
+        &mut self,
+        corpus: &Corpus,
+        payload: &[u8],
+    ) -> Result<Vec<Reply>, Error> {
+        if !self.mode.uses_compact_blocks() {
+            return self.fail(Error::Unsupported);
+        }
+        let req = match compact::decode_getblocktxn(payload) {
+            Ok(r) => r,
+            Err(err) => return self.fail(err),
+        };
+        self.stats.getblocktxn_received = self.stats.getblocktxn_received.saturating_add(1);
+        self.stats.getblocktxn_indexes_received = self
+            .stats
+            .getblocktxn_indexes_received
+            .saturating_add(req.indexes.len());
+        self.last_notfound_count = 0;
+        self.last_notfound_fault_count = 0;
+        self.last_blocktxn_tx_count = 0;
+
+        let mut replies: Vec<Reply> = Vec::new();
+        let Some(height) = corpus.height_of(&req.block_hash) else {
+            let nf = match peer::notfound_blocks_message(&[req.block_hash]) {
+                Ok(m) => m,
+                Err(err) => return self.fail(err),
+            };
+            if let Err(err) = push_reply(&mut replies, Reply::Message(nf)) {
+                return self.fail(err);
+            }
+            self.stats.notfound_sent = self.stats.notfound_sent.saturating_add(1);
+            self.last_notfound_count = 1;
+            return Ok(replies);
+        };
+
+        if !self.compact_requested.contains_key(&height) {
+            if self.compact_requested.try_put(height, 1).is_err() {
+                return self.fail(Error::Temporary);
             }
         }
+
+        if self.mode.faults_compact_replies() {
+            if let Err(err) = corpus.validate_getblocktxn_indexes(height, req.indexes.as_slice()) {
+                return self.fail(err);
+            }
+            let nf = match peer::notfound_blocks_message(&[req.block_hash]) {
+                Ok(m) => m,
+                Err(err) => return self.fail(err),
+            };
+            if let Err(err) = push_reply(&mut replies, Reply::Message(nf)) {
+                return self.fail(err);
+            }
+            self.stats.notfound_sent = self.stats.notfound_sent.saturating_add(1);
+            self.last_notfound_count = 1;
+            self.last_notfound_fault_count = 1;
+            self.stats.fault_triggered = true;
+            self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+            return Ok(replies);
+        }
+
+        if self.stats.blocktxn_sent >= self.config.max_outbound_blocks {
+            return self.fail(Error::Limit);
+        }
+        let bt_payload = match corpus.blocktxn_bytes(height, req.indexes.as_slice()) {
+            Ok(bytes) => bytes,
+            Err(err) => return self.fail(err),
+        };
+        if let Err(err) = push_reply(
+            &mut replies,
+            Reply::Message(EncodedMessage {
+                command: Command::BlockTxn,
+                payload: bt_payload,
+            }),
+        ) {
+            return self.fail(err);
+        }
+        self.stats.blocktxn_sent = self.stats.blocktxn_sent.saturating_add(1);
+        self.stats.blocktxn_txns_sent = self
+            .stats
+            .blocktxn_txns_sent
+            .saturating_add(req.indexes.len());
+        self.last_blocktxn_tx_count = req.indexes.len();
+        Ok(replies)
     }
 
     fn handle_ping(&mut self, payload: &[u8]) -> Result<Vec<Reply>, Error> {
@@ -743,79 +932,154 @@ impl PeerSession {
         if item_count > self.config.max_getdata_items {
             return self.fail(Error::Limit);
         }
-        let hashes = match peer::decode_getdata_blocks(payload) {
-            Ok(h) => h,
+        let items = match framing::decode_inv_payload(payload) {
+            Ok(v) => v,
             Err(err) => return self.fail(err),
         };
+
+        let compact_enabled = self.mode.uses_compact_blocks();
+        let mut full_item_count: usize = 0;
+        let mut cmpct_item_count: usize = 0;
+        for item in items.as_slice() {
+            match classify_getdata_inv_kind(item.kind, compact_enabled) {
+                Ok(Some(_)) => {
+                    if item.kind == compact::INV_TYPE_CMPCT_BLOCK {
+                        cmpct_item_count = cmpct_item_count.saturating_add(1);
+                    } else {
+                        full_item_count = full_item_count.saturating_add(1);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => return self.fail(err),
+            }
+        }
+
+        let block_item_count = full_item_count.saturating_add(cmpct_item_count);
         self.stats.getdata_received = self.stats.getdata_received.saturating_add(1);
         self.stats.getdata_items_received = self
             .stats
             .getdata_items_received
-            .saturating_add(hashes.len());
+            .saturating_add(block_item_count);
+        self.stats.full_getdata_items = self
+            .stats
+            .full_getdata_items
+            .saturating_add(full_item_count);
+        self.stats.cmpct_getdata_items = self
+            .stats
+            .cmpct_getdata_items
+            .saturating_add(cmpct_item_count);
         self.last_notfound_count = 0;
         self.last_notfound_fault_count = 0;
         self.last_healthy_after_fault = None;
+        self.last_fallback_counts.clear();
 
-        let mut seen: BTreeMap<[u8; 32], bool> = BTreeMap::new();
-        let mut found_heights: Vec<u32> = Vec::new();
+        let mut seen_full: BTreeMap<[u8; 32], bool> = BTreeMap::new();
+        let mut seen_cmpct: BTreeMap<[u8; 32], bool> = BTreeMap::new();
+        let mut found_items: Vec<FoundItem> = Vec::new();
         let mut missing_hashes: Vec<[u8; 32]> = Vec::new();
         let mut fault_notfound_count: usize = 0;
 
-        for hash in hashes.as_slice() {
-            if seen.contains_key(hash) {
+        for item in items.as_slice() {
+            let Ok(Some(serve_compact)) = classify_getdata_inv_kind(item.kind, compact_enabled)
+            else {
+                continue;
+            };
+            let is_dup = if serve_compact {
+                seen_cmpct.contains_key(&item.hash)
+            } else {
+                seen_full.contains_key(&item.hash)
+            };
+            if is_dup {
                 self.stats.duplicate_getdata_items =
                     self.stats.duplicate_getdata_items.saturating_add(1);
                 continue;
             }
-            if seen.try_put(*hash, true).is_err() {
+            if serve_compact {
+                if seen_cmpct.try_put(item.hash, true).is_err() {
+                    return self.fail(Error::Temporary);
+                }
+            } else if seen_full.try_put(item.hash, true).is_err() {
                 return self.fail(Error::Temporary);
             }
-            match corpus.height_of(hash) {
+
+            match corpus.height_of(&item.hash) {
                 Some(height) => {
-                    let prev_reqs = match self.block_requests.get(&height) {
-                        Some(&n) => n,
-                        None => 0,
-                    };
-                    if prev_reqs > 0 {
-                        self.stats.retried_block_requests =
-                            self.stats.retried_block_requests.saturating_add(1);
-                    }
-                    if self
-                        .block_requests
-                        .try_put(height, prev_reqs.saturating_add(1))
-                        .is_err()
-                    {
-                        return self.fail(Error::Temporary);
-                    }
-                    let force_notfound = match self.config.fault.kind {
-                        FaultKind::NotFoundAll => true,
-                        FaultKind::NotFoundHeight => height == self.config.fault.target_height,
-                        FaultKind::NoFault
-                        | FaultKind::BadBodyThenHealthy
-                        | FaultKind::DropMidBlock
-                        | FaultKind::DelayRequest
-                        | FaultKind::PartialFrameRetry => false,
-                    };
-                    if force_notfound {
-                        if missing_hashes.try_push(*hash).is_err() {
+                    if serve_compact {
+                        let prev_reqs = match self.compact_requested.get(&height) {
+                            Some(&n) => n,
+                            None => 0,
+                        };
+                        if prev_reqs > 0 {
+                            self.stats.retried_block_requests =
+                                self.stats.retried_block_requests.saturating_add(1);
+                        }
+                        let attempt = prev_reqs.saturating_add(1);
+                        if self.compact_requested.try_put(height, attempt).is_err() {
                             return self.fail(Error::Temporary);
                         }
-                        fault_notfound_count = fault_notfound_count.saturating_add(1);
-                    } else if found_heights.try_push(height).is_err() {
-                        return self.fail(Error::Temporary);
+                        if found_items
+                            .try_push(FoundItem {
+                                height,
+                                compact: true,
+                                attempt,
+                            })
+                            .is_err()
+                        {
+                            return self.fail(Error::Temporary);
+                        }
+                    } else {
+                        let prev_reqs = match self.block_requests.get(&height) {
+                            Some(&n) => n,
+                            None => 0,
+                        };
+                        if prev_reqs > 0 {
+                            self.stats.retried_block_requests =
+                                self.stats.retried_block_requests.saturating_add(1);
+                        }
+                        if self
+                            .block_requests
+                            .try_put(height, prev_reqs.saturating_add(1))
+                            .is_err()
+                        {
+                            return self.fail(Error::Temporary);
+                        }
+                        let force_notfound = match self.config.fault.kind {
+                            FaultKind::NotFoundAll => true,
+                            FaultKind::NotFoundHeight => height == self.config.fault.target_height,
+                            FaultKind::NoFault
+                            | FaultKind::BadBodyThenHealthy
+                            | FaultKind::DropMidBlock
+                            | FaultKind::DelayRequest
+                            | FaultKind::PartialFrameRetry => false,
+                        };
+                        if force_notfound {
+                            if missing_hashes.try_push(item.hash).is_err() {
+                                return self.fail(Error::Temporary);
+                            }
+                            fault_notfound_count = fault_notfound_count.saturating_add(1);
+                        } else if found_items
+                            .try_push(FoundItem {
+                                height,
+                                compact: false,
+                                attempt: 0,
+                            })
+                            .is_err()
+                        {
+                            return self.fail(Error::Temporary);
+                        }
                     }
                 }
                 None => {
-                    if let Some(count) = self.unknown_requests.get_mut(hash) {
+                    if let Some(count) = self.unknown_requests.get_mut(&item.hash) {
                         self.stats.retried_block_requests =
                             self.stats.retried_block_requests.saturating_add(1);
                         *count = count.saturating_add(1);
                     } else if self.unknown_requests.len() < MAX_TRACKED_UNKNOWN_HASHES {
-                        if self.unknown_requests.try_put(*hash, 1).is_err() {
+                        if self.unknown_requests.try_put(item.hash, 1).is_err() {
                             return self.fail(Error::Temporary);
                         }
                     }
-                    if missing_hashes.try_push(*hash).is_err() {
+                    if missing_hashes.try_push(item.hash).is_err() {
                         return self.fail(Error::Temporary);
                     }
                 }
@@ -823,15 +1087,15 @@ impl PeerSession {
         }
 
         if self.mode.reverses_getdata_batches() {
-            found_heights.reverse();
+            found_items.reverse();
         }
 
         let mut drop_at: Option<(usize, u32)> = None;
         if matches!(self.config.fault.kind, FaultKind::DropMidBlock) {
             let mut idx: usize = 0;
-            for &height in found_heights.as_slice() {
-                if height == self.config.fault.target_height {
-                    drop_at = Some((idx, height));
+            for &item in found_items.as_slice() {
+                if !item.compact && item.height == self.config.fault.target_height {
+                    drop_at = Some((idx, item.height));
                     break;
                 }
                 let Some(next) = idx.checked_add(1) else {
@@ -842,18 +1106,28 @@ impl PeerSession {
         }
 
         let deliver_slice = match drop_at {
-            Some((idx, _)) => match found_heights.as_slice().get(..idx) {
+            Some((idx, _)) => match found_items.as_slice().get(..idx) {
                 Some(slice) => slice,
                 None => return self.fail(Error::Corrupt),
             },
-            None => found_heights.as_slice(),
+            None => found_items.as_slice(),
         };
 
-        let Some(sent_blocks) = self
+        let Some(full_total) = self
             .stats
             .blocks_sent
             .checked_add(self.stats.bad_blocks_sent)
         else {
+            return self.fail(Error::Limit);
+        };
+        let Some(cmpct_total) = self
+            .stats
+            .cmpctblocks_sent
+            .checked_add(self.stats.faulty_cmpctblocks_sent)
+        else {
+            return self.fail(Error::Limit);
+        };
+        let Some(sent_blocks) = full_total.checked_add(cmpct_total) else {
             return self.fail(Error::Limit);
         };
         let Some(next_blocks) = sent_blocks.checked_add(deliver_slice.len()) else {
@@ -894,7 +1168,46 @@ impl PeerSession {
             self.stats.fault_count = self.stats.fault_count.saturating_add(1);
         }
 
-        for &height in deliver_slice {
+        for &item in deliver_slice {
+            if item.compact {
+                let nonce = self.compact_nonce(item.height, item.attempt);
+                if self.mode.faults_compact_replies() {
+                    let cb_payload = match corpus.faulty_compact_block_bytes(item.height, nonce) {
+                        Ok(bytes) => bytes,
+                        Err(err) => return self.fail(err),
+                    };
+                    if let Err(err) = push_reply(
+                        &mut replies,
+                        Reply::Message(EncodedMessage {
+                            command: Command::CmpctBlock,
+                            payload: cb_payload,
+                        }),
+                    ) {
+                        return self.fail(err);
+                    }
+                    self.stats.faulty_cmpctblocks_sent =
+                        self.stats.faulty_cmpctblocks_sent.saturating_add(1);
+                    self.stats.fault_triggered = true;
+                    self.stats.fault_count = self.stats.fault_count.saturating_add(1);
+                } else {
+                    let cb_payload = match corpus.compact_block_bytes(item.height, nonce) {
+                        Ok(bytes) => bytes,
+                        Err(err) => return self.fail(err),
+                    };
+                    if let Err(err) = push_reply(
+                        &mut replies,
+                        Reply::Message(EncodedMessage {
+                            command: Command::CmpctBlock,
+                            payload: cb_payload,
+                        }),
+                    ) {
+                        return self.fail(err);
+                    }
+                    self.stats.cmpctblocks_sent = self.stats.cmpctblocks_sent.saturating_add(1);
+                }
+                continue;
+            }
+            let height = item.height;
             if matches!(self.config.fault.kind, FaultKind::BadBodyThenHealthy)
                 && height == self.config.fault.target_height
             {
@@ -910,6 +1223,9 @@ impl PeerSession {
                     if let Err(err) = self.record_healthy_delivery(height) {
                         return self.fail(err);
                     }
+                    if let Err(err) = self.record_full_fallback(height) {
+                        return self.fail(err);
+                    }
                     self.stats.healthy_after_fault_sent =
                         self.stats.healthy_after_fault_sent.saturating_add(1);
                     self.last_healthy_after_fault = Some(height);
@@ -918,9 +1234,13 @@ impl PeerSession {
                     }
                 }
             } else if matches!(self.config.fault.kind, FaultKind::PartialFrameRetry)
-                && self.stats.partial_frames_sent == 0 && height == self.config.fault.target_height
+                && self.stats.partial_frames_sent == 0
+                && height == self.config.fault.target_height
             {
                 if let Err(err) = self.record_healthy_delivery(height) {
+                    return self.fail(err);
+                }
+                if let Err(err) = self.record_full_fallback(height) {
                     return self.fail(err);
                 }
                 self.stats.partial_frames_sent = self.stats.partial_frames_sent.saturating_add(1);
@@ -937,6 +1257,9 @@ impl PeerSession {
                 }
             } else {
                 if let Err(err) = self.record_healthy_delivery(height) {
+                    return self.fail(err);
+                }
+                if let Err(err) = self.record_full_fallback(height) {
                     return self.fail(err);
                 }
                 if let Err(err) = push_reply(&mut replies, Reply::BlockHeight(height)) {
