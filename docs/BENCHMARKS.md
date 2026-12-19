@@ -54,6 +54,16 @@ The runner refuses an existing output directory. Use a target between 1 and 5,50
 
 These trials compare Rattle revisions or settings under a fixed workload. The pinned Rust mainnet daemon filters loopback peers, attempts seed discovery and initializes a wallet in its RPC build. Its shielded verifier also skips historical PHGR proof checks. These differences prevent a matched end-to-end Rust comparison with this fixture and these operating constraints. The Rust state rows remain useful for checking the result.
 
+## Isolate request scheduling
+
+Run the same client in `full` mode with one fixture peer. First use `default`, then repeat with `delay:25`. The delay is 25 ms before each header or body request group is served on loopback. This models peer processing time. Public network latency and bandwidth can differ substantially.
+
+```sh
+bazel-bin/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
+```
+
+With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `receipts.flx` and `records.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
+
 ## Separate workloads
 
 | Experiment | What it isolates | Required observations |
