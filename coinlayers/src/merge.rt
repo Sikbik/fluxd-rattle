@@ -1,18 +1,24 @@
 //! Validated multi-layer disk opening and bounded O(K) K-way cursor merge
-//! primitives over `coinfile::DiskRun` and `coinfile::DiskRunCursor`.
+//! primitives over `coinfile::DiskRun` and `coinfile::LoadedPage` with explicit
+//! pre-allocation aggregate resident page RAM accounting.
 
 ghost { from Rattle.outcome.types use Invalid };
 
-use coinfile::{DiskRun, DiskRunCursor, OwnedEntry, RunPaths};
-use coinpage::{EntryKind, MIN_INDEX_BYTES, compare_outpoint};
+use coinfile::{DiskRun, LoadedPage, OwnedEntry, RunPaths};
+use coinpage::{
+    EntryKind, EntryView, IndexLowerBound, MIN_INDEX_BYTES, RunIdentity, compare_outpoint,
+    txid_gap_skippable,
+};
 use outcome::Error;
 use utxo::OutPoint;
 
 use crate::rules::{
     LayerDescriptor, LayerLimits, SnapshotIdentity, check_aggregate_index_bytes,
-    check_layer_continuity, check_layer_membership, check_layer_order_pair, check_manifest_binding,
-    check_receipt_consistency, check_stack_coverage, checked_add_u64, checked_sub_u64,
-    checked_sub_usize, min_usize, paths_disjoint,
+    check_aggregate_page_bytes, check_full_scan_bound, check_layer_continuity,
+    check_layer_membership, check_layer_order_pair, check_manifest_binding,
+    check_receipt_consistency, check_stack_coverage, check_total_page_bytes_limit,
+    checked_add_u64, checked_add_usize, checked_sub_u64, checked_sub_usize, min_usize,
+    paths_disjoint,
 };
 
 /// One opened, receipt-verified immutable disk run layer inside a `DiskSnapshot`.
@@ -75,9 +81,351 @@ fn push_opened_layer(out: &mut Vec<OpenedLayer>, layer: OpenedLayer) -> Result<(
     }
 }
 
+/// Tracks live resident `LoadedPage` bytes across simultaneous per-run cursors
+/// against explicit per-page (`max_page_bytes`) and aggregate (`max_total_page_bytes`)
+/// ceilings before every page allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageBudget {
+    used_bytes: usize,
+    max_page_bytes: usize,
+    max_total_page_bytes: usize,
+}
+
+impl PageBudget {
+    #[total]
+    pub(crate) fn new(
+        max_page_bytes: usize,
+        max_total_page_bytes: usize,
+    ) -> Result<PageBudget, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_total_page_bytes_limit(max_page_bytes, max_total_page_bytes)?;
+        Ok(PageBudget {
+            used_bytes: 0,
+            max_page_bytes,
+            max_total_page_bytes,
+        })
+    }
+
+    #[total]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[total]
+    pub(crate) fn max_total_page_bytes(&self) -> usize {
+        self.max_total_page_bytes
+    }
+
+    #[total]
+    pub(crate) fn check_fit(&self, next_page_bytes: u32) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_aggregate_page_bytes(
+            self.used_bytes,
+            next_page_bytes,
+            self.max_page_bytes,
+            self.max_total_page_bytes,
+        )
+    }
+
+    #[total]
+    pub(crate) fn commit(&mut self, next_used: usize) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if next_used > self.max_total_page_bytes {
+            return Err(Error::Limit);
+        }
+        self.used_bytes = next_used;
+        Ok(())
+    }
+
+    #[total]
+    pub(crate) fn release(&mut self, page_bytes: usize) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.used_bytes = checked_sub_usize(self.used_bytes, page_bytes, Error::Corrupt)?;
+        Ok(())
+    }
+}
+
+/// Budget-tracked sorted cursor over one `DiskRun`, retaining at most ONE verified
+/// `LoadedPage` in RAM at a time and checking validated page byte sizes against
+/// `PageBudget` BEFORE every allocation.
+#[derive(Drop)]
+pub(crate) struct LayerCursor<'a> {
+    run: &'a DiskRun,
+    expected: RunIdentity,
+    page_idx: usize,
+    page_count: usize,
+    page: Option<LoadedPage>,
+    page_bytes: usize,
+    slot_idx: usize,
+    txid_bound: Option<[u8; 32]>,
+}
+
+impl<'a> LayerCursor<'a> {
+    #[total]
+    fn empty(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        txid_bound: Option<[u8; 32]>,
+    ) -> LayerCursor<'a> {
+        let page_count = run.page_count();
+        LayerCursor {
+            run,
+            expected,
+            page_idx: page_count,
+            page_count,
+            page: None,
+            page_bytes: 0,
+            slot_idx: 0,
+            txid_bound,
+        }
+    }
+
+    #[total]
+    fn exhaust(&mut self, budget: &mut PageBudget) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let released = self.page_bytes;
+        self.page = None;
+        self.page_bytes = 0;
+        self.page_idx = self.page_count;
+        self.slot_idx = 0;
+        if released > 0 {
+            budget.release(released)?;
+        }
+        Ok(())
+    }
+
+    /// Position a budgeted cursor at entry 0 of page 0 (or exhausted if the run is empty).
+    #[unconfined]
+    pub(crate) fn from_start(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        run.verify_expected(&expected)?;
+        let page_count = run.page_count();
+        if page_count == 0 {
+            return Ok(LayerCursor::empty(run, expected, None));
+        }
+        let first_idx = run.entry_at(0)?;
+        if first_idx.page_no != 0 {
+            return Err(Error::Corrupt);
+        }
+        let next_used = budget.check_fit(first_idx.byte_len)?;
+        let loaded = run.load_page(&expected, &first_idx)?;
+        let page_bytes = first_idx.byte_len as usize;
+        if loaded.bytes().len() != page_bytes || loaded.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        budget.commit(next_used)?;
+        Ok(LayerCursor {
+            run,
+            expected,
+            page_idx: 0,
+            page_count,
+            page: Some(loaded),
+            page_bytes,
+            slot_idx: 0,
+            txid_bound: None,
+        })
+    }
+
+    /// Position a budgeted cursor at the smallest entry `>= target` (optionally restricted
+    /// to entries matching `txid_bound`), checking validated page size BEFORE loading.
+    #[unconfined]
+    pub(crate) fn seek_lower_bound(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        target: &OutPoint,
+        txid_bound: Option<[u8; 32]>,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let located = match txid_bound {
+            Some(tx) => {
+                if target.txid != tx {
+                    return Err(Error::Malformed);
+                }
+                run.locate_txid_lower_bound(&expected, &tx, target.index)?
+            }
+            None => run.locate_lower_bound(&expected, target)?,
+        };
+        let (entry, in_gap) = match located {
+            IndexLowerBound::Absent(_) => {
+                return Ok(LayerCursor::empty(run, expected, txid_bound));
+            }
+            IndexLowerBound::Page { entry, in_gap } => (entry, in_gap),
+        };
+        let page_count = run.page_count();
+        let page_idx = entry.page_no as usize;
+        if page_idx >= page_count {
+            return Err(Error::Corrupt);
+        }
+        let next_used = budget.check_fit(entry.byte_len)?;
+        let loaded = run.load_page(&expected, &entry)?;
+        let page_bytes = entry.byte_len as usize;
+        if loaded.bytes().len() != page_bytes || loaded.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let slot_idx = if in_gap {
+            0
+        } else {
+            loaded.lower_bound_index(target)?
+        };
+        if slot_idx >= loaded.entry_count() {
+            return Err(Error::Corrupt);
+        }
+        let key = loaded.key_at(slot_idx)?;
+        if compare_outpoint(&key, target).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = txid_bound {
+            if key.txid != tx {
+                return Ok(LayerCursor::empty(run, expected, txid_bound));
+            }
+        }
+        budget.commit(next_used)?;
+        Ok(LayerCursor {
+            run,
+            expected,
+            page_idx,
+            page_count,
+            page: Some(loaded),
+            page_bytes,
+            slot_idx,
+            txid_bound,
+        })
+    }
+
+    #[unconfined]
+    pub(crate) fn seek_txid_lower_bound(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let target = OutPoint::new(*txid, start_index);
+        LayerCursor::seek_lower_bound(run, expected, &target, Some(*txid), budget)
+    }
+
+    #[total]
+    pub(crate) fn is_active(&self) -> bool {
+        self.page.is_some()
+    }
+
+    #[total]
+    pub(crate) fn current_key(&self) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.key_at(self.slot_idx)?))
+    }
+
+    #[total]
+    pub(crate) fn current_view(&self) -> Result<Option<EntryView<'_>>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.entry_at(self.slot_idx)?))
+    }
+
+    #[total]
+    pub(crate) fn current_owned(&self) -> Result<Option<OwnedEntry>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.owned_entry_at(self.slot_idx)?))
+    }
+
+    /// Advance by one entry, dropping the old `LoadedPage` and releasing its bytes
+    /// from `budget` BEFORE checking and allocating any next page.
+    #[unconfined]
+    pub(crate) fn advance(&mut self, budget: &mut PageBudget) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (prev_key, entry_count) = match self.page.as_ref() {
+            Some(page) => (page.key_at(self.slot_idx)?, page.entry_count()),
+            None => return Ok(()),
+        };
+        let next_slot = checked_add_usize(self.slot_idx, 1, Error::Corrupt)?;
+        if next_slot < entry_count {
+            let next_key = match self.page.as_ref() {
+                Some(page) => page.key_at(next_slot)?,
+                None => return Err(Error::Corrupt),
+            };
+            if !compare_outpoint(&prev_key, &next_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+            if let Some(tx) = self.txid_bound {
+                if next_key.txid != tx {
+                    self.exhaust(budget)?;
+                    return Ok(());
+                }
+            }
+            self.slot_idx = next_slot;
+            return Ok(());
+        }
+
+        let next_page = checked_add_usize(self.page_idx, 1, Error::Corrupt)?;
+        self.exhaust(budget)?;
+        if next_page >= self.page_count {
+            return Ok(());
+        }
+        let next_idx = self.run.entry_at(next_page)?;
+        if (next_idx.page_no as usize) != next_page {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_idx.min_key.txid < tx {
+                return Err(Error::Corrupt);
+            }
+            if txid_gap_skippable(next_idx.min_key.txid > tx) {
+                return Ok(());
+            }
+        }
+        let next_used = budget.check_fit(next_idx.byte_len)?;
+        let loaded = self.run.load_page(&self.expected, &next_idx)?;
+        let next_page_bytes = next_idx.byte_len as usize;
+        if loaded.bytes().len() != next_page_bytes || loaded.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let next_key = loaded.key_at(0)?;
+        if !compare_outpoint(&prev_key, &next_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_key.txid != tx {
+                return Ok(());
+            }
+        }
+        budget.commit(next_used)?;
+        self.page_idx = next_page;
+        self.page = Some(loaded);
+        self.page_bytes = next_page_bytes;
+        self.slot_idx = 0;
+        Ok(())
+    }
+}
+
 #[total]
 pub(crate) fn reserve_cursors<'a>(
-    out: &mut Vec<DiskRunCursor<'a>>,
+    out: &mut Vec<LayerCursor<'a>>,
     additional: usize,
 ) -> Result<(), Error>
     ensures keeps { out.new ≡ out.old }
@@ -91,8 +439,8 @@ pub(crate) fn reserve_cursors<'a>(
 
 #[total]
 pub(crate) fn push_cursor<'a>(
-    out: &mut Vec<DiskRunCursor<'a>>,
-    cursor: DiskRunCursor<'a>,
+    out: &mut Vec<LayerCursor<'a>>,
+    cursor: LayerCursor<'a>,
 ) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
@@ -111,10 +459,12 @@ pub(crate) fn open_validated_layers(
     manifest_identity: &SnapshotIdentity,
     descriptors: &[LayerDescriptor],
     limits: LayerLimits,
+    max_total_page_bytes: usize,
 ) -> Result<ValidatedLayers, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
     limits.validate()?;
+    check_total_page_bytes_limit(limits.max_page_bytes, max_total_page_bytes)?;
     check_manifest_binding(
         manifest_identity.is_mainnet(),
         expected.is_mainnet(),
@@ -234,6 +584,9 @@ pub(crate) fn open_validated_layers(
             Ok(v) => v,
             Err(_) => return Err(Error::Corrupt),
         };
+        if hdr.total_live == 0 && live_val_u64 != 0 {
+            return Err(Error::Corrupt);
+        }
         if i == 0 {
             min_live = hdr.total_live;
             min_live_value = live_val_u64;
@@ -256,6 +609,10 @@ pub(crate) fn open_validated_layers(
     if used_index_bytes != planned_index_bytes {
         return Err(Error::Corrupt);
     }
+    if max_live == 0 && max_live_value != 0 {
+        return Err(Error::Corrupt);
+    }
+    let _ = check_full_scan_bound(total_input_entries)?;
 
     Ok(ValidatedLayers {
         layers: opened,
@@ -269,7 +626,7 @@ pub(crate) fn open_validated_layers(
 }
 
 #[total]
-pub(crate) fn has_active_cursor(cursors: &[DiskRunCursor<'_>]) -> bool {
+pub(crate) fn has_active_cursor(cursors: &[LayerCursor<'_>]) -> bool {
     for i in 0..cursors.len() {
         if let Some(cursor) = cursors.get(i) {
             if cursor.is_active() {
@@ -284,7 +641,7 @@ pub(crate) fn has_active_cursor(cursors: &[DiskRunCursor<'_>]) -> bool {
 /// cursors. Ties keep the lowest layer index (newest run wins).
 #[total]
 pub(crate) fn find_min_cursor(
-    cursors: &[DiskRunCursor<'_>],
+    cursors: &[LayerCursor<'_>],
 ) -> Result<Option<(usize, OutPoint)>, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
@@ -313,7 +670,8 @@ pub(crate) fn find_min_cursor(
 /// shadowed older duplicates (`matched - 1`).
 #[unconfined]
 pub(crate) fn advance_matching_cursors(
-    cursors: &mut [DiskRunCursor<'_>],
+    cursors: &mut [LayerCursor<'_>],
+    budget: &mut PageBudget,
     winner_key: &OutPoint,
 ) -> Result<u64, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
@@ -325,7 +683,7 @@ pub(crate) fn advance_matching_cursors(
         };
         if let Some(key) = cursor.current_key()? {
             if key == *winner_key {
-                cursor.advance()?;
+                cursor.advance(budget)?;
                 matched = checked_add_u64(matched, 1, Error::Corrupt)?;
             }
         }
@@ -340,7 +698,8 @@ pub(crate) fn advance_matching_cursors(
 /// disk cursors, advancing every cursor holding that key in lockstep.
 #[unconfined]
 pub(crate) fn merge_next_owned(
-    cursors: &mut Vec<DiskRunCursor<'_>>,
+    cursors: &mut Vec<LayerCursor<'_>>,
+    budget: &mut PageBudget,
     last_key: &mut Option<OutPoint>,
 ) -> Result<Option<MergedOwned>, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
@@ -365,7 +724,7 @@ pub(crate) fn merge_next_owned(
         }
         owned
     };
-    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), &winner_key)?;
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), budget, &winner_key)?;
     *last_key = Some(winner_key);
     Ok(Some(MergedOwned { entry, shadowed }))
 }
@@ -374,7 +733,8 @@ pub(crate) fn merge_next_owned(
 /// allocating script bytes, advancing every cursor holding that key in lockstep.
 #[unconfined]
 pub(crate) fn merge_next_meta(
-    cursors: &mut Vec<DiskRunCursor<'_>>,
+    cursors: &mut Vec<LayerCursor<'_>>,
+    budget: &mut PageBudget,
     last_key: &mut Option<OutPoint>,
 ) -> Result<Option<MergedMeta>, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
@@ -402,7 +762,7 @@ pub(crate) fn merge_next_meta(
             EntryKind::Tombstone => None,
         }
     };
-    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), &winner_key)?;
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), budget, &winner_key)?;
     *last_key = Some(winner_key);
     Ok(Some(MergedMeta {
         outpoint: winner_key,

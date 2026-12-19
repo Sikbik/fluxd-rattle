@@ -1,0 +1,891 @@
+//! Bounded failure-atomic coalescing accumulator for consecutive `utxo::UtxoDelta`
+//! transitions.
+//!
+//! `Group` preserves each key's oldest `before` preimage, keeps its newest `after`
+//! coin or tombstone, removes net no-ops (`before == after`, including create-then-spend
+//! and spend-then-recreate-identical), maintains strict canonical `utxo::OutPoint::Ord`
+//! ordering, and streams sorted entries directly to `//coinfile` with zero copying.
+//!
+//! Every `push` runs in three phases:
+//! 1. Read-only validation and merge planning (generation adjacency, strict order,
+//!    non-no-op input entries, coin policy, intermediate preimage continuity, two-phase
+//!    totals consistency, conservation, and staging caps).
+//! 2. 100% fallible pre-allocation of the output buffer and incoming coin byte copies
+//!    (`try_reserve_exact`, `try_extend_from_copies`, `try_push`), with zero infallible
+//!    `Vec` clones and zero mutation to `self`.
+//! 3. Zero-allocation merge-commit moving untouched staged entries and oldest preimages
+//!    into the pre-reserved output buffer via `push_within_capacity`.
+//!
+//! Any validation, limit, continuity, or allocation error leaves `self` completely
+//! unchanged and never returns consensus `outcome::Error::Invalid`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::cmp::Ordering;
+use std::mem;
+
+use outcome::Error;
+use utxo::{Coin, DeltaEntry, OutPoint, UtxoDelta, UtxoTotals};
+
+use crate::rules::{
+    COIN_FIXED_BYTES, Limits, MAX_SCRIPT_SIZE, MERGE_REMOVE_NOOP, Stats, check_base_totals,
+    check_coin_policy, check_conservation, check_delta_budget, check_entry_budget,
+    check_generation_step, check_totals_consistent, checked_add_totals, checked_add_u64,
+    checked_add_usize, checked_entry_bytes, checked_sub_totals, classify_overlap,
+    compare_outpoint,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MergeAcc {
+    new_len: usize,
+    new_live: usize,
+    new_tombstones: usize,
+    new_staged_bytes: usize,
+    coalesced_added: u64,
+    cancelled_added: u64,
+}
+
+impl MergeAcc {
+    #[total]
+    const fn empty() -> MergeAcc {
+        MergeAcc {
+            new_len: 0,
+            new_live: 0,
+            new_tombstones: 0,
+            new_staged_bytes: 0,
+            coalesced_added: 0,
+            cancelled_added: 0,
+        }
+    }
+
+    #[total]
+    fn record_surviving(
+        &mut self,
+        before: Option<&Coin>,
+        after: Option<&Coin>,
+    ) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let entry_bytes = coalesced_entry_bytes(before, after)?;
+        self.new_len = checked_add_usize(self.new_len, 1, Error::Limit)?;
+        self.new_staged_bytes =
+            checked_add_usize(self.new_staged_bytes, entry_bytes, Error::Limit)?;
+        if after.is_some() {
+            self.new_live = checked_add_usize(self.new_live, 1, Error::Limit)?;
+        } else {
+            self.new_tombstones = checked_add_usize(self.new_tombstones, 1, Error::Limit)?;
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn record_overlap(&mut self, staged: &DeltaEntry, item: &DeltaEntry) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let continuity_ok = staged.after == item.before;
+        let net_noop = staged.before == item.after;
+        let decision = classify_overlap(continuity_ok, net_noop)?;
+        if decision == MERGE_REMOVE_NOOP {
+            self.coalesced_added = checked_add_u64(self.coalesced_added, 2, Error::Limit)?;
+            self.cancelled_added = checked_add_u64(self.cancelled_added, 1, Error::Limit)?;
+            return Ok(());
+        }
+        self.record_surviving(staged.before.as_ref(), item.after.as_ref())?;
+        self.coalesced_added = checked_add_u64(self.coalesced_added, 1, Error::Limit)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PushPlan {
+    next_generation: u64,
+    next_deltas_pushed: usize,
+    next_totals: UtxoTotals,
+    new_len: usize,
+    new_live: usize,
+    new_tombstones: usize,
+    new_staged_bytes: usize,
+    next_absorbed: u64,
+    next_coalesced: u64,
+    next_cancelled: u64,
+}
+
+#[derive(Drop)]
+enum IncomingAction {
+    Insert(DeltaEntry),
+    UpdateAfter {
+        outpoint: OutPoint,
+        after: Option<Coin>,
+    },
+    Remove(OutPoint),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AllocGate {
+    remaining: Option<usize>,
+}
+
+impl AllocGate {
+    #[total]
+    const fn unlimited() -> AllocGate {
+        AllocGate { remaining: None }
+    }
+
+    #[cfg(test)]
+    #[total]
+    const fn with_limit(limit: usize) -> AllocGate {
+        AllocGate {
+            remaining: Some(limit),
+        }
+    }
+
+    #[total]
+    fn admit(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.remaining {
+            None => Ok(()),
+            Some(n) => {
+                let Some(next) = n.checked_sub(1) else {
+                    return Err(Error::Temporary);
+                };
+                self.remaining = Some(next);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[total]
+fn action_outpoint(action: &IncomingAction) -> OutPoint {
+    match action {
+        IncomingAction::Insert(entry) => entry.outpoint,
+        IncomingAction::UpdateAfter { outpoint, .. } => *outpoint,
+        IncomingAction::Remove(outpoint) => *outpoint,
+    }
+}
+
+#[total]
+fn opt_coin_bytes(coin: Option<&Coin>) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match coin {
+        Some(c) => {
+            let script_len = c.script_pubkey.len();
+            if script_len > MAX_SCRIPT_SIZE {
+                return Err(Error::Malformed);
+            }
+            checked_add_usize(COIN_FIXED_BYTES, script_len, Error::Malformed)
+        }
+        None => Ok(0),
+    }
+}
+
+#[total]
+fn coalesced_entry_bytes(before: Option<&Coin>, after: Option<&Coin>) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let before_bytes = opt_coin_bytes(before)?;
+    let after_bytes = opt_coin_bytes(after)?;
+    checked_entry_bytes(before_bytes, after_bytes)
+}
+
+#[total]
+pub(crate) fn try_reserve_entries(
+    out: &mut Vec<DeltaEntry>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if additional == 0 {
+        return Ok(());
+    }
+    let needed = checked_add_usize(out.len(), additional, Error::Temporary)?;
+    if out.try_reserve_exact(additional).is_err() {
+        return Err(Error::Temporary);
+    }
+    if out.capacity() < needed {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+#[total]
+fn try_reserve_entries_gated(
+    out: &mut Vec<DeltaEntry>,
+    additional: usize,
+    gate: &mut AllocGate,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if additional == 0 {
+        return Ok(());
+    }
+    gate.admit()?;
+    try_reserve_entries(out, additional)
+}
+
+#[total]
+fn try_reserve_actions_gated(
+    out: &mut Vec<IncomingAction>,
+    additional: usize,
+    gate: &mut AllocGate,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if additional == 0 {
+        return Ok(());
+    }
+    gate.admit()?;
+    let needed = checked_add_usize(out.len(), additional, Error::Temporary)?;
+    if out.try_reserve_exact(additional).is_err() {
+        return Err(Error::Temporary);
+    }
+    if out.capacity() < needed {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+#[total]
+fn try_push_action(out: &mut Vec<IncomingAction>, action: IncomingAction) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(action) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn try_clone_bytes_raw(src: &[u8]) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if src.is_empty() {
+        return Ok(out);
+    }
+    if out.try_reserve_exact(src.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    if out.try_extend_from_copies(src).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(out)
+}
+
+#[total]
+fn try_clone_bytes(src: &[u8], gate: &mut AllocGate) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    gate.admit()?;
+    try_clone_bytes_raw(src)
+}
+
+#[total]
+fn try_clone_coin(coin: &Coin, gate: &mut AllocGate) -> Result<Coin, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let script_pubkey = try_clone_bytes(coin.script_pubkey.as_slice(), gate)?;
+    Ok(Coin {
+        value: coin.value,
+        script_pubkey,
+        height: coin.height,
+        coinbase: coin.coinbase,
+    })
+}
+
+#[total]
+fn try_clone_opt_coin(coin: Option<&Coin>, gate: &mut AllocGate) -> Result<Option<Coin>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match coin {
+        Some(c) => Ok(Some(try_clone_coin(c, gate)?)),
+        None => Ok(None),
+    }
+}
+
+#[total]
+fn validate_delta_structure(delta: &UtxoDelta, max_script_bytes: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut prev_key: Option<OutPoint> = None;
+    for item in delta.entries.iter() {
+        if let Some(prev) = prev_key {
+            if !compare_outpoint(&prev, &item.outpoint).is_lt() {
+                return Err(Error::Malformed);
+            }
+        }
+        prev_key = Some(item.outpoint);
+        if item.before == item.after {
+            return Err(Error::Malformed);
+        }
+        if let Some(before_coin) = item.before.as_ref() {
+            let _ = check_coin_policy(
+                before_coin.value,
+                before_coin.script_pubkey.len(),
+                max_script_bytes,
+            )?;
+        }
+        if let Some(after_coin) = item.after.as_ref() {
+            let _ = check_coin_policy(
+                after_coin.value,
+                after_coin.script_pubkey.len(),
+                max_script_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn compute_next_totals(delta: &UtxoDelta, start_totals: UtxoTotals) -> Result<UtxoTotals, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut running = start_totals;
+
+    // Pass 1: subtract all `before` coins before adding `after` coins (matching
+    // `utxo::UtxoTable::check_delta` so near-MAX_MONEY swaps stay in range).
+    for item in delta.entries.iter() {
+        if let Some(before_coin) = item.before.as_ref() {
+            running = checked_sub_totals(running, before_coin.value)?;
+        }
+    }
+    check_totals_consistent(running)?;
+
+    // Pass 2: add all `after` coins and verify final totals consistency.
+    for item in delta.entries.iter() {
+        if let Some(after_coin) = item.after.as_ref() {
+            running = checked_add_totals(running, after_coin.value)?;
+        }
+    }
+    check_totals_consistent(running)?;
+    Ok(running)
+}
+
+#[total]
+fn scan_merge(existing: &[DeltaEntry], incoming: &[DeltaEntry]) -> Result<MergeAcc, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let total_steps = checked_add_usize(existing.len(), incoming.len(), Error::Limit)?;
+    let mut ei: usize = 0;
+    let mut di: usize = 0;
+    let mut acc = MergeAcc::empty();
+
+    for _ in 0..total_steps {
+        match (existing.get(ei), incoming.get(di)) {
+            (Some(staged), Some(item)) => match compare_outpoint(&staged.outpoint, &item.outpoint) {
+                Ordering::Less => {
+                    acc.record_surviving(staged.before.as_ref(), staged.after.as_ref())?;
+                    ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+                }
+                Ordering::Greater => {
+                    acc.record_surviving(item.before.as_ref(), item.after.as_ref())?;
+                    di = checked_add_usize(di, 1, Error::Corrupt)?;
+                }
+                Ordering::Equal => {
+                    acc.record_overlap(staged, item)?;
+                    ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+                    di = checked_add_usize(di, 1, Error::Corrupt)?;
+                }
+            },
+            (Some(staged), None) => {
+                acc.record_surviving(staged.before.as_ref(), staged.after.as_ref())?;
+                ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+            }
+            (None, Some(item)) => {
+                acc.record_surviving(item.before.as_ref(), item.after.as_ref())?;
+                di = checked_add_usize(di, 1, Error::Corrupt)?;
+            }
+            (None, None) => break,
+        }
+    }
+    if ei != existing.len() || di != incoming.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(acc)
+}
+
+#[total]
+fn push_insert_action(
+    actions: &mut Vec<IncomingAction>,
+    item: &DeltaEntry,
+    gate: &mut AllocGate,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let before = try_clone_opt_coin(item.before.as_ref(), gate)?;
+    let after = try_clone_opt_coin(item.after.as_ref(), gate)?;
+    try_push_action(
+        actions,
+        IncomingAction::Insert(DeltaEntry {
+            outpoint: item.outpoint,
+            before,
+            after,
+        }),
+    )
+}
+
+#[total]
+fn push_overlap_action(
+    actions: &mut Vec<IncomingAction>,
+    staged: &DeltaEntry,
+    item: &DeltaEntry,
+    gate: &mut AllocGate,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if staged.before == item.after {
+        return try_push_action(actions, IncomingAction::Remove(item.outpoint));
+    }
+    let after = try_clone_opt_coin(item.after.as_ref(), gate)?;
+    try_push_action(
+        actions,
+        IncomingAction::UpdateAfter {
+            outpoint: item.outpoint,
+            after,
+        },
+    )
+}
+
+#[total]
+fn prepare_actions(
+    existing: &[DeltaEntry],
+    incoming: &[DeltaEntry],
+    gate: &mut AllocGate,
+) -> Result<Vec<IncomingAction>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut actions: Vec<IncomingAction> = Vec::new();
+    try_reserve_actions_gated(&mut actions, incoming.len(), gate)?;
+
+    let total_steps = checked_add_usize(existing.len(), incoming.len(), Error::Limit)?;
+    let mut ei: usize = 0;
+    let mut di: usize = 0;
+
+    for _ in 0..total_steps {
+        match (existing.get(ei), incoming.get(di)) {
+            (Some(staged), Some(item)) => match compare_outpoint(&staged.outpoint, &item.outpoint) {
+                Ordering::Less => {
+                    ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+                }
+                Ordering::Greater => {
+                    push_insert_action(&mut actions, item, gate)?;
+                    di = checked_add_usize(di, 1, Error::Corrupt)?;
+                }
+                Ordering::Equal => {
+                    push_overlap_action(&mut actions, staged, item, gate)?;
+                    ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+                    di = checked_add_usize(di, 1, Error::Corrupt)?;
+                }
+            },
+            (Some(_), None) => {
+                ei = checked_add_usize(ei, 1, Error::Corrupt)?;
+            }
+            (None, Some(item)) => {
+                push_insert_action(&mut actions, item, gate)?;
+                di = checked_add_usize(di, 1, Error::Corrupt)?;
+            }
+            (None, None) => break,
+        }
+    }
+
+    if ei != existing.len() || di != incoming.len() || actions.len() != incoming.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(actions)
+}
+
+#[total]
+fn push_within_checked(out: &mut Vec<DeltaEntry>, entry: DeltaEntry) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if out.push_within_capacity(entry).is_err() {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+#[total]
+fn apply_insert_action(out: &mut Vec<DeltaEntry>, act: IncomingAction) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match act {
+        IncomingAction::Insert(entry) => push_within_checked(out, entry),
+        IncomingAction::UpdateAfter { .. } | IncomingAction::Remove(_) => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+fn apply_overlap_action(
+    out: &mut Vec<DeltaEntry>,
+    staged: DeltaEntry,
+    act: IncomingAction,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match act {
+        IncomingAction::Remove(_) => Ok(()),
+        IncomingAction::UpdateAfter { outpoint, after } => push_within_checked(
+            out,
+            DeltaEntry {
+                outpoint,
+                before: staged.before,
+                after,
+            },
+        ),
+        IncomingAction::Insert(_) => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+fn merge_prepared(
+    old_entries: Vec<DeltaEntry>,
+    actions: Vec<IncomingAction>,
+    mut out: Vec<DeltaEntry>,
+    expected_len: usize,
+) -> Result<Vec<DeltaEntry>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let total_steps = checked_add_usize(old_entries.len(), actions.len(), Error::Corrupt)?;
+    let mut old_iter = old_entries.into_iter();
+    let mut act_iter = actions.into_iter();
+    let mut cur_old = old_iter.next();
+    let mut cur_act = act_iter.next();
+
+    for _ in 0..total_steps {
+        match (cur_old.take(), cur_act.take()) {
+            (Some(staged), Some(act)) => {
+                let act_key = action_outpoint(&act);
+                match compare_outpoint(&staged.outpoint, &act_key) {
+                    Ordering::Less => {
+                        push_within_checked(&mut out, staged)?;
+                        cur_old = old_iter.next();
+                        cur_act = Some(act);
+                    }
+                    Ordering::Greater => {
+                        apply_insert_action(&mut out, act)?;
+                        cur_old = Some(staged);
+                        cur_act = act_iter.next();
+                    }
+                    Ordering::Equal => {
+                        apply_overlap_action(&mut out, staged, act)?;
+                        cur_old = old_iter.next();
+                        cur_act = act_iter.next();
+                    }
+                }
+            }
+            (Some(staged), None) => {
+                push_within_checked(&mut out, staged)?;
+                cur_old = old_iter.next();
+            }
+            (None, Some(act)) => {
+                apply_insert_action(&mut out, act)?;
+                cur_act = act_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+
+    if cur_old.is_some()
+        || cur_act.is_some()
+        || old_iter.next().is_some()
+        || act_iter.next().is_some()
+        || out.len() != expected_len
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+/// Bounded in-memory coalescing group over consecutive `utxo::UtxoDelta` transitions.
+///
+/// Intentionally does not derive `Clone` so callers cannot trigger infallible `Vec` copies.
+#[derive(Debug, Drop, PartialEq, Eq)]
+pub struct Group {
+    delta: UtxoDelta,
+    generation: u64,
+    base_totals: UtxoTotals,
+    totals: UtxoTotals,
+    limits: Limits,
+    deltas_pushed: usize,
+    staged_bytes: usize,
+    stats: Stats,
+}
+
+impl Group {
+    /// Start an empty coalescing group pinned to `base_generation` and `base_totals`.
+    ///
+    /// Validates `limits` (`Error::Limit`) and `base_totals` (`Error::Corrupt`) before
+    /// returning. Allocates no heap memory.
+    #[total]
+    pub fn new(
+        base_generation: u64,
+        base_totals: UtxoTotals,
+        limits: Limits,
+    ) -> Result<Group, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        limits.validate()?;
+        check_base_totals(base_totals)?;
+        Ok(Group {
+            delta: UtxoDelta {
+                base_generation,
+                entries: Vec::new(),
+            },
+            generation: base_generation,
+            base_totals,
+            totals: base_totals,
+            limits,
+            deltas_pushed: 0,
+            staged_bytes: 0,
+            stats: Stats::empty(),
+        })
+    }
+
+    /// Initial base generation pinned when this group was constructed.
+    #[total]
+    pub fn base_generation(&self) -> u64 {
+        self.delta.base_generation
+    }
+
+    /// Current generation after all absorbed deltas (`base_generation + deltas_pushed`).
+    #[total]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Initial `UtxoTotals` at `base_generation`.
+    #[total]
+    pub fn base_totals(&self) -> UtxoTotals {
+        self.base_totals
+    }
+
+    /// Current `UtxoTotals` at `generation()`.
+    #[total]
+    pub fn totals(&self) -> UtxoTotals {
+        self.totals
+    }
+
+    /// Number of surviving coalesced entries currently retained in this group.
+    #[total]
+    pub fn len(&self) -> usize {
+        self.delta.entries.len()
+    }
+
+    /// True iff no surviving net changes are staged in this group.
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.delta.entries.is_empty()
+    }
+
+    /// Number of consecutive `UtxoDelta` transitions absorbed so far.
+    #[total]
+    pub fn deltas_pushed(&self) -> usize {
+        self.deltas_pushed
+    }
+
+    /// Current accounted staged bytes across all surviving entries.
+    #[total]
+    pub fn staged_bytes(&self) -> usize {
+        self.staged_bytes
+    }
+
+    /// Configured policy caps for this group.
+    #[total]
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Diagnostic coalescing counters for this group.
+    #[total]
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Zero-copy slice of surviving coalesced entries strictly sorted by `utxo::OutPoint::Ord`.
+    ///
+    /// Stream directly into `coinfile::DiskRunWriter::push_delta_entry` or
+    /// `coinpage::RunStreamBuilder::push_delta_entry`.
+    #[total]
+    pub fn entries(&self) -> &[DeltaEntry] {
+        self.delta.entries.as_slice()
+    }
+
+    /// Zero-copy view as a canonical sorted `utxo::UtxoDelta` anchored at `base_generation()`.
+    #[total]
+    pub fn as_delta(&self) -> &UtxoDelta {
+        &self.delta
+    }
+
+    /// Consume the group and move out its canonical sorted `utxo::UtxoDelta` with zero copying.
+    #[total]
+    pub fn into_delta(self) -> UtxoDelta {
+        self.delta
+    }
+
+    /// Look up a staged coalesced entry by `OutPoint` using bounded binary search.
+    /// Returns `None` if untouched or eliminated as a net no-op.
+    #[total]
+    pub fn get(&self, outpoint: &OutPoint) -> Option<&DeltaEntry> {
+        let entries = self.delta.entries.as_slice();
+        let mut lo: usize = 0;
+        let mut hi: usize = entries.len();
+        for _ in 0..64 {
+            if lo >= hi {
+                return None;
+            }
+            let Some(span) = hi.checked_sub(lo) else {
+                return None;
+            };
+            let half = span >> 1;
+            let Some(mid) = lo.checked_add(half) else {
+                return None;
+            };
+            let Some(entry) = entries.get(mid) else {
+                return None;
+            };
+            match compare_outpoint(&entry.outpoint, outpoint) {
+                Ordering::Equal => return Some(entry),
+                Ordering::Less => {
+                    let Some(next_lo) = mid.checked_add(1) else {
+                        return None;
+                    };
+                    lo = next_lo;
+                }
+                Ordering::Greater => {
+                    hi = mid;
+                }
+            }
+        }
+        None
+    }
+
+    /// Atomically coalesce the next consecutive `utxo::UtxoDelta` into this group.
+    ///
+    /// Preserves each key's oldest `before` preimage, replaces `after` with the newest
+    /// coin or tombstone, removes net no-ops (`before == after`), and enforces strict
+    /// generation adjacency, key ordering, intermediate preimage continuity, totals
+    /// consistency, staging limits, and fallible allocation. Any error leaves `self`
+    /// completely unchanged and never returns `Error::Invalid`.
+    #[total]
+    pub fn push(&mut self, delta: &UtxoDelta) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_internal(delta, AllocGate::unlimited())
+    }
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn push_with_alloc_limit(
+        &mut self,
+        delta: &UtxoDelta,
+        alloc_limit: usize,
+    ) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_internal(delta, AllocGate::with_limit(alloc_limit))
+    }
+
+    #[total]
+    fn push_internal(&mut self, delta: &UtxoDelta, mut gate: AllocGate) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let next_generation = check_generation_step(self.generation, delta.base_generation)?;
+        let next_deltas_pushed = check_delta_budget(self.deltas_pushed, self.limits.max_deltas)?;
+
+        if delta.entries.is_empty() {
+            self.generation = next_generation;
+            self.deltas_pushed = next_deltas_pushed;
+            self.stats.deltas_pushed = next_deltas_pushed;
+            return Ok(());
+        }
+
+        // Phase 1: read-only validation, continuity check, totals check, and exact plan.
+        let plan = self.plan_push(delta, next_generation, next_deltas_pushed)?;
+
+        // Phase 2: fallible pre-allocation before any mutation to `self`.
+        let mut new_entries: Vec<DeltaEntry> = Vec::new();
+        try_reserve_entries_gated(&mut new_entries, plan.new_len, &mut gate)?;
+        let actions = prepare_actions(
+            self.delta.entries.as_slice(),
+            delta.entries.as_slice(),
+            &mut gate,
+        )?;
+
+        // Phase 3: zero-allocation commit moving untouched staged entries and oldest preimages.
+        let old_entries = mem::replace(&mut self.delta.entries, Vec::new());
+        let merged = merge_prepared(old_entries, actions, new_entries, plan.new_len)?;
+        self.delta.entries = merged;
+        self.generation = plan.next_generation;
+        self.deltas_pushed = plan.next_deltas_pushed;
+        self.totals = plan.next_totals;
+        self.staged_bytes = plan.new_staged_bytes;
+        self.stats = Stats {
+            deltas_pushed: plan.next_deltas_pushed,
+            absorbed_entries: plan.next_absorbed,
+            coalesced_entries: plan.next_coalesced,
+            cancelled_entries: plan.next_cancelled,
+            live_entries: plan.new_live,
+            tombstone_entries: plan.new_tombstones,
+            staged_bytes: plan.new_staged_bytes,
+        };
+        Ok(())
+    }
+
+    #[total]
+    fn plan_push(
+        &self,
+        delta: &UtxoDelta,
+        next_generation: u64,
+        next_deltas_pushed: usize,
+    ) -> Result<PushPlan, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        validate_delta_structure(delta, self.limits.max_script_bytes)?;
+        let acc = scan_merge(self.delta.entries.as_slice(), delta.entries.as_slice())?;
+        let next_totals = compute_next_totals(delta, self.totals)?;
+        check_entry_budget(
+            acc.new_len,
+            self.limits.max_entries,
+            acc.new_staged_bytes,
+            self.limits.max_bytes,
+        )?;
+        if checked_add_usize(acc.new_live, acc.new_tombstones, Error::Corrupt)? != acc.new_len {
+            return Err(Error::Corrupt);
+        }
+
+        let incoming_u64 = delta.entries.len() as u64;
+        let next_absorbed =
+            checked_add_u64(self.stats.absorbed_entries, incoming_u64, Error::Limit)?;
+        let next_coalesced =
+            checked_add_u64(self.stats.coalesced_entries, acc.coalesced_added, Error::Limit)?;
+        let next_cancelled =
+            checked_add_u64(self.stats.cancelled_entries, acc.cancelled_added, Error::Limit)?;
+        let surviving_u64 = check_conservation(
+            next_absorbed,
+            acc.new_live as u64,
+            acc.new_tombstones as u64,
+            next_coalesced,
+        )?;
+        if surviving_u64 != (acc.new_len as u64) {
+            return Err(Error::Corrupt);
+        }
+
+        Ok(PushPlan {
+            next_generation,
+            next_deltas_pushed,
+            next_totals,
+            new_len: acc.new_len,
+            new_live: acc.new_live,
+            new_tombstones: acc.new_tombstones,
+            new_staged_bytes: acc.new_staged_bytes,
+            next_absorbed,
+            next_coalesced,
+            next_cancelled,
+        })
+    }
+}

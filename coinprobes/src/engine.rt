@@ -17,8 +17,9 @@ use utxo::{Coin, OutPoint};
 
 use crate::rules::{
     Limits, MAX_RAW_REFS, MAX_SCRIPT_SIZE, OUTPOINT_BYTES, Stats, check_byte_budget,
-    check_positive_admission, check_slot_budget, check_txid_batch_budget, checked_add_usize,
-    checked_sub_usize, effective_scan_cap,
+    check_extra_coverage, check_extra_outpoint_count, check_extra_outpoint_non_null,
+    check_positive_admission, check_raw_ref_budget, check_slot_budget, check_txid_batch_budget,
+    checked_add_usize, checked_sub_usize, effective_scan_cap, should_elide_same_block,
 };
 
 #[derive(Clone, Debug, Drop, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub(crate) struct PreparedData {
 struct BlockPlan {
     bip30_txids: Vec<[u8; 32]>,
     unique_refs: Vec<OutPoint>,
+    unique_extras: Vec<OutPoint>,
     fluxnode_collaterals: usize,
     key_bytes: usize,
 }
@@ -367,9 +369,46 @@ fn dedup_sorted_outpoints(items: &mut Vec<OutPoint>) -> Result<(), Error>
     Ok(())
 }
 
-fn build_block_plan(view: &Block<'_>, limits: Limits) -> Result<BlockPlan, Error>
+#[total]
+pub(crate) fn validate_extra_outpoints(extras: &[OutPoint]) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
+    check_extra_outpoint_count(extras.len())?;
+    for key in extras.iter() {
+        check_extra_outpoint_non_null(!key.is_null())?;
+    }
+    Ok(())
+}
+
+fn collect_unique_extras(extras: &[OutPoint]) -> Result<Vec<OutPoint>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    validate_extra_outpoints(extras)?;
+    let mut unique_extras = Vec::new();
+    if !extras.is_empty() {
+        if unique_extras.try_reserve_exact(extras.len()).is_err() {
+            return Err(Error::Temporary);
+        }
+        for key in extras.iter() {
+            if unique_extras.try_push(*key).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        unique_extras.as_mut_slice().sort_unstable();
+        dedup_sorted_outpoints(&mut unique_extras)?;
+        check_extra_outpoint_count(unique_extras.len())?;
+    }
+    Ok(unique_extras)
+}
+
+fn build_block_plan(
+    view: &Block<'_>,
+    extras: &[OutPoint],
+    limits: Limits,
+) -> Result<BlockPlan, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let unique_extras = collect_unique_extras(extras)?;
     let txs = view.transactions();
     let key_bytes =
         check_txid_batch_budget(txs.len(), limits.max_bip30_txids, limits.max_key_bytes)?;
@@ -395,11 +434,15 @@ fn build_block_plan(view: &Block<'_>, limits: Limits) -> Result<BlockPlan, Error
             return Err(Error::Limit);
         }
     }
+    let total_raw_refs = check_raw_ref_budget(raw_ref_count, unique_extras.len())?;
+    if !crate::rules::sort_keys_fit(total_raw_refs, raw_col_count, limits.max_key_bytes) {
+        return Err(Error::Limit);
+    }
     bip30_txids.as_mut_slice().sort_unstable();
     verify_strictly_sorted_txids(bip30_txids.as_slice())?;
 
     let mut unique_refs = Vec::new();
-    if unique_refs.try_reserve_exact(raw_ref_count).is_err() {
+    if total_raw_refs > 0 && unique_refs.try_reserve_exact(total_raw_refs).is_err() {
         return Err(Error::Temporary);
     }
     let mut unique_cols = Vec::new();
@@ -424,6 +467,11 @@ fn build_block_plan(view: &Block<'_>, limits: Limits) -> Result<BlockPlan, Error
             }
         }
     }
+    for extra in unique_extras.as_slice() {
+        if unique_refs.try_push(*extra).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
     unique_refs.as_mut_slice().sort_unstable();
     dedup_sorted_outpoints(&mut unique_refs)?;
     unique_cols.as_mut_slice().sort_unstable();
@@ -432,6 +480,7 @@ fn build_block_plan(view: &Block<'_>, limits: Limits) -> Result<BlockPlan, Error
     Ok(BlockPlan {
         bip30_txids,
         unique_refs,
+        unique_extras,
         fluxnode_collaterals: unique_cols.len(),
         key_bytes,
     })
@@ -808,11 +857,12 @@ fn probe_point_from_snapshot(
 pub(crate) fn run_prepare(
     snapshot: &DiskSnapshot,
     view: &Block<'_>,
+    extras: &[OutPoint],
     limits: Limits,
 ) -> Result<PreparedData, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
-    let plan = build_block_plan(view, limits)?;
+    let plan = build_block_plan(view, extras, limits)?;
     let run_count = snapshot.run_count();
     let mut cache = LayerCache::new(run_count)?;
 
@@ -834,6 +884,7 @@ pub(crate) fn run_prepare(
     let mut bip30_live_keys: Vec<OutPoint> = Vec::new();
 
     // Pass 1: ordered seek for all pre-block live keys of every block txid (BIP30).
+    // Extra keys never enter `bip30_txids` and can never replace a BIP30 proof.
     if run_count > 0 {
         for txid in plan.bip30_txids.as_slice() {
             collect_bip30_for_txid(
@@ -850,7 +901,8 @@ pub(crate) fn run_prepare(
         }
     }
 
-    // Pass 2: ordered seek for exact referenced spent outpoints (inputs + FluxNode collaterals).
+    // Pass 2: ordered seek for exact referenced outpoints (block inputs, FluxNode
+    // collaterals, and caller-supplied extra parent-state lookups).
     let mut positive_coins: Vec<PositiveCoin> = Vec::new();
     let mut absent_outpoints: Vec<OutPoint> = Vec::new();
     let mut same_block_elided: usize = 0;
@@ -863,7 +915,12 @@ pub(crate) fn run_prepare(
         } else {
             false
         };
-        if is_block_txid && !known_live_bip30 {
+        let is_extra = if plan.unique_extras.is_empty() {
+            false
+        } else {
+            contains_outpoint(plan.unique_extras.as_slice(), key)?
+        };
+        if should_elide_same_block(is_block_txid, known_live_bip30, is_extra) {
             same_block_elided = checked_add_usize(same_block_elided, 1, Error::Limit)?;
             continue;
         }
@@ -879,6 +936,9 @@ pub(crate) fn run_prepare(
         )?;
         match outcome {
             Some(PointOutcome::Coin(coin)) => {
+                if is_block_txid && !known_live_bip30 {
+                    return Err(Error::Corrupt);
+                }
                 if let Some(prev) = positive_coins.as_slice().last() {
                     if !compare_outpoint(&prev.outpoint, key).is_lt() {
                         return Err(Error::Corrupt);
@@ -916,11 +976,18 @@ pub(crate) fn run_prepare(
         }
     }
 
+    verify_extra_coverage(
+        plan.unique_extras.as_slice(),
+        positive_coins.as_slice(),
+        absent_outpoints.as_slice(),
+    )?;
+
     let stats = Stats {
         bip30_txids: plan.bip30_txids.len(),
         bip30_live_keys: bip30_live_keys.len(),
         referenced_outpoints: plan.unique_refs.len(),
         fluxnode_collaterals: plan.fluxnode_collaterals,
+        extra_outpoints: plan.unique_extras.len(),
         same_block_elided,
         positive_coins: positive_coins.len(),
         absent_outpoints: absent_outpoints.len(),
@@ -939,6 +1006,22 @@ pub(crate) fn run_prepare(
         absent_outpoints,
         stats,
     })
+}
+
+#[total]
+fn verify_extra_coverage(
+    unique_extras: &[OutPoint],
+    positive_coins: &[PositiveCoin],
+    absent_outpoints: &[OutPoint],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    for extra in unique_extras.iter() {
+        let in_positive = find_positive_coin(positive_coins, extra)?.is_some();
+        let in_absent = contains_outpoint(absent_outpoints, extra)?;
+        check_extra_coverage(in_positive, in_absent)?;
+    }
+    Ok(())
 }
 
 #[total]

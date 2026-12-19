@@ -1,0 +1,1340 @@
+use std::cmp::Ordering;
+
+use coinpage::{
+    CoinView, RunIdentity, RunLimits, RunLookup, RunStreamBuilder, RunView,
+    compare_outpoint as coinpage_compare_outpoint,
+};
+use outcome::Error;
+use utxo::{
+    BlockTx, Coin, DeltaEntry, OP_RETURN, OutPoint, OverlayLimits, TxOutput, UtxoDelta,
+    UtxoOverlay, UtxoTable, UtxoTotals, stage_block,
+};
+
+use super::*;
+use crate::group::{try_clone_bytes_raw, try_reserve_entries};
+
+fn txid(tag: u8) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    if let Some(first) = id.as_mut_slice().get_mut(0) {
+        *first = tag;
+    }
+    if let Some(last) = id.as_mut_slice().get_mut(31) {
+        *last = tag;
+    }
+    id
+}
+
+fn p2pkh_script(tag: u8) -> Vec<u8> {
+    vec![0x76u8, 0xa9u8, 0x14u8, tag, 0x88u8, 0xacu8]
+}
+
+fn op_return_script(tag: u8) -> Vec<u8> {
+    vec![OP_RETURN, tag]
+}
+
+fn make_coin(value: i64, tag: u8, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, p2pkh_script(tag), height, coinbase)
+}
+
+fn make_script_len(len: usize, fill: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).unwrap();
+    for _ in 0..len {
+        out.try_push(fill).unwrap();
+    }
+    out
+}
+
+fn coinbase_tx(id: [u8; 32], outputs: Vec<TxOutput>) -> BlockTx {
+    BlockTx {
+        txid: id,
+        coinbase: true,
+        inputs: Vec::new(),
+        outputs,
+        enforce_transparent_balance: false,
+    }
+}
+
+fn spend_tx(id: [u8; 32], inputs: Vec<OutPoint>, outputs: Vec<TxOutput>) -> BlockTx {
+    BlockTx {
+        txid: id,
+        coinbase: false,
+        inputs,
+        outputs,
+        enforce_transparent_balance: true,
+    }
+}
+
+fn seed_table(initial: &[(OutPoint, Coin)]) -> UtxoTable {
+    let mut table = UtxoTable::new();
+    let mut overlay = UtxoOverlay::new(&table, OverlayLimits::default_bounds()).unwrap();
+    for (op, coin) in initial.iter() {
+        overlay.create(&table, *op, coin.clone()).unwrap();
+    }
+    let delta = overlay.into_delta().unwrap();
+    table.apply_delta(&delta).unwrap();
+    table
+}
+
+fn assert_group_snapshot(
+    group: &Group,
+    expected_gen: u64,
+    expected_totals: UtxoTotals,
+    expected_deltas: usize,
+    expected_bytes: usize,
+    expected_stats: Stats,
+    expected_delta: &UtxoDelta,
+) {
+    assert_eq!(group.generation(), expected_gen);
+    assert_eq!(group.totals(), expected_totals);
+    assert_eq!(group.deltas_pushed(), expected_deltas);
+    assert_eq!(group.staged_bytes(), expected_bytes);
+    assert_eq!(group.stats(), expected_stats);
+    assert_eq!(group.as_delta(), expected_delta);
+    assert_eq!(group.entries(), expected_delta.entries.as_slice());
+    assert_eq!(group.len(), expected_delta.entries.len());
+}
+
+fn assert_group_invariants(group: &Group) {
+    let entries = group.entries();
+    assert_eq!(entries.len(), group.len());
+    assert_eq!(entries.is_empty(), group.is_empty());
+    assert_eq!(group.as_delta().base_generation, group.base_generation());
+    assert_eq!(group.as_delta().entries.as_slice(), entries);
+
+    let mut prev: Option<OutPoint> = None;
+    let mut live: usize = 0;
+    let mut tombstones: usize = 0;
+    let mut bytes: usize = 0;
+    for entry in entries.iter() {
+        if let Some(p) = prev {
+            assert!(compare_outpoint(&p, &entry.outpoint).is_lt());
+            assert!(p < entry.outpoint);
+        }
+        prev = Some(entry.outpoint);
+        assert_ne!(entry.before, entry.after);
+        assert_eq!(group.get(&entry.outpoint), Some(entry));
+        let before_bytes = match entry.before.as_ref() {
+            Some(c) => COIN_FIXED_BYTES.checked_add(c.script_pubkey.len()).unwrap(),
+            None => 0,
+        };
+        let after_bytes = match entry.after.as_ref() {
+            Some(c) => {
+                live = live.checked_add(1).unwrap();
+                COIN_FIXED_BYTES.checked_add(c.script_pubkey.len()).unwrap()
+            }
+            None => {
+                tombstones = tombstones.checked_add(1).unwrap();
+                0
+            }
+        };
+        let eb = checked_entry_bytes(before_bytes, after_bytes).unwrap();
+        bytes = bytes.checked_add(eb).unwrap();
+    }
+
+    let stats = group.stats();
+    assert_eq!(stats.deltas_pushed, group.deltas_pushed());
+    assert_eq!(stats.live_entries, live);
+    assert_eq!(stats.tombstone_entries, tombstones);
+    assert_eq!(stats.staged_bytes, bytes);
+    assert_eq!(group.staged_bytes(), bytes);
+    assert_eq!(live.checked_add(tombstones).unwrap(), entries.len());
+    assert_eq!(
+        check_conservation(
+            stats.absorbed_entries,
+            live as u64,
+            tombstones as u64,
+            stats.coalesced_entries,
+        ),
+        Ok(entries.len() as u64)
+    );
+}
+
+#[test]
+fn constants_rules_and_constructor_bounds() {
+    assert_eq!(OUTPOINT_BYTES, utxo::OUTPOINT_BYTES);
+    assert_eq!(COIN_FIXED_BYTES, utxo::COIN_FIXED_BYTES);
+    assert_eq!(MAX_SCRIPT_SIZE, utxo::MAX_SCRIPT_SIZE);
+    assert_eq!(DEFAULT_MAX_DELTAS, 32);
+    assert_eq!(DEFAULT_MAX_BYTES, 32usize.checked_mul(1024 * 1024).unwrap());
+    assert!(check_money_range(0));
+    assert!(check_money_range(utxo::MAX_MONEY));
+    assert!(!check_money_range(-1));
+    assert!(!check_money_range(utxo::MAX_MONEY.checked_add(1).unwrap()));
+
+    // Canonical OutPoint order matches utxo::OutPoint::Ord and coinpage::compare_outpoint,
+    // including numeric vout 1 < 255 < 256 < u32::MAX (never LE byte order).
+    let op1 = OutPoint::new(txid(0x10), 1);
+    let op255 = OutPoint::new(txid(0x10), 255);
+    let op256 = OutPoint::new(txid(0x10), 256);
+    let op_max = OutPoint::new(txid(0x10), u32::MAX);
+    let op_hi = OutPoint::new(txid(0x11), 0);
+    assert_eq!(compare_outpoint(&op1, &op255), Ordering::Less);
+    assert_eq!(compare_outpoint(&op255, &op256), Ordering::Less);
+    assert_eq!(compare_outpoint(&op256, &op_max), Ordering::Less);
+    assert_eq!(compare_outpoint(&op_max, &op_hi), Ordering::Less);
+    assert_eq!(compare_outpoint(&op1, &op256), op1.cmp(&op256));
+    assert_eq!(compare_outpoint(&op1, &op256), coinpage_compare_outpoint(&op1, &op256));
+    assert_eq!(compare_outpoint(&op256, &op1), Ordering::Greater);
+    assert_eq!(compare_outpoint(&op256, &op256), Ordering::Equal);
+
+    // Default limits validate; out-of-range limits fail closed with Error::Limit.
+    let defaults = Limits::default_bounds();
+    assert_eq!(defaults.validate(), Ok(()));
+
+    let mut bad = defaults;
+    bad.max_deltas = 0;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+    bad.max_deltas = MAX_DELTAS + 1;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+
+    bad = defaults;
+    bad.max_entries = 0;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+    bad.max_entries = MAX_ENTRIES + 1;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+
+    bad = defaults;
+    bad.max_bytes = MIN_ENTRY_BYTES - 1;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+    bad.max_bytes = MAX_BYTES + 1;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+
+    bad = defaults;
+    bad.max_script_bytes = MAX_SCRIPT_SIZE + 1;
+    assert_eq!(Group::new(0, UtxoTotals::empty(), bad), Err(Error::Limit));
+
+    // Zero-script-byte tight cap with exact MIN_ENTRY_BYTES is valid.
+    let minimal = Limits {
+        max_deltas: 1,
+        max_entries: 1,
+        max_bytes: MIN_ENTRY_BYTES,
+        max_script_bytes: 0,
+    };
+    assert_eq!(minimal.validate(), Ok(()));
+
+    // Corrupt base totals fail closed with Error::Corrupt (never Error::Invalid).
+    assert_eq!(
+        Group::new(0, UtxoTotals { count: 0, total_value: 1 }, defaults),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        Group::new(0, UtxoTotals { count: 1, total_value: -1 }, defaults),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        Group::new(
+            0,
+            UtxoTotals {
+                count: 1,
+                total_value: utxo::MAX_MONEY.checked_add(1).unwrap(),
+            },
+            defaults,
+        ),
+        Err(Error::Corrupt)
+    );
+    // Spendable zero-value live coins are valid in consensus.
+    let zero_val_live = Group::new(7, UtxoTotals { count: 2, total_value: 0 }, defaults).unwrap();
+    assert_eq!(zero_val_live.base_generation(), 7);
+    assert_eq!(zero_val_live.generation(), 7);
+    assert_eq!(zero_val_live.totals(), UtxoTotals { count: 2, total_value: 0 });
+    assert!(zero_val_live.is_empty());
+    assert_group_invariants(&zero_val_live);
+}
+
+#[test]
+fn real_serial_vs_coalesced_multiblock_parity_and_undo() {
+    let op_base_a = OutPoint::new(txid(0x01), 0);
+    let op_base_b = OutPoint::new(txid(0x01), 1);
+    let op_base_c = OutPoint::new(txid(0x01), 256);
+    let op_base_keep = OutPoint::new(txid(0x02), 0);
+
+    let initial_coins = vec![
+        (op_base_a, make_coin(1_000, 1, 1, false)),
+        (op_base_b, make_coin(2_500, 2, 1, false)),
+        (op_base_c, make_coin(4_000, 3, 1, true)),
+        (op_base_keep, make_coin(500, 4, 1, false)),
+    ];
+    let base_table = seed_table(initial_coins.as_slice());
+    let mut serial_table = base_table.clone();
+
+    let mut group = Group::new(
+        base_table.generation(),
+        base_table.totals(),
+        Limits::default_bounds(),
+    )
+    .unwrap();
+
+    // Block 1 (height 105): spends op_base_a, creates transient output (tx 0x11, 0) + retained (tx 0x11, 1)
+    // plus an OP_RETURN output omitted by utxo::stage_block.
+    let b1_txs = vec![
+        coinbase_tx(txid(0x10), vec![TxOutput::new(500, p2pkh_script(0x10))]),
+        spend_tx(
+            txid(0x11),
+            vec![op_base_a],
+            vec![
+                TxOutput::new(600, p2pkh_script(0x11)),
+                TxOutput::new(350, p2pkh_script(0x12)),
+                TxOutput::new(0, op_return_script(0xee)),
+            ],
+        ),
+    ];
+    let r1 = stage_block(&serial_table, 105, b1_txs.as_slice(), OverlayLimits::default_bounds())
+        .unwrap();
+    serial_table.apply_delta(&r1.delta).unwrap();
+    group.push(&r1.delta).unwrap();
+    assert_group_invariants(&group);
+
+    // Block 2 (height 106): spends transient output (tx 0x11, 0) created in Block 1 and mature coinbase op_base_c.
+    let op_b1_transient = OutPoint::new(txid(0x11), 0);
+    let b2_txs = vec![
+        coinbase_tx(txid(0x20), vec![TxOutput::new(500, p2pkh_script(0x20))]),
+        spend_tx(
+            txid(0x21),
+            vec![op_b1_transient, op_base_c],
+            vec![
+                TxOutput::new(2_000, p2pkh_script(0x21)),
+                TxOutput::new(2_500, p2pkh_script(0x22)),
+            ],
+        ),
+    ];
+    let r2 = stage_block(&serial_table, 106, b2_txs.as_slice(), OverlayLimits::default_bounds())
+        .unwrap();
+    serial_table.apply_delta(&r2.delta).unwrap();
+    group.push(&r2.delta).unwrap();
+    assert_group_invariants(&group);
+    // Transient output (tx 0x11, 0) was created in Block 1 and spent in Block 2 -> removed!
+    assert_eq!(group.get(&op_b1_transient), None);
+    assert_eq!(group.stats().cancelled_entries, 1);
+
+    // Block 3 (height 107): OP_RETURN-only coinbase produces an empty UtxoDelta.
+    let b3_txs = vec![coinbase_tx(
+        txid(0x30),
+        vec![TxOutput::new(500, op_return_script(0x30))],
+    )];
+    let r3 = stage_block(&serial_table, 107, b3_txs.as_slice(), OverlayLimits::default_bounds())
+        .unwrap();
+    assert!(r3.delta.entries.is_empty());
+    serial_table.apply_delta(&r3.delta).unwrap();
+    let entries_before_empty = group.len();
+    let bytes_before_empty = group.staged_bytes();
+    group.push(&r3.delta).unwrap();
+    assert_eq!(group.len(), entries_before_empty);
+    assert_eq!(group.staged_bytes(), bytes_before_empty);
+    assert_group_invariants(&group);
+
+    // Block 4 (height 108): same-block spend chain + spends Block 2 output (tx 0x21, 0).
+    let op_b2_transient = OutPoint::new(txid(0x21), 0);
+    let op_b4_same_block = OutPoint::new(txid(0x41), 0);
+    let b4_txs = vec![
+        coinbase_tx(txid(0x40), vec![TxOutput::new(500, p2pkh_script(0x40))]),
+        spend_tx(
+            txid(0x41),
+            vec![op_b2_transient],
+            vec![TxOutput::new(1_900, p2pkh_script(0x41))],
+        ),
+        spend_tx(
+            txid(0x42),
+            vec![op_b4_same_block],
+            vec![TxOutput::new(1_850, p2pkh_script(0x42))],
+        ),
+    ];
+    let r4 = stage_block(&serial_table, 108, b4_txs.as_slice(), OverlayLimits::default_bounds())
+        .unwrap();
+    serial_table.apply_delta(&r4.delta).unwrap();
+    group.push(&r4.delta).unwrap();
+    assert_group_invariants(&group);
+    assert_eq!(group.get(&op_b2_transient), None);
+    assert_eq!(group.get(&op_b4_same_block), None);
+    assert_eq!(group.stats().cancelled_entries, 2);
+
+    // Block 5 (height 109): spends op_base_b and Block 4 output (tx 0x42, 0).
+    let op_b4_out = OutPoint::new(txid(0x42), 0);
+    let b5_txs = vec![
+        coinbase_tx(txid(0x50), vec![TxOutput::new(500, p2pkh_script(0x50))]),
+        spend_tx(
+            txid(0x51),
+            vec![op_base_b, op_b4_out],
+            vec![TxOutput::new(4_300, p2pkh_script(0x51))],
+        ),
+    ];
+    let r5 = stage_block(&serial_table, 109, b5_txs.as_slice(), OverlayLimits::default_bounds())
+        .unwrap();
+    serial_table.apply_delta(&r5.delta).unwrap();
+    group.push(&r5.delta).unwrap();
+    assert_group_invariants(&group);
+
+    // Coalesced group matches exact serial generation and totals.
+    assert_eq!(group.base_generation(), base_table.generation());
+    assert_eq!(group.generation(), serial_table.generation());
+    assert_eq!(group.deltas_pushed(), 5);
+    assert_eq!(group.totals(), serial_table.totals());
+    assert_eq!(group.stats().cancelled_entries, 3);
+    assert_eq!(group.get(&op_b4_out), None);
+    assert_eq!(group.get(&op_base_keep), None);
+
+    // Applying the single coalesced delta to a clean base table produces bit-for-bit
+    // identical UTXO state to applying all 5 block deltas serially.
+    let mut coalesced_table = base_table.clone();
+    coalesced_table.apply_delta(group.as_delta()).unwrap();
+    assert!(coalesced_table.state_eq(&serial_table));
+    assert_eq!(coalesced_table.totals(), group.totals());
+
+    // Disconnect via coalesced delta's undo restores the exact initial base table,
+    // verifying oldest preimage preservation for every spent base coin.
+    let batch_undo = group.as_delta().to_undo(109);
+    coalesced_table.disconnect(&batch_undo).unwrap();
+    assert!(coalesced_table.state_eq(&base_table));
+
+    // Consuming `into_delta` yields the exact same canonical delta for `prepare_delta`.
+    let owned_delta = group.into_delta();
+    let mut prepared_table = base_table.clone();
+    prepared_table.prepare_delta(owned_delta).unwrap().commit();
+    assert!(prepared_table.state_eq(&serial_table));
+}
+
+#[test]
+fn key_overlap_create_spend_recreate_and_preimage_preservation() {
+    let op_cycle = OutPoint::new(txid(0x01), 0);
+    let op_same = OutPoint::new(txid(0x02), 0);
+    let op_temp = OutPoint::new(txid(0x03), 0);
+
+    let c0 = make_coin(500, 1, 1, false);
+    let c1 = make_coin(700, 2, 2, false);
+    let c2 = make_coin(900, 3, 3, false);
+    let c_same = make_coin(333, 4, 1, false);
+    let c_temp_a = make_coin(111, 5, 2, false);
+    let c_temp_b = make_coin(222, 6, 4, false);
+
+    let base_table = seed_table(&[(op_cycle, c0.clone()), (op_same, c_same.clone())]);
+    let mut serial_table = base_table.clone();
+
+    let mut group = Group::new(
+        base_table.generation(),
+        base_table.totals(),
+        Limits::default_bounds(),
+    )
+    .unwrap();
+
+    // Delta 1: spend op_cycle (c0 -> None), spend op_same (c_same -> None), create op_temp (None -> c_temp_a).
+    let d1 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_cycle,
+                before: Some(c0.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_same,
+                before: Some(c_same.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_temp,
+                before: None,
+                after: Some(c_temp_a.clone()),
+            },
+        ],
+    };
+    serial_table.apply_delta(&d1).unwrap();
+    group.push(&d1).unwrap();
+    assert_group_invariants(&group);
+
+    // Delta 2:
+    // - op_cycle: recreate with different coin c1 -> coalesces to (Some(c0), Some(c1))
+    // - op_same: recreate with IDENTICAL coin c_same -> cancels to net no-op!
+    // - op_temp: spend c_temp_a -> cancels to net no-op!
+    let d2 = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_cycle,
+                before: None,
+                after: Some(c1.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_same,
+                before: None,
+                after: Some(c_same.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_temp,
+                before: Some(c_temp_a.clone()),
+                after: None,
+            },
+        ],
+    };
+    serial_table.apply_delta(&d2).unwrap();
+    group.push(&d2).unwrap();
+    assert_group_invariants(&group);
+    assert_eq!(group.len(), 1);
+    assert_eq!(group.get(&op_same), None);
+    assert_eq!(group.get(&op_temp), None);
+    let cycle_mid = group.get(&op_cycle).unwrap();
+    assert_eq!(cycle_mid.before, Some(c0.clone()));
+    assert_eq!(cycle_mid.after, Some(c1.clone()));
+    assert_eq!(group.stats().cancelled_entries, 2);
+    assert_eq!(group.stats().coalesced_entries, 5);
+
+    // Delta 3:
+    // - op_cycle: replace c1 -> c2 (must still preserve oldest preimage c0!)
+    // - op_temp: re-create after prior create+spend cancellation (None -> c_temp_b)
+    let d3 = UtxoDelta {
+        base_generation: 3,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_cycle,
+                before: Some(c1.clone()),
+                after: Some(c2.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_temp,
+                before: None,
+                after: Some(c_temp_b.clone()),
+            },
+        ],
+    };
+    serial_table.apply_delta(&d3).unwrap();
+    group.push(&d3).unwrap();
+    assert_group_invariants(&group);
+    let cycle_after3 = group.get(&op_cycle).unwrap();
+    assert_eq!(cycle_after3.before, Some(c0.clone()));
+    assert_eq!(cycle_after3.after, Some(c2.clone()));
+    let temp_after3 = group.get(&op_temp).unwrap();
+    assert_eq!(temp_after3.before, None);
+    assert_eq!(temp_after3.after, Some(c_temp_b.clone()));
+
+    // Delta 4: spend op_cycle (c2 -> None) -> becomes tombstone preserving oldest preimage c0!
+    let d4 = UtxoDelta {
+        base_generation: 4,
+        entries: vec![DeltaEntry {
+            outpoint: op_cycle,
+            before: Some(c2.clone()),
+            after: None,
+        }],
+    };
+    serial_table.apply_delta(&d4).unwrap();
+    group.push(&d4).unwrap();
+    assert_group_invariants(&group);
+
+    let cycle_final = group.get(&op_cycle).unwrap();
+    assert_eq!(cycle_final.before, Some(c0.clone()));
+    assert_eq!(cycle_final.after, None);
+    assert_eq!(group.totals(), serial_table.totals());
+    assert_eq!(group.generation(), serial_table.generation());
+
+    // Single-shot application matches serial execution and disconnects cleanly to base_table.
+    let mut coalesced_table = base_table.clone();
+    coalesced_table.apply_delta(group.as_delta()).unwrap();
+    assert!(coalesced_table.state_eq(&serial_table));
+    coalesced_table
+        .disconnect(&group.as_delta().to_undo(4))
+        .unwrap();
+    assert!(coalesced_table.state_eq(&base_table));
+}
+
+#[test]
+fn tombstones_and_coinpage_stream_parity() {
+    let op_keep = OutPoint::new(txid(0x05), 0);
+    let op_tomb = OutPoint::new(txid(0x10), 0);
+    let op_replace = OutPoint::new(txid(0x15), 0);
+    let op_transient = OutPoint::new(txid(0x18), 0);
+    let op_vout_1 = OutPoint::new(txid(0x20), 1);
+    let op_vout_256 = OutPoint::new(txid(0x20), 256);
+
+    let c_keep = make_coin(100, 1, 1, false);
+    let c_tomb = make_coin(200, 2, 1, false);
+    let c_replace_old = make_coin(300, 3, 1, false);
+    let c_replace_new = make_coin(350, 4, 3, false);
+    let c_transient = make_coin(400, 5, 2, false);
+    let c_vout_1 = make_coin(500, 6, 3, false);
+    let c_vout_256 = make_coin(600, 7, 3, false);
+
+    let base_table = seed_table(&[
+        (op_keep, c_keep.clone()),
+        (op_tomb, c_tomb.clone()),
+        (op_replace, c_replace_old.clone()),
+    ]);
+
+    let mut group = Group::new(
+        base_table.generation(),
+        base_table.totals(),
+        Limits::default_bounds(),
+    )
+    .unwrap();
+
+    // Delta 1: spend op_tomb, spend op_replace, create op_transient.
+    let d1 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_tomb,
+                before: Some(c_tomb.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_replace,
+                before: Some(c_replace_old.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_transient,
+                before: None,
+                after: Some(c_transient.clone()),
+            },
+        ],
+    };
+    group.push(&d1).unwrap();
+
+    // Delta 2: recreate op_replace with c_replace_new, spend op_transient (cancels out),
+    // and add op_vout_1 + op_vout_256.
+    let d2 = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_replace,
+                before: None,
+                after: Some(c_replace_new.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_transient,
+                before: Some(c_transient.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_vout_1,
+                before: None,
+                after: Some(c_vout_1.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_vout_256,
+                before: None,
+                after: Some(c_vout_256.clone()),
+            },
+        ],
+    };
+    group.push(&d2).unwrap();
+    assert_group_invariants(&group);
+
+    // Stream sorted entries directly to coinpage::RunStreamBuilder (same push_delta_entry
+    // contract as coinfile::DiskRunWriter).
+    let run_id = RunIdentity::mainnet(42, group.generation());
+    let mut run_limits = RunLimits::default_bounds();
+    run_limits.target_page_bytes = 260;
+    run_limits.max_page_bytes = 1024;
+    let mut builder = RunStreamBuilder::new(run_id, run_limits).unwrap();
+    let mut pages_blob = Vec::new();
+    for item in group.entries().iter() {
+        if let Some(page) = builder.push_delta_entry(item).unwrap() {
+            pages_blob.extend_from_copies(page.bytes.as_slice());
+        }
+    }
+    let finished = builder.finish().unwrap();
+    if let Some(last) = finished.last_page.as_ref() {
+        pages_blob.extend_from_copies(last.bytes.as_slice());
+    }
+
+    assert_eq!(finished.summary.total_tombstones, 1);
+    assert_eq!(finished.summary.total_live, 3);
+    assert_eq!(finished.summary.total_tombstones, group.stats().tombstone_entries as u64);
+    assert_eq!(finished.summary.total_live, group.stats().live_entries as u64);
+
+    let run = RunView::open_checked(
+        run_id,
+        finished.index_bytes.as_slice(),
+        pages_blob.as_slice(),
+        run_limits.max_page_bytes,
+        run_limits.max_index_bytes,
+    )
+    .unwrap();
+    assert_eq!(run.get(&run_id, &op_tomb), Ok(RunLookup::Tombstone));
+    assert_eq!(
+        run.get(&run_id, &op_replace),
+        Ok(RunLookup::Coin(CoinView::from_coin(&c_replace_new)))
+    );
+    assert_eq!(
+        run.get(&run_id, &op_vout_1),
+        Ok(RunLookup::Coin(CoinView::from_coin(&c_vout_1)))
+    );
+    assert_eq!(
+        run.get(&run_id, &op_vout_256),
+        Ok(RunLookup::Coin(CoinView::from_coin(&c_vout_256)))
+    );
+    // Transient create+spend was eliminated and emits neither a coin nor a tombstone.
+    assert!(matches!(run.get(&run_id, &op_transient), Ok(RunLookup::Absent(_))));
+    assert!(matches!(run.get(&run_id, &op_keep), Ok(RunLookup::Absent(_))));
+}
+
+#[test]
+fn stale_generations_gaps_and_u64_max_overflow() {
+    let mut group = Group::new(
+        10,
+        UtxoTotals {
+            count: 1,
+            total_value: 100,
+        },
+        Limits::default_bounds(),
+    )
+    .unwrap();
+
+    let op1 = OutPoint::new(txid(0x01), 0);
+    let c1 = make_coin(50, 1, 10, false);
+    let d10 = UtxoDelta {
+        base_generation: 10,
+        entries: vec![DeltaEntry {
+            outpoint: op1,
+            before: None,
+            after: Some(c1.clone()),
+        }],
+    };
+    group.push(&d10).unwrap();
+    assert_eq!(group.generation(), 11);
+
+    let snap_delta = group.as_delta().clone();
+    let snap_stats = group.stats();
+    let snap_totals = group.totals();
+    let snap_bytes = group.staged_bytes();
+
+    // Replaying an older or current-minus-one generation fails closed as Stale.
+    assert_eq!(group.push(&d10), Err(Error::Stale));
+    assert_group_snapshot(&group, 11, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    let d0 = UtxoDelta {
+        base_generation: 0,
+        entries: Vec::new(),
+    };
+    assert_eq!(group.push(&d0), Err(Error::Stale));
+    assert_group_snapshot(&group, 11, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Forward generation gap fails closed as Stale (never Invalid).
+    let d12_gap = UtxoDelta {
+        base_generation: 12,
+        entries: Vec::new(),
+    };
+    assert_eq!(group.push(&d12_gap), Err(Error::Stale));
+    assert_group_snapshot(&group, 11, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Next adjacent generation succeeds after rejected attempts.
+    let d11 = UtxoDelta {
+        base_generation: 11,
+        entries: Vec::new(),
+    };
+    group.push(&d11).unwrap();
+    assert_eq!(group.generation(), 12);
+    assert_eq!(group.deltas_pushed(), 2);
+
+    // Overflow at u64::MAX fails closed as Limit without wrapping.
+    let mut at_max = Group::new(u64::MAX, UtxoTotals::empty(), Limits::default_bounds()).unwrap();
+    let d_max = UtxoDelta {
+        base_generation: u64::MAX,
+        entries: Vec::new(),
+    };
+    assert_eq!(at_max.push(&d_max), Err(Error::Limit));
+    assert_eq!(at_max.generation(), u64::MAX);
+    assert_eq!(at_max.deltas_pushed(), 0);
+}
+
+fn seeded_fault_group() -> (Group, OutPoint, OutPoint, Coin, Coin) {
+    let op_live = OutPoint::new(txid(0x10), 0);
+    let op_tomb = OutPoint::new(txid(0x20), 0);
+    let c_live = make_coin(400, 1, 2, false);
+    let c_base = make_coin(500, 2, 1, false);
+
+    let mut group = Group::new(
+        5,
+        UtxoTotals {
+            count: 1,
+            total_value: 500,
+        },
+        Limits::default_bounds(),
+    )
+    .unwrap();
+    let seed = UtxoDelta {
+        base_generation: 5,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_live,
+                before: None,
+                after: Some(c_live.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_tomb,
+                before: Some(c_base.clone()),
+                after: None,
+            },
+        ],
+    };
+    group.push(&seed).unwrap();
+    assert_eq!(group.totals(), UtxoTotals { count: 1, total_value: 400 });
+    (group, op_live, op_tomb, c_live, c_base)
+}
+
+#[test]
+fn malformed_order_noop_and_coin_faults_are_atomic() {
+    let (mut group, op_live, _op_tomb, c_live, _c_base) = seeded_fault_group();
+    let op_new_a = OutPoint::new(txid(0x30), 1);
+    let op_new_b = OutPoint::new(txid(0x30), 256);
+    let c_other = make_coin(600, 3, 3, false);
+
+    let snap_delta = group.as_delta().clone();
+    let snap_stats = group.stats();
+    let snap_totals = group.totals();
+    let snap_bytes = group.staged_bytes();
+
+    let cancel_live = DeltaEntry {
+        outpoint: op_live,
+        before: Some(c_live),
+        after: None,
+    };
+
+    // Out-of-order keys (including numeric vout 256 before 1) -> Malformed.
+    let bad_order = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_new_b,
+                before: None,
+                after: Some(c_other.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_new_a,
+                before: None,
+                after: Some(c_other.clone()),
+            },
+        ],
+    };
+    assert_eq!(group.push(&bad_order), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Duplicate key in one delta -> Malformed.
+    let dup_key = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live.clone(),
+            DeltaEntry {
+                outpoint: op_live,
+                before: None,
+                after: Some(c_other.clone()),
+            },
+        ],
+    };
+    assert_eq!(group.push(&dup_key), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Unfolded no-ops (None -> None and Some(c) -> Some(c)) -> Malformed.
+    let noop_none = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live.clone(),
+            DeltaEntry {
+                outpoint: op_new_a,
+                before: None,
+                after: None,
+            },
+        ],
+    };
+    assert_eq!(group.push(&noop_none), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    let noop_same = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live.clone(),
+            DeltaEntry {
+                outpoint: op_new_a,
+                before: Some(c_other.clone()),
+                after: Some(c_other),
+            },
+        ],
+    };
+    assert_eq!(group.push(&noop_same), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Out-of-range coin value (< 0 and > MAX_MONEY) and oversized script (> 10,000) -> Malformed.
+    let neg_coin = make_coin(-1, 9, 4, false);
+    let over_coin = make_coin(utxo::MAX_MONEY.checked_add(1).unwrap(), 9, 4, false);
+    let huge_script_coin = Coin::new(10, make_script_len(MAX_SCRIPT_SIZE + 1, 0x51), 4, false);
+
+    for bad_coin in [neg_coin, over_coin, huge_script_coin] {
+        let bad_after = UtxoDelta {
+            base_generation: 6,
+            entries: vec![
+                cancel_live.clone(),
+                DeltaEntry {
+                    outpoint: op_new_a,
+                    before: None,
+                    after: Some(bad_coin.clone()),
+                },
+            ],
+        };
+        assert_eq!(group.push(&bad_after), Err(Error::Malformed));
+        assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+        let bad_before = UtxoDelta {
+            base_generation: 6,
+            entries: vec![
+                cancel_live.clone(),
+                DeltaEntry {
+                    outpoint: op_new_a,
+                    before: Some(bad_coin),
+                    after: None,
+                },
+            ],
+        };
+        assert_eq!(group.push(&bad_before), Err(Error::Malformed));
+        assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+    }
+}
+
+#[test]
+fn intermediate_preimage_mismatches_are_atomic() {
+    let (mut group, op_live, op_tomb, c_live, c_base) = seeded_fault_group();
+    let c_other = make_coin(600, 3, 3, false);
+
+    let snap_delta = group.as_delta().clone();
+    let snap_stats = group.stats();
+    let snap_totals = group.totals();
+    let snap_bytes = group.staged_bytes();
+
+    let cancel_live = DeltaEntry {
+        outpoint: op_live,
+        before: Some(c_live),
+        after: None,
+    };
+
+    // Duplicate create over staged live coin (staged.after = Some(c_live), item.before = None).
+    let dup_create = UtxoDelta {
+        base_generation: 6,
+        entries: vec![DeltaEntry {
+            outpoint: op_live,
+            before: None,
+            after: Some(c_other.clone()),
+        }],
+    };
+    assert_eq!(group.push(&dup_create), Err(Error::Stale));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Wrong coin preimage on staged live coin (value, script, height, coinbase).
+    let wrong_val = make_coin(399, 1, 2, false);
+    let wrong_script = make_coin(400, 99, 2, false);
+    let wrong_height = make_coin(400, 1, 3, false);
+    let wrong_cb = make_coin(400, 1, 2, true);
+    for wrong in [wrong_val, wrong_script, wrong_height, wrong_cb] {
+        let mismatch = UtxoDelta {
+            base_generation: 6,
+            entries: vec![DeltaEntry {
+                outpoint: op_live,
+                before: Some(wrong),
+                after: None,
+            }],
+        };
+        assert_eq!(group.push(&mismatch), Err(Error::Stale));
+        assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+    }
+
+    // Double spend over staged tombstone (even when entry 0 drops running count to 0).
+    let double_spend = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live.clone(),
+            DeltaEntry {
+                outpoint: op_tomb,
+                before: Some(c_base.clone()),
+                after: None,
+            },
+        ],
+    };
+    assert_eq!(group.push(&double_spend), Err(Error::Stale));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Valid follow-up delta still succeeds cleanly after all rejected attempts.
+    let valid_next = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live,
+            DeltaEntry {
+                outpoint: op_tomb,
+                before: None,
+                after: Some(c_other.clone()),
+            },
+        ],
+    };
+    group.push(&valid_next).unwrap();
+    assert_eq!(group.generation(), 7);
+    assert_eq!(group.len(), 1);
+    assert_eq!(group.totals(), UtxoTotals { count: 1, total_value: 600 });
+    assert_eq!(group.get(&op_live), None);
+    let tomb_recreated = group.get(&op_tomb).unwrap();
+    assert_eq!(tomb_recreated.before, Some(c_base));
+    assert_eq!(tomb_recreated.after, Some(c_other));
+    assert_group_invariants(&group);
+}
+
+#[test]
+fn totals_faults_and_near_max_money_swap() {
+    let (mut group, op_live, _op_tomb, c_live, _c_base) = seeded_fault_group();
+    let op_new_a = OutPoint::new(txid(0x30), 1);
+    let op_new_b = OutPoint::new(txid(0x30), 256);
+
+    let snap_delta = group.as_delta().clone();
+    let snap_stats = group.stats();
+    let snap_totals = group.totals();
+    let snap_bytes = group.staged_bytes();
+
+    let cancel_live = DeltaEntry {
+        outpoint: op_live,
+        before: Some(c_live),
+        after: None,
+    };
+
+    // Post-removal zero count with non-zero remaining value (count: 1 -> 0, value: 400 -> 100).
+    let bad_zero_count_rem = UtxoDelta {
+        base_generation: 6,
+        entries: vec![DeltaEntry {
+            outpoint: op_new_a,
+            before: Some(make_coin(300, 7, 1, false)),
+            after: Some(make_coin(200, 8, 6, false)),
+        }],
+    };
+    assert_eq!(group.push(&bad_zero_count_rem), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Count underflow (spends two coins when running count is 1).
+    let count_underflow = UtxoDelta {
+        base_generation: 6,
+        entries: vec![
+            cancel_live,
+            DeltaEntry {
+                outpoint: op_new_a,
+                before: Some(make_coin(0, 7, 1, false)),
+                after: None,
+            },
+        ],
+    };
+    assert_eq!(group.push(&count_underflow), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Value underflow (spends 401 when running total_value is 400).
+    let value_underflow = UtxoDelta {
+        base_generation: 6,
+        entries: vec![DeltaEntry {
+            outpoint: op_new_a,
+            before: Some(make_coin(401, 7, 1, false)),
+            after: None,
+        }],
+    };
+    assert_eq!(group.push(&value_underflow), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Value overflow above MAX_MONEY.
+    let value_overflow = UtxoDelta {
+        base_generation: 6,
+        entries: vec![DeltaEntry {
+            outpoint: op_new_a,
+            before: None,
+            after: Some(make_coin(utxo::MAX_MONEY, 7, 6, false)),
+        }],
+    };
+    assert_eq!(group.push(&value_overflow), Err(Error::Malformed));
+    assert_group_snapshot(&group, 6, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Positive two-phase totals swap near MAX_MONEY: create at lower key + spend at higher key.
+    let mut near_max = Group::new(
+        0,
+        UtxoTotals {
+            count: 2,
+            total_value: utxo::MAX_MONEY,
+        },
+        Limits::default_bounds(),
+    )
+    .unwrap();
+    let swap_max = UtxoDelta {
+        base_generation: 0,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_new_a,
+                before: None,
+                after: Some(make_coin(100, 1, 1, false)),
+            },
+            DeltaEntry {
+                outpoint: op_new_b,
+                before: Some(make_coin(100, 2, 1, false)),
+                after: None,
+            },
+        ],
+    };
+    near_max.push(&swap_max).unwrap();
+    assert_eq!(
+        near_max.totals(),
+        UtxoTotals {
+            count: 2,
+            total_value: utxo::MAX_MONEY,
+        }
+    );
+
+    // Count overflow at u64::MAX -> Malformed.
+    let mut at_max_count = Group::new(
+        0,
+        UtxoTotals {
+            count: u64::MAX,
+            total_value: 100,
+        },
+        Limits::default_bounds(),
+    )
+    .unwrap();
+    let add_one = UtxoDelta {
+        base_generation: 0,
+        entries: vec![DeltaEntry {
+            outpoint: op_new_a,
+            before: None,
+            after: Some(make_coin(1, 1, 1, false)),
+        }],
+    };
+    assert_eq!(at_max_count.push(&add_one), Err(Error::Malformed));
+    assert_eq!(at_max_count.generation(), 0);
+}
+
+#[test]
+fn caps_reclamation_and_default_32_block_limit() {
+    // 1. Default 32-block cap admits exactly 32 consecutive deltas and refuses the 33rd atomically.
+    let mut g32 = Group::new(100, UtxoTotals::empty(), Limits::default_bounds()).unwrap();
+    for i in 0..DEFAULT_MAX_DELTAS {
+        let d = UtxoDelta {
+            base_generation: 100u64.checked_add(i as u64).unwrap(),
+            entries: Vec::new(),
+        };
+        g32.push(&d).unwrap();
+    }
+    assert_eq!(g32.deltas_pushed(), 32);
+    assert_eq!(g32.generation(), 132);
+    let d33 = UtxoDelta {
+        base_generation: 132,
+        entries: Vec::new(),
+    };
+    assert_eq!(g32.push(&d33), Err(Error::Limit));
+    assert_eq!(g32.deltas_pushed(), 32);
+    assert_eq!(g32.generation(), 132);
+
+    // 2. Entry cap + byte cap reclamation on net no-op cancellation.
+    // One P2PKH coin with 6-byte script occupies 36 + 13 + 6 = 55 bytes.
+    let one_entry_bytes = OUTPOINT_BYTES
+        .checked_add(COIN_FIXED_BYTES)
+        .unwrap()
+        .checked_add(6)
+        .unwrap();
+    assert_eq!(one_entry_bytes, 55);
+    let tight = Limits {
+        max_deltas: 8,
+        max_entries: 2,
+        max_bytes: one_entry_bytes.checked_mul(2).unwrap(),
+        max_script_bytes: 10,
+    };
+    let mut g = Group::new(0, UtxoTotals::empty(), tight).unwrap();
+
+    let op1 = OutPoint::new(txid(0x01), 0);
+    let op2 = OutPoint::new(txid(0x02), 0);
+    let op3 = OutPoint::new(txid(0x03), 0);
+    let c1 = make_coin(100, 1, 1, false);
+    let c2 = make_coin(200, 2, 1, false);
+    let c3 = make_coin(300, 3, 2, false);
+
+    let d0 = UtxoDelta {
+        base_generation: 0,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op1,
+                before: None,
+                after: Some(c1.clone()),
+            },
+            DeltaEntry {
+                outpoint: op2,
+                before: None,
+                after: Some(c2.clone()),
+            },
+        ],
+    };
+    g.push(&d0).unwrap();
+    assert_eq!(g.len(), 2);
+    assert_eq!(g.staged_bytes(), 110);
+
+    let snap_delta = g.as_delta().clone();
+    let snap_stats = g.stats();
+    let snap_totals = g.totals();
+    let snap_bytes = g.staged_bytes();
+
+    // 3rd distinct entry exceeds max_entries (and max_bytes) -> Limit, state unchanged.
+    let over_entries = UtxoDelta {
+        base_generation: 1,
+        entries: vec![DeltaEntry {
+            outpoint: op3,
+            before: None,
+            after: Some(c3.clone()),
+        }],
+    };
+    assert_eq!(g.push(&over_entries), Err(Error::Limit));
+    assert_group_snapshot(&g, 1, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Local max_script_bytes cap (10 bytes < 10,000) returns Limit, not Malformed or Invalid.
+    let over_script = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op1,
+                before: Some(c1.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op3,
+                before: None,
+                after: Some(Coin::new(50, make_script_len(11, 0xaa), 2, false)),
+            },
+        ],
+    };
+    assert_eq!(g.push(&over_script), Err(Error::Limit));
+    assert_group_snapshot(&g, 1, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+
+    // Cancelling op1 while inserting op3 keeps surviving count == 2 and bytes == 110 -> Ok!
+    let reclaim_and_add = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op1,
+                before: Some(c1),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op3,
+                before: None,
+                after: Some(c3.clone()),
+            },
+        ],
+    };
+    g.push(&reclaim_and_add).unwrap();
+    assert_eq!(g.len(), 2);
+    assert_eq!(g.staged_bytes(), 110);
+    assert_eq!(g.get(&op1), None);
+    assert_eq!(g.get(&op2).unwrap().after, Some(c2));
+    assert_eq!(g.get(&op3).unwrap().after, Some(c3));
+    assert_group_invariants(&g);
+
+    // Exact byte cap refusal: op3 with 7-byte script (56 bytes) over remaining 55 bytes -> Limit.
+    let over_bytes = UtxoDelta {
+        base_generation: 2,
+        entries: vec![DeltaEntry {
+            outpoint: op3,
+            before: Some(make_coin(300, 3, 2, false)),
+            after: Some(Coin::new(300, make_script_len(7, 0xbb), 3, false)),
+        }],
+    };
+    assert_eq!(g.push(&over_bytes), Err(Error::Limit));
+    assert_eq!(g.generation(), 2);
+    assert_eq!(g.staged_bytes(), 110);
+}
+
+#[test]
+fn fallible_allocation_faults_are_atomic() {
+    // Direct fallible allocator overflow triggers AllocError -> Error::Temporary with zero RAM use.
+    let mut empty_entries: Vec<DeltaEntry> = Vec::new();
+    assert_eq!(try_reserve_entries(&mut empty_entries, usize::MAX), Err(Error::Temporary));
+    assert!(empty_entries.is_empty());
+    assert_eq!(try_clone_bytes_raw(&[]), Ok(Vec::new()));
+    assert_eq!(try_clone_bytes_raw(&[1u8, 2u8, 3u8]), Ok(vec![1u8, 2u8, 3u8]));
+
+    // Seed a group with 3 entries, then inject allocation failures at every Phase 2 allocation step
+    // of a multi-entry delta containing an insert (2 coins), an update (1 coin), and a cancel.
+    let op_cancel = OutPoint::new(txid(0x01), 0);
+    let op_update = OutPoint::new(txid(0x02), 0);
+    let op_keep = OutPoint::new(txid(0x03), 0);
+    let op_insert = OutPoint::new(txid(0x04), 0);
+
+    let c_cancel = make_coin(100, 1, 1, false);
+    let c_update_base = make_coin(200, 2, 1, false);
+    let c_update_new = make_coin(250, 3, 2, false);
+    let c_keep = make_coin(300, 4, 1, false);
+    let c_ins_before = make_coin(400, 5, 1, false);
+    let c_ins_after = make_coin(450, 6, 2, false);
+
+    let mut group = Group::new(
+        1,
+        UtxoTotals {
+            count: 2,
+            total_value: 600,
+        },
+        Limits::default_bounds(),
+    )
+    .unwrap();
+
+    let d1 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_cancel,
+                before: None,
+                after: Some(c_cancel.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_update,
+                before: Some(c_update_base.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_keep,
+                before: None,
+                after: Some(c_keep.clone()),
+            },
+        ],
+    };
+    group.push(&d1).unwrap();
+
+    let snap_delta = group.as_delta().clone();
+    let snap_stats = group.stats();
+    let snap_totals = group.totals();
+    let snap_bytes = group.staged_bytes();
+
+    // Allocations needed in Phase 2:
+    // 0: reserve new_entries (len 3)
+    // 1: reserve actions (len 3)
+    // 2: clone c_update_new.script_pubkey
+    // 3: clone c_ins_before.script_pubkey
+    // 4: clone c_ins_after.script_pubkey
+    // Total: 5 allocations. Every limit 0..=4 must fail Temporary and leave group untouched.
+    let d2 = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_cancel,
+                before: Some(c_cancel),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_update,
+                before: None,
+                after: Some(c_update_new.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_insert,
+                before: Some(c_ins_before.clone()),
+                after: Some(c_ins_after.clone()),
+            },
+        ],
+    };
+
+    for limit in 0..5 {
+        assert_eq!(group.push_with_alloc_limit(&d2, limit), Err(Error::Temporary));
+        assert_group_snapshot(&group, 2, snap_totals, 1, snap_bytes, snap_stats, &snap_delta);
+    }
+
+    // At limit == 5, all Phase 2 allocations succeed and Phase 3 commits with zero further allocations.
+    group.push_with_alloc_limit(&d2, 5).unwrap();
+    assert_eq!(group.generation(), 3);
+    assert_eq!(group.deltas_pushed(), 2);
+    assert_eq!(group.len(), 3);
+    assert_eq!(group.get(&op_cancel), None);
+    assert_eq!(group.get(&op_update).unwrap().before, Some(c_update_base));
+    assert_eq!(group.get(&op_update).unwrap().after, Some(c_update_new));
+    assert_eq!(group.get(&op_keep).unwrap().after, Some(c_keep));
+    assert_eq!(group.get(&op_insert).unwrap().before, Some(c_ins_before));
+    assert_eq!(group.get(&op_insert).unwrap().after, Some(c_ins_after));
+    assert_group_invariants(&group);
+}

@@ -1,30 +1,139 @@
 //! Bounded ordered streaming walk over a disk-backed multi-run UTXO snapshot
 //! with exact live totals recomputation and entry conservation checking.
 //!
-//! Holds at most one verified `coinfile::LoadedPage` per run layer in RAM
-//! (`O(K * max_page_bytes)`), yields unshadowed live coins in strict canonical
-//! `utxo::OutPoint::Ord` order, enforces an explicit merged-key step ceiling,
-//! and latches failed on any corruption, I/O error or budget exhaustion.
+//! Holds at most one verified `coinfile::LoadedPage` per run layer in RAM,
+//! strictly bounded by an explicit aggregate resident page RAM ceiling
+//! (`max_total_page_bytes`) checked against validated page sizes before every
+//! allocation. Yields unshadowed live coins in strict canonical
+//! `utxo::OutPoint::Ord` order, enforces an explicit merged-key step ceiling
+//! for bounded walks, and latches failed on any corruption, I/O error or
+//! budget exhaustion. Full totals verification uses a checked upper bound
+//! derived from immutable `total_input_entries` rather than single-seek
+//! `max_scan_steps`.
 
 ghost { from Rattle.outcome.types use Invalid };
 
-use coinfile::{DiskRunCursor, OwnedEntryKind};
+use coinfile::OwnedEntryKind;
 use outcome::Error;
 use utxo::OutPoint;
 
 use crate::merge::{
-    OpenedLayer, has_active_cursor, merge_next_meta, merge_next_owned, push_cursor,
-    reserve_cursors,
+    LayerCursor, OpenedLayer, PageBudget, has_active_cursor, merge_next_meta, merge_next_owned,
+    push_cursor, reserve_cursors,
 };
 use crate::rules::{
-    LiveCoin, WalkSummary, check_entry_conservation, checked_add_live_value, checked_add_u64,
-    checked_add_usize, checked_sub_usize,
+    LiveCoin, WalkSummary, check_entry_conservation, check_full_scan_bound, checked_add_live_value,
+    checked_add_u64, checked_add_usize, checked_sub_usize,
 };
+
+#[total]
+fn verify_walk_summary(
+    summary: &WalkSummary,
+    full_walk: bool,
+    expected_input_entries: u64,
+    resident_page_bytes: usize,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if resident_page_bytes != 0 {
+        return Err(Error::Corrupt);
+    }
+    if full_walk && summary.consumed_entries != expected_input_entries {
+        return Err(Error::Corrupt);
+    }
+    let verified_live = check_entry_conservation(
+        summary.consumed_entries,
+        summary.live_totals.count,
+        0,
+        summary.shadowed_entries,
+        summary.skipped_tombstones,
+    )?;
+    if verified_live != summary.live_totals.count {
+        return Err(Error::Corrupt);
+    }
+    let verified_keys = checked_add_u64(
+        summary.live_totals.count,
+        summary.skipped_tombstones,
+        Error::Corrupt,
+    )?;
+    if verified_keys != summary.scanned_keys {
+        return Err(Error::Corrupt);
+    }
+    if !utxo::money_range(summary.live_totals.total_value) {
+        return Err(Error::Corrupt);
+    }
+    if summary.live_totals.count == 0 && summary.live_totals.total_value != 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Stream across every verified layer using a checked upper bound derived from
+/// immutable `total_input_entries` (never single-seek `max_scan_steps`) and an
+/// explicit aggregate resident page RAM ceiling (`max_total_page_bytes`).
+#[unconfined]
+pub(crate) fn recompute_validated_totals(
+    layers: &[OpenedLayer],
+    total_input_entries: u64,
+    max_page_bytes: usize,
+    max_total_page_bytes: usize,
+) -> Result<WalkSummary, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let steps = check_full_scan_bound(total_input_entries)?;
+    let mut budget = PageBudget::new(max_page_bytes, max_total_page_bytes)?;
+    let mut cursors = Vec::new();
+    reserve_cursors(&mut cursors, layers.len())?;
+    for i in 0..layers.len() {
+        let Some(layer) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let run_id = layer.run.expected();
+        push_cursor(
+            &mut cursors,
+            LayerCursor::from_start(&layer.run, run_id, &mut budget)?,
+        )?;
+    }
+
+    let mut last_key: Option<OutPoint> = None;
+    let mut summary = WalkSummary::empty();
+
+    for _ in 0..steps {
+        match merge_next_meta(&mut cursors, &mut budget, &mut last_key)? {
+            None => {
+                verify_walk_summary(&summary, true, total_input_entries, budget.used_bytes())?;
+                return Ok(summary);
+            }
+            Some(step) => {
+                summary.scanned_keys = checked_add_u64(summary.scanned_keys, 1, Error::Corrupt)?;
+                let consumed = checked_add_u64(1, step.shadowed, Error::Corrupt)?;
+                summary.consumed_entries =
+                    checked_add_u64(summary.consumed_entries, consumed, Error::Corrupt)?;
+                summary.shadowed_entries =
+                    checked_add_u64(summary.shadowed_entries, step.shadowed, Error::Corrupt)?;
+                match step.coin_value {
+                    Some(val) => {
+                        summary.live_totals.count =
+                            checked_add_u64(summary.live_totals.count, 1, Error::Corrupt)?;
+                        summary.live_totals.total_value =
+                            checked_add_live_value(summary.live_totals.total_value, val)?;
+                    }
+                    None => {
+                        summary.skipped_tombstones =
+                            checked_add_u64(summary.skipped_tombstones, 1, Error::Corrupt)?;
+                    }
+                }
+            }
+        }
+    }
+    Err(Error::Corrupt)
+}
 
 /// Bounded-memory ordered streaming walker over an immutable `DiskSnapshot`.
 #[derive(Drop)]
 pub struct DiskSnapshotWalk<'a> {
-    cursors: Vec<DiskRunCursor<'a>>,
+    cursors: Vec<LayerCursor<'a>>,
+    budget: PageBudget,
     full_walk: bool,
     expected_input_entries: u64,
     remaining_steps: usize,
@@ -40,12 +149,15 @@ impl<'a> DiskSnapshotWalk<'a> {
         layers: &'a [OpenedLayer],
         total_input_entries: u64,
         max_scan_steps: usize,
+        max_page_bytes: usize,
+        max_total_page_bytes: usize,
     ) -> Result<DiskSnapshotWalk<'a>, Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
     {
         if max_scan_steps == 0 {
             return Err(Error::Limit);
         }
+        let mut budget = PageBudget::new(max_page_bytes, max_total_page_bytes)?;
         let mut cursors = Vec::new();
         reserve_cursors(&mut cursors, layers.len())?;
         for i in 0..layers.len() {
@@ -53,10 +165,14 @@ impl<'a> DiskSnapshotWalk<'a> {
                 return Err(Error::Corrupt);
             };
             let run_id = layer.run.expected();
-            push_cursor(&mut cursors, layer.run.cursor_from_start(&run_id)?)?;
+            push_cursor(
+                &mut cursors,
+                LayerCursor::from_start(&layer.run, run_id, &mut budget)?,
+            )?;
         }
         Ok(DiskSnapshotWalk {
             cursors,
+            budget,
             full_walk: true,
             expected_input_entries: total_input_entries,
             remaining_steps: max_scan_steps,
@@ -72,12 +188,15 @@ impl<'a> DiskSnapshotWalk<'a> {
         layers: &'a [OpenedLayer],
         target: &OutPoint,
         max_scan_steps: usize,
+        max_page_bytes: usize,
+        max_total_page_bytes: usize,
     ) -> Result<DiskSnapshotWalk<'a>, Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
     {
         if max_scan_steps == 0 {
             return Err(Error::Limit);
         }
+        let mut budget = PageBudget::new(max_page_bytes, max_total_page_bytes)?;
         let mut cursors = Vec::new();
         reserve_cursors(&mut cursors, layers.len())?;
         for i in 0..layers.len() {
@@ -85,10 +204,14 @@ impl<'a> DiskSnapshotWalk<'a> {
                 return Err(Error::Corrupt);
             };
             let run_id = layer.run.expected();
-            push_cursor(&mut cursors, layer.run.cursor_lower_bound(&run_id, target)?)?;
+            push_cursor(
+                &mut cursors,
+                LayerCursor::seek_lower_bound(&layer.run, run_id, target, None, &mut budget)?,
+            )?;
         }
         Ok(DiskSnapshotWalk {
             cursors,
+            budget,
             full_walk: false,
             expected_input_entries: 0,
             remaining_steps: max_scan_steps,
@@ -112,6 +235,16 @@ impl<'a> DiskSnapshotWalk<'a> {
     #[total]
     pub fn remaining_steps(&self) -> usize {
         self.remaining_steps
+    }
+
+    #[total]
+    pub fn resident_page_bytes(&self) -> usize {
+        self.budget.used_bytes()
+    }
+
+    #[total]
+    pub fn max_total_page_bytes(&self) -> usize {
+        self.budget.max_total_page_bytes()
     }
 
     /// Running or final walk counters and recomputed live `UtxoTotals`.
@@ -158,27 +291,12 @@ impl<'a> DiskSnapshotWalk<'a> {
     fn finalize(&mut self) -> Result<(), Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
     {
-        if self.full_walk && self.summary.consumed_entries != self.expected_input_entries {
-            return Err(Error::Corrupt);
-        }
-        let verified_live = check_entry_conservation(
-            self.summary.consumed_entries,
-            self.summary.live_totals.count,
-            0,
-            self.summary.shadowed_entries,
-            self.summary.skipped_tombstones,
+        verify_walk_summary(
+            &self.summary,
+            self.full_walk,
+            self.expected_input_entries,
+            self.budget.used_bytes(),
         )?;
-        if verified_live != self.summary.live_totals.count {
-            return Err(Error::Corrupt);
-        }
-        let verified_keys = checked_add_u64(
-            self.summary.live_totals.count,
-            self.summary.skipped_tombstones,
-            Error::Corrupt,
-        )?;
-        if verified_keys != self.summary.scanned_keys {
-            return Err(Error::Corrupt);
-        }
         self.finished = true;
         Ok(())
     }
@@ -219,7 +337,7 @@ impl<'a> DiskSnapshotWalk<'a> {
                     }
                 };
             }
-            let next = match merge_next_owned(&mut self.cursors, &mut self.last_key) {
+            let next = match merge_next_owned(&mut self.cursors, &mut self.budget, &mut self.last_key) {
                 Ok(step) => step,
                 Err(err) => {
                     self.failed = true;
@@ -294,7 +412,7 @@ impl<'a> DiskSnapshotWalk<'a> {
                 self.finalize()?;
                 return Ok(self.summary);
             }
-            match merge_next_meta(&mut self.cursors, &mut self.last_key)? {
+            match merge_next_meta(&mut self.cursors, &mut self.budget, &mut self.last_key)? {
                 None => {
                     self.finalize()?;
                     return Ok(self.summary);

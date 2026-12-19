@@ -5,9 +5,10 @@ The authoritative table is still built by full archive replay. These packages ex
 ## Layout and checks
 
 * `coinpage` writes sorted outpoints into size-bounded pages, with a sparse index over non-overlapping key intervals. Page checksums bind the entries and their identity. `coinfile` streams separate page and index files, keeps the index in memory and reads the required pages by offset.
-* `coinrun` merges in-memory runs. `coinlayers` walks disk runs newest first. A deletion in a newer layer suppresses all older copies. Partial compaction retains deletions. Full compaction may drop them. Opening a snapshot checks structural bounds. Use `verify_all_pages` and `verify_exact_totals` to walk the contents.
-* `coinmanifest` encodes a derived layer list bound to an independently replayed receipt, its checksum, chain state, tip and generation. Paths follow the run ID under a caller-supplied directory. The manifest records the branch because a page alone lacks the branch hash. This codec grants no publication authority.
-* `coinprobes` pins one snapshot and collects the exact spend and pre-block BIP30 lookups for a decoded block. An unrequested coin is unknown. Missing coverage returns an error. Additional state-dependent FluxNode payment lookups and integration with the writer remain open.
+* `coinrun` merges in-memory runs. `coinlayers` walks disk runs newest first. A deletion in a newer layer suppresses all older copies. Both representations require unbroken coverage from the base through the requested generation. Only a merge reaching the base may discard deletions. The disk merge limits resident page data to 16 MiB by default, separately from index memory. Full totals verification and compaction use the sum of input entry counts as a work bound. Interactive range reads retain their shorter scan limit.
+* `coinmanifest` encodes a derived layer list bound to an independently replayed receipt, its checksum, chain state, tip and generation. Paths follow the run ID under a caller-supplied directory. The manifest records the branch because a page alone lacks the branch hash. The `decode_matching` entry point requires the replayed generation and exact table totals. Genesis has an empty table. A zero-value coin still counts as live.
+* `coinprobes` pins one snapshot and collects the exact spend and pre-block BIP30 lookups for a decoded block. An unrequested coin is unknown. Missing coverage returns an error. The caller can supply up to four additional parent-state outpoints, including the three possible legacy FluxNode payees. The input references and result keys have explicit memory limits.
+* `coindelta::Group` combines up to 32 consecutive deltas by default. It keeps the first preimage and the final coin for each key and removes changes that cancel out. A failed push leaves the previous group intact. The archive writer still uses the in-memory table.
 
 ## Reproduce a comparison
 
@@ -16,7 +17,7 @@ Use a disposable archive created by the [replay procedure](REPLAY.md) and a fres
 ```sh
 bazel test //coinpage:coinpage_test //coinfile:coinfile_test //coinrun:coinrun_test \
   //coinlayers:coinlayers_test //coinmanifest:coinmanifest_test \
-  //coinprobes:coinprobes_test //coinbench:coinbench_test
+  //coinprobes:coinprobes_test //coindelta:coindelta_test //coinbench:coinbench_test
 bazel build //coinbench:coinbench_runner
 scratch="$(mktemp -d)"
 bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
