@@ -40,6 +40,12 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
 
 The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
 
+Both coin backends report `sync_ledger` and `recover_ledger`. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
+
+Use the byte counters to track headroom against the [shielded state limit](../shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
+
+At height 5,500 the runner also checks a fixture-specific reference. The pinned `joinsplits.tsv` contains 2,903 JoinSplits at 1,811 distinct heights. Each contributes two nullifiers. Each of these blocks adds one final Sprout anchor. The [accounting rules](../shieldedstate/src/rules.rt) charge `1811 * 1024 + 5806 * 32 = 2040256` bytes. The empty tree root is implicit. Sapling and FluxNode counters must still be zero. This check runs after comparing the receipt and the read-only state against the pinned files.
+
 The runner refuses an existing output directory. Use a target between 1 and 5,500 and mode `full` or `compact`. To exercise missing-transaction requests, use a peer in mode `compact` or `compact-fallback` with a `compact` client.
 
 * `sync_stats` starts before opening the production loopback session and includes the handshake, genesis download, full verification, durable publication and a checked explorer batch. The batch reads the raw block, decoded transactions, best hash and chain information in process. The timer stops after the session returns with the same receipt. Peer startup, public discovery and HTTP transport are outside this interval.

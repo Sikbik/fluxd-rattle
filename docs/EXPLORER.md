@@ -66,7 +66,7 @@ The runner accepts a range of 1 to 200 blocks and separates archive open time fr
 ## Concurrent HTTP replay
 
 ```sh
-bazel test //indexercases:indexercases_test
+bazel test //indexercases:indexercases_test //livecases:livecases_test
 bazel build //indexercases:indexercases_runner
 bazel-bin/indexercases/indexercases_runner "$archive" 0 5500
 ```
@@ -80,6 +80,8 @@ bazel-bin/indexercases/indexercases_runner --disk "$work/http" "$archive" 0 5500
 ```
 
 The [loopback client](../indexercases/src/streams.rt) opens three streams against a verified read-only archive. It exercises batches of up to 100 mixed calls, 15 raw blocks per batch, retries and error responses. The service uses a fresh loopback port and synthetic authorization kept in memory. The replay through height 5,500 matched all three streams on 631 connections, including 17 expected HTTP rejections. The archive stayed unchanged. This check uses the built-in workload with a fixed tip.
+
+The [worker tests](../livecases/src/tests.rt) also reopen a two-block extension of genesis with each coin backend. Three client threads submit the same 12-call batch to servers configured for one and three workers. The tests compare the bodies with the in-process response and with each other, count a rejected request toward the connection limit and check that the listener closes at the limit. The fixture has an empty FluxNode registry.
 
 ## Reads during publication
 

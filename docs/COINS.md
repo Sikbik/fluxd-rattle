@@ -55,6 +55,20 @@ bazel-bin/coincompact/coincompact_trial wide "$trial/wide"
 
 The small trial fits 128 entries on 128 pages. The wide trial writes two inputs of 65,536 pages each. At the 16 KiB target, each script needs its own page and the index would exceed the 119,836-page limit. The trial requires that attempt to return `Limit` without leaving a temporary or final output. With larger pages it merges the same 1,337,720,832 input page bytes into 21,846 pages with a 3,058,544-byte index. It compares the merged rows with the two inputs and verifies exact totals on the original and resulting snapshots. This tests the storage policy with large synthetic scripts. It provides no estimate of the size of the mainnet UTXO set.
 
+### Model a long sequence of merges
+
+The [merge simulator](../mergebench/src/sim.rt) compares six policies without writing any files. The argument counts flushes. At 32 blocks per flush, 62,500 flushes model two million blocks.
+
+```sh
+bazel test //mergebench:mergebench_test
+bazel build //mergebench:mergebench_runner
+bazel-bin/mergebench/mergebench_runner 62500
+```
+
+The `SIMULATED` rows use a constant 32 KiB input, a repeating sequence of eight input sizes, or the same sequence with modeled tombstone cancellation. Compare `size_ratio_16` with `size_ratio_16_wide` to isolate the page target. The latter switches to 64 KiB when the selected input pages reach 512 MiB, measured before cancellations and excluding index bytes. The model assumes fully packed pages except for the last page. Real entries cannot straddle page boundaries and each page has a header. Use the storage trial above to check actual packing and the [loopback benchmark](BENCHMARKS.md) to measure elapsed time and resource use.
+
+At 62,500 flushes, the repeating additive workload first exceeded the 16 MiB per-run index limit at flush 52,842 with a fixed 16 KiB target. The adaptive policy made three wide merges on this workload. The largest modeled index occupied 5,317,164 bytes and all resident indexes together peaked at 11,013,504 bytes. All three synthetic workloads stayed within both index limits using the adaptive target. Actual mainnet capacity remains unmeasured.
+
 ## Layout and checks
 
 * `coinpage` writes sorted outpoints into size-bounded pages, with a sparse index over non-overlapping key intervals. Page checksums bind the entries and their identity. `coinfile` streams separate page and index files, keeps the index in memory and reads the required pages by offset.

@@ -1,0 +1,974 @@
+//! Clock-free deterministic simulated-run stack and compaction planners for
+//! `//mergebench`.
+//!
+//! Zero filesystem I/O, zero timing, zero consensus authority. Every run stack
+//! stays strictly bounded to `high_water <= MAX_LIVE_LAYERS (64)`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use outcome::Error;
+
+use crate::{
+    ADDITIVE_CONST_FLUSH_BYTES, BLOCKS_PER_FLUSH, CANCEL_DEN, CANCEL_LIVE_NUM, CANCEL_TOMB_NUM,
+    MAX_LIVE_LAYERS, MergeSelection, PERIODIC_CYCLE_LEN, PERIODIC_FLUSH_BYTES, Policy,
+    SINGLE_RUN_INDEX_CAP_BYTES, SINGLE_RUN_PAGE_CAP_BYTES, SimReport, SyntheticRun,
+    TARGET_PAGE_BYTES, TOTAL_INDEX_CAP_BYTES, WIDE_TARGET_PAGE_BYTES, Workload,
+    available_output_index_cap, available_output_page_cap_bytes, check_flushes, check_merge_range,
+    check_min_byte_policy, check_ratio_policy, check_tiered_policy, checked_add_u64,
+    checked_add_u128, checked_add_usize, checked_mul_u64, checked_mul_u128, checked_sub_usize,
+    max_u64, max_usize, merge_step_bytes, min_u64, ratio_bp, ratio_milli,
+    single_run_page_cap_bytes_for_target, tier_of_bytes,
+};
+
+/// Outcome of one planned simulated compaction step before replacing the layer slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionStep {
+    pub selection: MergeSelection,
+    pub merged: SyntheticRun,
+    pub read_bytes: u64,
+    pub input_page_bytes: u64,
+    pub kept_index_bytes: u64,
+    pub output_target_page_bytes: u64,
+    pub single_output_page_cap_bytes: u64,
+    pub avail_output_index_cap_bytes: u64,
+    pub avail_output_page_cap_bytes: u64,
+    pub shadowed_bytes: u64,
+    pub dropped_tomb_bytes: u64,
+    pub single_index_breach: bool,
+    pub output_cap_breach: bool,
+}
+
+#[total]
+fn push_run(out: &mut Vec<SyntheticRun>, run: SyntheticRun) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(run) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_runs(out: &mut Vec<SyntheticRun>, cap: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(cap) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn start_order_ok(runs: &[SyntheticRun], start: usize) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(first) = runs.get(start) else {
+        return Err(Error::Corrupt);
+    };
+    let above_gen = if start == 0 {
+        0u64
+    } else {
+        let prev_idx = checked_sub_usize(start, 1, Error::Corrupt)?;
+        let Some(prev) = runs.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        prev.generation
+    };
+    Ok(coincompact::window_start_order_ok(start, above_gen, first.generation))
+}
+
+#[total]
+fn sum_window_stored_bytes(
+    runs: &[SyntheticRun],
+    start: usize,
+    width: usize,
+) -> Result<u128, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut sum: u128 = 0;
+    for offset in 0usize..width {
+        let idx = checked_add_usize(start, offset, Error::Corrupt)?;
+        let Some(run) = runs.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let layer_bytes = checked_add_u128(
+            run.page_bytes as u128,
+            run.index_bytes as u128,
+            Error::Corrupt,
+        )?;
+        sum = checked_add_u128(sum, layer_bytes, Error::Corrupt)?;
+    }
+    Ok(sum)
+}
+
+#[total]
+fn pick_min_adjacent_pair(runs: &[SyntheticRun]) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = runs.len();
+    if n < 2 {
+        return Err(Error::Malformed);
+    }
+    let candidate_count = checked_sub_usize(n, 1, Error::Corrupt)?;
+    let mut best: Option<(usize, u128)> = None;
+    for start in 0usize..candidate_count {
+        if !start_order_ok(runs, start)? {
+            continue;
+        }
+        let pair_bytes = sum_window_stored_bytes(runs, start, 2)?;
+        match best {
+            None => {
+                best = Some((start, pair_bytes));
+            }
+            Some((_, cur_best)) => {
+                if coincompact::should_prefer_window(pair_bytes, cur_best) {
+                    best = Some((start, pair_bytes));
+                }
+            }
+        }
+    }
+    let Some((start, _)) = best else {
+        return Err(Error::Corrupt);
+    };
+    let end = checked_add_usize(start, 2, Error::Corrupt)?;
+    Ok((start, end))
+}
+
+#[total]
+fn finalize_selection(
+    runs: &[SyntheticRun],
+    start: usize,
+    end: usize,
+    high_water: usize,
+) -> Result<MergeSelection, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = runs.len();
+    let output_runs = check_merge_range(start, end, n, high_water)?;
+    let last_idx = checked_sub_usize(end, 1, Error::Corrupt)?;
+    let Some(oldest) = runs.get(last_idx) else {
+        return Err(Error::Corrupt);
+    };
+    let drop_tombstones = coincompact::should_drop_tombstones(end, n, oldest.base_gen);
+    Ok(MergeSelection {
+        start,
+        end,
+        output_runs,
+        drop_tombstones,
+    })
+}
+
+/// Deterministic synthetic run emitted for 0-based `flush_index` under `workload`.
+#[total]
+pub fn flush_run_spec(
+    workload: Workload,
+    flush_index: u64,
+    run_id: u64,
+) -> Result<SyntheticRun, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let base_gen = checked_mul_u64(flush_index, BLOCKS_PER_FLUSH, Error::Limit)?;
+    let generation = checked_add_u64(base_gen, BLOCKS_PER_FLUSH, Error::Limit)?;
+    let raw_page_bytes = match workload {
+        Workload::AdditiveConst => ADDITIVE_CONST_FLUSH_BYTES,
+        Workload::PeriodicAdditive | Workload::PeriodicCancel => {
+            let slot = (flush_index % (PERIODIC_CYCLE_LEN as u64)) as usize;
+            let Some(&sz) = PERIODIC_FLUSH_BYTES.as_slice().get(slot) else {
+                return Err(Error::Corrupt);
+            };
+            sz
+        }
+    };
+    let (live_bytes, active_tomb_bytes) = match workload {
+        Workload::AdditiveConst | Workload::PeriodicAdditive => (raw_page_bytes, 0u64),
+        Workload::PeriodicCancel => {
+            let unit = raw_page_bytes / CANCEL_DEN;
+            let live = checked_mul_u64(unit, CANCEL_LIVE_NUM, Error::Limit)?;
+            let tomb = checked_mul_u64(unit, CANCEL_TOMB_NUM, Error::Limit)?;
+            (live, tomb)
+        }
+    };
+    SyntheticRun::from_parts(run_id, base_gen, generation, live_bytes, active_tomb_bytes, 0)
+}
+
+/// Pure minimum-byte contiguous-window planner equivalent to
+/// `coincompact::plan_compaction` over synthetic runs.
+///
+/// Uses `coincompact::check_policy_bounds`, `coincompact::window_start_order_ok`,
+/// `coincompact::should_prefer_window`, `coincompact::should_drop_tombstones`,
+/// and `coincompact::check_merge_window`.
+#[total]
+pub fn plan_min_byte_window(
+    runs: &[SyntheticRun],
+    high_water: usize,
+    low_water: usize,
+) -> Result<Option<MergeSelection>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let _ = check_min_byte_policy(high_water, low_water)?;
+    coinbuffer::check_watermarks(low_water, high_water, MAX_LIVE_LAYERS)?;
+    let n = runs.len();
+    if n > high_water {
+        return Err(Error::Limit);
+    }
+    let Some(merge_width) = coincompact::check_policy_bounds(n, MAX_LIVE_LAYERS, low_water)? else {
+        return Ok(None);
+    };
+    let max_start = checked_sub_usize(n, merge_width, Error::Corrupt)?;
+    let candidate_count = checked_add_usize(max_start, 1, Error::Corrupt)?;
+    let mut best: Option<(usize, u128)> = None;
+    for start in 0usize..candidate_count {
+        if !start_order_ok(runs, start)? {
+            continue;
+        }
+        let window_bytes = sum_window_stored_bytes(runs, start, merge_width)?;
+        match best {
+            None => {
+                best = Some((start, window_bytes));
+            }
+            Some((_, cur_best)) => {
+                if coincompact::should_prefer_window(window_bytes, cur_best) {
+                    best = Some((start, window_bytes));
+                }
+            }
+        }
+    }
+    let Some((start, _)) = best else {
+        return Err(Error::Corrupt);
+    };
+    let end = checked_add_usize(start, merge_width, Error::Corrupt)?;
+    let last_idx = checked_sub_usize(end, 1, Error::Corrupt)?;
+    let Some(oldest) = runs.get(last_idx) else {
+        return Err(Error::Corrupt);
+    };
+    let drop_tombstones = coincompact::should_drop_tombstones(end, n, oldest.base_gen);
+    let output_runs = coincompact::check_merge_window(
+        start,
+        end,
+        n,
+        low_water,
+        oldest.base_gen,
+        drop_tombstones,
+    )?;
+    let _ = check_merge_range(start, end, n, high_water)?;
+    Ok(Some(MergeSelection {
+        start,
+        end,
+        output_runs,
+        drop_tombstones,
+    }))
+}
+
+/// Bounded adjacent base-4 size-tiered planner triggered when `runs.len() == high_water`.
+#[total]
+pub fn plan_adjacent_tiered(
+    runs: &[SyntheticRun],
+    high_water: usize,
+    max_fanout: usize,
+) -> Result<Option<MergeSelection>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_tiered_policy(high_water, max_fanout)?;
+    let n = runs.len();
+    if n > high_water {
+        return Err(Error::Limit);
+    }
+    if n < high_water {
+        return Ok(None);
+    }
+
+    // Pass 1: minimum-byte contiguous same-tier block of width `max_fanout`.
+    let max_start = checked_sub_usize(n, max_fanout, Error::Corrupt)?;
+    let full_candidates = checked_add_usize(max_start, 1, Error::Corrupt)?;
+    let mut best_full: Option<(usize, u128)> = None;
+    for start in 0usize..full_candidates {
+        if !start_order_ok(runs, start)? {
+            continue;
+        }
+        let Some(first) = runs.get(start) else {
+            return Err(Error::Corrupt);
+        };
+        let first_tier = tier_of_bytes(first.stored_bytes);
+        let mut all_same = true;
+        for offset in 1usize..max_fanout {
+            let idx = checked_add_usize(start, offset, Error::Corrupt)?;
+            let Some(cur) = runs.get(idx) else {
+                return Err(Error::Corrupt);
+            };
+            if tier_of_bytes(cur.stored_bytes) != first_tier {
+                all_same = false;
+                break;
+            }
+        }
+        if all_same {
+            let wbytes = sum_window_stored_bytes(runs, start, max_fanout)?;
+            match best_full {
+                None => {
+                    best_full = Some((start, wbytes));
+                }
+                Some((_, cur_best)) => {
+                    if coincompact::should_prefer_window(wbytes, cur_best) {
+                        best_full = Some((start, wbytes));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((start, _)) = best_full {
+        let end = checked_add_usize(start, max_fanout, Error::Corrupt)?;
+        return Ok(Some(finalize_selection(runs, start, end, high_water)?));
+    }
+
+    // Pass 2: minimum-byte contiguous same-tier block of width `2..max_fanout`.
+    let pair_candidates = checked_sub_usize(n, 1, Error::Corrupt)?;
+    let mut best_part: Option<(usize, usize, u128)> = None;
+    for start in 0usize..pair_candidates {
+        if !start_order_ok(runs, start)? {
+            continue;
+        }
+        let next_idx = checked_add_usize(start, 1, Error::Corrupt)?;
+        let Some(first) = runs.get(start) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(second) = runs.get(next_idx) else {
+            return Err(Error::Corrupt);
+        };
+        let first_tier = tier_of_bytes(first.stored_bytes);
+        if tier_of_bytes(second.stored_bytes) != first_tier {
+            continue;
+        }
+        let mut width: usize = 2;
+        for offset in 2usize..max_fanout {
+            let idx = checked_add_usize(start, offset, Error::Corrupt)?;
+            let Some(cur) = runs.get(idx) else {
+                break;
+            };
+            if tier_of_bytes(cur.stored_bytes) != first_tier {
+                break;
+            }
+            width = checked_add_usize(width, 1, Error::Corrupt)?;
+        }
+        let wbytes = sum_window_stored_bytes(runs, start, width)?;
+        match best_part {
+            None => {
+                best_part = Some((start, width, wbytes));
+            }
+            Some((_, _, cur_best)) => {
+                if coincompact::should_prefer_window(wbytes, cur_best) {
+                    best_part = Some((start, width, wbytes));
+                }
+            }
+        }
+    }
+    if let Some((start, width, _)) = best_part {
+        let end = checked_add_usize(start, width, Error::Corrupt)?;
+        return Ok(Some(finalize_selection(runs, start, end, high_water)?));
+    }
+
+    // Pass 3: fallback to minimum-byte adjacent pair.
+    let (start, end) = pick_min_adjacent_pair(runs)?;
+    Ok(Some(finalize_selection(runs, start, end, high_water)?))
+}
+
+#[total]
+fn ratio_triggers(
+    lhs_bytes: u128,
+    rhs_bytes: u128,
+    ratio_num: u64,
+    ratio_den: u64,
+) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let lhs = checked_mul_u128(lhs_bytes, ratio_num as u128, Error::Limit)?;
+    let rhs = checked_mul_u128(rhs_bytes, ratio_den as u128, Error::Limit)?;
+    Ok(lhs >= rhs)
+}
+
+/// Bounded universal contiguous size-ratio planner triggered when `runs.len() == high_water`.
+#[total]
+pub fn plan_size_ratio(
+    runs: &[SyntheticRun],
+    high_water: usize,
+    ratio_num: u64,
+    ratio_den: u64,
+) -> Result<Option<MergeSelection>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_ratio_policy(high_water, ratio_num, ratio_den)?;
+    let n = runs.len();
+    if n > high_water {
+        return Err(Error::Limit);
+    }
+    if n < high_water {
+        return Ok(None);
+    }
+
+    let pair_candidates = checked_sub_usize(n, 1, Error::Corrupt)?;
+    let mut chosen: Option<(usize, usize)> = None;
+    for start in 0usize..pair_candidates {
+        if !start_order_ok(runs, start)? {
+            continue;
+        }
+        let next_idx = checked_add_usize(start, 1, Error::Corrupt)?;
+        let Some(first) = runs.get(start) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(second) = runs.get(next_idx) else {
+            return Err(Error::Corrupt);
+        };
+        if !ratio_triggers(
+            first.stored_bytes as u128,
+            second.stored_bytes as u128,
+            ratio_num,
+            ratio_den,
+        )? {
+            continue;
+        }
+        let mut acc = checked_add_u128(
+            first.stored_bytes as u128,
+            second.stored_bytes as u128,
+            Error::Limit,
+        )?;
+        let mut end = checked_add_usize(start, 2, Error::Corrupt)?;
+        for _ in 0usize..n {
+            if end >= n {
+                break;
+            }
+            let Some(next) = runs.get(end) else {
+                return Err(Error::Corrupt);
+            };
+            if !ratio_triggers(acc, next.stored_bytes as u128, ratio_num, ratio_den)? {
+                break;
+            }
+            acc = checked_add_u128(acc, next.stored_bytes as u128, Error::Limit)?;
+            end = checked_add_usize(end, 1, Error::Corrupt)?;
+        }
+        chosen = Some((start, end));
+        break;
+    }
+
+    let (start, end) = match chosen {
+        Some(pair) => pair,
+        None => pick_min_adjacent_pair(runs)?,
+    };
+    Ok(Some(finalize_selection(runs, start, end, high_water)?))
+}
+
+/// Dispatch compaction planning for `policy` when `runs.len() == policy.high_water()`.
+#[total]
+pub fn plan_policy(
+    runs: &[SyntheticRun],
+    policy: Policy,
+) -> Result<Option<MergeSelection>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    policy.validate()?;
+    let n = runs.len();
+    let high = policy.high_water();
+    if n > high {
+        return Err(Error::Limit);
+    }
+    if n < high {
+        return Ok(None);
+    }
+    match policy {
+        Policy::MinByteWindow {
+            high_water,
+            low_water,
+        } => plan_min_byte_window(runs, high_water, low_water),
+        Policy::AdjacentSizeTiered {
+            high_water,
+            max_fanout,
+        } => plan_adjacent_tiered(runs, high_water, max_fanout),
+        Policy::SizeRatio {
+            high_water,
+            ratio_num,
+            ratio_den,
+        } => plan_size_ratio(runs, high_water, ratio_num, ratio_den),
+        Policy::SizeRatioWide {
+            high_water,
+            ratio_num,
+            ratio_den,
+        } => plan_size_ratio(runs, high_water, ratio_num, ratio_den),
+    }
+}
+
+/// Merge contiguous synthetic runs `[start..end)` (newest-to-oldest) into one
+/// output run modeled with `target_page_bytes` (`TARGET_PAGE_BYTES` or
+/// `WIDE_TARGET_PAGE_BYTES`), returning `(merged_run, shadowed_bytes, dropped_tomb_bytes)`.
+#[total]
+pub fn merge_run_slice_with_target(
+    runs: &[SyntheticRun],
+    start: usize,
+    end: usize,
+    next_run_id: u64,
+    drop_tombstones: bool,
+    half_cancel: bool,
+    target_page_bytes: u64,
+) -> Result<(SyntheticRun, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = checked_sub_usize(end, start, Error::Corrupt)?;
+    if count < 2 || end > runs.len() {
+        return Err(Error::Malformed);
+    }
+    let oldest_idx = checked_sub_usize(end, 1, Error::Corrupt)?;
+    let Some(oldest) = runs.get(oldest_idx) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(newest) = runs.get(start) else {
+        return Err(Error::Corrupt);
+    };
+    let mut acc_live = oldest.live_bytes;
+    let mut acc_active = oldest.active_tomb_bytes;
+    let mut acc_retired = oldest.retired_tomb_bytes;
+    let mut shadowed_total: u64 = 0;
+
+    let steps = checked_sub_usize(count, 1, Error::Corrupt)?;
+    for step in 0usize..steps {
+        let rev = checked_add_usize(step, 2, Error::Corrupt)?;
+        let idx = checked_sub_usize(end, rev, Error::Corrupt)?;
+        let Some(newer) = runs.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let (nl, na, nr, sh) = merge_step_bytes(
+            acc_live,
+            acc_active,
+            acc_retired,
+            newer.live_bytes,
+            newer.active_tomb_bytes,
+            newer.retired_tomb_bytes,
+            half_cancel,
+        )?;
+        acc_live = nl;
+        acc_active = na;
+        acc_retired = nr;
+        shadowed_total = checked_add_u64(shadowed_total, sh, Error::Limit)?;
+    }
+
+    let dropped_tomb = if drop_tombstones {
+        let dt = checked_add_u64(acc_active, acc_retired, Error::Limit)?;
+        acc_active = 0;
+        acc_retired = 0;
+        dt
+    } else {
+        0u64
+    };
+    let merged = SyntheticRun::from_parts_with_target(
+        next_run_id,
+        oldest.base_gen,
+        newest.generation,
+        acc_live,
+        acc_active,
+        acc_retired,
+        target_page_bytes,
+    )?;
+    Ok((merged, shadowed_total, dropped_tomb))
+}
+
+/// Merge contiguous synthetic runs `[start..end)` (newest-to-oldest) into one
+/// output run at `TARGET_PAGE_BYTES (16,384)`, returning
+/// `(merged_run, shadowed_bytes, dropped_tomb_bytes)`.
+#[total]
+pub fn merge_run_slice(
+    runs: &[SyntheticRun],
+    start: usize,
+    end: usize,
+    next_run_id: u64,
+    drop_tombstones: bool,
+    half_cancel: bool,
+) -> Result<(SyntheticRun, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    merge_run_slice_with_target(
+        runs,
+        start,
+        end,
+        next_run_id,
+        drop_tombstones,
+        half_cancel,
+        TARGET_PAGE_BYTES,
+    )
+}
+
+#[total]
+fn measure_compaction_inputs(
+    runs: &[SyntheticRun],
+    start: usize,
+    end: usize,
+) -> Result<(u64, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut read_bytes: u64 = 0;
+    let mut input_page_bytes: u64 = 0;
+    let mut kept_index_bytes: u64 = 0;
+    for i in 0usize..runs.len() {
+        let Some(cur) = runs.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if i >= start && i < end {
+            read_bytes = checked_add_u64(read_bytes, cur.stored_bytes, Error::Limit)?;
+            input_page_bytes = checked_add_u64(input_page_bytes, cur.page_bytes, Error::Limit)?;
+        } else {
+            kept_index_bytes = checked_add_u64(kept_index_bytes, cur.index_bytes, Error::Limit)?;
+        }
+    }
+    Ok((read_bytes, input_page_bytes, kept_index_bytes))
+}
+
+/// Plan one compaction step under `policy`, determine the per-output target page
+/// size from selected input run page bytes (excluding indexes, before cancellations),
+/// merge the selected slice, and evaluate single-run and per-output index/page caps.
+#[total]
+pub fn plan_and_merge_step(
+    runs: &[SyntheticRun],
+    policy: Policy,
+    next_run_id: u64,
+    half_cancel: bool,
+) -> Result<Option<CompactionStep>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(sel) = plan_policy(runs, policy)? else {
+        return Ok(None);
+    };
+    let (read_bytes, input_page_bytes, kept_index_bytes) =
+        measure_compaction_inputs(runs, sel.start, sel.end)?;
+    let output_target_page_bytes = policy.output_target_page_bytes(input_page_bytes);
+    let single_output_page_cap_bytes =
+        single_run_page_cap_bytes_for_target(output_target_page_bytes)?;
+    let avail_output_index_cap_bytes = available_output_index_cap(kept_index_bytes);
+    let avail_output_page_cap_bytes =
+        available_output_page_cap_bytes(kept_index_bytes, output_target_page_bytes)?;
+    let (merged, shadowed_bytes, dropped_tomb_bytes) = merge_run_slice_with_target(
+        runs,
+        sel.start,
+        sel.end,
+        next_run_id,
+        sel.drop_tombstones,
+        half_cancel,
+        output_target_page_bytes,
+    )?;
+    let single_index_breach = merged.index_bytes > SINGLE_RUN_INDEX_CAP_BYTES;
+    let output_cap_breach = merged.index_bytes > avail_output_index_cap_bytes;
+    Ok(Some(CompactionStep {
+        selection: sel,
+        merged,
+        read_bytes,
+        input_page_bytes,
+        kept_index_bytes,
+        output_target_page_bytes,
+        single_output_page_cap_bytes,
+        avail_output_index_cap_bytes,
+        avail_output_page_cap_bytes,
+        shadowed_bytes,
+        dropped_tomb_bytes,
+        single_index_breach,
+        output_cap_breach,
+    }))
+}
+
+#[total]
+fn sum_stack_index_bytes(runs: &[SyntheticRun]) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut total: u64 = 0;
+    for i in 0usize..runs.len() {
+        let Some(cur) = runs.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        total = checked_add_u64(total, cur.index_bytes, Error::Limit)?;
+    }
+    Ok(total)
+}
+
+#[total]
+fn replace_window_into(
+    src: &[SyntheticRun],
+    sel: MergeSelection,
+    merged: SyntheticRun,
+    dst: &mut Vec<SyntheticRun>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    dst.truncate(0);
+    for i in 0usize..sel.start {
+        let Some(&above) = src.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        push_run(dst, above)?;
+    }
+    push_run(dst, merged)?;
+    let tail_count = checked_sub_usize(src.len(), sel.end, Error::Corrupt)?;
+    for offset in 0usize..tail_count {
+        let idx = checked_add_usize(sel.end, offset, Error::Corrupt)?;
+        let Some(&below) = src.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        push_run(dst, below)?;
+    }
+    if dst.len() != sel.output_runs {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+#[total]
+fn prepend_run_into(
+    src: &[SyntheticRun],
+    fresh: SyntheticRun,
+    dst: &mut Vec<SyntheticRun>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    dst.truncate(0);
+    push_run(dst, fresh)?;
+    for i in 0usize..src.len() {
+        let Some(&cur) = src.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        push_run(dst, cur)?;
+    }
+    Ok(())
+}
+
+/// Run a deterministic clock-free simulation of `flushes` 32-block flushes under
+/// `workload` and `policy`, verifying layer bounds and global byte conservation.
+#[total]
+pub fn simulate(
+    workload: Workload,
+    policy: Policy,
+    flushes: u64,
+) -> Result<SimReport, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_flushes(flushes)?;
+    policy.validate()?;
+    let high_water = policy.high_water();
+    let half_cancel = workload.uses_half_cancel();
+
+    let mut layers: Vec<SyntheticRun> = Vec::new();
+    let mut scratch: Vec<SyntheticRun> = Vec::new();
+    reserve_runs(&mut layers, MAX_LIVE_LAYERS)?;
+    reserve_runs(&mut scratch, MAX_LIVE_LAYERS)?;
+
+    let mut next_run_id: u64 = 1;
+    let mut compactions: u64 = 0;
+    let mut base_compactions: u64 = 0;
+    let mut wide_compactions: u64 = 0;
+    let mut merged_input_runs: u64 = 0;
+    let mut flushed_page_bytes: u64 = 0;
+    let mut flushed_stored_bytes: u64 = 0;
+    let mut compact_bytes_read: u64 = 0;
+    let mut compact_bytes_written: u64 = 0;
+    let mut shadowed_bytes: u64 = 0;
+    let mut dropped_tomb_bytes: u64 = 0;
+
+    let mut peak_run_page_bytes: u64 = 0;
+    let mut peak_run_target_page_bytes: u64 = TARGET_PAGE_BYTES;
+    let mut peak_run_page_cap_bytes: u64 = SINGLE_RUN_PAGE_CAP_BYTES;
+    let mut peak_merged_run_page_bytes: u64 = 0;
+    let mut peak_run_live_bytes: u64 = 0;
+    let mut peak_run_pages: u64 = 0;
+    let mut peak_run_index_bytes: u64 = 0;
+    let mut peak_total_index_bytes: u64 = 0;
+    let mut min_avail_output_index_bytes: u64 = SINGLE_RUN_INDEX_CAP_BYTES;
+    let mut min_avail_output_page_cap_bytes: u64 = SINGLE_RUN_PAGE_CAP_BYTES;
+    let mut has_compaction: bool = false;
+    let mut peak_layers: usize = 0;
+
+    let mut single_index_breaches: u64 = 0;
+    let mut total_index_breaches: u64 = 0;
+    let mut output_cap_breaches: u64 = 0;
+    let mut first_single_breach_flush: Option<u64> = None;
+
+    for flush_idx in 0u64..flushes {
+        let flush_num = checked_add_u64(flush_idx, 1, Error::Limit)?;
+
+        if layers.len() == high_water {
+            let compact_run_id = next_run_id;
+            next_run_id = checked_add_u64(next_run_id, 1, Error::Limit)?;
+            let Some(step) =
+                plan_and_merge_step(layers.as_slice(), policy, compact_run_id, half_cancel)?
+            else {
+                return Err(Error::Corrupt);
+            };
+            let sel = step.selection;
+            let merged = step.merged;
+            min_avail_output_index_bytes =
+                min_u64(min_avail_output_index_bytes, step.avail_output_index_cap_bytes);
+            if !has_compaction {
+                min_avail_output_page_cap_bytes = step.avail_output_page_cap_bytes;
+                has_compaction = true;
+            } else {
+                min_avail_output_page_cap_bytes =
+                    min_u64(min_avail_output_page_cap_bytes, step.avail_output_page_cap_bytes);
+            }
+            if step.output_target_page_bytes == WIDE_TARGET_PAGE_BYTES {
+                wide_compactions = checked_add_u64(wide_compactions, 1, Error::Limit)?;
+            }
+
+            replace_window_into(layers.as_slice(), sel, merged, &mut scratch)?;
+            let tmp = layers;
+            layers = scratch;
+            scratch = tmp;
+
+            let width = checked_sub_usize(sel.end, sel.start, Error::Corrupt)?;
+            compactions = checked_add_u64(compactions, 1, Error::Limit)?;
+            if sel.drop_tombstones {
+                base_compactions = checked_add_u64(base_compactions, 1, Error::Limit)?;
+            }
+            merged_input_runs = checked_add_u64(merged_input_runs, width as u64, Error::Limit)?;
+            compact_bytes_read =
+                checked_add_u64(compact_bytes_read, step.read_bytes, Error::Limit)?;
+            compact_bytes_written =
+                checked_add_u64(compact_bytes_written, merged.stored_bytes, Error::Limit)?;
+            shadowed_bytes = checked_add_u64(shadowed_bytes, step.shadowed_bytes, Error::Limit)?;
+            dropped_tomb_bytes =
+                checked_add_u64(dropped_tomb_bytes, step.dropped_tomb_bytes, Error::Limit)?;
+
+            if merged.page_bytes > peak_run_page_bytes
+                || (merged.page_bytes == peak_run_page_bytes
+                    && step.output_target_page_bytes < peak_run_target_page_bytes)
+            {
+                peak_run_page_bytes = merged.page_bytes;
+                peak_run_target_page_bytes = step.output_target_page_bytes;
+                peak_run_page_cap_bytes = step.single_output_page_cap_bytes;
+            }
+            peak_merged_run_page_bytes = max_u64(peak_merged_run_page_bytes, merged.page_bytes);
+            peak_run_live_bytes = max_u64(peak_run_live_bytes, merged.live_bytes);
+            peak_run_pages = max_u64(peak_run_pages, merged.pages);
+            peak_run_index_bytes = max_u64(peak_run_index_bytes, merged.index_bytes);
+
+            if step.single_index_breach {
+                single_index_breaches = checked_add_u64(single_index_breaches, 1, Error::Limit)?;
+                if first_single_breach_flush.is_none() {
+                    first_single_breach_flush = Some(flush_num);
+                }
+            }
+            if step.output_cap_breach {
+                output_cap_breaches = checked_add_u64(output_cap_breaches, 1, Error::Limit)?;
+            }
+            let after_compact_idx = sum_stack_index_bytes(layers.as_slice())?;
+            peak_total_index_bytes = max_u64(peak_total_index_bytes, after_compact_idx);
+        }
+
+        let flush_run_id = next_run_id;
+        next_run_id = checked_add_u64(next_run_id, 1, Error::Limit)?;
+        let fresh = flush_run_spec(workload, flush_idx, flush_run_id)?;
+
+        prepend_run_into(layers.as_slice(), fresh, &mut scratch)?;
+        let tmp = layers;
+        layers = scratch;
+        scratch = tmp;
+
+        if layers.len() > high_water || layers.len() > MAX_LIVE_LAYERS {
+            return Err(Error::Corrupt);
+        }
+
+        flushed_page_bytes = checked_add_u64(flushed_page_bytes, fresh.page_bytes, Error::Limit)?;
+        flushed_stored_bytes =
+            checked_add_u64(flushed_stored_bytes, fresh.stored_bytes, Error::Limit)?;
+        peak_layers = max_usize(peak_layers, layers.len());
+        if fresh.page_bytes > peak_run_page_bytes
+            || (fresh.page_bytes == peak_run_page_bytes
+                && TARGET_PAGE_BYTES < peak_run_target_page_bytes)
+        {
+            peak_run_page_bytes = fresh.page_bytes;
+            peak_run_target_page_bytes = TARGET_PAGE_BYTES;
+            peak_run_page_cap_bytes = SINGLE_RUN_PAGE_CAP_BYTES;
+        }
+        peak_run_live_bytes = max_u64(peak_run_live_bytes, fresh.live_bytes);
+        peak_run_pages = max_u64(peak_run_pages, fresh.pages);
+        peak_run_index_bytes = max_u64(peak_run_index_bytes, fresh.index_bytes);
+
+        if fresh.index_bytes > SINGLE_RUN_INDEX_CAP_BYTES {
+            single_index_breaches = checked_add_u64(single_index_breaches, 1, Error::Limit)?;
+            if first_single_breach_flush.is_none() {
+                first_single_breach_flush = Some(flush_num);
+            }
+        }
+        let stack_idx = sum_stack_index_bytes(layers.as_slice())?;
+        peak_total_index_bytes = max_u64(peak_total_index_bytes, stack_idx);
+        if stack_idx > TOTAL_INDEX_CAP_BYTES {
+            total_index_breaches = checked_add_u64(total_index_breaches, 1, Error::Limit)?;
+        }
+    }
+
+    let mut final_live_page_bytes: u64 = 0;
+    let mut final_page_bytes: u64 = 0;
+    let mut final_stored_bytes: u64 = 0;
+    for i in 0usize..layers.len() {
+        let Some(cur) = layers.as_slice().get(i) else {
+            return Err(Error::Corrupt);
+        };
+        final_live_page_bytes =
+            checked_add_u64(final_live_page_bytes, cur.live_bytes, Error::Limit)?;
+        final_page_bytes = checked_add_u64(final_page_bytes, cur.page_bytes, Error::Limit)?;
+        final_stored_bytes = checked_add_u64(final_stored_bytes, cur.stored_bytes, Error::Limit)?;
+    }
+
+    // Global byte conservation verification: final_page + shadowed + dropped_tomb == flushed_page.
+    let resolved_cancel = checked_add_u64(shadowed_bytes, dropped_tomb_bytes, Error::Corrupt)?;
+    let accounted_page = checked_add_u64(final_page_bytes, resolved_cancel, Error::Corrupt)?;
+    if accounted_page != flushed_page_bytes {
+        return Err(Error::Corrupt);
+    }
+    if workload.is_additive()
+        && (shadowed_bytes != 0
+            || dropped_tomb_bytes != 0
+            || final_live_page_bytes != flushed_page_bytes)
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let blocks_modeled = checked_mul_u64(flushes, BLOCKS_PER_FLUSH, Error::Limit)?;
+    let total_bytes_written =
+        checked_add_u64(flushed_stored_bytes, compact_bytes_written, Error::Limit)?;
+    let write_amp_milli = ratio_milli(total_bytes_written, flushed_stored_bytes)?;
+    let read_amp_milli = ratio_milli(compact_bytes_read, flushed_stored_bytes)?;
+    let space_amp_milli = ratio_milli(final_stored_bytes, final_live_page_bytes)?;
+    let peak_run_index_bp = ratio_bp(peak_run_index_bytes, SINGLE_RUN_INDEX_CAP_BYTES)?;
+    let peak_total_index_bp = ratio_bp(peak_total_index_bytes, TOTAL_INDEX_CAP_BYTES)?;
+
+    Ok(SimReport {
+        workload,
+        policy,
+        flushes,
+        blocks_modeled,
+        compactions,
+        base_compactions,
+        merged_input_runs,
+        flushed_page_bytes,
+        flushed_stored_bytes,
+        compact_bytes_read,
+        compact_bytes_written,
+        total_bytes_written,
+        shadowed_bytes,
+        dropped_tomb_bytes,
+        final_live_page_bytes,
+        final_page_bytes,
+        final_stored_bytes,
+        peak_run_page_bytes,
+        peak_merged_run_page_bytes,
+        peak_run_live_bytes,
+        peak_run_pages,
+        peak_run_index_bytes,
+        peak_total_index_bytes,
+        min_avail_output_index_bytes,
+        peak_layers,
+        final_layers: layers.len(),
+        single_index_breaches,
+        total_index_breaches,
+        output_cap_breaches,
+        first_single_breach_flush,
+        write_amp_milli,
+        read_amp_milli,
+        space_amp_milli,
+        peak_run_index_bp,
+        peak_total_index_bp,
+        wide_compactions,
+        peak_run_target_page_bytes,
+        peak_run_page_cap_bytes,
+        min_avail_output_page_cap_bytes,
+    })
+}
