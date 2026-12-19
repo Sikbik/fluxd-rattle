@@ -1,32 +1,250 @@
-//! Bounded sorted streaming K-way compaction over verified `coinfile::DiskRun`
-//! layers directly into a caller-owned `coinfile::DiskRunWriter`.
+//! Bounded sorted streaming K-way compaction and lockstep range verification
+//! over verified `coinfile::DiskRun` layers and `coinfile::DiskRunWriter`.
 //!
 //! Holds at most one verified `LoadedPage` per selected input run within the
 //! explicit aggregate resident page RAM ceiling (`max_total_page_bytes`, checked
-//! before allocation) plus the writer's single active page buffer in RAM.
-//! Derives its checked iteration bound from immutable `expected_input_entries`
-//! rather than single-seek `max_scan_steps`. Retains tombstones under
-//! `CompactionScope::PartialRetainTombstones` and removes them ONLY under
-//! `CompactionScope::FullDropTombstones` when every older layer down to base
-//! generation 0 is covered. Never calls `writer.finish()` or writes a manifest.
+//! before allocation) plus either the writer's single active page buffer (during
+//! compaction) or one bounded output page (`min(max_page_bytes, max_total_page_bytes)`,
+//! during lockstep range verification). Derives its checked iteration bound from
+//! immutable selected `expected_input_entries` rather than single-seek
+//! `max_scan_steps`. Retains tombstones under `CompactionScope::PartialRetainTombstones`
+//! and removes them ONLY under `CompactionScope::FullDropTombstones` when every
+//! older layer down to base generation 0 is covered. Never calls `writer.finish()`,
+//! never writes manifests, and never claims consensus or publication authority.
 
 ghost { from Rattle.outcome.types use Invalid };
 
-use coinfile::DiskRunWriter;
-use coinpage::{EntryKind, compare_outpoint};
+use coinfile::{DiskRun, DiskRunWriter};
+use coinpage::{EntryKind, EntryView, RunIdentity, compare_outpoint};
 use outcome::Error;
-use utxo::OutPoint;
+use utxo::{OutPoint, UtxoTotals};
 
 use crate::merge::{
     LayerCursor, OpenedLayer, PageBudget, advance_matching_cursors, find_min_cursor,
     has_active_cursor, push_cursor, reserve_cursors,
 };
 use crate::rules::{
-    CompactionReport, CompactionScope, CompactionStats, SnapshotIdentity, check_compaction_scope,
-    check_entry_conservation, check_full_scan_bound, check_layer_continuity,
-    check_layer_order_pair, checked_add_live_value, checked_add_u64, checked_add_usize,
-    checked_sub_usize, keep_compacted_entry,
+    CompactionReport, CompactionScope, CompactionStats, LayerLimits, SnapshotIdentity,
+    check_compacted_output_totals, check_compaction_scope, check_entry_conservation,
+    check_full_scan_bound, check_layer_continuity, check_layer_order_pair,
+    check_receipt_consistency, check_total_page_bytes_limit, check_walk_coverage,
+    checked_add_live_value, checked_add_u64, checked_add_usize, checked_sub_usize,
+    keep_compacted_entry, min_usize,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectedRangeExpect {
+    input_entries: u64,
+    input_pages: u64,
+    input_page_bytes: u64,
+}
+
+#[total]
+fn validate_range_placement(
+    snapshot_identity: &SnapshotIdentity,
+    layers: &[OpenedLayer],
+    start_layer: usize,
+    end_layer: usize,
+    scope: CompactionScope,
+    out_id: RunIdentity,
+) -> Result<(u64, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let oldest_base_gen = match layers.last() {
+        Some(oldest) => oldest.base_generation,
+        None => 0,
+    };
+    check_compaction_scope(
+        start_layer,
+        end_layer,
+        layers.len(),
+        oldest_base_gen,
+        scope.drops_tombstones(),
+    )?;
+
+    if !out_id.is_mainnet() {
+        return Err(Error::Unsupported);
+    }
+    for i in 0..layers.len() {
+        let Some(layer) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if layer.run.expected().run_id == out_id.run_id {
+            return Err(Error::Malformed);
+        }
+    }
+
+    if layers.is_empty() {
+        if out_id.generation != 0 || snapshot_identity.generation != 0 {
+            return Err(Error::Stale);
+        }
+        return Ok((0u64, 0usize));
+    }
+
+    let Some(newest_sel) = layers.get(start_layer) else {
+        return Err(Error::Malformed);
+    };
+    let oldest_idx = checked_sub_usize(end_layer, 1, Error::Malformed)?;
+    let Some(oldest_sel) = layers.get(oldest_idx) else {
+        return Err(Error::Malformed);
+    };
+    let newest_gen = newest_sel.run.expected().generation;
+    if out_id.generation != newest_gen {
+        return Err(Error::Stale);
+    }
+    let base_gen = oldest_sel.base_generation;
+    if scope.drops_tombstones() && base_gen != 0 {
+        return Err(Error::Malformed);
+    }
+    if start_layer == 0 {
+        if out_id.generation != snapshot_identity.generation {
+            return Err(Error::Stale);
+        }
+    } else {
+        let above_idx = checked_sub_usize(start_layer, 1, Error::Corrupt)?;
+        let Some(above) = layers.get(above_idx) else {
+            return Err(Error::Corrupt);
+        };
+        check_layer_continuity(above.base_generation, out_id.generation)?;
+        let above_id = above.run.expected();
+        check_layer_order_pair(
+            above_id.generation,
+            above_id.run_id,
+            out_id.generation,
+            out_id.run_id,
+        )?;
+    }
+    if end_layer < layers.len() {
+        let Some(below) = layers.get(end_layer) else {
+            return Err(Error::Corrupt);
+        };
+        let below_id = below.run.expected();
+        check_layer_continuity(base_gen, below_id.generation)?;
+        check_layer_order_pair(
+            out_id.generation,
+            out_id.run_id,
+            below_id.generation,
+            below_id.run_id,
+        )?;
+    } else if base_gen != 0 {
+        return Err(Error::Corrupt);
+    }
+    let count = checked_sub_usize(end_layer, start_layer, Error::Malformed)?;
+    Ok((base_gen, count))
+}
+
+#[total]
+fn check_entry_views_match<'a>(
+    expected: EntryView<'a>,
+    actual: EntryView<'a>,
+) -> Result<(Option<i64>, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if expected.outpoint != actual.outpoint || actual.outpoint.is_null() {
+        return Err(Error::Corrupt);
+    }
+    match (expected.kind, actual.kind) {
+        (EntryKind::Tombstone, EntryKind::Tombstone) => Ok((None, 0u64)),
+        (EntryKind::Coin(exp_coin), EntryKind::Coin(act_coin)) => {
+            if exp_coin.value != act_coin.value
+                || exp_coin.height != act_coin.height
+                || exp_coin.coinbase != act_coin.coinbase
+                || exp_coin.script_pubkey != act_coin.script_pubkey
+            {
+                return Err(Error::Corrupt);
+            }
+            if !utxo::money_range(act_coin.value)
+                || act_coin.height == 0
+                || utxo::is_unspendable_script(act_coin.script_pubkey)
+            {
+                return Err(Error::Corrupt);
+            }
+            Ok((Some(act_coin.value), act_coin.script_pubkey.len() as u64))
+        }
+        _ => Err(Error::Corrupt),
+    }
+}
+
+#[unconfined]
+fn open_selected_input_cursors<'a>(
+    layers: &'a [OpenedLayer],
+    start_layer: usize,
+    selected_count: usize,
+    budget: &mut PageBudget,
+) -> Result<(Vec<LayerCursor<'a>>, SelectedRangeExpect), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut cursors = Vec::new();
+    reserve_cursors(&mut cursors, selected_count)?;
+    let mut input_entries: u64 = 0;
+    let mut input_pages: u64 = 0;
+    let mut input_page_bytes: u64 = 0;
+
+    for offset in 0..selected_count {
+        let idx = checked_add_usize(start_layer, offset, Error::Corrupt)?;
+        let Some(layer) = layers.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let run_id = layer.run.expected();
+        if offset > 0 {
+            let prev_idx = checked_sub_usize(idx, 1, Error::Corrupt)?;
+            let Some(prev) = layers.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.run.expected();
+            check_layer_continuity(prev.base_generation, run_id.generation)?;
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                run_id.generation,
+                run_id.run_id,
+            )?;
+        }
+        layer.run.check_backing_file()?;
+        let hdr = layer.run.index_header();
+        if (layer.run.page_count() as u64) != (hdr.page_count as u64)
+            || layer.run.pages_file_bytes() != hdr.total_page_bytes
+        {
+            return Err(Error::Corrupt);
+        }
+        input_entries = checked_add_u64(input_entries, hdr.total_entries, Error::Corrupt)?;
+        input_pages = checked_add_u64(input_pages, hdr.page_count as u64, Error::Corrupt)?;
+        input_page_bytes =
+            checked_add_u64(input_page_bytes, hdr.total_page_bytes, Error::Corrupt)?;
+        push_cursor(
+            &mut cursors,
+            LayerCursor::from_start(&layer.run, run_id, budget)?,
+        )?;
+    }
+
+    Ok((
+        cursors,
+        SelectedRangeExpect {
+            input_entries,
+            input_pages,
+            input_page_bytes,
+        },
+    ))
+}
+
+#[unconfined]
+fn check_selected_backing_files(
+    layers: &[OpenedLayer],
+    start_layer: usize,
+    selected_count: usize,
+    output: &DiskRun,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    for offset in 0..selected_count {
+        let idx = checked_add_usize(start_layer, offset, Error::Corrupt)?;
+        let Some(layer) = layers.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        layer.run.check_backing_file()?;
+    }
+    output.check_backing_file()
+}
 
 /// Stream-compact contiguous layers `start_layer..end_layer` into a clean,
 /// caller-owned `DiskRunWriter` and verify exact entry conservation and counter parity.
@@ -57,79 +275,15 @@ pub(crate) fn compact_layers_into(
     }
     writer.limits().validate()?;
 
-    let oldest_base_gen = match layers.last() {
-        Some(oldest) => oldest.base_generation,
-        None => 0,
-    };
-    check_compaction_scope(
+    let out_id = writer.identity();
+    let (output_base_gen, selected_count) = validate_range_placement(
+        snapshot_identity,
+        layers,
         start_layer,
         end_layer,
-        layers.len(),
-        oldest_base_gen,
-        scope.drops_tombstones(),
+        scope,
+        out_id,
     )?;
-
-    let out_id = writer.identity();
-    if !out_id.is_mainnet() {
-        return Err(Error::Unsupported);
-    }
-    for i in 0..layers.len() {
-        let Some(layer) = layers.get(i) else {
-            return Err(Error::Corrupt);
-        };
-        if layer.run.expected().run_id == out_id.run_id {
-            return Err(Error::Malformed);
-        }
-    }
-
-    let (output_base_gen, selected_count) = if layers.is_empty() {
-        if out_id.generation != 0 || snapshot_identity.generation != 0 {
-            return Err(Error::Stale);
-        }
-        (0u64, 0usize)
-    } else {
-        let Some(newest_sel) = layers.get(start_layer) else {
-            return Err(Error::Malformed);
-        };
-        let oldest_idx = checked_sub_usize(end_layer, 1, Error::Malformed)?;
-        let Some(oldest_sel) = layers.get(oldest_idx) else {
-            return Err(Error::Malformed);
-        };
-        let newest_gen = newest_sel.run.expected().generation;
-        if out_id.generation != newest_gen {
-            return Err(Error::Stale);
-        }
-        let base_gen = oldest_sel.base_generation;
-        if start_layer > 0 {
-            let above_idx = checked_sub_usize(start_layer, 1, Error::Corrupt)?;
-            let Some(above) = layers.get(above_idx) else {
-                return Err(Error::Corrupt);
-            };
-            check_layer_continuity(above.base_generation, out_id.generation)?;
-            let above_id = above.run.expected();
-            check_layer_order_pair(
-                above_id.generation,
-                above_id.run_id,
-                out_id.generation,
-                out_id.run_id,
-            )?;
-        }
-        if end_layer < layers.len() {
-            let Some(below) = layers.get(end_layer) else {
-                return Err(Error::Corrupt);
-            };
-            let below_id = below.run.expected();
-            check_layer_continuity(base_gen, below_id.generation)?;
-            check_layer_order_pair(
-                out_id.generation,
-                out_id.run_id,
-                below_id.generation,
-                below_id.run_id,
-            )?;
-        }
-        let count = checked_sub_usize(end_layer, start_layer, Error::Malformed)?;
-        (base_gen, count)
-    };
 
     let mut budget = PageBudget::new(max_page_bytes, max_total_page_bytes)?;
     let mut expected_input_entries: u64 = 0;
@@ -256,4 +410,236 @@ pub(crate) fn compact_layers_into(
         scope,
         stats,
     })
+}
+
+/// Verify in lockstep that `output` contains the exact newest-wins sorted merged
+/// entries of contiguous layers `start_layer..end_layer` under `scope`, touching
+/// only the selected input range and `output`, and returning total script bytes
+/// of verified output live entries.
+#[unconfined]
+pub(crate) fn verify_compacted_layers(
+    snapshot_identity: &SnapshotIdentity,
+    snapshot_totals: UtxoTotals,
+    layers: &[OpenedLayer],
+    start_layer: usize,
+    end_layer: usize,
+    scope: CompactionScope,
+    limits: LayerLimits,
+    max_total_page_bytes: usize,
+    output: &DiskRun,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_total_page_bytes_limit(limits.max_page_bytes, max_total_page_bytes)?;
+
+    let out_id = output.expected();
+    let (_, selected_count) = validate_range_placement(
+        snapshot_identity,
+        layers,
+        start_layer,
+        end_layer,
+        scope,
+        out_id,
+    )?;
+
+    output.verify_expected(&out_id)?;
+    let out_hdr = output.index_header();
+    if out_hdr.identity != out_id {
+        return Err(Error::Corrupt);
+    }
+    check_receipt_consistency(&output.receipt(), limits.max_index_bytes)?;
+    if (output.page_count() as u64) != (out_hdr.page_count as u64)
+        || output.pages_file_bytes() != out_hdr.total_page_bytes
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let mut input_budget = PageBudget::new(limits.max_page_bytes, max_total_page_bytes)?;
+    let output_page_cap = min_usize(limits.max_page_bytes, max_total_page_bytes);
+    let mut output_budget = PageBudget::new(limits.max_page_bytes, output_page_cap)?;
+
+    let (mut cursors, expected_in) =
+        open_selected_input_cursors(layers, start_layer, selected_count, &mut input_budget)?;
+    output.check_backing_file()?;
+    let mut output_cursor = LayerCursor::from_start(output, out_id, &mut output_budget)?;
+
+    let steps = check_full_scan_bound(expected_in.input_entries)?;
+    let drop_tombstones = scope.drops_tombstones();
+    let mut last_input_key: Option<OutPoint> = None;
+    let mut first_output_key: Option<OutPoint> = None;
+    let mut last_output_key: Option<OutPoint> = None;
+    let mut consumed_input_entries: u64 = 0;
+    let mut shadowed_entries: u64 = 0;
+    let mut dropped_tombstones: u64 = 0;
+    let mut verified_output_entries: u64 = 0;
+    let mut verified_output_live: u64 = 0;
+    let mut verified_output_tombstones: u64 = 0;
+    let mut verified_output_live_value: i64 = 0;
+    let mut verified_script_bytes: u64 = 0;
+    let mut completed = false;
+
+    for _ in 0..steps {
+        let Some((winner_layer, winner_key)) = find_min_cursor(cursors.as_slice())? else {
+            completed = true;
+            break;
+        };
+        if let Some(prev) = last_input_key {
+            if !compare_outpoint(&prev, &winner_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        let (kept, entry_live_value, entry_script_bytes) = {
+            let Some(win_cursor) = cursors.as_slice().get(winner_layer) else {
+                return Err(Error::Corrupt);
+            };
+            let Some(in_ev) = win_cursor.current_view()? else {
+                return Err(Error::Corrupt);
+            };
+            if in_ev.outpoint != winner_key {
+                return Err(Error::Corrupt);
+            }
+            let is_live = match in_ev.kind {
+                EntryKind::Coin(_) => true,
+                EntryKind::Tombstone => false,
+            };
+            if keep_compacted_entry(is_live, drop_tombstones) {
+                let Some(out_ev) = output_cursor.current_view()? else {
+                    return Err(Error::Corrupt);
+                };
+                let (live_val, script_len) = check_entry_views_match(in_ev, out_ev)?;
+                (true, live_val, script_len)
+            } else {
+                (false, None, 0u64)
+            }
+        };
+
+        let shadowed = advance_matching_cursors(
+            cursors.as_mut_slice(),
+            &mut input_budget,
+            &winner_key,
+        )?;
+        last_input_key = Some(winner_key);
+
+        let consumed = checked_add_u64(1, shadowed, Error::Corrupt)?;
+        consumed_input_entries =
+            checked_add_u64(consumed_input_entries, consumed, Error::Corrupt)?;
+        shadowed_entries = checked_add_u64(shadowed_entries, shadowed, Error::Corrupt)?;
+
+        if kept {
+            if let Some(prev_out) = last_output_key {
+                if !compare_outpoint(&prev_out, &winner_key).is_lt() {
+                    return Err(Error::Corrupt);
+                }
+            } else {
+                first_output_key = Some(winner_key);
+            }
+            last_output_key = Some(winner_key);
+            output_cursor.advance(&mut output_budget)?;
+
+            verified_output_entries =
+                checked_add_u64(verified_output_entries, 1, Error::Corrupt)?;
+            match entry_live_value {
+                Some(val) => {
+                    verified_output_live =
+                        checked_add_u64(verified_output_live, 1, Error::Corrupt)?;
+                    verified_output_live_value =
+                        checked_add_live_value(verified_output_live_value, val)?;
+                    verified_script_bytes = checked_add_u64(
+                        verified_script_bytes,
+                        entry_script_bytes,
+                        Error::Corrupt,
+                    )?;
+                }
+                None => {
+                    if drop_tombstones {
+                        return Err(Error::Corrupt);
+                    }
+                    verified_output_tombstones =
+                        checked_add_u64(verified_output_tombstones, 1, Error::Corrupt)?;
+                }
+            }
+        } else {
+            dropped_tombstones = checked_add_u64(dropped_tombstones, 1, Error::Corrupt)?;
+        }
+    }
+
+    if !completed
+        || has_active_cursor(cursors.as_slice())
+        || output_cursor.is_active()
+        || output_cursor.current_key()?.is_some()
+    {
+        return Err(Error::Corrupt);
+    }
+
+    check_walk_coverage(
+        true,
+        input_budget.used_bytes(),
+        input_budget.verified_pages(),
+        expected_in.input_pages,
+        input_budget.verified_page_bytes(),
+        expected_in.input_page_bytes,
+        consumed_input_entries,
+        expected_in.input_entries,
+    )?;
+    check_walk_coverage(
+        true,
+        output_budget.used_bytes(),
+        output_budget.verified_pages(),
+        out_hdr.page_count as u64,
+        output_budget.verified_page_bytes(),
+        out_hdr.total_page_bytes,
+        verified_output_entries,
+        out_hdr.total_entries,
+    )?;
+
+    if !utxo::money_range(verified_output_live_value)
+        || !utxo::money_range(out_hdr.total_live_value)
+    {
+        return Err(Error::Corrupt);
+    }
+    let verified_val_u64 = match u64::try_from(verified_output_live_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let header_val_u64 = match u64::try_from(out_hdr.total_live_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let conserved_out = check_compacted_output_totals(
+        expected_in.input_entries,
+        consumed_input_entries,
+        shadowed_entries,
+        dropped_tombstones,
+        verified_output_live,
+        verified_output_tombstones,
+        verified_val_u64,
+        out_hdr.total_entries,
+        out_hdr.total_live,
+        out_hdr.total_tombstones,
+        header_val_u64,
+        drop_tombstones,
+    )?;
+    if conserved_out != verified_output_entries {
+        return Err(Error::Corrupt);
+    }
+    if output.min_key() != first_output_key || output.max_key() != last_output_key {
+        return Err(Error::Corrupt);
+    }
+    if verified_output_live == 0 && verified_script_bytes != 0 {
+        return Err(Error::Corrupt);
+    }
+    if start_layer == 0 && end_layer == layers.len() {
+        let actual_totals = UtxoTotals {
+            count: verified_output_live,
+            total_value: verified_output_live_value,
+        };
+        if actual_totals != snapshot_totals {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    check_selected_backing_files(layers, start_layer, selected_count, output)?;
+    Ok(verified_script_bytes)
 }

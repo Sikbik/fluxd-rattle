@@ -1,9 +1,30 @@
 //! Streaming explorer digests for a single immutable UTXO snapshot.
 //! The two encodings disagree about both output order and included metadata.
+//!
+//! Computes offline/diagnostic UTXO commitments only. Neither `UtxoTable::commitments`
+//! nor `CommitmentHasher` grants consensus validation or tip-publication authority.
+
+ghost { from Rattle.outcome.types use Corrupt, Invalid };
 
 use digest::Sha256;
 use outcome::Error;
-use crate::{Coin, MAX_SCRIPT_SIZE, UtxoTable};
+use crate::{
+    Coin, MAX_SCRIPT_SIZE, OutPoint, UtxoTable, UtxoTotals,
+    checked_add_money, is_unspendable_script, money_range,
+};
+
+/// Maximum snapshot height encodable in the signed 32-bit v1 commitment header (`i32::MAX`).
+const MAX_COMMITMENT_HEIGHT: u32 = 2_147_483_647;
+/// Minimum serialized wire size of one transaction output (8-byte value + 1-byte empty script len).
+const MIN_OUTPUT_WIRE_BYTES: usize = 9;
+/// Maximum serialized wire size of one spendable output (8-byte value + 3-byte len + 10,000-byte script).
+const MAX_OUTPUT_WIRE_BYTES: usize = 10_011;
+/// Maximum feasible outputs in one transaction inside a 2,000,000-byte consensus block (`2_000_000 / 9`).
+const MAX_TX_GROUP_OUTPUTS: usize = 222_222;
+/// Maximum feasible serialized output wire bytes (including scripts) in one consensus block.
+const MAX_TX_GROUP_WIRE_BYTES: usize = 2_000_000;
+/// Maximum slot capacity retained in the scratch vector between transaction groups.
+const RETAINED_GROUP_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Commitments {
@@ -13,6 +34,46 @@ pub struct Commitments {
     pub v1: [u8; 32],
 }
 
+#[derive(Drop)]
+struct PendingOutput {
+    index: u32,
+    coin: Coin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailState {
+    Ok,
+    Malformed,
+    Limit,
+    Temporary,
+    Corrupt,
+}
+
+impl FailState {
+    #[total]
+    fn from_error(err: Error) -> FailState {
+        match err {
+            Error::Malformed => FailState::Malformed,
+            Error::Limit => FailState::Limit,
+            Error::Temporary => FailState::Temporary,
+            _ => FailState::Corrupt,
+        }
+    }
+
+    #[total]
+    fn error(self) -> Option<Error>
+        ensures err_not_invalid { (err : _) → result ≡ Some err → err ≢ Invalid }
+    {
+        match self {
+            FailState::Ok => None,
+            FailState::Malformed => Some(Error::Malformed),
+            FailState::Limit => Some(Error::Limit),
+            FailState::Temporary => Some(Error::Temporary),
+            FailState::Corrupt => Some(Error::Corrupt),
+        }
+    }
+}
+
 #[total]
 fn last_group(value: u64) -> bool
     ensures { result ≡ specs.last_group value }
@@ -20,9 +81,190 @@ fn last_group(value: u64) -> bool
     value <= 127
 }
 
+#[total]
+fn check_commitment_height(height: u32) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_commitment_height height }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if height > MAX_COMMITMENT_HEIGHT {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+#[total]
+fn output_wire_bytes(script_len: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.output_wire_bytes script_len }
+    ensures bounds {
+        (bytes : _) → result ≡ Ok bytes → (9 ≤ bytes) × (bytes ≤ 10011)
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if script_len > MAX_SCRIPT_SIZE {
+        return Err(Error::Malformed);
+    }
+    if script_len < 253 {
+        Ok(9 + script_len)
+    } else {
+        Ok(11 + script_len)
+    }
+}
+
+#[total]
+fn check_group_budget_config(max_outputs: usize, max_wire_bytes: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_group_budget_config max_outputs max_wire_bytes }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_outputs == 0 || max_outputs > MAX_TX_GROUP_OUTPUTS {
+        return Err(Error::Limit);
+    }
+    if max_wire_bytes < MIN_OUTPUT_WIRE_BYTES || max_wire_bytes > MAX_TX_GROUP_WIRE_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+#[total]
+fn check_group_budget(
+    used_outputs: usize,
+    used_wire_bytes: usize,
+    add_wire_bytes: usize,
+    max_outputs: usize,
+    max_wire_bytes: usize,
+) -> Result<(usize, usize), Error>
+    ensures exact {
+        result ≡ specs.check_group_budget
+            used_outputs used_wire_bytes add_wire_bytes max_outputs max_wire_bytes
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_outputs == 0 || max_outputs > MAX_TX_GROUP_OUTPUTS {
+        return Err(Error::Limit);
+    }
+    if max_wire_bytes < MIN_OUTPUT_WIRE_BYTES || max_wire_bytes > MAX_TX_GROUP_WIRE_BYTES {
+        return Err(Error::Limit);
+    }
+    if add_wire_bytes < MIN_OUTPUT_WIRE_BYTES || add_wire_bytes > MAX_OUTPUT_WIRE_BYTES {
+        return Err(Error::Malformed);
+    }
+    if used_outputs >= max_outputs {
+        return Err(Error::Limit);
+    }
+    if used_wire_bytes > max_wire_bytes {
+        return Err(Error::Limit);
+    }
+    if add_wire_bytes > max_wire_bytes - used_wire_bytes {
+        return Err(Error::Limit);
+    }
+    Ok((used_outputs + 1, used_wire_bytes + add_wire_bytes))
+}
+
+#[total]
+fn check_coin_push_scalars(
+    snapshot_height: u32,
+    coin_height: u32,
+    coin_value: i64,
+    unspendable: bool,
+    key_null: bool,
+    strictly_after: bool,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_coin_push_scalars
+            snapshot_height coin_height coin_value unspendable key_null strictly_after
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if key_null || !strictly_after {
+        return Err(Error::Malformed);
+    }
+    if !money_range(coin_value) {
+        return Err(Error::Malformed);
+    }
+    if coin_height == 0 || coin_height > snapshot_height {
+        return Err(Error::Malformed);
+    }
+    if unspendable {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+#[total]
+fn check_commitment_finish(
+    height: u32,
+    transactions: u64,
+    outputs: u64,
+    actual_value: i64,
+    expected_count: u64,
+    expected_value: i64,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_commitment_finish
+            height transactions outputs actual_value expected_count expected_value
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if height > MAX_COMMITMENT_HEIGHT {
+        return Err(Error::Limit);
+    }
+    if !money_range(actual_value) || !money_range(expected_value) {
+        return Err(Error::Corrupt);
+    }
+    if (outputs == 0 && (transactions != 0 || actual_value != 0))
+        || (expected_count == 0 && expected_value != 0)
+    {
+        return Err(Error::Corrupt);
+    }
+    if outputs > 0 && (transactions == 0 || transactions > outputs) {
+        return Err(Error::Corrupt);
+    }
+    if height == 0 && (outputs != 0 || transactions != 0 || actual_value != 0) {
+        return Err(Error::Corrupt);
+    }
+    if outputs != expected_count || actual_value != expected_value {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+#[total]
+fn checked_add_total_value(current: i64, add: i64) -> Result<i64, Error>
+    ensures exact {
+        elim result [
+            | Ok sum ↦ (specs.add_money_ok current add ≡ true) × (sum ≡ current +ℤ add)
+            | Err err ↦ (specs.add_money_ok current add ≡ false) × (err ≡ Corrupt)
+        ]
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match checked_add_money(current, add) {
+        Ok(sum) => Ok(sum),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+fn init_hashers(height: u32, tip: &[u8; 32]) -> Result<(Sha256, Sha256), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_commitment_height(height)?;
+    let Ok(height_i32) = i32::try_from(height) else {
+        return Err(Error::Limit);
+    };
+    let mut legacy = Sha256::new();
+    legacy.update(tip);
+    let mut v1 = Sha256::new();
+    v1.update(b"FLUXD-UTXO-COMMIT-V1");
+    v1.update(&height_i32.to_le_bytes());
+    v1.update(tip);
+    Ok((legacy, v1))
+}
+
 // Vout plus one needs at most five groups. Reserve zero as the transaction
 // terminator. Bitcoin VARINT subtracts one on every non-terminal shift.
-fn encoded_index(index: u32) -> Result<([u8; 5], usize), Error> {
+fn encoded_index(index: u32) -> Result<([u8; 5], usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
     let mut buffer = [0u8; 5];
     let mut n = index as u64 + 1;
     for (i, slot) in buffer.as_mut_slice().iter_mut().enumerate().rev() {
@@ -34,71 +276,408 @@ fn encoded_index(index: u32) -> Result<([u8; 5], usize), Error> {
     Err(Error::Corrupt)
 }
 
-fn output(hash: &mut Sha256, coin: &Coin) -> Result<(), Error> {
+fn hash_output_body(hash: &mut Sha256, coin: &Coin) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
     let len = coin.script_pubkey.len();
-    if len > MAX_SCRIPT_SIZE { return Err(Error::Corrupt); }
+    if len > MAX_SCRIPT_SIZE {
+        return Err(Error::Corrupt);
+    }
     hash.update(&coin.value.to_le_bytes());
     if len < 253 {
         hash.update(&[len as u8]);
     } else {
         hash.update(&[253u8]);
-        hash.update(&u16::try_from(len).map_err(|_| Error::Corrupt)?.to_le_bytes());
+        let Ok(len16) = u16::try_from(len) else {
+            return Err(Error::Corrupt);
+        };
+        hash.update(&len16.to_le_bytes());
     }
     hash.update(&coin.script_pubkey);
     Ok(())
 }
 
-fn finish_group(
-    v1: &mut Sha256, legacy: &mut Sha256, txid: &[u8; 32],
-    group: &mut [(u32, &Coin)],
-) -> Result<(), Error> {
-    if group.is_empty() { return Ok(()); }
+fn hash_legacy_output(legacy: &mut Sha256, index: u32, coin: &Coin) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (bytes, first) = encoded_index(index)?;
+    let Some(encoded) = bytes.get(first..) else {
+        return Err(Error::Corrupt);
+    };
+    legacy.update(encoded);
+    hash_output_body(legacy, coin)
+}
+
+#[total]
+fn finish_legacy_group(legacy: &mut Sha256) {
     legacy.update(&[0u8]);
+}
+
+fn hash_v1_entry(
+    v1: &mut Sha256,
+    txid: &[u8; 32],
+    index: u32,
+    coin: &Coin,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    v1.update(txid);
+    v1.update(&index.to_le_bytes());
+    hash_output_body(v1, coin)?;
+    v1.update(&coin.height.to_le_bytes());
+    v1.update(&[if coin.coinbase { 1u8 } else { 0u8 }]);
+    Ok(())
+}
+
+fn finish_borrowed_group(
+    v1: &mut Sha256,
+    legacy: &mut Sha256,
+    txid: &[u8; 32],
+    group: &mut [(u32, &Coin)],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if group.is_empty() {
+        return Ok(());
+    }
+    finish_legacy_group(legacy);
     group.sort_unstable_by_key(|entry| entry.0.to_le_bytes());
     for &(index, coin) in group.iter() {
-        v1.update(txid);
-        v1.update(&index.to_le_bytes());
-        output(v1, coin)?;
-        v1.update(&coin.height.to_le_bytes());
-        v1.update(&[if coin.coinbase { 1 } else { 0 }]);
+        hash_v1_entry(v1, txid, index, coin)?;
     }
     Ok(())
+}
+
+fn finish_owned_group(
+    v1: &mut Sha256,
+    legacy: &mut Sha256,
+    txid: &[u8; 32],
+    group: &mut [PendingOutput],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if group.is_empty() {
+        return Ok(());
+    }
+    finish_legacy_group(legacy);
+    group.sort_unstable_by_key(|entry| entry.index.to_le_bytes());
+    for entry in group.iter() {
+        hash_v1_entry(v1, txid, entry.index, &entry.coin)?;
+    }
+    Ok(())
+}
+
+#[total]
+fn finalize_commitments(
+    legacy: Sha256,
+    mut v1: Sha256,
+    transactions: u64,
+    outputs: u64,
+) -> Commitments {
+    v1.update(&outputs.to_le_bytes());
+    Commitments {
+        transactions,
+        outputs,
+        legacy: legacy.finalize_double(),
+        v1: v1.finalize(),
+    }
+}
+
+fn push_bounded(
+    group: &mut Vec<PendingOutput>,
+    item: PendingOutput,
+    max_outputs: usize,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let len = group.len();
+    if len >= max_outputs {
+        return Err(Error::Limit);
+    }
+    let cap = group.capacity();
+    if len >= cap {
+        let doubled = cap.saturating_mul(2);
+        let target = if cap == 0 {
+            if max_outputs < 8 { max_outputs } else { 8 }
+        } else if doubled > max_outputs {
+            max_outputs
+        } else {
+            doubled
+        };
+        let Some(additional) = target.checked_sub(len) else {
+            return Err(Error::Limit);
+        };
+        if additional == 0 {
+            return Err(Error::Limit);
+        }
+        if group.try_reserve_exact(additional).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    if group.try_push(item).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+/// Bounded streaming UTXO commitment hasher for ordered disk scans.
+///
+/// Accepts owned, spent-state-free live coins in strict ascending numeric
+/// `OutPoint` order (`txid` lexicographically, then numeric `u32` vout),
+/// reorders each single-transaction group by little-endian `vout` bytes for v1
+/// while hashing legacy double-SHA256 in numeric `vout` order, bounds buffered
+/// state to at most one consensus block's feasible single-transaction outputs
+/// and scripts using fallible allocations only, and verifies exact order,
+/// cardinality, values, and counts on completion.
+#[derive(Drop)]
+pub struct CommitmentHasher {
+    height: u32,
+    legacy: Sha256,
+    v1: Sha256,
+    transactions: u64,
+    outputs: u64,
+    total_value: i64,
+    last_key: Option<OutPoint>,
+    group_txid: [u8; 32],
+    group: Vec<PendingOutput>,
+    group_wire_bytes: usize,
+    max_group_outputs: usize,
+    max_group_wire_bytes: usize,
+    failed: FailState,
+}
+
+impl CommitmentHasher {
+    /// Start a bounded streaming commitment calculation at `height` and raw `tip`.
+    #[total]
+    pub fn new(height: u32, tip: &[u8; 32]) -> Result<Self, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        Self::with_group_budget(height, tip, MAX_TX_GROUP_OUTPUTS, MAX_TX_GROUP_WIRE_BYTES)
+    }
+
+    #[total]
+    fn with_group_budget(
+        height: u32,
+        tip: &[u8; 32],
+        max_group_outputs: usize,
+        max_group_wire_bytes: usize,
+    ) -> Result<Self, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_group_budget_config(max_group_outputs, max_group_wire_bytes)?;
+        let (legacy, v1) = init_hashers(height, tip)?;
+        Ok(CommitmentHasher {
+            height,
+            legacy,
+            v1,
+            transactions: 0,
+            outputs: 0,
+            total_value: 0,
+            last_key: None,
+            group_txid: [0u8; 32],
+            group: Vec::new(),
+            group_wire_bytes: 0,
+            max_group_outputs,
+            max_group_wire_bytes,
+            failed: FailState::Ok,
+        })
+    }
+
+    #[total]
+    fn latch(&mut self, err: Error) -> Error
+        ensures err_not_invalid { result ≢ Invalid }
+    {
+        let state = FailState::from_error(err);
+        self.failed = state;
+        self.group = Vec::new();
+        self.group_wire_bytes = 0;
+        match state.error() {
+            Some(latched) => latched,
+            None => Error::Corrupt,
+        }
+    }
+
+    fn flush_group(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.group.is_empty() {
+            return Ok(());
+        }
+        finish_owned_group(
+            &mut self.v1,
+            &mut self.legacy,
+            &self.group_txid,
+            self.group.as_mut_slice(),
+        )?;
+        if self.group.capacity() > RETAINED_GROUP_CAPACITY {
+            self.group = Vec::new();
+        } else {
+            self.group.clear();
+        }
+        self.group_wire_bytes = 0;
+        Ok(())
+    }
+
+    /// Push one owned live coin in strict ascending numeric `OutPoint` order.
+    ///
+    /// Fails closed on any ordering, key, coin, monetary, budget, or allocation
+    /// error, releasing buffered outputs and latching failure for subsequent calls.
+    pub fn push(&mut self, key: OutPoint, coin: Coin) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if let Some(err) = self.failed.error() {
+            return Err(err);
+        }
+        let strictly_after = match self.last_key {
+            Some(prev) => key > prev,
+            None => true,
+        };
+        let unspendable = is_unspendable_script(coin.script_pubkey.as_slice());
+        if let Err(err) = check_coin_push_scalars(
+            self.height,
+            coin.height,
+            coin.value,
+            unspendable,
+            key.is_null(),
+            strictly_after,
+        ) {
+            return Err(self.latch(err));
+        }
+        let coin_wire = match output_wire_bytes(coin.script_pubkey.len()) {
+            Ok(bytes) => bytes,
+            Err(err) => return Err(self.latch(err)),
+        };
+        let next_total_value = match checked_add_total_value(self.total_value, coin.value) {
+            Ok(v) => v,
+            Err(err) => return Err(self.latch(err)),
+        };
+        let Some(next_outputs) = self.outputs.checked_add(1) else {
+            return Err(self.latch(Error::Limit));
+        };
+
+        let same_tx = !self.group.is_empty() && self.group_txid == key.txid;
+        let next_transactions = if same_tx {
+            self.transactions
+        } else {
+            let Some(next_txs) = self.transactions.checked_add(1) else {
+                return Err(self.latch(Error::Limit));
+            };
+            next_txs
+        };
+
+        let (base_outputs, base_wire_bytes) = if same_tx {
+            (self.group.len(), self.group_wire_bytes)
+        } else {
+            (0usize, 0usize)
+        };
+        let (_, next_group_wire_bytes) = match check_group_budget(
+            base_outputs,
+            base_wire_bytes,
+            coin_wire,
+            self.max_group_outputs,
+            self.max_group_wire_bytes,
+        ) {
+            Ok(next) => next,
+            Err(err) => return Err(self.latch(err)),
+        };
+
+        if !same_tx {
+            if let Err(err) = self.flush_group() {
+                return Err(self.latch(err));
+            }
+            self.group_txid = key.txid;
+        }
+
+        if let Err(err) = push_bounded(
+            &mut self.group,
+            PendingOutput { index: key.index, coin },
+            self.max_group_outputs,
+        ) {
+            return Err(self.latch(err));
+        }
+
+        let legacy_res = match self.group.as_slice().last() {
+            Some(entry) => hash_legacy_output(&mut self.legacy, entry.index, &entry.coin),
+            None => Err(Error::Corrupt),
+        };
+        if let Err(err) = legacy_res {
+            return Err(self.latch(err));
+        }
+
+        self.transactions = next_transactions;
+        self.outputs = next_outputs;
+        self.total_value = next_total_value;
+        self.last_key = Some(key);
+        self.group_wire_bytes = next_group_wire_bytes;
+        Ok(())
+    }
+
+    /// Flush the final transaction group, verify cardinality and exact
+    /// `expected` count and monetary totals, and finalize both digests.
+    pub fn finish(mut self, expected: UtxoTotals) -> Result<Commitments, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if let Some(err) = self.failed.error() {
+            return Err(err);
+        }
+        if let Err(err) = self.flush_group() {
+            return Err(self.latch(err));
+        }
+        if let Err(err) = check_commitment_finish(
+            self.height,
+            self.transactions,
+            self.outputs,
+            self.total_value,
+            expected.count,
+            expected.total_value,
+        ) {
+            return Err(self.latch(err));
+        }
+        Ok(finalize_commitments(
+            self.legacy,
+            self.v1,
+            self.transactions,
+            self.outputs,
+        ))
+    }
 }
 
 impl UtxoTable {
     /// Memory overhead is proportional to the largest single transaction's
     /// live output count. No script or table copies are required.
-    pub fn commitments(&self, height: u32, tip: &[u8; 32]) -> Result<Commitments, Error> {
-        let mut legacy = Sha256::new();
-        legacy.update(tip);
-        let mut v1 = Sha256::new();
-        v1.update(b"FLUXD-UTXO-COMMIT-V1");
-        v1.update(&i32::try_from(height).map_err(|_| Error::Limit)?.to_le_bytes());
-        v1.update(tip);
+    pub fn commitments(&self, height: u32, tip: &[u8; 32]) -> Result<Commitments, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (mut legacy, mut v1) = init_hashers(height, tip)?;
         let mut transactions = 0u64;
         let mut outputs = 0u64;
         let mut txid = [0u8; 32];
-        let mut group = Vec::new();
+        let mut group: Vec<(u32, &Coin)> = Vec::new();
         // The backing table already orders output indexes numerically.
         for (key, coin) in self.coins.iter() {
             if group.is_empty() || txid != key.txid {
-                finish_group(&mut v1, &mut legacy, &txid, &mut group)?;
+                finish_borrowed_group(&mut v1, &mut legacy, &txid, group.as_mut_slice())?;
                 group.clear();
                 txid = key.txid;
-                transactions = transactions.checked_add(1).ok_or(Error::Limit)?;
+                let Some(next_txs) = transactions.checked_add(1) else {
+                    return Err(Error::Limit);
+                };
+                transactions = next_txs;
             }
-            let (bytes, first) = encoded_index(key.index)?;
-            legacy.update(bytes.get(first..).ok_or(Error::Corrupt)?);
-            output(&mut legacy, coin)?;
-            group.try_push((key.index, coin)).map_err(|_| Error::Temporary)?;
-            outputs = outputs.checked_add(1).ok_or(Error::Limit)?;
+            hash_legacy_output(&mut legacy, key.index, coin)?;
+            if group.try_push((key.index, coin)).is_err() {
+                return Err(Error::Temporary);
+            }
+            let Some(next_outputs) = outputs.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            outputs = next_outputs;
         }
-        finish_group(&mut v1, &mut legacy, &txid, &mut group)?;
-        if self.totals().count != outputs { return Err(Error::Corrupt); }
-        v1.update(&outputs.to_le_bytes());
-        Ok(Commitments {
-            transactions, outputs, legacy: legacy.finalize_double(), v1: v1.finalize(),
-        })
+        finish_borrowed_group(&mut v1, &mut legacy, &txid, group.as_mut_slice())?;
+        if self.totals().count != outputs {
+            return Err(Error::Corrupt);
+        }
+        Ok(finalize_commitments(legacy, v1, transactions, outputs))
     }
 }
 
@@ -143,4 +722,533 @@ fn ordinary_and_extended_indexes() {
     let (d, start_d) = encoded_index(u32::MAX).unwrap();
     assert_eq!(start_d, 0);
     assert_eq!(d, [0x8e, 0xfe, 0xfe, 0xff, 0]);
+}
+
+#[cfg(test)]
+fn stream_table_commitments(
+    table: &UtxoTable,
+    height: u32,
+    tip: &[u8; 32],
+) -> Result<Commitments, Error> {
+    let mut hasher = CommitmentHasher::new(height, tip)?;
+    for (key, coin) in table.entries() {
+        hasher.push(*key, coin.clone())?;
+    }
+    hasher.finish(table.totals())
+}
+
+#[test]
+fn hasher_matches_pinned_rust_vectors_and_table() {
+    // Vector 1: fluxd-rust d8c2e40 publication_tests.rs:517-580.
+    let tip1 = [0x10u8; 32];
+    let id1 = [0x20u8; 32];
+    let mut h1 = CommitmentHasher::new(8, &tip1).unwrap();
+    h1.push(OutPoint::new(id1, 1), Coin::new(17, vec![0x51], 2, true)).unwrap();
+    h1.push(OutPoint::new(id1, 256), Coin::new(11, vec![0x51], 4, false)).unwrap();
+    let c1 = h1.finish(UtxoTotals { count: 2, total_value: 28 }).unwrap();
+    assert_eq!(c1.transactions, 1);
+    assert_eq!(c1.outputs, 2);
+    assert_eq!(
+        c1.legacy.as_slice(),
+        hexcodec::decode(
+            b"58cafee847abd8ec6fc004240dbbb98258ace08f5975e5c4c2aec431cf80dc17",
+            32,
+        )
+        .unwrap()
+        .as_slice()
+    );
+    assert_eq!(
+        c1.v1.as_slice(),
+        hexcodec::decode(
+            b"83078abdff860adb73c67ceabdd6c2a9045d9bbed9ad61b65be04418ab0397d8",
+            32,
+        )
+        .unwrap()
+        .as_slice()
+    );
+
+    // Vector 2: fluxd-rust d8c2e40 publication_tests.rs:797-841 (includes zero coin and empty script).
+    let tip2: [u8; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ];
+    let id2 = [0x11u8; 32];
+    let mut p2sh = vec![0xa9u8, 0x14u8];
+    for _ in 0usize..20 {
+        p2sh.push(0x33u8);
+    }
+    p2sh.push(0x87u8);
+
+    let mut table2 = UtxoTable::new();
+    let delta2 = crate::UtxoDelta {
+        base_generation: table2.generation(),
+        entries: vec![
+            crate::DeltaEntry {
+                outpoint: OutPoint::new(id2, 0),
+                before: None,
+                after: Some(Coin::new(1, vec![0x51], 7, true)),
+            },
+            crate::DeltaEntry {
+                outpoint: OutPoint::new(id2, 1),
+                before: None,
+                after: Some(Coin::new(0, Vec::new(), 7, true)),
+            },
+            crate::DeltaEntry {
+                outpoint: OutPoint::new(id2, 256),
+                before: None,
+                after: Some(Coin::new(100_000_000, p2sh, 7, true)),
+            },
+        ],
+    };
+    table2.apply_delta(&delta2).unwrap();
+    let expected2 = table2.commitments(42, &tip2).unwrap();
+    let streamed2 = stream_table_commitments(&table2, 42, &tip2).unwrap();
+    assert_eq!(streamed2, expected2);
+    assert_eq!(streamed2.transactions, 1);
+    assert_eq!(streamed2.outputs, 3);
+    assert_eq!(
+        streamed2.v1.as_slice(),
+        hexcodec::decode(
+            b"aef2605559ee5ad7da001b5cc206a744d299919fe291215d6abbeef42eaf99d7",
+            32,
+        )
+        .unwrap()
+        .as_slice()
+    );
+}
+
+#[test]
+fn hasher_255_256_ordering_multi_tx_and_metadata_sensitivity() {
+    // Explicit 255 vs 256 check: numeric order puts 255 before 256 for legacy,
+    // while LE-byte order puts 256 ([0x00, 0x01, 0, 0]) before 255 ([0xff, 0x00, 0, 0]) for v1.
+    let tip = [0x44u8; 32];
+    let tx_a = [0x10u8; 32];
+    let c255 = Coin::new(500, vec![0x51u8, 0x52u8], 3, true);
+    let c256 = Coin::new(700, vec![0x53u8], 5, false);
+
+    let mut table = UtxoTable::new();
+    table
+        .apply_delta(&crate::UtxoDelta {
+            base_generation: table.generation(),
+            entries: vec![
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 255),
+                    before: None,
+                    after: Some(c255.clone()),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 256),
+                    before: None,
+                    after: Some(c256.clone()),
+                },
+            ],
+        })
+        .unwrap();
+    let got = stream_table_commitments(&table, 12, &tip).unwrap();
+    assert_eq!(got, table.commitments(12, &tip).unwrap());
+
+    // Independent manual v1 digest: vout 256 BEFORE vout 255.
+    let mut manual_v1 = Sha256::new();
+    manual_v1.update(b"FLUXD-UTXO-COMMIT-V1");
+    manual_v1.update(&12i32.to_le_bytes());
+    manual_v1.update(&tip);
+    // Entry 256 first in LE key order.
+    manual_v1.update(&tx_a);
+    manual_v1.update(&256u32.to_le_bytes());
+    manual_v1.update(&700i64.to_le_bytes());
+    manual_v1.update(&[1u8, 0x53u8]);
+    manual_v1.update(&5u32.to_le_bytes());
+    manual_v1.update(&[0u8]);
+    // Entry 255 second in LE key order.
+    manual_v1.update(&tx_a);
+    manual_v1.update(&255u32.to_le_bytes());
+    manual_v1.update(&500i64.to_le_bytes());
+    manual_v1.update(&[2u8, 0x51u8, 0x52u8]);
+    manual_v1.update(&3u32.to_le_bytes());
+    manual_v1.update(&[1u8]);
+    manual_v1.update(&2u64.to_le_bytes());
+    assert_eq!(got.v1, manual_v1.finalize());
+
+    // Independent manual legacy digest: numeric vout 255 (VARINT(256) = [0x81, 0x00]) BEFORE 256 (VARINT(257) = [0x81, 0x01]).
+    let mut manual_legacy = Sha256::new();
+    manual_legacy.update(&tip);
+    manual_legacy.update(&[0x81u8, 0x00u8]);
+    manual_legacy.update(&500i64.to_le_bytes());
+    manual_legacy.update(&[2u8, 0x51u8, 0x52u8]);
+    manual_legacy.update(&[0x81u8, 0x01u8]);
+    manual_legacy.update(&700i64.to_le_bytes());
+    manual_legacy.update(&[1u8, 0x53u8]);
+    manual_legacy.update(&[0u8]);
+    assert_eq!(got.legacy, manual_legacy.finalize_double());
+
+    // Multi-tx parity across compact script boundary (252 vs 253), 255/256/257/u32::MAX, and zero coin.
+    let tx_b = [0x22u8; 32];
+    let tx_c = [0x33u8; 32];
+    let s252 = vec![0x51u8; 252];
+    let s253 = vec![0x52u8; 253];
+    let mut multi = UtxoTable::new();
+    multi
+        .apply_delta(&crate::UtxoDelta {
+            base_generation: multi.generation(),
+            entries: vec![
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 0),
+                    before: None,
+                    after: Some(Coin::new(0, Vec::new(), 1, true)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 255),
+                    before: None,
+                    after: Some(Coin::new(255, s252, 2, false)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 256),
+                    before: None,
+                    after: Some(Coin::new(256, s253, 2, false)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_a, 257),
+                    before: None,
+                    after: Some(Coin::new(257, vec![0x51], 2, false)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_b, 65_535),
+                    before: None,
+                    after: Some(Coin::new(10, vec![0x51], 4, false)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_b, 65_536),
+                    before: None,
+                    after: Some(Coin::new(20, vec![0x51], 4, false)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new(tx_c, u32::MAX),
+                    before: None,
+                    after: Some(Coin::new(99, vec![0x76u8, 0xa9u8], 9, false)),
+                },
+            ],
+        })
+        .unwrap();
+    let multi_got = stream_table_commitments(&multi, 12, &tip).unwrap();
+    assert_eq!(multi_got, multi.commitments(12, &tip).unwrap());
+    assert_eq!(multi_got.transactions, 3);
+    assert_eq!(multi_got.outputs, 7);
+
+    // Changing txid, coin height, or coinbase flag preserves legacy digest while changing v1.
+    let mut h_base = CommitmentHasher::new(10, &tip).unwrap();
+    h_base.push(OutPoint::new([0x20u8; 32], 1), Coin::new(17, vec![0x51], 2, true)).unwrap();
+    let base = h_base.finish(UtxoTotals { count: 1, total_value: 17 }).unwrap();
+    for (tag, coin_h, is_cb) in [(0x21u8, 2u32, true), (0x20u8, 3u32, true), (0x20u8, 2u32, false)] {
+        let mut h_alt = CommitmentHasher::new(10, &tip).unwrap();
+        h_alt.push(OutPoint::new([tag; 32], 1), Coin::new(17, vec![0x51], coin_h, is_cb)).unwrap();
+        let alt = h_alt.finish(UtxoTotals { count: 1, total_value: 17 }).unwrap();
+        assert_eq!(alt.legacy, base.legacy);
+        assert_ne!(alt.v1, base.v1);
+    }
+}
+
+#[test]
+fn hasher_genesis_empty_and_zero_coin() {
+    let tip = [0x99u8; 32];
+    let empty_table = UtxoTable::new();
+
+    // Genesis (height 0): empty UTXO set matches table and manual digests.
+    let genesis_result = CommitmentHasher::new(0, &tip).unwrap().finish(UtxoTotals::empty()).unwrap();
+    assert_eq!(genesis_result, empty_table.commitments(0, &tip).unwrap());
+    assert_eq!(genesis_result.transactions, 0);
+    assert_eq!(genesis_result.outputs, 0);
+    let mut man_v1 = Sha256::new();
+    man_v1.update(b"FLUXD-UTXO-COMMIT-V1");
+    man_v1.update(&0i32.to_le_bytes());
+    man_v1.update(&tip);
+    man_v1.update(&0u64.to_le_bytes());
+    assert_eq!(genesis_result.v1, man_v1.finalize());
+    assert_eq!(genesis_result.legacy, digest::sha256d(&tip));
+
+    // Genesis rejects any pushed coin and latches failure closed even on empty finish.
+    let mut gen_h = CommitmentHasher::new(0, &tip).unwrap();
+    assert_eq!(
+        gen_h.push(OutPoint::new(crate::GENESIS_COINBASE_TXID, 0), Coin::new(0, vec![0x51], 0, true)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(gen_h.finish(UtxoTotals::empty()), Err(Error::Malformed));
+
+    let mut gen_future = CommitmentHasher::new(0, &tip).unwrap();
+    assert_eq!(
+        gen_future.push(OutPoint::new([0x01u8; 32], 0), Coin::new(1, vec![0x51], 1, true)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(gen_future.finish(UtxoTotals::empty()), Err(Error::Malformed));
+
+    // Non-zero expected count at genesis fails closed.
+    let gen_bad_exp = CommitmentHasher::new(0, &tip).unwrap();
+    assert_eq!(
+        gen_bad_exp.finish(UtxoTotals { count: 1, total_value: 0 }),
+        Err(Error::Corrupt)
+    );
+
+    // Empty post-genesis snapshot succeeds.
+    let empty_post = CommitmentHasher::new(5, &tip).unwrap().finish(UtxoTotals::empty()).unwrap();
+    assert_eq!(empty_post, empty_table.commitments(5, &tip).unwrap());
+
+    // Zero-value coins (including empty script) are valid and count-checked exactly.
+    let mut zero_table = UtxoTable::new();
+    zero_table
+        .apply_delta(&crate::UtxoDelta {
+            base_generation: zero_table.generation(),
+            entries: vec![
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new([0x01u8; 32], 0),
+                    before: None,
+                    after: Some(Coin::new(0, Vec::new(), 1, true)),
+                },
+                crate::DeltaEntry {
+                    outpoint: OutPoint::new([0x02u8; 32], 256),
+                    before: None,
+                    after: Some(Coin::new(0, vec![0x51], 2, false)),
+                },
+            ],
+        })
+        .unwrap();
+    let zero_got = stream_table_commitments(&zero_table, 5, &tip).unwrap();
+    assert_eq!(zero_got, zero_table.commitments(5, &tip).unwrap());
+    assert_eq!(zero_got.transactions, 2);
+    assert_eq!(zero_got.outputs, 2);
+
+    // Wrong count with matching zero total_value is rejected.
+    let mut h_zero_miss = CommitmentHasher::new(5, &tip).unwrap();
+    h_zero_miss.push(OutPoint::new([0x01u8; 32], 0), Coin::new(0, Vec::new(), 1, true)).unwrap();
+    h_zero_miss.push(OutPoint::new([0x02u8; 32], 256), Coin::new(0, vec![0x51], 2, false)).unwrap();
+    assert_eq!(h_zero_miss.finish(UtxoTotals { count: 1, total_value: 0 }), Err(Error::Corrupt));
+}
+
+#[test]
+fn hasher_excludes_tombstones_and_matches_post_spend_table() {
+    let tip = [0x77u8; 32];
+    let lim = crate::OverlayLimits::default_bounds();
+    let tx_a = [0x10u8; 32];
+    let tx_b = [0x20u8; 32];
+    let tx_c = [0x30u8; 32];
+    let tx_d = [0x40u8; 32];
+
+    let mut table = UtxoTable::new();
+    let mut ov1 = crate::UtxoOverlay::new(&table, lim).unwrap();
+    ov1.create(&table, OutPoint::new(tx_a, 0), Coin::new(100, vec![0x51], 1, true)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_a, 1), Coin::new(200, vec![0x51], 1, true)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_a, 255), Coin::new(300, vec![0x51], 1, true)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_a, 256), Coin::new(400, vec![0x51], 1, true)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_b, 0), Coin::new(500, vec![0x52], 1, false)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_c, 0), Coin::new(600, vec![0x53], 1, false)).unwrap();
+    ov1.create(&table, OutPoint::new(tx_c, 256), Coin::new(700, vec![0x54], 1, false)).unwrap();
+    table.apply_delta(&ov1.fold_delta()).unwrap();
+
+    // Block 101 spends (tombstones) all of tx_b and partial outputs of tx_a, then adds tx_d.
+    let mut ov2 = crate::UtxoOverlay::new(&table, lim).unwrap();
+    let spent_b0 = ov2.spend(&table, OutPoint::new(tx_b, 0)).unwrap();
+    let _ = ov2.spend(&table, OutPoint::new(tx_a, 1)).unwrap();
+    let _ = ov2.spend(&table, OutPoint::new(tx_a, 255)).unwrap();
+    ov2.create(&table, OutPoint::new(tx_d, 0), Coin::new(50, vec![0x55], 101, false)).unwrap();
+    ov2.create(&table, OutPoint::new(tx_d, 256), Coin::new(0, Vec::new(), 101, false)).unwrap();
+    let delta2 = ov2.fold_delta();
+    // Confirm the folded delta actually carried tombstones (after == None).
+    let mut tombstones: usize = 0;
+    for entry in delta2.entries.iter() {
+        if entry.after.is_none() {
+            tombstones = tombstones.checked_add(1).unwrap();
+        }
+    }
+    assert_eq!(tombstones, 3);
+    table.apply_delta(&delta2).unwrap();
+
+    // Streaming only surviving live coins (tombstones excluded) matches UtxoTable byte-for-byte.
+    let got = stream_table_commitments(&table, 101, &tip).unwrap();
+    assert_eq!(got, table.commitments(101, &tip).unwrap());
+    // tx_b was fully spent, so only tx_a, tx_c, tx_d remain.
+    assert_eq!(got.transactions, 3);
+    assert_eq!(got.outputs, 6);
+
+    // Re-injecting a tombstoned coin into the stream fails closed against live totals.
+    let mut with_tombstone = CommitmentHasher::new(101, &tip).unwrap();
+    let mut injected = false;
+    for (key, coin) in table.entries() {
+        if !injected && key.txid > tx_b {
+            with_tombstone.push(OutPoint::new(tx_b, 0), spent_b0.clone()).unwrap();
+            injected = true;
+        }
+        with_tombstone.push(*key, coin.clone()).unwrap();
+    }
+    assert!(injected);
+    assert_eq!(with_tombstone.finish(table.totals()), Err(Error::Corrupt));
+}
+
+#[test]
+fn hasher_rejects_malformed_unordered_overflow_and_latches_failed() {
+    let tip = [0x55u8; 32];
+    let tx1 = [0x10u8; 32];
+    let tx2 = [0x20u8; 32];
+
+    // Height bounds.
+    assert!(matches!(CommitmentHasher::new(2_147_483_648, &tip), Err(Error::Limit)));
+    assert!(matches!(CommitmentHasher::new(u32::MAX, &tip), Err(Error::Limit)));
+    assert!(CommitmentHasher::new(MAX_COMMITMENT_HEIGHT, &tip).is_ok());
+
+    // Duplicate outpoint latches failure.
+    let mut h_dup = CommitmentHasher::new(10, &tip).unwrap();
+    h_dup.push(OutPoint::new(tx1, 1), Coin::new(10, vec![0x51], 2, false)).unwrap();
+    assert_eq!(
+        h_dup.push(OutPoint::new(tx1, 1), Coin::new(10, vec![0x51], 2, false)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        h_dup.push(OutPoint::new(tx2, 0), Coin::new(5, vec![0x51], 2, false)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(h_dup.finish(UtxoTotals { count: 1, total_value: 10 }), Err(Error::Malformed));
+
+    // LE-sorted vout (256 before 255) violates ascending numeric OutPoint order.
+    let mut h_le = CommitmentHasher::new(10, &tip).unwrap();
+    h_le.push(OutPoint::new(tx1, 256), Coin::new(10, vec![0x51], 2, false)).unwrap();
+    assert_eq!(
+        h_le.push(OutPoint::new(tx1, 255), Coin::new(10, vec![0x51], 2, false)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(h_le.finish(UtxoTotals { count: 1, total_value: 10 }), Err(Error::Malformed));
+
+    // Reappearing previously flushed txid violates strict ascending order.
+    let mut h_reappear = CommitmentHasher::new(10, &tip).unwrap();
+    h_reappear.push(OutPoint::new(tx1, 0), Coin::new(10, vec![0x51], 2, false)).unwrap();
+    h_reappear.push(OutPoint::new(tx2, 0), Coin::new(20, vec![0x51], 2, false)).unwrap();
+    assert_eq!(
+        h_reappear.push(OutPoint::new(tx1, 1), Coin::new(30, vec![0x51], 2, false)),
+        Err(Error::Malformed)
+    );
+    assert_eq!(h_reappear.finish(UtxoTotals { count: 2, total_value: 30 }), Err(Error::Malformed));
+
+    // Null outpoint, out-of-range values, height 0, future height, OP_RETURN, oversized script.
+    let bad_inputs = vec![
+        (OutPoint::null(), Coin::new(10, vec![0x51], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(-1, vec![0x51], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(i64::MIN, vec![0x51], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(crate::MAX_MONEY + 1, vec![0x51], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(10, vec![0x51], 0, false)),
+        (OutPoint::new(tx1, 0), Coin::new(10, vec![0x51], 11, false)),
+        (OutPoint::new(tx1, 0), Coin::new(10, vec![crate::OP_RETURN], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(10, vec![crate::OP_RETURN, 0x01], 2, false)),
+        (OutPoint::new(tx1, 0), Coin::new(10, vec![0x51u8; MAX_SCRIPT_SIZE + 1], 2, false)),
+    ];
+    for (bad_key, bad_coin) in bad_inputs.iter() {
+        let mut h = CommitmentHasher::new(10, &tip).unwrap();
+        assert_eq!(h.push(*bad_key, bad_coin.clone()), Err(Error::Malformed));
+        assert_eq!(h.finish(UtxoTotals::empty()), Err(Error::Malformed));
+    }
+
+    // Aggregate monetary overflow past MAX_MONEY latches Corrupt.
+    let mut h_ovf = CommitmentHasher::new(10, &tip).unwrap();
+    h_ovf.push(OutPoint::new(tx1, 0), Coin::new(crate::MAX_MONEY, vec![0x51], 2, false)).unwrap();
+    assert_eq!(
+        h_ovf.push(OutPoint::new(tx2, 0), Coin::new(1, vec![0x51], 2, false)),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        h_ovf.finish(UtxoTotals { count: 1, total_value: crate::MAX_MONEY }),
+        Err(Error::Corrupt)
+    );
+
+    // Exact totals and cardinality mismatches on finish fail closed with Corrupt.
+    for bad_totals in [
+        UtxoTotals { count: 0, total_value: 0 },
+        UtxoTotals { count: 0, total_value: 10 },
+        UtxoTotals { count: 2, total_value: 10 },
+        UtxoTotals { count: 1, total_value: 9 },
+        UtxoTotals { count: 1, total_value: 11 },
+        UtxoTotals { count: 1, total_value: -1 },
+        UtxoTotals { count: 1, total_value: crate::MAX_MONEY + 1 },
+    ] {
+        let mut h = CommitmentHasher::new(10, &tip).unwrap();
+        h.push(OutPoint::new(tx1, 0), Coin::new(10, vec![0x51], 2, false)).unwrap();
+        assert_eq!(h.finish(bad_totals), Err(Error::Corrupt));
+    }
+}
+
+#[test]
+fn hasher_enforces_single_tx_group_budget_and_reclaims_across_txs() {
+    let tip = [0x88u8; 32];
+    let tx1 = [0x10u8; 32];
+    let tx2 = [0x20u8; 32];
+    let max_script = vec![0x51u8; MAX_SCRIPT_SIZE];
+
+    // Public default budget: 199 max-size outputs (199 * 10,011 = 1,992,189 <= 2,000,000) fit,
+    // while a 200th max-size output in the same transaction exceeds one block and fails Limit.
+    let mut h_over = CommitmentHasher::new(10, &tip).unwrap();
+    for idx in 0u32..199 {
+        h_over.push(OutPoint::new(tx1, idx), Coin::new(1, max_script.clone(), 2, false)).unwrap();
+    }
+    assert_eq!(
+        h_over.push(OutPoint::new(tx1, 199), Coin::new(1, max_script.clone(), 2, false)),
+        Err(Error::Limit)
+    );
+    assert_eq!(h_over.finish(UtxoTotals { count: 199, total_value: 199 }), Err(Error::Limit));
+
+    // Across two distinct transactions, flushing tx1 reclaims buffered outputs and resets budget,
+    // so 199 + 199 = 398 max-size outputs (~3.98 MB scripts total) succeed cleanly.
+    let mut h_two = CommitmentHasher::new(10, &tip).unwrap();
+    for idx in 0u32..199 {
+        h_two.push(OutPoint::new(tx1, idx), Coin::new(1, max_script.clone(), 2, false)).unwrap();
+    }
+    for idx in 0u32..199 {
+        h_two.push(OutPoint::new(tx2, idx), Coin::new(2, max_script.clone(), 3, false)).unwrap();
+    }
+    let done = h_two.finish(UtxoTotals { count: 398, total_value: 597 }).unwrap();
+    assert_eq!(done.transactions, 2);
+    assert_eq!(done.outputs, 398);
+
+    // Explicit output-count cap and exact wire-byte boundary via bounded constructor.
+    assert!(matches!(CommitmentHasher::with_group_budget(10, &tip, 0, 100), Err(Error::Limit)));
+    assert!(matches!(
+        CommitmentHasher::with_group_budget(10, &tip, MAX_TX_GROUP_OUTPUTS + 1, MAX_TX_GROUP_WIRE_BYTES),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(CommitmentHasher::with_group_budget(10, &tip, 2, 8), Err(Error::Limit)));
+    assert!(matches!(
+        CommitmentHasher::with_group_budget(10, &tip, 2, MAX_TX_GROUP_WIRE_BYTES + 1),
+        Err(Error::Limit)
+    ));
+
+    let mut h_cap = CommitmentHasher::with_group_budget(10, &tip, 2, MAX_TX_GROUP_WIRE_BYTES).unwrap();
+    h_cap.push(OutPoint::new(tx1, 0), Coin::new(5, Vec::new(), 1, false)).unwrap();
+    h_cap.push(OutPoint::new(tx1, 1), Coin::new(6, Vec::new(), 1, false)).unwrap();
+    assert_eq!(h_cap.push(OutPoint::new(tx1, 2), Coin::new(7, Vec::new(), 1, false)), Err(Error::Limit));
+    assert_eq!(h_cap.finish(UtxoTotals { count: 2, total_value: 11 }), Err(Error::Limit));
+
+    let mut h_cap_two = CommitmentHasher::with_group_budget(10, &tip, 2, 18).unwrap();
+    h_cap_two.push(OutPoint::new(tx1, 0), Coin::new(5, Vec::new(), 1, false)).unwrap();
+    h_cap_two.push(OutPoint::new(tx1, 1), Coin::new(6, Vec::new(), 1, false)).unwrap();
+    h_cap_two.push(OutPoint::new(tx2, 0), Coin::new(7, Vec::new(), 1, false)).unwrap();
+    h_cap_two.push(OutPoint::new(tx2, 1), Coin::new(8, Vec::new(), 1, false)).unwrap();
+    let cap_done = h_cap_two.finish(UtxoTotals { count: 4, total_value: 26 }).unwrap();
+    assert_eq!(cap_done.transactions, 2);
+    assert_eq!(cap_done.outputs, 4);
+
+    // Single coin exceeding wire-byte budget fails closed before flushing.
+    let mut h_wire = CommitmentHasher::with_group_budget(10, &tip, 4, 18).unwrap();
+    assert_eq!(
+        h_wire.push(OutPoint::new(tx1, 0), Coin::new(1, vec![0x51u8; 10], 1, false)),
+        Err(Error::Limit)
+    );
+    assert_eq!(h_wire.finish(UtxoTotals::empty()), Err(Error::Limit));
+
+    // Direct scalar boundary checks at exact consensus ceiling.
+    assert_eq!(output_wire_bytes(0), Ok(9));
+    assert_eq!(output_wire_bytes(252), Ok(261));
+    assert_eq!(output_wire_bytes(253), Ok(264));
+    assert_eq!(output_wire_bytes(MAX_SCRIPT_SIZE), Ok(10_011));
+    assert_eq!(output_wire_bytes(MAX_SCRIPT_SIZE + 1), Err(Error::Malformed));
+    assert_eq!(
+        check_group_budget(222_221, 1_999_989, 9, MAX_TX_GROUP_OUTPUTS, MAX_TX_GROUP_WIRE_BYTES),
+        Ok((222_222, 1_999_998))
+    );
+    assert_eq!(
+        check_group_budget(222_222, 1_999_998, 9, MAX_TX_GROUP_OUTPUTS, MAX_TX_GROUP_WIRE_BYTES),
+        Err(Error::Limit)
+    );
 }

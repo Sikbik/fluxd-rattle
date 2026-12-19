@@ -1,0 +1,178 @@
+//! Preimage-checked reversal (`utxo::BlockUndo`) validation and zero-script-clone
+//! inverse `utxo::UtxoDelta` preparation for `coindelta::Group::prepare_disconnect`.
+//!
+//! Validates a committed `BlockUndo` against `Group::view(base)` with exact parity
+//! to `utxo::UtxoTable::prepare_disconnect` (parent binding, generation overflow,
+//! strict canonical `OutPoint` order, non-no-op entries, consensus coin bounds,
+//! current postimage equality across all entries including keys untouched in `Group`,
+//! and two-phase totals accounting) before moving owned undo coins into an inverse
+//! `UtxoDelta` for `Group::prepare_push_owned`.
+//!
+//! Missing coverage in a partial `base` stays `Error::Incomplete`, parent drift
+//! fails closed as `Error::Stale`, committed mismatches fail closed as
+//! `Error::Corrupt`, local staging caps fail closed as `Error::Limit`, fallible
+//! allocation failures return `Error::Temporary`, and `Error::Invalid` is never
+//! returned. Performs zero disk I/O and grants no publication or consensus authority.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use outcome::Error;
+use utxo::{BlockUndo, DeltaEntry, OutPoint, UndoEntry, UtxoDelta, UtxoTotals, UtxoView};
+
+use crate::group::{AllocGate, Group, push_within_checked, try_reserve_entries_gated};
+use crate::rules::{
+    check_base_totals, check_delta_budget, check_disconnect_coin, check_disconnect_entry,
+    check_disconnect_generation, check_disconnect_postimage, check_disconnect_script_limit,
+    checked_disconnect_add_totals, checked_disconnect_sub_totals, classify_disconnect_view_error,
+    compare_outpoint,
+};
+use crate::view::GroupView;
+
+#[total]
+fn validate_undo_structure(undo: &BlockUndo) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut prev_key: Option<OutPoint> = None;
+    for item in undo.entries.iter() {
+        let in_order = match prev_key {
+            Some(prev) => compare_outpoint(&prev, &item.outpoint).is_lt(),
+            None => true,
+        };
+        let is_noop = item.expected == item.restore;
+        check_disconnect_entry(in_order, is_noop)?;
+        prev_key = Some(item.outpoint);
+        if let Some(expected) = item.expected.as_ref() {
+            check_disconnect_coin(expected.value, expected.script_pubkey.len())?;
+        }
+        if let Some(restore) = item.restore.as_ref() {
+            check_disconnect_coin(restore.value, restore.script_pubkey.len())?;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn verify_undo_postimages_and_totals<V: UtxoView>(
+    view: &GroupView<'_, V>,
+    undo: &BlockUndo,
+    start_totals: UtxoTotals,
+) -> Result<UtxoTotals, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut running = start_totals;
+
+    // Pass 1: verify every current postimage against `Group::view(base)` (including
+    // keys not touched in `Group`) and subtract all `expected` coins before adding
+    // `restore` coins (matching `UtxoTable::check_disconnect` for near-MAX_MONEY swaps).
+    for item in undo.entries.iter() {
+        let matches = match view.matches_coin(&item.outpoint, item.expected.as_ref()) {
+            Ok(eq) => eq,
+            Err(err) => {
+                let mapped = classify_disconnect_view_error(err);
+                return Err(mapped);
+            }
+        };
+        check_disconnect_postimage(matches)?;
+        if let Some(expected) = item.expected.as_ref() {
+            running = checked_disconnect_sub_totals(running, expected.value)?;
+        }
+    }
+    check_base_totals(running)?;
+
+    // Pass 2: add all `restore` coins and verify final totals consistency and binding.
+    for item in undo.entries.iter() {
+        if let Some(restore) = item.restore.as_ref() {
+            running = checked_disconnect_add_totals(running, restore.value)?;
+        }
+    }
+    check_base_totals(running)?;
+    view.verify_binding()?;
+    Ok(running)
+}
+
+#[total]
+fn validate_undo_script_limits(undo: &BlockUndo, max_script_bytes: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    for item in undo.entries.iter() {
+        if let Some(expected) = item.expected.as_ref() {
+            check_disconnect_script_limit(expected.script_pubkey.len(), max_script_bytes)?;
+        }
+        if let Some(restore) = item.restore.as_ref() {
+            check_disconnect_script_limit(restore.script_pubkey.len(), max_script_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn into_inverse_delta(
+    base_generation: u64,
+    undo: BlockUndo,
+    gate: &mut AllocGate,
+) -> Result<UtxoDelta, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let BlockUndo {
+        height: _,
+        entries: undo_entries,
+    } = undo;
+    let count = undo_entries.len();
+    let mut delta_entries: Vec<DeltaEntry> = Vec::new();
+    if count == 0 {
+        return Ok(UtxoDelta {
+            base_generation,
+            entries: delta_entries,
+        });
+    }
+    try_reserve_entries_gated(&mut delta_entries, count, gate)?;
+    let mut undo_iter = undo_entries.into_iter();
+    for _ in 0..count {
+        let Some(item) = undo_iter.next() else {
+            return Err(Error::Corrupt);
+        };
+        let UndoEntry {
+            outpoint,
+            expected,
+            restore,
+        } = item;
+        push_within_checked(
+            &mut delta_entries,
+            DeltaEntry {
+                outpoint,
+                before: expected,
+                after: restore,
+            },
+        )?;
+    }
+    if undo_iter.next().is_some() || delta_entries.len() != count {
+        return Err(Error::Corrupt);
+    }
+    Ok(UtxoDelta {
+        base_generation,
+        entries: delta_entries,
+    })
+}
+
+/// Validate `undo` against `group.view(base)` and move its owned entries into an
+/// inverse `UtxoDelta` anchored at `group.generation()`, ready for
+/// `Group::prepare_push_owned`.
+#[total]
+pub(crate) fn prepare_disconnect_delta<V: UtxoView>(
+    group: &Group,
+    base: &V,
+    undo: BlockUndo,
+    gate: &mut AllocGate,
+) -> Result<UtxoDelta, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let view = group.view(base)?;
+    let _ = check_disconnect_generation(group.generation())?;
+    let _ = check_delta_budget(group.deltas_pushed(), group.limits().max_deltas)?;
+
+    validate_undo_structure(&undo)?;
+    let _ = verify_undo_postimages_and_totals(&view, &undo, group.totals())?;
+    validate_undo_script_limits(&undo, group.limits().max_script_bytes)?;
+
+    into_inverse_delta(group.generation(), undo, gate)
+}

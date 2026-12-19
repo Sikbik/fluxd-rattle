@@ -104,6 +104,8 @@ scratch="$(mktemp -d)"
 bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
 # For an archive through height 5,500, compare the final 64 blocks.
 bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/check" 5437 5500
+# Compare the same blocks with 32 changesets per immutable run.
+bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/grouped" 5437 5500 32
 ```
 
 ## Check the reference inputs

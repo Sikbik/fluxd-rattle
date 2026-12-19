@@ -16,6 +16,15 @@
 //! 3. Zero-allocation merge-commit moving untouched staged entries and oldest preimages
 //!    into the pre-reserved output buffer via `push_within_capacity`.
 //!
+//! `prepare_push_owned` splits preflight from commit via an opaque move-only
+//! `PreparedGroup<'_>` token (modeling `utxo::PreparedCoins`, `fluxnode::PreparedNodes`,
+//! and the prepared owned-value commit path of Rust `chainstate/src/state/publication.rs`
+//! and `storage/src/overlay.rs` at `d8c2e40`):
+//! - Preflight validates the same `PushPlan` and performs at most one fallible output
+//!   reservation while moving owned coin scripts without cloning.
+//! - Dropping `PreparedGroup` without calling `commit` leaves `Group` unchanged.
+//! - `PreparedGroup::commit(self)` is infallible, allocation-free, and `#[total]`.
+//!
 //! Any validation, limit, continuity, or allocation error leaves `self` completely
 //! unchanged and never returns consensus `outcome::Error::Invalid`.
 
@@ -25,14 +34,17 @@ use std::cmp::Ordering;
 use std::mem;
 
 use outcome::Error;
-use utxo::{Coin, DeltaEntry, OutPoint, UtxoDelta, UtxoTotals, UtxoView};
+use utxo::{BlockUndo, Coin, DeltaEntry, OutPoint, UtxoDelta, UtxoTotals, UtxoView};
 
+use crate::disconnect::prepare_disconnect_delta;
 use crate::rules::{
-    COIN_FIXED_BYTES, Limits, MAX_SCRIPT_SIZE, MERGE_REMOVE_NOOP, Stats, check_base_totals,
-    check_coin_policy, check_conservation, check_delta_budget, check_entry_budget,
-    check_generation_step, check_totals_consistent, checked_add_totals, checked_add_u64,
-    checked_add_usize, checked_entry_bytes, checked_sub_totals, classify_overlap,
-    compare_outpoint,
+    COIN_FIXED_BYTES, Limits, MAX_SCRIPT_SIZE, MERGE_REMOVE_NOOP, OWNED_MERGE_CANCEL,
+    OWNED_MERGE_COMBINE, OWNED_MERGE_DONE, OWNED_MERGE_TAKE_INCOMING, OWNED_MERGE_TAKE_OLD,
+    Stats, check_base_totals, check_coin_policy, check_conservation, check_delta_budget,
+    check_entry_budget, check_generation_step, check_merge_steps, check_prepared_capacity,
+    check_prepared_plan, check_totals_consistent, checked_add_totals, checked_add_u64,
+    checked_add_usize, checked_entry_bytes, checked_sub_totals, classify_owned_merge,
+    classify_overlap, compare_outpoint,
 };
 use crate::view::GroupView;
 
@@ -102,6 +114,7 @@ struct PushPlan {
     next_generation: u64,
     next_deltas_pushed: usize,
     next_totals: UtxoTotals,
+    merge_steps: usize,
     new_len: usize,
     new_live: usize,
     new_tombstones: usize,
@@ -205,14 +218,11 @@ pub(crate) fn try_reserve_entries(
     if out.try_reserve_exact(additional).is_err() {
         return Err(Error::Temporary);
     }
-    if out.capacity() < needed {
-        return Err(Error::Temporary);
-    }
-    Ok(())
+    check_prepared_capacity(out.capacity(), needed)
 }
 
 #[total]
-fn try_reserve_entries_gated(
+pub(crate) fn try_reserve_entries_gated(
     out: &mut Vec<DeltaEntry>,
     additional: usize,
     gate: &mut AllocGate,
@@ -242,10 +252,7 @@ fn try_reserve_actions_gated(
     if out.try_reserve_exact(additional).is_err() {
         return Err(Error::Temporary);
     }
-    if out.capacity() < needed {
-        return Err(Error::Temporary);
-    }
-    Ok(())
+    check_prepared_capacity(out.capacity(), needed)
 }
 
 #[total]
@@ -371,7 +378,7 @@ fn compute_next_totals(delta: &UtxoDelta, start_totals: UtxoTotals) -> Result<Ut
 fn scan_merge(existing: &[DeltaEntry], incoming: &[DeltaEntry]) -> Result<MergeAcc, Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
-    let total_steps = checked_add_usize(existing.len(), incoming.len(), Error::Limit)?;
+    let total_steps = check_merge_steps(existing.len(), incoming.len())?;
     let mut ei: usize = 0;
     let mut di: usize = 0;
     let mut acc = MergeAcc::empty();
@@ -463,7 +470,7 @@ fn prepare_actions(
     let mut actions: Vec<IncomingAction> = Vec::new();
     try_reserve_actions_gated(&mut actions, incoming.len(), gate)?;
 
-    let total_steps = checked_add_usize(existing.len(), incoming.len(), Error::Limit)?;
+    let total_steps = check_merge_steps(existing.len(), incoming.len())?;
     let mut ei: usize = 0;
     let mut di: usize = 0;
 
@@ -501,7 +508,7 @@ fn prepare_actions(
 }
 
 #[total]
-fn push_within_checked(out: &mut Vec<DeltaEntry>, entry: DeltaEntry) -> Result<(), Error>
+pub(crate) fn push_within_checked(out: &mut Vec<DeltaEntry>, entry: DeltaEntry) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
     if out.push_within_capacity(entry).is_err() {
@@ -600,6 +607,155 @@ fn merge_prepared(
         return Err(Error::Corrupt);
     }
     Ok(out)
+}
+
+#[total]
+fn push_reserved(out: &mut Vec<DeltaEntry>, entry: DeltaEntry) {
+    let _ = out.push_within_capacity(entry);
+}
+
+#[total]
+fn merge_owned_into_reserved(
+    old_entries: Vec<DeltaEntry>,
+    incoming_entries: Vec<DeltaEntry>,
+    mut out: Vec<DeltaEntry>,
+    total_steps: usize,
+) -> Vec<DeltaEntry> {
+    let mut old_iter = old_entries.into_iter();
+    let mut inc_iter = incoming_entries.into_iter();
+    let mut cur_old = old_iter.next();
+    let mut cur_inc = inc_iter.next();
+
+    for _ in 0..total_steps {
+        let has_old = cur_old.is_some();
+        let has_inc = cur_inc.is_some();
+        let mut old_lt_inc = false;
+        let mut inc_lt_old = false;
+        let mut net_noop = false;
+
+        if let (Some(staged), Some(item)) = (cur_old.as_ref(), cur_inc.as_ref()) {
+            match compare_outpoint(&staged.outpoint, &item.outpoint) {
+                Ordering::Less => {
+                    old_lt_inc = true;
+                }
+                Ordering::Greater => {
+                    inc_lt_old = true;
+                }
+                Ordering::Equal => {
+                    net_noop = staged.before == item.after;
+                }
+            }
+        }
+
+        let action = classify_owned_merge(has_old, has_inc, old_lt_inc, inc_lt_old, net_noop);
+        if action == OWNED_MERGE_DONE {
+            break;
+        }
+        if action == OWNED_MERGE_TAKE_OLD {
+            if let Some(staged) = cur_old.take() {
+                push_reserved(&mut out, staged);
+            }
+            cur_old = old_iter.next();
+        } else if action == OWNED_MERGE_TAKE_INCOMING {
+            if let Some(item) = cur_inc.take() {
+                push_reserved(&mut out, item);
+            }
+            cur_inc = inc_iter.next();
+        } else if action == OWNED_MERGE_COMBINE {
+            if let (Some(staged), Some(item)) = (cur_old.take(), cur_inc.take()) {
+                push_reserved(
+                    &mut out,
+                    DeltaEntry {
+                        outpoint: staged.outpoint,
+                        before: staged.before,
+                        after: item.after,
+                    },
+                );
+            }
+            cur_old = old_iter.next();
+            cur_inc = inc_iter.next();
+        } else if action == OWNED_MERGE_CANCEL {
+            let _ = cur_old.take();
+            let _ = cur_inc.take();
+            cur_old = old_iter.next();
+            cur_inc = inc_iter.next();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+#[derive(Drop)]
+enum PreparedEntries {
+    Unchanged,
+    Replace(Vec<DeltaEntry>),
+    Merge {
+        incoming: Vec<DeltaEntry>,
+        new_entries: Vec<DeltaEntry>,
+    },
+}
+
+/// Exclusive `Group` borrow held from validated preflight until commit or abandonment.
+///
+/// Mirrors `utxo::PreparedCoins` and `fluxnode::PreparedNodes` for coordinated
+/// multi-subsystem block commits. Dropping a `PreparedGroup` without calling `commit`
+/// leaves the borrowed `Group` unchanged. Never authorizes consensus or tip publication.
+#[derive(Drop)]
+pub struct PreparedGroup<'a> {
+    group: &'a mut Group,
+    entries: PreparedEntries,
+    plan: PushPlan,
+}
+
+impl<'a> PreparedGroup<'a> {
+    /// Generation that the borrowed `Group` will reach when this token commits.
+    #[total]
+    pub fn next_generation(&self) -> u64 {
+        self.plan.next_generation
+    }
+
+    /// Aggregate `UtxoTotals` that the borrowed `Group` will reach when this token commits.
+    #[total]
+    pub fn next_totals(&self) -> UtxoTotals {
+        self.plan.next_totals
+    }
+
+    /// Commit the pre-validated, pre-reserved owned delta into the borrowed `Group`.
+    ///
+    /// Infallible and allocation-free: moves owned `Coin` scripts and untouched staged
+    /// entries into the pre-reserved buffer with zero heap allocations, zero `Vec` clones,
+    /// and no remaining consistency checks or cross-subsystem calls.
+    #[total]
+    pub fn commit(self) {
+        let PreparedGroup {
+            group,
+            entries,
+            plan,
+        } = self;
+        match entries {
+            PreparedEntries::Unchanged => {
+                group.apply_empty_step(plan.next_generation, plan.next_deltas_pushed);
+            }
+            PreparedEntries::Replace(incoming) => {
+                group.apply_plan(incoming, plan);
+            }
+            PreparedEntries::Merge {
+                incoming,
+                new_entries,
+            } => {
+                let old_entries = mem::replace(&mut group.delta.entries, Vec::new());
+                let merged = merge_owned_into_reserved(
+                    old_entries,
+                    incoming,
+                    new_entries,
+                    plan.merge_steps,
+                );
+                group.apply_plan(merged, plan);
+            }
+        }
+    }
 }
 
 /// Bounded in-memory coalescing group over consecutive `utxo::UtxoDelta` transitions.
@@ -794,6 +950,59 @@ impl Group {
         self.push_internal(delta, AllocGate::unlimited())
     }
 
+    /// Validate and pre-reserve an owned `utxo::UtxoDelta` transition without mutating
+    /// `self`, returning an opaque move-only `PreparedGroup<'_>` token holding an
+    /// exclusive borrow of `self`.
+    ///
+    /// Mirrors `utxo::UtxoTable::prepare_delta` and `fluxnode::FluxnodeState::prepare_connect`:
+    /// - Reuses the exact `plan_push` validation, continuity, totals, conservation, and
+    ///   policy cap checks before reserving at most one output entry vector.
+    /// - Moves owned `Coin` scripts directly with zero script clones.
+    /// - Any preflight error or abandonment (dropping `PreparedGroup` without calling
+    ///   `commit`) leaves `self` completely unchanged and never emits `Error::Invalid`.
+    /// - Calling `PreparedGroup::commit(self)` applies the transition infallibly with zero
+    ///   heap allocations.
+    #[total]
+    pub fn prepare_push_owned(&mut self, delta: UtxoDelta) -> Result<PreparedGroup<'_>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.prepare_push_owned_internal(delta, AllocGate::unlimited())
+    }
+
+    /// Validate a committed `utxo::BlockUndo` against `self.view(base)` and prepare
+    /// an owned inverse transition via `prepare_push_owned`, returning an opaque
+    /// move-only `PreparedGroup<'a>` token holding an exclusive borrow of `self`
+    /// independent of `base`'s lifetime.
+    ///
+    /// `base` is the persisted parent BEFORE this group (`self.base_generation()`
+    /// and `self.base_totals()`) and may be partial (such as `coinprobes::PointProbes`).
+    /// Mirrors `utxo::UtxoTable::prepare_disconnect`:
+    /// - Validates parent binding, generation overflow, strict canonical `OutPoint`
+    ///   ordering, non-no-op entries, consensus coin bounds, ALL undo postimages
+    ///   against `self.view(base)` (including keys not touched in `self`), two-phase
+    ///   totals accounting, and group staging limits.
+    /// - Moves owned `BlockUndo` coin scripts into the inverse `UtxoDelta` without
+    ///   cloning scripts for staged or owned undo coins, and delegates to
+    ///   `prepare_push_owned`.
+    /// - Missing coverage stays `Error::Incomplete`, parent drift returns
+    ///   `Error::Stale`, committed mismatches return `Error::Corrupt`, local staging
+    ///   caps return `Error::Limit`, allocation failures return `Error::Temporary`,
+    ///   and `Error::Invalid` is never returned.
+    /// - Any preflight error or dropping `PreparedGroup` without calling `commit`
+    ///   leaves `self` completely unchanged.
+    #[total]
+    pub fn prepare_disconnect<'a, V: UtxoView>(
+        &'a mut self,
+        base: &V,
+        undo: BlockUndo,
+    ) -> Result<PreparedGroup<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let mut gate = AllocGate::unlimited();
+        let inverse = prepare_disconnect_delta(self, base, undo, &mut gate)?;
+        self.prepare_push_owned(inverse)
+    }
+
     #[cfg(test)]
     #[total]
     pub(crate) fn push_with_alloc_limit(
@@ -806,6 +1015,133 @@ impl Group {
         self.push_internal(delta, AllocGate::with_limit(alloc_limit))
     }
 
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn prepare_push_owned_with_alloc_limit(
+        &mut self,
+        delta: UtxoDelta,
+        alloc_limit: usize,
+    ) -> Result<PreparedGroup<'_>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.prepare_push_owned_internal(delta, AllocGate::with_limit(alloc_limit))
+    }
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn prepare_disconnect_with_alloc_limit<'a, V: UtxoView>(
+        &'a mut self,
+        base: &V,
+        undo: BlockUndo,
+        alloc_limit: usize,
+    ) -> Result<PreparedGroup<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let mut gate = AllocGate::with_limit(alloc_limit);
+        let inverse = prepare_disconnect_delta(self, base, undo, &mut gate)?;
+        self.prepare_push_owned_internal(inverse, gate)
+    }
+
+    #[total]
+    fn apply_empty_step(&mut self, next_generation: u64, next_deltas_pushed: usize) {
+        self.generation = next_generation;
+        self.deltas_pushed = next_deltas_pushed;
+        self.stats.deltas_pushed = next_deltas_pushed;
+    }
+
+    #[total]
+    fn apply_plan(&mut self, merged: Vec<DeltaEntry>, plan: PushPlan) {
+        self.delta.entries = merged;
+        self.generation = plan.next_generation;
+        self.deltas_pushed = plan.next_deltas_pushed;
+        self.totals = plan.next_totals;
+        self.staged_bytes = plan.new_staged_bytes;
+        self.stats = Stats {
+            deltas_pushed: plan.next_deltas_pushed,
+            absorbed_entries: plan.next_absorbed,
+            coalesced_entries: plan.next_coalesced,
+            cancelled_entries: plan.next_cancelled,
+            live_entries: plan.new_live,
+            tombstone_entries: plan.new_tombstones,
+            staged_bytes: plan.new_staged_bytes,
+        };
+    }
+
+    #[total]
+    fn plan_empty_push(&self, next_generation: u64, next_deltas_pushed: usize) -> PushPlan {
+        PushPlan {
+            next_generation,
+            next_deltas_pushed,
+            next_totals: self.totals,
+            merge_steps: 0,
+            new_len: self.delta.entries.len(),
+            new_live: self.stats.live_entries,
+            new_tombstones: self.stats.tombstone_entries,
+            new_staged_bytes: self.staged_bytes,
+            next_absorbed: self.stats.absorbed_entries,
+            next_coalesced: self.stats.coalesced_entries,
+            next_cancelled: self.stats.cancelled_entries,
+        }
+    }
+
+    #[total]
+    fn build_prepared_owned(
+        &self,
+        delta: UtxoDelta,
+        mut gate: AllocGate,
+    ) -> Result<(PreparedEntries, PushPlan), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let next_generation = check_generation_step(self.generation, delta.base_generation)?;
+        let next_deltas_pushed = check_delta_budget(self.deltas_pushed, self.limits.max_deltas)?;
+
+        if delta.entries.is_empty() {
+            let plan = self.plan_empty_push(next_generation, next_deltas_pushed);
+            return Ok((PreparedEntries::Unchanged, plan));
+        }
+
+        // Phase 1: read-only validation, continuity check, totals check, and exact plan.
+        let plan = self.plan_push(&delta, next_generation, next_deltas_pushed)?;
+
+        // Phase 2: fallible reservation before returning the exclusive commit token.
+        // Moves owned `Coin` scripts without cloning; empty groups take `delta.entries` directly.
+        let UtxoDelta {
+            base_generation: _,
+            entries: incoming,
+        } = delta;
+        let entries = if self.delta.entries.is_empty() {
+            if plan.new_len != incoming.len() {
+                return Err(Error::Corrupt);
+            }
+            PreparedEntries::Replace(incoming)
+        } else {
+            let mut new_entries: Vec<DeltaEntry> = Vec::new();
+            try_reserve_entries_gated(&mut new_entries, plan.new_len, &mut gate)?;
+            check_prepared_capacity(new_entries.capacity(), plan.new_len)?;
+            PreparedEntries::Merge {
+                incoming,
+                new_entries,
+            }
+        };
+        Ok((entries, plan))
+    }
+
+    #[total]
+    fn prepare_push_owned_internal(
+        &mut self,
+        delta: UtxoDelta,
+        gate: AllocGate,
+    ) -> Result<PreparedGroup<'_>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (entries, plan) = self.build_prepared_owned(delta, gate)?;
+        Ok(PreparedGroup {
+            group: self,
+            entries,
+            plan,
+        })
+    }
+
     #[total]
     fn push_internal(&mut self, delta: &UtxoDelta, mut gate: AllocGate) -> Result<(), Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
@@ -814,9 +1150,7 @@ impl Group {
         let next_deltas_pushed = check_delta_budget(self.deltas_pushed, self.limits.max_deltas)?;
 
         if delta.entries.is_empty() {
-            self.generation = next_generation;
-            self.deltas_pushed = next_deltas_pushed;
-            self.stats.deltas_pushed = next_deltas_pushed;
+            self.apply_empty_step(next_generation, next_deltas_pushed);
             return Ok(());
         }
 
@@ -835,20 +1169,7 @@ impl Group {
         // Phase 3: zero-allocation commit moving untouched staged entries and oldest preimages.
         let old_entries = mem::replace(&mut self.delta.entries, Vec::new());
         let merged = merge_prepared(old_entries, actions, new_entries, plan.new_len)?;
-        self.delta.entries = merged;
-        self.generation = plan.next_generation;
-        self.deltas_pushed = plan.next_deltas_pushed;
-        self.totals = plan.next_totals;
-        self.staged_bytes = plan.new_staged_bytes;
-        self.stats = Stats {
-            deltas_pushed: plan.next_deltas_pushed,
-            absorbed_entries: plan.next_absorbed,
-            coalesced_entries: plan.next_coalesced,
-            cancelled_entries: plan.next_cancelled,
-            live_entries: plan.new_live,
-            tombstone_entries: plan.new_tombstones,
-            staged_bytes: plan.new_staged_bytes,
-        };
+        self.apply_plan(merged, plan);
         Ok(())
     }
 
@@ -870,9 +1191,13 @@ impl Group {
             acc.new_staged_bytes,
             self.limits.max_bytes,
         )?;
-        if checked_add_usize(acc.new_live, acc.new_tombstones, Error::Corrupt)? != acc.new_len {
-            return Err(Error::Corrupt);
-        }
+        let merge_steps = check_prepared_plan(
+            self.delta.entries.len(),
+            delta.entries.len(),
+            acc.new_len,
+            acc.new_live,
+            acc.new_tombstones,
+        )?;
 
         let incoming_u64 = delta.entries.len() as u64;
         let next_absorbed =
@@ -895,6 +1220,7 @@ impl Group {
             next_generation,
             next_deltas_pushed,
             next_totals,
+            merge_steps,
             new_len: acc.new_len,
             new_live: acc.new_live,
             new_tombstones: acc.new_tombstones,
