@@ -1,14 +1,15 @@
-//! Fair bounded polling of independent outbound peers. No message can extend
-//! the progress clock except a durable, fully checked archive publication.
+//! Fair polling of outbound peers. Only durable publication or a new
+//! contiguous replacement prefix in bounded scratch space renews progress.
 use crate::{Download, Link, Progress, archive_config, reject_response};
 use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
                     epoch, local_link, progress_deadline};
 use crate::outbound::{Dialer, PeerSource};
+use crate::replacement::{Replacement, Step, replacement_required};
 use archive::Archive;
 use manifest::Receipt;
 use outcome::Error;
 use std::fs;
-use std::path::RefPath;
+use std::path::{PathBuf, RefPath};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,9 @@ fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bool) -> bool
 #[partial]
 #[never_panics]
 struct Pool {
+    path: PathBuf,
+    replacement: Option<Replacement>,
+    saved_through: Option<u32>,
     peers: Vec<Link>,
     dialer: Option<Dialer>,
     waiting: Option<(u64, u64)>,
@@ -222,12 +226,13 @@ impl Pool {
     /// If no supplier can fetch a competing root, temporarily set its
     /// uncommitted subtree aside. Never suppress an active-chain ancestor.
     fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
-        let Some(root) = download.graph.best_branch_root()? else { return Ok(false); };
-        if root.header.prev == download.connected().header.id { return Ok(false); }
-        download.graph.abandon_branch(&root.header.id, now, HEADER_WAIT_MS)?;
-        let next = download.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
-        download.reset_to(next)?;
-        download.follow_best()?;
+        if let Some(root) = download.graph.best_branch_root()? {
+            let _ = download.graph.abandon_branch(&root.header.id, now, HEADER_WAIT_MS)?;
+        } else if download.routing.is_none() {
+            return Ok(false);
+        }
+        self.replacement = None;
+        download.retry_from_checked_headers()?;
         self.waiting = None;
         Ok(true)
     }
@@ -362,6 +367,23 @@ impl Pool {
     }
 
     #[unconfined]
+    fn replace(
+        &mut self, d: &mut Download, store: &mut Archive,
+    ) -> Result<Step, Error> {
+        if self.replacement.is_none() {
+            let Some(new) = Replacement::begin(self.path.as_path(), store, d)? else {
+                return Ok(Step::Idle);
+            };
+            self.replacement = Some(new);
+        }
+        let pending = self.replacement.as_mut().ok_or(Error::Corrupt)?;
+        let saved = pending.save(d, store, PUBLICATION_BLOCKS, PUBLICATION_BYTES)?;
+        if !pending.complete() { return Ok(saved); }
+        let full = self.replacement.take().ok_or(Error::Corrupt)?;
+        full.switch(d, store)
+    }
+
+    #[unconfined]
     fn flush(&mut self, download: &mut Download, store: &mut Archive, force: bool)
         -> Result<bool, Error>
     {
@@ -374,28 +396,56 @@ impl Pool {
             return Ok(false);
         }
         let next = stats.next_connect_height;
-        let replace = next <= self.report.tip.height;
-        // A branch switch cannot expose an intermediate losing suffix.
-        let (blocks, bytes) = if replace {
-            (archive::MAX_BATCH_BLOCKS, download.queue.config().max_buffered_bytes)
-        } else {
-            (PUBLICATION_BLOCKS, PUBLICATION_BYTES)
-        };
+        let replace = replacement_required(next, self.report.tip.height, download.queue.staged_blocks());
         let start = Instant::try_now().map_err(|_| Error::Temporary)?;
-        let result = download.commit_batch(store, blocks, bytes);
+        let result = if replace {
+            self.replace(download, store)
+        } else {
+            match download.commit_batch(store, PUBLICATION_BLOCKS, PUBLICATION_BYTES) {
+                Ok(Some(row)) => {
+                    let size = row.height.checked_sub(next).ok_or(Error::Corrupt)?;
+                    Ok(Step::Published(row, (size as usize).saturating_add(1)))
+                }
+                Ok(None) => Ok(Step::Idle),
+                Err(err) => Err(err),
+            }
+        };
         self.account_local(start)?;
         match result {
-            Ok(Some(tip)) => {
-                let size = tip.height.checked_sub(next).ok_or(Error::Corrupt)?;
-                self.report.max_publication = self.report.max_publication.max((size as usize).saturating_add(1));
+            Ok(Step::Published(tip, n)) => {
+                self.report.max_publication = self.report.max_publication.max(n);
                 self.report.tip = tip;
                 self.report.publications = self.report.publications.saturating_add(1);
+                self.saved_through = None;
                 self.last_progress = self.ticks()?;
                 Ok(true)
             }
-            Ok(None) => Ok(false),
+            Ok(Step::Saved(height)) => {
+                // A successful copy may extend the network timeout only
+                // once per height until publication. Never notify readers.
+                if !matches!(self.saved_through, Some(old) if old >= height) {
+                    self.saved_through = Some(height);
+                    self.last_progress = self.ticks()?;
+                }
+                Ok(true)
+            }
+            Ok(Step::Idle) => Ok(false),
+            Ok(Step::Rejected { sender, hash: _, reason }) => {
+                self.last_error = reason;
+                self.report.requeued = self.report.requeued.saturating_add(1);
+                for index in 0..self.peers.len() {
+                    let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+                    if link.id() == sender {
+                        self.remove(download, index, reason)?;
+                        break;
+                    }
+                }
+                Ok(false)
+            }
             Err(err) => {
-                if !reject_response(err) { return Err(err); }
+                // Errors from scratch storage and other local checks have
+                // no connection to the peer that supplied this frame.
+                if replace || !reject_response(err) { return Err(err); }
                 download.require_anchor(store)?;
                 self.last_error = err;
                 self.report.requeued = self.report.requeued.saturating_add(1);
@@ -413,7 +463,8 @@ impl Pool {
         self.attach_from(&mut download, 0)?;
         let mut frames = 0usize;
         let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
-            .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT);
+            .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT)
+            .saturating_add(fork::MAX_CANDIDATES.saturating_mul(4));
         self.last_progress = self.ticks()?;
         let mut observed = None;
         for _ in 0..steps {
@@ -554,6 +605,7 @@ impl SyncSession {
         } else {
             self.pool.drive(&mut self.store, self.target, observer, cancelled)
         };
+        self.pool.replacement = None;
         self.pool.peers.clear();
         observer.committed(&self.store, self.connections());
         result
@@ -697,6 +749,7 @@ fn prepare(
     let mut report = SyncReport::new(store.head()?, count);
     report.disconnected = count.saturating_sub(peers.len());
     let pool = Pool {
+        path: path.to_path_buf(), replacement: None, saved_through: None,
         peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
         last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
     };
@@ -717,4 +770,136 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert!(!group_full(31, 16_777_215));
     assert!(group_full(32, 0));
     assert!(group_full(1, 16_777_216));
+}
+
+// Exercise the actual downloader, temporary file and writer together. These
+// samples have no orphaned mainnet sibling. Replaying block 1 before adding
+// block 2 forces a rewind without inventing a second valid PoW solution.
+#[cfg(test)]
+#[unconfined]
+fn replacement_test_session(name: &str) -> (SyncSession, Download) {
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = tmp.as_path().join(name);
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let mut store = Archive::create(path.as_path(), &origin).unwrap();
+    let first = samples::first_block().unwrap();
+    let second = samples::second_block().unwrap();
+    let published = store.append(&block::decode(&first).unwrap()).unwrap();
+    let following = second.get(..1_487).unwrap();
+    let next = header::decode_exact(following).unwrap();
+    let mut d = Download::resume(&store, archive_config()).unwrap();
+    assert_eq!(d.graph.admit_pow(following, 2_000_000_000), Ok(true));
+    d.target = 2;
+    d.reset_to(1).unwrap();
+    assert_eq!(d.enqueue(1, origin.ancestor().id, published.tip), Ok(true));
+    assert_eq!(d.enqueue(2, published.tip, next.id), Ok(true));
+    d.queue.register_peer(44, 2).unwrap();
+    assert_eq!(d.queue.plan_for_peer(44, 0, 2).unwrap().len(), 2);
+    assert_eq!(d.deliver(44, first, 1), Ok(Progress::Buffered(1)));
+    let session = prepare(path.as_path(), 2, Some(store), Vec::new(), None).unwrap();
+    (session, d)
+}
+
+#[test]
+#[unconfined]
+fn spooled_replacement_releases_memory_without_exposing_the_partial_branch() {
+    let (mut session, mut d) = replacement_test_session("swap-stage");
+    let initial = session.store.head().unwrap();
+    let old_bytes = session.store.committed_bytes().unwrap();
+    let reader = session.store.reader().unwrap();
+    let old = reader.pin(&[archive::Target::Height(1), archive::Target::Height(2)]).unwrap();
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert!(session.pool.replacement.is_some());
+    assert_eq!(session.pool.report.publications, 0);
+    assert_eq!(session.pool.report.tip, initial);
+    assert_eq!(session.store.head(), Ok(initial));
+    assert_eq!(session.store.committed_bytes(), Ok(old_bytes));
+    assert_eq!(reader.summary().unwrap().head, initial);
+    assert_eq!(d.connected().header.id, initial.tip);
+    assert!(d.bodies.is_empty());
+    assert_eq!(d.stats().buffered_bytes, 0);
+    assert_eq!(d.queue.staged_blocks(), 1);
+    assert_eq!(d.queue.staged_bytes(), samples::first_block().unwrap().len());
+    assert_eq!(d.stats().next_connect_height, 2);
+    assert!(d.queue.verify_accounting());
+    // Even above the original tip we must use the same scratch generation.
+    let second = samples::second_block().unwrap();
+    assert_eq!(d.deliver(44, second, 2), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert!(session.pool.replacement.is_none());
+    assert_eq!(session.pool.report.max_publication, 2);
+    assert_eq!(session.pool.report.publications, 1);
+    let tip = session.store.head().unwrap();
+    assert_eq!(tip.height, 2);
+    assert_eq!(tip.sequence, 4);
+    assert_eq!(tip.tip, hexcodec::from_display(samples::SECOND_ID).unwrap());
+    assert_eq!(reader.summary().unwrap().head, tip);
+    assert_eq!(old.at_height(1), Ok(initial));
+    assert_eq!(old.at_height(2), Err(Error::Incomplete));
+    assert_eq!(old.published_block(1).unwrap().raw().unwrap(), samples::first_block().unwrap().as_slice());
+    assert_eq!(d.stats().next_connect_height, 3);
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert_eq!(d.queue.staged_bytes(), 0);
+    assert_eq!(d.stats().tracked_blocks, 0);
+    assert_eq!(d.connected().header.id, tip.tip);
+    assert!(d.queue.verify_accounting());
+    drop(old);
+    drop(reader);
+    let path = session.pool.path.as_path().to_path_buf();
+    drop(session);
+    let recovered = Archive::recover(path.as_path()).unwrap();
+    assert_eq!(recovered.head(), Ok(tip));
+    assert_eq!(recovered.read_block(2).unwrap(), samples::second_block().unwrap());
+}
+
+#[test]
+#[unconfined]
+fn stale_or_interrupted_scratch_does_not_advance_the_archive() {
+    let (mut session, mut d) = replacement_test_session("swap-interrupted");
+    let before = session.store.head().unwrap();
+    let path = session.pool.path.as_path().to_path_buf();
+    let mut pending = Replacement::begin(path.as_path(), &session.store, &d).unwrap().unwrap();
+    assert_eq!(pending.save(&mut d, &session.store, 1, 1), Err(Error::Limit));
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert_eq!(d.stats().buffered_blocks, 1);
+    assert_eq!(pending.save(&mut d, &session.store, 1, params::MAX_BLOCK_BYTES), Ok(Step::Saved(1)));
+    assert!(!pending.complete());
+    d.reset_to(2).unwrap();
+    assert_eq!(pending.switch(&mut d, &mut session.store), Err(Error::Stale));
+    assert_eq!(session.store.head(), Ok(before));
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert!(d.queue.verify_accounting());
+    drop(session);
+    let reopened = Archive::recover(path.as_path()).unwrap();
+    assert_eq!(reopened.head(), Ok(before));
+    assert_eq!(reopened.read_block(1).unwrap(), samples::first_block().unwrap());
+    assert_eq!(reopened.at_height(2), Err(Error::Incomplete));
+}
+
+#[test]
+#[unconfined]
+fn competing_work_is_required_before_scratch_and_invalid_children_can_be_replaced() {
+    let (session, mut d) = replacement_test_session("swap-work");
+    let old = session.store.head().unwrap();
+    let good = d.graph.best().header.id;
+    let path = session.pool.path.as_path();
+    assert_eq!(d.discard_invalid(&old.tip), Err(Error::Corrupt));
+    assert_eq!(d.graph.best().header.id, good);
+    // Detached candidate work can be reacquired. A malformed response
+    // must not permanently poison a header id.
+    d.discard_invalid(&good).unwrap();
+    assert!(d.graph.lookup(&good).is_none());
+    assert_eq!(d.connected().header.id, old.tip);
+    assert_eq!(d.stats().tracked_blocks, 0);
+    d.reset_to(1).unwrap();
+    let parent = session.store.at_height(0).unwrap();
+    d.enqueue(1, parent.tip, old.tip).unwrap();
+    assert!(Replacement::begin(path, &session.store, &d).unwrap().is_none());
+    let raw = samples::second_block().unwrap();
+    let header = raw.get(..1_487).unwrap();
+    assert_eq!(d.graph.admit_pow(header, 2_000_000_000), Ok(true));
+    assert_eq!(d.graph.best().header.id, good);
+    assert_eq!(session.store.head(), Ok(old));
+    assert!(d.queue.verify_accounting());
 }
