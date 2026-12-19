@@ -37,7 +37,7 @@ pub struct Summary {
 struct Visible {
     table: Table,
     tip: Summary,
-    halted: bool,
+    halt: Option<Error>,
 }
 
 #[derive(Drop)]
@@ -50,6 +50,9 @@ struct Shared {
     records: File,
     index: File,
     active: RwLock<Visible>,
+    // Serialize the final pointer swap with integrity failures. Normal
+    // snapshot acquisition never takes this lock.
+    commit: RwLock<()>,
 }
 
 #[derive(Clone, Drop)]
@@ -125,11 +128,29 @@ impl Archive {
         let reader = Reader {
             shared: Arc::new(Shared {
                 _lock: lock, index, records,
-                active: RwLock::new(Visible { table, tip, halted: false }),
+                active: RwLock::new(Visible { table, tip, halt: None }),
+                commit: RwLock::new(()),
             }),
         };
         self.catalog.reader = Some(reader.clone());
         Ok(reader)
+    }
+
+    /// Allocate the shared catalog slots while the old receipt is still
+    /// authoritative. A reader cannot resolve an unpublished reservation.
+    pub(super) fn prepare_publication(
+        &self, row: &Receipt, displaced: &[Receipt],
+    ) -> Result<(), Error> {
+        if let Some(reader) = &self.catalog.reader {
+            let _ = self.describe(row)?;
+            let mut visible = reader.shared.active.write();
+            if let Some(err) = visible.halt { return Err(err); }
+            if visible.tip.head != self.head || row.sequence <= self.head.sequence {
+                return Err(Error::Corrupt);
+            }
+            visible.table.prepare(self.catalog.base, displaced, &self.catalog.tail)?;
+        }
+        Ok(())
     }
 
     /// The caller has synced the new records, receipts and directory.
@@ -156,7 +177,7 @@ impl Archive {
     pub(super) fn restore_publication(&mut self) -> Result<(), Error> {
         if let Some(reader) = &self.catalog.reader {
             let visible = reader.shared.active.read();
-            if visible.halted || visible.tip.head != self.head
+            if visible.halt.is_some() || visible.tip.head != self.head
                 || visible.table.len() != self.catalog.base.saturating_add(self.catalog.tail.len()) {
                 return Err(Error::Corrupt);
             }
@@ -169,25 +190,46 @@ impl Archive {
 
     pub(super) fn finish_write(&self, result: Result<Receipt, Error>) -> Result<Receipt, Error> {
         if self.failed {
-            if let Some(reader) = &self.catalog.reader { reader.halt(); }
+            if let Some(reader) = &self.catalog.reader { reader.halt(Error::Temporary); }
         }
         result
     }
 }
 
 impl Reader {
-    fn halt(&self) {
+    fn halt(&self, err: Error) {
+        let _barrier = self.shared.commit.write();
         let mut visible = self.shared.active.write();
-        visible.halted = true;
+        if visible.halt.is_none() || err == Error::Corrupt {
+            visible.halt = Some(err);
+        }
+    }
+
+    /// Only use for reads from authenticated committed storage. A peer or a
+    /// disposable candidate source must never be able to set this latch.
+    pub(super) fn checked<T: Drop>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(&result, Err(Error::Corrupt) | Err(Error::Stale)) {
+            self.halt(Error::Corrupt);
+            return result;
+        }
+        let _ = self.summary()?;
+        result
+    }
+
+    #[unconfined]
+    pub(super) fn install_pointer(&self, path: std::path::RefPath<'_>) -> Result<(), Error> {
+        let _barrier = self.shared.commit.write();
+        let _ = self.summary()?;
+        crate::rename_pointer(path)
     }
 
     fn publish(
         &self, previous: &Receipt, tip: Summary, base: usize, displaced: &[Receipt], tail: &Table,
     ) -> Result<(), Error> {
         let mut visible = self.shared.active.write();
-        if visible.halted { return Err(Error::Temporary); }
+        if let Some(err) = visible.halt { return Err(err); }
         // Keep the halt sticky even on an allocation error during splicing.
-        visible.halted = true;
+        visible.halt = Some(Error::Temporary);
         if visible.tip.head != *previous || tip.head.sequence <= previous.sequence {
             return Err(Error::Corrupt);
         }
@@ -196,36 +238,38 @@ impl Reader {
             return Err(Error::Corrupt);
         }
         visible.tip = tip;
-        visible.halted = false;
+        visible.halt = None;
         Ok(())
     }
 
     pub(super) fn mark(&self, index: usize) -> Result<Mark, Error> {
         let visible = self.shared.active.read();
-        if visible.halted { return Err(Error::Temporary); }
+        if let Some(err) = visible.halt { return Err(err); }
         visible.table.mark(index)
     }
 
     pub(super) fn pools(&self, height: u32) -> Result<Pools, Error> {
         let visible = self.shared.active.read();
-        if visible.halted { return Err(Error::Temporary); }
+        if let Some(err) = visible.halt { return Err(err); }
         visible.table.pools(height).ok_or(Error::Corrupt)
     }
 
     pub(super) fn height(&self, hash: &[u8; 32]) -> Option<u32> {
-        self.shared.active.read().table.height(hash)
+        let visible = self.shared.active.read();
+        if visible.halt.is_some() { return None; }
+        visible.table.height(hash)
     }
 
     pub fn summary(&self) -> Result<Summary, Error> {
         let visible = self.shared.active.read();
-        if visible.halted { return Err(Error::Temporary); }
+        if let Some(err) = visible.halt { return Err(err); }
         Ok(visible.tip)
     }
 
     pub fn pin(&self, targets: &[Target]) -> Result<Pinned<'_>, Error> {
         if !read_set_fits(targets.len(), 0) { return Err(Error::Limit); }
         let visible = self.shared.active.read();
-        if visible.halted { return Err(Error::Temporary); }
+        if let Some(err) = visible.halt { return Err(err); }
         let tip = visible.tip;
         let mut pinned = Pinned {
             reader: self, tip, rows: BTreeMap::new(), resolved: BTreeMap::new(),
@@ -286,8 +330,9 @@ impl<'a> Pinned<'a> {
     pub fn at_height(&self, height: u32) -> Result<Receipt, Error> {
         self.healthy()?;
         let row = self.rows.get(&height).ok_or(Error::Incomplete)?;
-        let receipt = row.mark.lookup(&self.reader.shared.index, height)?;
+        let receipt = self.reader.checked(row.mark.lookup(&self.reader.shared.index, height))?;
         if receipt.sequence > self.tip.head.sequence || receipt.end > self.tip.head.end {
+            self.reader.halt(Error::Corrupt);
             return Err(Error::Corrupt);
         }
         Ok(receipt)
@@ -297,15 +342,19 @@ impl<'a> Pinned<'a> {
     pub fn published_block(&self, height: u32) -> Result<PublishedBlock, Error> {
         let receipt = self.at_height(height)?;
         let row = self.rows.get(&height).ok_or(Error::Incomplete)?;
-        serving::read_published(&self.reader.shared.records, receipt, &row.mark.block_checksum,
-                                row.mark.median, row.pools)
+        self.reader.checked(serving::read_published(
+            &self.reader.shared.records, receipt, &row.mark.block_checksum, row.mark.median, row.pools,
+        ))
     }
 
     /// A newer CURRENT is legal. The authenticated receipt of this historical
     /// generation and its block extents are immutable for the entire pin.
     #[unconfined]
     pub fn check_snapshot(&self) -> Result<(), Error> {
-        if self.at_height(self.tip.head.height)? != self.tip.head { return Err(Error::Corrupt); }
+        if self.at_height(self.tip.head.height)? != self.tip.head {
+            self.reader.halt(Error::Corrupt);
+            return Err(Error::Corrupt);
+        }
         self.healthy()
     }
 }

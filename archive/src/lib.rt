@@ -20,6 +20,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{PathBuf, RefPath};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 const RECORDS: &str = "records.flx";
@@ -44,6 +45,9 @@ pub struct Archive {
     chain: Chain,
     catalog: Catalog,
     failed: bool,
+    // A confirmed failure of the committed data also invalidates readers
+    // without a shared catalog, even if the file is later restored in place.
+    corrupt: AtomicBool,
     writable: bool,
 }
 
@@ -193,7 +197,7 @@ fn install(
     head: &Receipt, pair: &[u8],
 ) -> Result<(), Error> {
     write_tail(records, index, head, pair)?;
-    publish(path, dir, records, index, head)
+    publish(path, dir, records, index, head, None)
 }
 
 #[unconfined]
@@ -208,8 +212,13 @@ fn write_tail(records: &File, index: &File, head: &Receipt, pair: &[u8]) -> Resu
 }
 
 #[unconfined]
+fn rename_pointer(path: RefPath<'_>) -> Result<(), Error> {
+    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)
+}
+
+#[unconfined]
 fn publish(
-    path: RefPath<'_>, dir: &File, records: &File, index: &File, head: &Receipt,
+    path: RefPath<'_>, dir: &File, records: &File, index: &File, head: &Receipt, reader: Option<&Reader>,
 ) -> Result<(), Error> {
     let row = head.encode()?;
     // The old head covers neither uncommitted tail. Its replacement must be
@@ -222,7 +231,10 @@ fn publish(
     temporary.write_all_at(&row, 0).map_err(write_error)?;
     sync(&temporary)?;
     let _ = temporary.close().map_err(write_error)?;
-    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)?;
+    match reader {
+        Some(active) => active.install_pointer(path)?,
+        None => rename_pointer(path)?,
+    }
     sync(dir)
 }
 
@@ -245,7 +257,7 @@ impl Archive {
         sync(&parent)?;
         Ok(Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, failed: false, writable: true,
+            chain, catalog, failed: false, corrupt: AtomicBool::new(false), writable: true,
         })
     }
 
@@ -288,7 +300,7 @@ impl Archive {
             .map_err(segment::classify_committed_error)?;
         let opened = Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, failed: false, writable,
+            chain, catalog, failed: false, corrupt: AtomicBool::new(false), writable,
         };
         opened.check_snapshot()?;
         if writable {
@@ -315,8 +327,24 @@ impl Archive {
     }
 
     fn healthy(&self) -> Result<(), Error> {
+        if self.corrupt.load(Ordering::Acquire) { return Err(Error::Corrupt); }
+        if let Some(reader) = &self.catalog.reader { let _ = reader.summary()?; }
         if self.failed { return Err(Error::Temporary); }
         Ok(())
+    }
+
+    fn committed_read<T: Drop>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match &self.catalog.reader {
+            Some(reader) => reader.checked(result),
+            None => {
+                if matches!(&result, Err(Error::Corrupt) | Err(Error::Stale)) {
+                    self.corrupt.store(true, Ordering::Release);
+                } else if self.corrupt.load(Ordering::Acquire) {
+                    return Err(Error::Corrupt);
+                }
+                result
+            }
+        }
     }
 
     fn writer(&self) -> Result<(), Error> {
@@ -350,7 +378,7 @@ impl Archive {
     #[unconfined]
     pub fn at_height(&self, height: u32) -> Result<Receipt, Error> {
         self.healthy()?;
-        self.catalog.lookup(&self.index, height)
+        self.committed_read(self.catalog.lookup(&self.index, height))
     }
 
     /// Resolve a historical pool change only on this archive's active branch.
@@ -374,8 +402,8 @@ impl Archive {
     #[unconfined]
     pub fn read_block(&self, height: u32) -> Result<Vec<u8>, Error> {
         let row = self.at_height(height)?;
-        let pair = read_pair(&self.records, &row)?;
-        let (raw, _) = row.unpack(&pair)?;
+        let pair = self.committed_read(read_pair(&self.records, &row))?;
+        let (raw, _) = self.committed_read(row.unpack(&pair))?;
         let mut copy = Vec::new();
         copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
         Ok(copy)
@@ -389,7 +417,7 @@ impl Archive {
     #[unconfined]
     pub fn check_snapshot(&self) -> Result<(), Error> {
         self.healthy()?;
-        self.check_files()
+        self.committed_read(self.check_files())
     }
 
     #[unconfined]
@@ -408,7 +436,8 @@ impl Archive {
         same_object(&self.records, &existing(path, RECORDS, false)?)?;
         same_object(&self.index, &existing(path, INDEX, false)?)?;
         let current = existing(path, CURRENT, false)?;
-        if file_len(&current)? != manifest::ROW_BYTES as u64
+        if !intact(file_len(&self.index)?, file_len(&self.records)?, self.head.index_end()?, self.head.end)
+            || file_len(&current)? != manifest::ROW_BYTES as u64
             || read_row(&current, 0)? != self.head
             || read_row(&self.index, manifest::row_offset(self.head.sequence)?)? != self.head {
             return Err(Error::Corrupt);
@@ -431,12 +460,15 @@ impl Archive {
         self.writer()?;
         let ready = self.chain.stage(view, now_secs()?)?;
         let (row, pair) = replay::following(&self.head, &ready)?;
-        self.check_files()?;
+        self.check_snapshot()?;
         self.require_end(&self.head)?;
         self.failed = true;
         self.chain.apply(ready)?;
         self.catalog.add(&row, &self.chain, row.block_checksum(&pair)?)?;
-        install(self.path.as_path(), &self.directory, &self.records, &self.index, &row, &pair)?;
+        self.prepare_publication(&row, &[])?;
+        write_tail(&self.records, &self.index, &row, &pair)?;
+        publish(self.path.as_path(), &self.directory, &self.records, &self.index, &row,
+                self.catalog.reader.as_ref())?;
         self.finish_publication(row, &[])
     }
 }
