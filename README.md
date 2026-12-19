@@ -4,7 +4,7 @@ A standalone, read-only Flux archive node for explorers and other infrastructure
 
 **Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
 
-The loopback client also verified authenticated explorer batches while three peers delivered that chain. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
+A three-peer run checked 1,126 authenticated explorer batches across 172 published tips. Its records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
 
 The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
@@ -76,6 +76,8 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
 ```
 
 The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. The multi-peer command checks eligible groups of up to 32 contiguous bodies using up to four workers for transaction context and shielded authorization. The writer checks all blocks against the correct parent and exposes a new tip only after durable publication. It stops if the selected branch cannot fit the configured limits. Unverified hints never add chainwork.
+
+Use `short-headers` to limit the fixture peer to seven headers per response or `overlap` to repeat up to eight ancestors before sending new headers. The downloader keeps a separate locator for each peer, so it can follow a competing full-header sequence before it overtakes the active chain. A full PoN suffix can guide downloads after timing, target, wire and emergency checks. The writer still verifies the operator against the actual parent state and requires strictly greater work before a branch switch. The early fixture tests locator behavior on PoW. It contains no positive PoN transition.
 
 For Flux compact-body interoperability, start a fixture peer with mode `compact` or `compact-fallback` and run `sync-compact DIR PORT[,PORT...] HEIGHT` on loopback. This opts into low-bandwidth `sendcmpct` v1. A peer that does not negotiate it receives full-block requests. The client reconstructs candidates from prefilled and requested transactions, then applies the same block checks as `sync-peers`. A declined compact request, a collision or insufficient savings triggers a full-block request. This node has no mempool, so public sync uses full blocks by default.
 

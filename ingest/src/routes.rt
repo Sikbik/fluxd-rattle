@@ -1,0 +1,167 @@
+//! Full header cursors can continue non-winning branches. Compact PoW
+//! identifiers never enter a cursor. A PoN candidate may schedule bodies,
+//! but only Archive::activate can validate the operator at each parent.
+use crate::{Download, Progress};
+use archive::Archive;
+use outcome::Error;
+use peer::{CompactHeadersBatch, FullHeadersBatch};
+use ponpath::Candidate;
+
+#[total]
+fn route_ready(connected: bool, better: bool, current: bool, next: u32, target: u32) -> bool
+    ensures { result ≡ specs.route_ready connected better current next target }
+{
+    current && (connected || better) && next <= target
+}
+
+impl Download {
+    // A cursor belongs to a peer. Losing a branch, or evicting the cursor
+    // while that peer was idle, falls back to the best complete PoW path.
+    #[unconfined]
+    pub(super) fn locate(&self, store: &Archive, cursor: Option<[u8; 32]>)
+        -> Result<Vec<[u8; 32]>, Error>
+    {
+        self.require_anchor(store)?;
+        store.check_snapshot()?;
+        let candidate = match (&self.routing, cursor) {
+            (Some(path), Some(id)) if path.tip().id == id && path.still_current(&self.graph)
+                => Some(path),
+            _ => None,
+        };
+        let tip = if let Some(path) = candidate {
+            path.tip()
+        } else if let Some(v) = cursor.and_then(|id| self.graph.lookup(&id)) {
+            if self.graph.is_committed(&v.header.id) { self.graph.best().header } else { v.header }
+        } else {
+            self.graph.best().header
+        };
+        let floor = self.graph.committed_floor().header.height;
+        let heights = peer::locator_heights(tip.height);
+        let mut split = 0usize;
+        for &height in heights.as_slice() {
+            if height < floor { break; }
+            split = split.checked_add(1).ok_or(Error::Limit)?;
+        }
+        let suffix = heights.get(..split).ok_or(Error::Corrupt)?;
+        let mut ids = match candidate {
+            Some(path) => path.locator(&self.graph, suffix)?,
+            None => self.graph.locator_from(&tip.id, suffix)?,
+        };
+        for &height in heights.get(split..).ok_or(Error::Corrupt)? {
+            ids.try_push(store.at_height(height)?.tip).map_err(|_| Error::Temporary)?;
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn can_replace(&self, parent: &[u8; 32], last: &[u8; 32]) -> bool {
+        if let Some(v) = self.graph.lookup(last) {
+            return chainwork::cmp_lt(&self.connected().work, &v.work);
+        }
+        matches!(&self.routing, Some(path) if path.tip().id == *last
+            && path.parent().header.id == *parent && path.worth_fetching()
+            && path.still_current(&self.graph))
+    }
+
+    pub(super) fn routed_height(&self, id: &[u8; 32]) -> Option<u32> {
+        if let Some(v) = self.graph.lookup(id) { return Some(v.header.height); }
+        let route = self.routing.as_ref()?;
+        let tip = route.tip();
+        if tip.id == *id && route.still_current(&self.graph) { Some(tip.height) } else { None }
+    }
+
+    // Keep at most one bounded PoN path in addition to the PoW graph.
+    // Preserve already queued work against an unrelated unsolicited suffix.
+    fn add_pon(&mut self, raw: &[u8], h: &header::Header, adjusted_time: u64)
+        -> Result<bool, Error>
+    {
+        if self.graph.is_committed(&h.id) {
+            return self.graph.admit_pow(raw, adjusted_time);
+        }
+        if let Some(path) = &mut self.routing {
+            if path.still_current(&self.graph) {
+                match path.push(raw, adjusted_time) {
+                    Err(Error::Stale) if self.requests.is_empty() => {}
+                    result => return result,
+                }
+            }
+        }
+        if !self.requests.is_empty() { return Err(Error::Stale); }
+        let mut path = Candidate::start(&self.graph, &h.prev)?;
+        let added = path.push(raw, adjusted_time)?;
+        self.routing = Some(path);
+        Ok(added)
+    }
+
+    pub(super) fn route_pon(&mut self) -> Result<(), Error> {
+        let Some(path) = self.routing.take() else { return self.follow_best(); };
+        let parent = path.parent().header;
+        let connected = self.connected().header.id == parent.id;
+        let tip = path.tip();
+        let current = path.still_current(&self.graph);
+        if !route_ready(connected, path.worth_fetching(), current, tip.height, self.target) {
+            if current { self.routing = Some(path); }
+            return self.follow_best();
+        }
+        let result = self.schedule_path(parent.height, path.path());
+        self.routing = Some(path);
+        result
+    }
+
+    pub(super) fn headers(
+        &mut self, bytes: &[u8], batch: &FullHeadersBatch, adjusted_time: u64,
+    ) -> Result<Progress, Error> {
+        if self.queue.staged_blocks() != 0 { return Err(Error::Stale); }
+        if !batch.is_contiguous() { return Err(Error::Malformed); }
+        let mut added = 0usize;
+        let mut pon = false;
+        for h in batch.headers.as_slice() {
+            let raw = h.raw_bytes(bytes).ok_or(Error::Incomplete)?;
+            if h.is_pon() {
+                pon = true;
+                match self.add_pon(raw, h, adjusted_time) {
+                    Ok(true) => added = added.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.route_pon()?;
+                        return Err(err);
+                    }
+                }
+                if self.routed_height(&h.id) == Some(self.target) { break; }
+            } else {
+                if pon { return Err(Error::Malformed); }
+                match self.graph.admit_pow(raw, adjusted_time) {
+                    Ok(true) => added = added.saturating_add(1),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.follow_best()?;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        self.route_pon()?;
+        Ok(Progress::Headers(added))
+    }
+
+    pub(super) fn compact_headers(
+        &mut self, bytes: &[u8], batch: &CompactHeadersBatch, adjusted_time: u64,
+    ) -> Result<Progress, Error> {
+        if self.queue.staged_blocks() != 0 { return Err(Error::Stale); }
+        if !batch.is_hint_contiguous() { return Err(Error::Malformed); }
+        // Every entry in an all-PoN cmpheaders response is a complete
+        // serialized header. There is no unverified PoW prefix in this case.
+        if !batch.hints.is_empty() && batch.pow_hint_count == 0 {
+            let mut added = 0usize;
+            for h in batch.hints.as_slice() {
+                if !h.has_complete_header() { return Err(Error::Malformed); }
+                let raw = h.raw_bytes(bytes).ok_or(Error::Incomplete)?;
+                let full = header::decode_exact(raw)?;
+                if self.add_pon(raw, &full, adjusted_time)? { added = added.saturating_add(1); }
+                if self.routed_height(&full.id) == Some(self.target) { break; }
+            }
+            self.route_pon()?;
+            return Ok(Progress::Hints(added));
+        }
+        self.hints(batch)
+    }
+}

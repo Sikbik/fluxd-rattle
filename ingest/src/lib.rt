@@ -7,7 +7,7 @@ use connect::Transition;
 use manifest::Receipt;
 use fork::Graph;
 use outcome::Error;
-use peer::{CompactHeadersBatch, FullHeadersBatch, SessionEvent};
+use peer::{CompactHeadersBatch, SessionEvent};
 use scheduler::{Config, Scheduler, SchedulerStats};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -17,6 +17,7 @@ mod exchange;
 mod outbound;
 mod link;
 mod pool;
+mod routes;
 mod runner;
 pub use link::Link;
 pub use outbound::PeerSource;
@@ -48,6 +49,7 @@ struct Request {
 #[derive(Drop)]
 pub struct Download {
     graph: Graph,
+    routing: Option<ponpath::Candidate>,
     queue: Scheduler,
     compact: compactfetch::CompactFetch,
     compact_requested: u64,
@@ -157,7 +159,7 @@ impl Download {
         let queue = Scheduler::new(config, start)?;
         let compact = exchange::new_fetch(queue.generation())?;
         Ok(Download {
-            graph, refill: false, target: u32::MAX, partial_frames: BTreeMap::new(),
+            graph, routing: None, refill: false, target: u32::MAX, partial_frames: BTreeMap::new(),
             queue, compact, compact_requested: 0,
             requests: BTreeMap::new(), bodies: BTreeMap::new(), receive_budget,
         })
@@ -259,7 +261,7 @@ impl Download {
         &mut self, store: &Archive, link: &mut Link, end: Instant,
     ) -> Result<(), Error> {
         self.sync_link_tip(link)?;
-        let locator = self.locator(store)?;
+        let locator = self.locate(store, link.header_cursor)?;
         let result = link.headers(&locator, end);
         if link.failed() { let _ = self.detach(link); }
         result
@@ -269,22 +271,7 @@ impl Download {
     // entries are resolved against the same committed receipt generation.
     #[unconfined]
     pub fn locator(&self, store: &Archive) -> Result<Vec<[u8; 32]>, Error> {
-        self.require_anchor(store)?;
-        store.check_snapshot()?;
-        let anchor = self.graph.committed_floor().header;
-        let heights = peer::locator_heights(self.graph.best().header.height);
-        let mut count = 0usize;
-        for &height in heights.as_slice() {
-            if height < anchor.height { break; }
-            count = count.checked_add(1).ok_or(Error::Limit)?;
-        }
-        let suffix = heights.get(..count).ok_or(Error::Corrupt)?;
-        let mut ids = self.graph.locator(suffix)?;
-        for &height in heights.get(count..).ok_or(Error::Corrupt)? {
-            let row = store.at_height(height)?;
-            ids.try_push(row.tip).map_err(|_| Error::Temporary)?;
-        }
-        Ok(ids)
+        self.locate(store, None)
     }
 
     fn require_anchor(&self, store: &Archive) -> Result<(), Error> {
@@ -304,7 +291,7 @@ impl Download {
         let id = link.id();
         self.sync_link_tip(link)?;
         if self.refill && self.requests.len() <= self.queue.config().max_tracked_blocks / 2 {
-            self.follow_best()?;
+            self.route_pon()?;
         }
         let cap = max.min(peer::MAX_INV_ITEMS).min(self.queue.config().max_in_flight_per_peer_blocks);
         let mut hashes = Vec::new();
@@ -353,31 +340,13 @@ impl Download {
         match event {
             SessionEvent::Headers(batch) => {
                 let _ = self.graph.expire_abandoned(received);
-                let progress = match self.headers(packet.payload(), &batch, adjusted_time) {
-                    Err(Error::Incomplete) => return Ok(Progress::UnknownParent),
-                    other => other?,
-                };
-                let mut end_height = None;
-                for h in batch.headers.as_slice() {
-                    if let Some(vertex) = self.graph.lookup(&h.id) {
-                        end_height = Some(vertex.header.height);
-                    } else if let Some(req) = self.requests.get(&h.id) {
-                        end_height = Some(req.height);
-                    }
-                }
-                if let Some(height) = end_height { self.observe_height(id, height)?; }
-                Ok(progress)
+                let progress = self.headers(packet.payload(), &batch, adjusted_time);
+                self.observe_headers(link, progress, batch.last_id(), true)
             }
             SessionEvent::CmpHeaders(batch) => {
-                let progress = self.hints(&batch)?;
-                let mut end_height = None;
-                for hint in batch.hints.as_slice() {
-                    if let Some(req) = self.requests.get(&hint.hint_id()) {
-                        end_height = Some(req.height);
-                    }
-                }
-                if let Some(height) = end_height { self.observe_height(id, height)?; }
-                Ok(progress)
+                let _ = self.graph.expire_abandoned(received);
+                let progress = self.compact_headers(packet.payload(), &batch, adjusted_time);
+                self.observe_headers(link, progress, batch.last_hint_id(), batch.pow_hint_count == 0)
             }
             SessionEvent::Notice(command) => {
                 if matches!(command, framing::Command::CmpctBlock | framing::Command::BlockTxn) {
@@ -409,6 +378,28 @@ impl Download {
         }
     }
 
+    fn observe_headers(
+        &mut self, link: &mut Link, progress: Result<Progress, Error>,
+        last: Option<[u8; 32]>, complete: bool,
+    ) -> Result<Progress, Error> {
+        let event = match progress {
+            Err(Error::Incomplete | Error::Stale) => {
+                link.header_cursor = None;
+                return Ok(Progress::UnknownParent);
+            }
+            other => other?,
+        };
+        if let Some(hash) = last {
+            let routed = self.routed_height(&hash);
+            // A claimed compact PoW id is never an anchor for getheaders.
+            if complete && routed.is_some() { link.header_cursor = Some(hash); }
+            if let Some(height) = routed.or_else(|| self.requests.get(&hash).map(|r| r.height)) {
+                self.observe_height(link.id(), height)?;
+            }
+        }
+        Ok(event)
+    }
+
     // The initial version height can lag later announcements. This only
     // changes scheduling eligibility. It never changes the checked tip.
     fn observe_height(&mut self, id: u64, height: u32) -> Result<(), Error> {
@@ -432,7 +423,12 @@ impl Download {
     /// Only a change to the verified best path can supersede pending work.
     fn follow_best(&mut self) -> Result<(), Error> {
         let (base, path) = self.graph.selected_path()?;
-        let next = base.header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        self.schedule_path(base.header.height, path.as_slice())
+    }
+
+    fn schedule_path(&mut self, base: u32, path: &[history::Ancestor]) -> Result<(), Error> {
+        if self.queue.staged_blocks() != 0 { return Err(Error::Stale); }
+        let next = base.checked_add(1).ok_or(Error::Unsupported)?;
         if self.queue.next_connect_height() != next {
             self.reset_to(next)?;
         }
@@ -465,49 +461,6 @@ impl Download {
         Ok(())
     }
 
-    fn headers(
-        &mut self, bytes: &[u8], batch: &FullHeadersBatch, adjusted_time: u64,
-    ) -> Result<Progress, Error> {
-        if !batch.is_contiguous() { return Err(Error::Malformed); }
-        let mut added = 0usize;
-        let mut tip = None;
-        for h in batch.headers.as_slice() {
-            if h.is_pon() {
-                // Only the ordered connector sees the exact parent registry.
-                // A PoN suffix may schedule bodies but never contributes work
-                // or enters a locator until each full block is connected.
-                let (prev, parent) = match tip {
-                    Some(pair) => pair,
-                    None => {
-                        self.follow_best()?;
-                        let best = self.graph.best().header;
-                        (best.id, best.height)
-                    }
-                };
-                if self.requests.len() >= self.queue.config().max_tracked_blocks { break; }
-                let height = parent.checked_add(1).ok_or(Error::Unsupported)?;
-                if self.queue_hint(prev, height, h.prev, h.id, true)? {
-                    added = added.checked_add(1).ok_or(Error::Limit)?;
-                }
-                tip = Some((h.id, height));
-                continue;
-            }
-            if tip.is_some() { return Err(Error::Malformed); }
-            let raw = h.raw_bytes(bytes).ok_or(Error::Incomplete)?;
-            match self.graph.admit_pow(raw, adjusted_time) {
-                Ok(true) => added = added.checked_add(1).ok_or(Error::Limit)?,
-                Ok(false) => {}
-                Err(err) => {
-                    // A bad suffix does not suppress a valid prefix.
-                    self.follow_best()?;
-                    return Err(err);
-                }
-            }
-        }
-        if tip.is_none() { self.follow_best()?; }
-        Ok(Progress::Headers(added))
-    }
-
     fn queue_hint(
         &mut self, prev: [u8; 32], height: u32, claimed_prev: [u8; 32],
         id: [u8; 32], pon: bool,
@@ -527,9 +480,20 @@ impl Download {
         let mut prev = best.id;
         let mut height = best.height;
         let mut seen = BTreeMap::new();
+        let mut overlap = 0usize;
+        for hint in batch.hints.as_slice() {
+            let Some(known) = self.graph.lookup(&hint.hint_id()) else { break; };
+            let h = known.header;
+            if h.prev != hint.prev || h.bits != hint.bits || h.time != hint.time
+                || !hint_era(h.height, hint.is_pon()) {
+                return Err(Error::Malformed);
+            }
+            overlap = overlap.checked_add(1).ok_or(Error::Limit)?;
+        }
+        let fresh = batch.hints.get(overlap..).ok_or(Error::Corrupt)?;
         // Validate the whole response, including the suffix that may not fit
         // this window. Conflicting hints cannot install a partial prefix.
-        for hint in batch.hints.as_slice() {
+        for hint in fresh {
             height = height.checked_add(1).ok_or(Error::Unsupported)?;
             let id = hint.hint_id();
             if prev != hint.prev { return Err(Error::Stale); }
@@ -547,13 +511,15 @@ impl Download {
             prev = id;
         }
         let mut added = 0usize;
-        for hint in batch.hints.as_slice() {
+        prev = best.id;
+        for hint in fresh {
             if self.requests.len() >= self.queue.config().max_tracked_blocks { break; }
             let id = hint.hint_id();
             let height = seen.get(&id).copied().ok_or(Error::Corrupt)?;
-            if self.enqueue(height, hint.prev, id)? {
+            if self.queue_hint(prev, height, hint.prev, id, hint.is_pon())? {
                 added = added.checked_add(1).ok_or(Error::Limit)?;
             }
+            prev = id;
         }
         Ok(Progress::Hints(added))
     }
@@ -663,13 +629,16 @@ impl Download {
         let _ = self.requests.remove(&front.hash);
         let _ = self.bodies.remove(&front.height);
         self.graph.advance_batch(store.chain()?)?;
+        self.routing = None;
         self.restore_context(store)?;
         Ok(Some(row))
     }
 
     /// Discard an unusable body or hint path without blacklisting the hash.
     pub fn retry_from_checked_headers(&mut self) -> Result<(), Error> {
-        self.clear_requests()?;
+        self.routing = None;
+        let next = self.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        self.reset_to(next)?;
         self.follow_best()
     }
 }
