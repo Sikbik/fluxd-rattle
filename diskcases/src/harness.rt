@@ -21,6 +21,7 @@ use chainreplay::{
     BlockIndex, CORPUS_BLOCK_COUNT, MAX_BLOCK_BYTES, StateRow, StrictStateTable,
     index_blocks_dat, parse_strict_state_tsv, verify_corpus_bytes,
 };
+use coinprobes::Stats as ProbeStepStats;
 use connect::{Chain, DiskChain, Extension};
 use history::Ancestor;
 use outcome::Error;
@@ -30,10 +31,11 @@ use utxo::Commitments;
 use crate::rules::{
     ARCHIVE_CURRENT, ARCHIVE_INDEX, ARCHIVE_RECORDS, COINSTORE_MANIFEST, CaseConfig, CaseFailure,
     DiskStatsSnapshot, Field, FieldDiff, MAX_ANCESTOR_DEPTH, MAX_REWIND_SLOTS, O_DIRECTORY,
-    O_NOFOLLOW, Stage, WriterSnapshot, check_abs_dir_path, check_generation_advance,
-    check_layer_bound, check_post_flush_stats, check_stats_monotonic, check_totals_consistent,
-    checked_add_u32, checked_add_u64, checked_add_usize, checked_sub_u32, checked_sub_usize,
-    classify_fs_error, history_eq, non_invalid,
+    O_NOFOLLOW, ProbeTotals, Stage, WriterSnapshot, accumulate_probe_step, check_abs_dir_path,
+    check_generation_advance, check_layer_bound, check_post_flush_stats, check_probe_step,
+    check_stats_monotonic, check_totals_consistent, checked_add_u32, checked_add_u64,
+    checked_add_usize, checked_sub_u32, checked_sub_usize, classify_fs_error, history_eq,
+    non_invalid,
 };
 
 /// Read-only raw block feed backed either by the verified `flux-0-5500` corpus
@@ -170,6 +172,7 @@ pub struct HarnessReport {
     pub rewind_ns: u128,
     pub reconnect_ns: u128,
     pub second_flush_ns: u128,
+    pub forward_probes: ProbeTotals,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +186,7 @@ struct ForwardMetrics {
     peak_layers: usize,
     peak_pending: usize,
     last_stats: DiskStatsSnapshot,
+    forward_probes: ProbeTotals,
 }
 
 #[derive(Clone, Copy)]
@@ -1432,6 +1436,64 @@ fn stage_both_authorized<'a>(
 }
 
 #[unconfined]
+fn stage_both_authorized_with_stats<'a>(
+    ram: &Chain,
+    disk: &DiskChain,
+    item: &authbatch::Authorized<'a>,
+    now: u64,
+    active_tip: u32,
+    expected_height: u32,
+    expected_raw: &[u8],
+    stage: Stage,
+) -> Result<(Extension<'a>, Extension<'a>, ProbeStepStats), CaseFailure> {
+    diff_u32(
+        stage,
+        expected_height,
+        Field::Height,
+        expected_height,
+        item.height(),
+        "authorized item height disagreed with expected height",
+    )?;
+    let ram_res = ram.stage_authorized(item, now, active_tip);
+    let disk_res = disk.stage_authorized_with_stats(item, now, active_tip);
+    match (ram_res, disk_res) {
+        (Ok(ram_ext), Ok((disk_ext, probe_stats))) => {
+            compare_extensions(expected_height, expected_raw, &ram_ext, &disk_ext, stage)?;
+            Ok((ram_ext, disk_ext, probe_stats))
+        }
+        (Err(ram_err), Err(disk_err)) => {
+            if ram_err == disk_err {
+                Err(CaseFailure::at_block(
+                    stage,
+                    expected_height,
+                    ram_err,
+                    "both Chain and DiskChain rejected candidate with matching error",
+                ))
+            } else {
+                Err(CaseFailure::at_block(
+                    stage,
+                    expected_height,
+                    Error::Corrupt,
+                    "Chain and DiskChain rejected candidate with differing errors",
+                ))
+            }
+        }
+        (Ok(_), Err(disk_err)) => Err(CaseFailure::at_block(
+            stage,
+            expected_height,
+            non_invalid(disk_err),
+            "DiskChain rejected candidate accepted by Chain",
+        )),
+        (Err(_), Ok(_)) => Err(CaseFailure::at_block(
+            stage,
+            expected_height,
+            Error::Corrupt,
+            "DiskChain accepted candidate rejected by Chain",
+        )),
+    }
+}
+
+#[unconfined]
 fn apply_both(
     ram: &mut Chain,
     disk: &mut DiskChain,
@@ -1783,11 +1845,12 @@ fn step_forward_block(
     let parent_state = ram.state();
     let parent_work = ram.work();
     let prev_gen = disk.generation();
+    let layers_before = disk.layer_count();
     let active_tip = ram.tip().height;
     let tx_count = item.view().transactions().len() as u64;
     let raw_len = expected_raw.len() as u64;
 
-    let (ram_ext, disk_ext) = stage_both_authorized(
+    let (ram_ext, disk_ext, probe_stats) = stage_both_authorized_with_stats(
         ram,
         disk,
         item,
@@ -1797,6 +1860,15 @@ fn step_forward_block(
         expected_raw,
         Stage::StageCompare,
     )?;
+    if let Err(err) = check_probe_step(probe_stats, tx_count, layers_before) {
+        return Err(CaseFailure::at_field(
+            Stage::StageCompare,
+            Some(next_height),
+            Field::ProbeStats,
+            err,
+            "forward DiskChain probe telemetry violated per-step bounds or invariants",
+        ));
+    }
 
     if next_height >= config.save_from() {
         let max_saved = config.rewind_depth() as usize;
@@ -1903,6 +1975,37 @@ fn step_forward_block(
             ));
         }
     };
+    metrics.forward_probes = match accumulate_probe_step(
+        metrics.forward_probes,
+        probe_stats,
+        config.target_height(),
+        tx_count,
+        layers_before,
+    ) {
+        Ok(next) => next,
+        Err(err) => {
+            return Err(CaseFailure::at_field(
+                Stage::PostStateCheck,
+                Some(next_height),
+                Field::ProbeStats,
+                err,
+                "cumulative forward probe telemetry overflowed or violated invariants",
+            ));
+        }
+    };
+    if let Err(err) = metrics.forward_probes.validate(
+        metrics.blocks_applied as u64,
+        config.target_height(),
+        metrics.total_txs,
+    ) {
+        return Err(CaseFailure::at_field(
+            Stage::PostStateCheck,
+            Some(next_height),
+            Field::ProbeStats,
+            err,
+            "cumulative forward probe totals disagreed with forward block or tx counts",
+        ));
+    }
     Ok(())
 }
 
@@ -1930,6 +2033,7 @@ fn run_forward_phase<'a>(
         peak_layers: disk.layer_count(),
         peak_pending: disk.pending(),
         last_stats: initial_stats,
+        forward_probes: ProbeTotals::empty(),
     };
 
     for _ in 0..target {
@@ -2043,6 +2147,15 @@ fn run_forward_phase<'a>(
         current,
         "forward replay did not reach requested target height",
     )?;
+    if let Err(err) = metrics.forward_probes.validate(target as u64, target, metrics.total_txs) {
+        return Err(CaseFailure::at_field(
+            Stage::PostStateCheck,
+            Some(target),
+            Field::ProbeStats,
+            err,
+            "final forward probe totals failed summary consistency check",
+        ));
+    }
     Ok(metrics)
 }
 
@@ -2829,6 +2942,7 @@ pub fn run_block_feed(
         rewind_ns,
         reconnect_ns,
         second_flush_ns,
+        forward_probes: fwd.forward_probes,
     })
 }
 

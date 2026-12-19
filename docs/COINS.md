@@ -26,6 +26,10 @@ done
 
 The runner compares the proposed extensions and undo bytes, applied state, balances, roots, commitments, four disconnections and reconnection. For the 5,500-block prefix after genesis, both settings matched 147 reference rows. Before rollback, each had made 172 flushes. A low count of 8 wrote 81,935,939 bytes in run files and performed 20 merges. A low count of 10 wrote 43,925,094 bytes and performed 26 merges. These are encoded page and index bytes for this prefix. Device traffic, full-chain behavior and elapsed sync time require separate measurements.
 
+The `forward_probes` line counts coin lookups made while staging the forward blocks on disk. It excludes flush checks, commitment walks, rollback, reconnection and archive recovery. A page load includes reading and checking a run page, even if the OS already cached it. A reuse finds that page still held by the block's probe. Neither count measures device I/O.
+
+At group size 32 and layer counts 16 and 10, a transaction-ID-ordered pass over BIP30 and spend lookups loaded 154,281 pages, down from 170,295 in the two-pass implementation. Both versions returned 27,425 coins and 5,079 explicit absences and elided 39 same-block references. The checks above matched on both runs.
+
 ## Layout and checks
 
 * `coinpage` writes sorted outpoints into size-bounded pages, with a sparse index over non-overlapping key intervals. Page checksums bind the entries and their identity. `coinfile` streams separate page and index files, keeps the index in memory and reads the required pages by offset.
