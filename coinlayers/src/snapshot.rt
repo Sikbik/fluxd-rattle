@@ -1,0 +1,449 @@
+//! Bounded immutable disk-backed multi-run UTXO snapshot over `coinfile::DiskRun`
+//! and `coinfile::DiskRunCursor`.
+//!
+//! Fallible disk queries, walks and compaction are `#[unconfined]`. This type
+//! intentionally does NOT implement pure `utxo::UtxoView` because Rattle prohibits
+//! filesystem I/O inside pure trait methods. Opening or reading a snapshot checks
+//! storage integrity only and never grants consensus or publication authority.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinfile::{DiskLookup, DiskRun, DiskRunWriter, RunFileReceipt};
+use outcome::Error;
+use utxo::{Coin, OutPoint, UtxoTotals};
+
+use crate::compact::compact_layers_into;
+use crate::merge::{
+    OpenedLayer, has_active_cursor, merge_next_meta, open_validated_layers, push_cursor,
+    reserve_cursors,
+};
+use crate::rules::{
+    CompactionReport, CompactionScope, LayerDescriptor, LayerLimits, LayerLookup, LayerManifest,
+    LiveCoin, SnapshotIdentity, WalkSummary, check_manifest_binding, check_totals_bounds,
+};
+use crate::walk::DiskSnapshotWalk;
+
+/// Open validated disk layers transiently and recompute exact merged live
+/// `UtxoTotals` using a bounded ordered streaming walk.
+#[unconfined]
+pub fn compute_layers_totals(
+    expected: SnapshotIdentity,
+    layers: &[LayerDescriptor],
+    limits: LayerLimits,
+) -> Result<WalkSummary, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let validated = open_validated_layers(&expected, &expected, layers, limits)?;
+    let walk = DiskSnapshotWalk::open_from_start(
+        validated.layers.as_slice(),
+        validated.total_input_entries,
+        limits.max_scan_steps,
+    )?;
+    walk.finish_totals()
+}
+
+/// Bounded immutable disk-backed multi-run UTXO snapshot over verified `coinfile::DiskRun`s.
+///
+/// Layers are ordered newest-to-oldest (`0` has highest precedence), covering a
+/// gap-free generation span from base `0` up to `identity.generation` on one
+/// pinned mainnet branch.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct DiskSnapshot {
+    identity: SnapshotIdentity,
+    totals: UtxoTotals,
+    limits: LayerLimits,
+    layers: Vec<OpenedLayer>,
+    resident_index_bytes: usize,
+    total_input_entries: u64,
+}
+
+impl DiskSnapshot {
+    /// Open and verify a newest-to-oldest stack of immutable disk runs against
+    /// caller-pinned `expected`, verified `manifest` receipts and explicit `limits`.
+    ///
+    /// Rejects stale/corrupt manifests, cross-branch layers, duplicate run IDs or
+    /// paths, generation gaps/overlaps, invalid totals bounds and excessive run count
+    /// or aggregate resident index bytes. Reads ZERO coin pages on open.
+    #[unconfined]
+    pub fn open_checked(
+        expected: SnapshotIdentity,
+        manifest: &LayerManifest,
+        limits: LayerLimits,
+    ) -> Result<DiskSnapshot, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let validated = open_validated_layers(
+            &expected,
+            &manifest.identity,
+            manifest.layers.as_slice(),
+            limits,
+        )?;
+        if !utxo::money_range(manifest.totals.total_value) {
+            return Err(Error::Corrupt);
+        }
+        let totals_val_u64 = match u64::try_from(manifest.totals.total_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        check_totals_bounds(
+            validated.layers.len(),
+            manifest.totals.count,
+            totals_val_u64,
+            validated.min_live,
+            validated.max_live,
+            validated.min_live_value,
+            validated.max_live_value,
+        )?;
+        Ok(DiskSnapshot {
+            identity: manifest.identity,
+            totals: manifest.totals,
+            limits,
+            layers: validated.layers,
+            resident_index_bytes: validated.resident_index_bytes,
+            total_input_entries: validated.total_input_entries,
+        })
+    }
+
+    #[total]
+    pub fn identity(&self) -> SnapshotIdentity {
+        self.identity
+    }
+
+    #[total]
+    pub fn branch(&self) -> [u8; 32] {
+        self.identity.branch
+    }
+
+    #[total]
+    pub fn generation(&self) -> u64 {
+        self.identity.generation
+    }
+
+    #[total]
+    pub fn totals(&self) -> UtxoTotals {
+        self.totals
+    }
+
+    #[total]
+    pub fn limits(&self) -> LayerLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn run_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    #[total]
+    pub fn is_empty_stack(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    #[total]
+    pub fn resident_index_bytes(&self) -> usize {
+        self.resident_index_bytes
+    }
+
+    #[total]
+    pub fn total_input_entries(&self) -> u64 {
+        self.total_input_entries
+    }
+
+    #[total]
+    pub fn run_id_at(&self, layer: usize) -> Option<u64> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(entry.run.expected().run_id),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn run_at(&self, layer: usize) -> Option<&DiskRun> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(&entry.run),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn base_generation_at(&self, layer: usize) -> Option<u64> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(entry.base_generation),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn receipt_at(&self, layer: usize) -> Option<RunFileReceipt> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(entry.run.receipt()),
+            None => None,
+        }
+    }
+
+    /// Re-verify explicit mainnet network, non-zero branch and snapshot generation.
+    #[total]
+    pub fn verify_identity(&self, expected: &SnapshotIdentity) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_manifest_binding(
+            self.identity.is_mainnet(),
+            expected.is_mainnet(),
+            self.identity.is_branch_nonzero(),
+            expected.is_branch_nonzero(),
+            self.identity.branch == expected.branch,
+            self.identity.generation,
+            expected.generation,
+        )
+    }
+
+    /// Re-check every open backing pages file descriptor's metadata, link count,
+    /// pinned `(dev, ino)` identity and exact byte extent.
+    #[unconfined]
+    pub fn check_backing_files(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for i in 0..self.layers.len() {
+            let Some(layer) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            layer.run.check_backing_file()?;
+        }
+        Ok(())
+    }
+
+    /// Re-verify that every layer's on-disk paths still resolve without symlinks to
+    /// the exact open index and pages inodes and lengths pinned at open time.
+    #[unconfined]
+    pub fn check_paths(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for i in 0..self.layers.len() {
+            let Some(layer) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            layer.run.check_paths(&layer.paths)?;
+        }
+        Ok(())
+    }
+
+    /// Eagerly verify every backing file and every page checksum across all runs.
+    #[unconfined]
+    pub fn verify_all_pages(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for i in 0..self.layers.len() {
+            let Some(layer) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            layer.run.verify_all_pages()?;
+        }
+        Ok(())
+    }
+
+    /// Exact point lookup across all layers from newest to oldest.
+    ///
+    /// A tombstone in a newer layer stops immediately without touching older runs
+    /// so older coins cannot resurrect. Any integrity or I/O error propagates immediately.
+    #[unconfined]
+    pub fn get(
+        &self,
+        expected: &SnapshotIdentity,
+        key: &OutPoint,
+    ) -> Result<LayerLookup, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        for i in 0..self.layers.len() {
+            let Some(layer) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            let run_id = layer.run.expected();
+            match layer.run.get(&run_id, key)? {
+                DiskLookup::Coin(coin) => return Ok(LayerLookup::Coin(coin)),
+                DiskLookup::Tombstone => return Ok(LayerLookup::Tombstone),
+                DiskLookup::Absent(_) => {}
+            }
+        }
+        Ok(LayerLookup::Absent)
+    }
+
+    /// Exact live-coin lookup (`Coin` -> `Some(coin)`, `Tombstone | Absent` -> `None`).
+    #[unconfined]
+    pub fn get_live(
+        &self,
+        expected: &SnapshotIdentity,
+        key: &OutPoint,
+    ) -> Result<Option<Coin>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.get(expected, key)? {
+            LayerLookup::Coin(coin) => Ok(Some(coin)),
+            LayerLookup::Tombstone | LayerLookup::Absent => Ok(None),
+        }
+    }
+
+    /// Find the lowest-indexed live outpoint matching `txid` with numeric
+    /// `index >= start_index` (BIP30 check) across all layers, tombstones,
+    /// replacements and page boundaries, without overflowing at `u32::MAX`.
+    #[unconfined]
+    pub fn next_live_outpoint_for_txid(
+        &self,
+        expected: &SnapshotIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        if self.layers.is_empty() {
+            return Ok(None);
+        }
+        let mut cursors = Vec::new();
+        reserve_cursors(&mut cursors, self.layers.len())?;
+        for i in 0..self.layers.len() {
+            let Some(layer) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            let run_id = layer.run.expected();
+            push_cursor(
+                &mut cursors,
+                layer.run.cursor_txid_lower_bound(&run_id, txid, start_index)?,
+            )?;
+        }
+
+        let mut last_key: Option<OutPoint> = None;
+        for _ in 0..self.limits.max_scan_steps {
+            match merge_next_meta(&mut cursors, &mut last_key)? {
+                None => return Ok(None),
+                Some(step) => {
+                    if step.outpoint.txid != *txid || step.outpoint.index < start_index {
+                        return Err(Error::Corrupt);
+                    }
+                    if step.coin_value.is_some() {
+                        return Ok(Some(step.outpoint));
+                    }
+                }
+            }
+        }
+        if has_active_cursor(cursors.as_slice()) {
+            Err(Error::Limit)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Start a bounded ordered streaming walk of all live coins in strict canonical
+    /// `OutPoint::Ord` order, bounded by `self.limits.max_scan_steps`.
+    #[unconfined]
+    pub fn walk_live(&self, expected: &SnapshotIdentity) -> Result<DiskSnapshotWalk<'_>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        DiskSnapshotWalk::open_from_start(
+            self.layers.as_slice(),
+            self.total_input_entries,
+            self.limits.max_scan_steps,
+        )
+    }
+
+    /// Start a bounded ordered streaming walk of live coins with canonical
+    /// `outpoint >= target`, bounded by `self.limits.max_scan_steps`.
+    #[unconfined]
+    pub fn walk_live_from(
+        &self,
+        expected: &SnapshotIdentity,
+        target: &OutPoint,
+    ) -> Result<DiskSnapshotWalk<'_>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        DiskSnapshotWalk::open_from_target(
+            self.layers.as_slice(),
+            target,
+            self.limits.max_scan_steps,
+        )
+    }
+
+    /// Find the smallest live coin with canonical `outpoint >= target` across all layers.
+    #[unconfined]
+    pub fn lower_bound_live(
+        &self,
+        expected: &SnapshotIdentity,
+        target: &OutPoint,
+    ) -> Result<Option<LiveCoin>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let mut walk = self.walk_live_from(expected, target)?;
+        walk.next_live()
+    }
+
+    /// Stream across all verified layers in O(K) page RAM to recompute exact merged
+    /// live totals and verify entry conservation across every page on disk.
+    #[unconfined]
+    pub fn recompute_totals(&self, expected: &SnapshotIdentity) -> Result<WalkSummary, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let walk = self.walk_live(expected)?;
+        walk.finish_totals()
+    }
+
+    /// Recompute exact merged live totals from disk and fail closed as `Corrupt`
+    /// if they disagree with `self.totals()`.
+    #[unconfined]
+    pub fn verify_exact_totals(&self, expected: &SnapshotIdentity) -> Result<WalkSummary, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let summary = self.recompute_totals(expected)?;
+        if summary.live_totals != self.totals {
+            return Err(Error::Corrupt);
+        }
+        Ok(summary)
+    }
+
+    /// Stream-compact contiguous layers `start_layer..end_layer` into a caller-owned
+    /// `DiskRunWriter`, removing tombstones only when `scope` is `FullDropTombstones`
+    /// and every older layer down to base generation 0 is covered.
+    #[unconfined]
+    pub fn compact_range_into(
+        &self,
+        expected: &SnapshotIdentity,
+        start_layer: usize,
+        end_layer: usize,
+        scope: CompactionScope,
+        writer: &mut DiskRunWriter,
+    ) -> Result<CompactionReport, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        compact_layers_into(
+            &self.identity,
+            self.layers.as_slice(),
+            start_layer,
+            end_layer,
+            scope,
+            writer,
+        )
+    }
+
+    /// Stream-compact the entire snapshot stack (`0..self.run_count()`) with full
+    /// coverage into a caller-owned `DiskRunWriter`, removing all tombstones.
+    #[unconfined]
+    pub fn compact_full_into(
+        &self,
+        expected: &SnapshotIdentity,
+        writer: &mut DiskRunWriter,
+    ) -> Result<CompactionReport, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.compact_range_into(
+            expected,
+            0,
+            self.layers.len(),
+            CompactionScope::FullDropTombstones,
+            writer,
+        )
+    }
+}

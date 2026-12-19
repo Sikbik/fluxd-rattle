@@ -1,0 +1,1248 @@
+//! Bounded streaming multi-page run construction, versioned checksummed sparse
+//! page index, zero-copy slice-backed `RunView` and `utxo::UtxoView` adapter.
+//!
+//! Layout for sparse page index format version 1:
+//!   header[72]       = magic("FLXI") | version(u16=1) | flags(u16=0) | network[4] |
+//!                      run_id(u64) | generation(u64) | page_count(u32) |
+//!                      total_entries(u64) | total_live(u64) | total_tombstones(u64) |
+//!                      total_live_value(u64) | total_page_bytes(u64)
+//!   entries[140 * P] = fixed-width ascending page descriptors (strictly disjoint keys):
+//!                      page_no(u32) | byte_len(u32) | offset(u64) | entry_count(u32) |
+//!                      live_count(u32) | tombstone_count(u32) | live_value(u64) |
+//!                      min_key(36) | max_key(36) | page_checksum[32]
+//!   checksum[32]     = `digest::sha256d` over all preceding bytes of this index
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use outcome::Error;
+use utxo::{Coin, DeltaEntry, OutPoint, UtxoTotals, UtxoView};
+
+use crate::format::{
+    AbsenceReason, CHECKSUM_BYTES, CoinView, EncodedPage, EntryKind, EntryView, FLAGS_NONE,
+    FORMAT_VERSION, FinishedRun, INDEX_ENTRY_BYTES, INDEX_HEADER_BYTES, INDEX_MAGIC, IndexLocate,
+    IndexLowerBound, LowerBound, MAX_INDEX_BYTES, MAX_PAGE_BYTES, MIN_ENTRY_BYTES,
+    MIN_INDEX_BYTES, MIN_PAGE_BYTES, PageExpectation, PageIdentity, PageIndexEntry,
+    PageIndexHeader, PageLookup, RunIdentity, RunLimits, RunLookup, RunLowerBound, RunSummary,
+    check_committed_extent, check_magic_prefix, check_page_counts, check_run_identity_match,
+    check_version_flags, checked_add_live_value, checked_add_u64, checked_add_usize,
+    checked_mul_usize, checked_sub_usize, classify_committed_error, coin_entry_encoded_len,
+    compare_outpoint, extend_bytes, index_encoded_len, page_encoded_len, push_index_entry,
+    read_hash, read_outpoint, read_u16, read_u32, read_u64, reserve_bytes, reserve_index_entries,
+    take, txid_gap_skippable,
+};
+use crate::page::{PageBuilder, PageView};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamEntryPlan {
+    encoded_len: usize,
+    single_page_len: usize,
+    new_total_entries: u64,
+    new_total_live: u64,
+    new_total_tombstones: u64,
+    new_total_live_value: i64,
+}
+
+/// Streaming bounded builder that emits immutable sorted coin/tombstone pages one at a
+/// time while keeping at most one active page buffer and the bounded sparse index in RAM.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct RunStreamBuilder {
+    identity: RunIdentity,
+    limits: RunLimits,
+    active_page: PageBuilder,
+    index_entries: Vec<PageIndexEntry>,
+    last_key: Option<OutPoint>,
+    next_page_no: u32,
+    next_offset: u64,
+    total_entries: u64,
+    total_live: u64,
+    total_tombstones: u64,
+    total_live_value: i64,
+    finished: bool,
+}
+
+impl RunStreamBuilder {
+    /// Start a bounded streaming builder for one mainnet immutable UTXO run.
+    #[total]
+    pub fn new(identity: RunIdentity, limits: RunLimits) -> Result<RunStreamBuilder, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if !identity.is_mainnet() {
+            return Err(Error::Unsupported);
+        }
+        limits.validate()?;
+        let active_page = PageBuilder::new(
+            PageIdentity::new(identity, 0),
+            limits.max_page_bytes,
+            limits.max_entries_per_page,
+            limits.max_script_bytes,
+        )?;
+        Ok(RunStreamBuilder {
+            identity,
+            limits,
+            active_page,
+            index_entries: Vec::new(),
+            last_key: None,
+            next_page_no: 0,
+            next_offset: 0,
+            total_entries: 0,
+            total_live: 0,
+            total_tombstones: 0,
+            total_live_value: 0,
+            finished: false,
+        })
+    }
+
+    #[total]
+    pub fn identity(&self) -> RunIdentity {
+        self.identity
+    }
+
+    #[total]
+    pub fn limits(&self) -> RunLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn emitted_pages(&self) -> usize {
+        self.index_entries.len()
+    }
+
+    #[total]
+    pub fn emitted_page_bytes(&self) -> u64 {
+        self.next_offset
+    }
+
+    #[total]
+    pub fn active_page_entries(&self) -> usize {
+        self.active_page.entry_count()
+    }
+
+    #[total]
+    pub fn active_page_bytes(&self) -> usize {
+        self.active_page.encoded_bytes_if_finished()
+    }
+
+    #[total]
+    pub fn total_entries(&self) -> u64 {
+        self.total_entries
+    }
+
+    #[total]
+    pub fn total_live(&self) -> u64 {
+        self.total_live
+    }
+
+    #[total]
+    pub fn total_tombstones(&self) -> u64 {
+        self.total_tombstones
+    }
+
+    #[total]
+    pub fn total_live_value(&self) -> i64 {
+        self.total_live_value
+    }
+
+    /// Projected encoded byte length of the sparse page index if finished now.
+    #[total]
+    pub fn projected_index_bytes(&self) -> usize {
+        let extra: usize = if self.active_page.is_empty() { 0 } else { 1 };
+        let pages = match self.index_entries.len().checked_add(extra) {
+            Some(n) => n,
+            None => return self.limits.max_index_bytes,
+        };
+        match index_encoded_len(pages, self.limits.max_index_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => self.limits.max_index_bytes,
+        }
+    }
+
+    #[total]
+    fn plan_entry(&self, entry: EntryView<'_>) -> Result<StreamEntryPlan, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        if entry.outpoint.is_null() {
+            return Err(Error::Malformed);
+        }
+        if let Some(prev) = self.last_key {
+            if !compare_outpoint(&prev, &entry.outpoint).is_lt() {
+                return Err(Error::Malformed);
+            }
+        }
+        let (encoded_len, add_live, add_tomb, new_total_live_value) = match entry.kind {
+            EntryKind::Tombstone => (MIN_ENTRY_BYTES, 0u64, 1u64, self.total_live_value),
+            EntryKind::Coin(coin) => {
+                if !utxo::money_range(coin.value) {
+                    return Err(Error::Malformed);
+                }
+                let raw_val = match u64::try_from(coin.value) {
+                    Ok(v) => v,
+                    Err(_) => return Err(Error::Malformed),
+                };
+                if coin.height == 0 {
+                    return Err(Error::Malformed);
+                }
+                if coin.script_pubkey.len() > self.limits.max_script_bytes {
+                    return Err(Error::Limit);
+                }
+                if utxo::is_unspendable_script(coin.script_pubkey) {
+                    return Err(Error::Malformed);
+                }
+                let len = coin_entry_encoded_len(raw_val, coin.height, coin.script_pubkey.len())?;
+                let next_val = checked_add_live_value(self.total_live_value, coin.value, false)?;
+                (len, 1u64, 0u64, next_val)
+            }
+        };
+        let single_page_len = page_encoded_len(encoded_len, 1, self.limits.max_page_bytes)?;
+        let new_total_entries = checked_add_u64(self.total_entries, 1, Error::Limit)?;
+        let new_total_live = checked_add_u64(self.total_live, add_live, Error::Limit)?;
+        let new_total_tombstones = checked_add_u64(self.total_tombstones, add_tomb, Error::Limit)?;
+        Ok(StreamEntryPlan {
+            encoded_len,
+            single_page_len,
+            new_total_entries,
+            new_total_live,
+            new_total_tombstones,
+            new_total_live_value,
+        })
+    }
+
+    /// Push one strictly ascending entry into the stream.
+    ///
+    /// Returns `Ok(Some(page))` when flushing the prior active page before starting a new
+    /// page, or `Ok(None)` when buffered in the active page. Leaves the builder unchanged
+    /// on any error.
+    #[total]
+    pub fn push_entry(&mut self, entry: EntryView<'_>) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let plan = self.plan_entry(entry)?;
+        if self.active_page.is_empty() {
+            return self.push_into_empty_active(entry, plan);
+        }
+        if self.active_page.can_fit_within(plan.encoded_len, self.limits.target_page_bytes)? {
+            return self.push_into_existing_active(entry, plan);
+        }
+        self.roll_active_page(entry, plan)
+    }
+
+    #[total]
+    fn push_into_empty_active(
+        &mut self,
+        entry: EntryView<'_>,
+        plan: StreamEntryPlan,
+    ) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let pages_with_active = checked_add_usize(self.index_entries.len(), 1, Error::Limit)?;
+        if pages_with_active > self.limits.max_pages {
+            return Err(Error::Limit);
+        }
+        let _ = index_encoded_len(pages_with_active, self.limits.max_index_bytes)?;
+        let projected_run =
+            checked_add_u64(self.next_offset, plan.single_page_len as u64, Error::Limit)?;
+        if projected_run > self.limits.max_run_bytes {
+            return Err(Error::Limit);
+        }
+        self.active_page.push_entry(entry)?;
+        self.commit_totals(entry.outpoint, plan);
+        Ok(None)
+    }
+
+    #[total]
+    fn push_into_existing_active(
+        &mut self,
+        entry: EntryView<'_>,
+        plan: StreamEntryPlan,
+    ) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let grown_len = self.active_page.projected_encoded_bytes(plan.encoded_len)?;
+        let projected_run = checked_add_u64(self.next_offset, grown_len as u64, Error::Limit)?;
+        if projected_run > self.limits.max_run_bytes {
+            return Err(Error::Limit);
+        }
+        self.active_page.push_entry(entry)?;
+        self.commit_totals(entry.outpoint, plan);
+        Ok(None)
+    }
+
+    #[total]
+    fn roll_active_page(
+        &mut self,
+        entry: EntryView<'_>,
+        plan: StreamEntryPlan,
+    ) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let cur_page_len = self.active_page.encoded_bytes_if_finished();
+        let after_flush = checked_add_u64(self.next_offset, cur_page_len as u64, Error::Limit)?;
+        let projected_run =
+            checked_add_u64(after_flush, plan.single_page_len as u64, Error::Limit)?;
+        if projected_run > self.limits.max_run_bytes {
+            return Err(Error::Limit);
+        }
+        let pages_after_roll = checked_add_usize(self.index_entries.len(), 2, Error::Limit)?;
+        if pages_after_roll > self.limits.max_pages {
+            return Err(Error::Limit);
+        }
+        let _ = index_encoded_len(pages_after_roll, self.limits.max_index_bytes)?;
+        let new_page_no = match self.next_page_no.checked_add(1) {
+            Some(n) => n,
+            None => return Err(Error::Limit),
+        };
+
+        reserve_index_entries(&mut self.index_entries, 1)?;
+        let emitted = self.active_page.encode_snapshot()?;
+        let emitted_len = emitted.byte_len_u32()?;
+        let verified_after = check_committed_extent(
+            self.next_offset,
+            emitted_len,
+            self.next_offset,
+            self.limits.max_page_bytes,
+        )?;
+        let idx_entry = PageIndexEntry::from_encoded_page(self.next_offset, &emitted)?;
+
+        let mut next_page = PageBuilder::new(
+            PageIdentity::new(self.identity, new_page_no),
+            self.limits.max_page_bytes,
+            self.limits.max_entries_per_page,
+            self.limits.max_script_bytes,
+        )?;
+        next_page.push_entry(entry)?;
+
+        push_index_entry(&mut self.index_entries, idx_entry)?;
+        self.active_page = next_page;
+        self.next_page_no = new_page_no;
+        self.next_offset = verified_after;
+        self.commit_totals(entry.outpoint, plan);
+        Ok(Some(emitted))
+    }
+
+    #[total]
+    fn commit_totals(&mut self, outpoint: OutPoint, plan: StreamEntryPlan) {
+        self.last_key = Some(outpoint);
+        self.total_entries = plan.new_total_entries;
+        self.total_live = plan.new_total_live;
+        self.total_tombstones = plan.new_total_tombstones;
+        self.total_live_value = plan.new_total_live_value;
+    }
+
+    #[total]
+    pub fn push_coin(&mut self, outpoint: OutPoint, coin: &Coin) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_coin_view(outpoint, CoinView::from_coin(coin))
+    }
+
+    #[total]
+    pub fn push_coin_view(
+        &mut self,
+        outpoint: OutPoint,
+        coin: CoinView<'_>,
+    ) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Coin(coin),
+        })
+    }
+
+    #[total]
+    pub fn push_tombstone(&mut self, outpoint: OutPoint) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Tombstone,
+        })
+    }
+
+    /// Stream one folded `utxo::DeltaEntry` (`after = Some` -> coin, `after = None` -> tombstone).
+    /// Rejects unfolded no-ops where `before == after`.
+    #[total]
+    pub fn push_delta_entry(
+        &mut self,
+        delta: &DeltaEntry,
+    ) -> Result<Option<EncodedPage>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if delta.before == delta.after {
+            return Err(Error::Malformed);
+        }
+        match delta.after.as_ref() {
+            Some(coin) => self.push_coin(delta.outpoint, coin),
+            None => self.push_tombstone(delta.outpoint),
+        }
+    }
+
+    /// Flush the final buffered page (if non-empty) and encode the checksummed sparse page index.
+    #[total]
+    pub fn finish(mut self) -> Result<FinishedRun, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        let last_page = if self.active_page.is_empty() {
+            None
+        } else {
+            let pages_total = checked_add_usize(self.index_entries.len(), 1, Error::Limit)?;
+            if pages_total > self.limits.max_pages {
+                return Err(Error::Limit);
+            }
+            let _ = index_encoded_len(pages_total, self.limits.max_index_bytes)?;
+            let page = self.active_page.encode_snapshot()?;
+            let page_len = page.byte_len_u32()?;
+            let final_offset = check_committed_extent(
+                self.next_offset,
+                page_len,
+                self.next_offset,
+                self.limits.max_page_bytes,
+            )?;
+            if final_offset > self.limits.max_run_bytes {
+                return Err(Error::Limit);
+            }
+            let idx_entry = PageIndexEntry::from_encoded_page(self.next_offset, &page)?;
+            push_index_entry(&mut self.index_entries, idx_entry)?;
+            self.next_offset = final_offset;
+            Some(page)
+        };
+
+        let (index_bytes, index_checksum) = encode_page_index(
+            &self.identity,
+            self.index_entries.as_slice(),
+            self.total_entries,
+            self.total_live,
+            self.total_tombstones,
+            self.total_live_value,
+            self.next_offset,
+            self.limits.max_index_bytes,
+        )?;
+        let page_count = match u32::try_from(self.index_entries.len()) {
+            Ok(n) => n,
+            Err(_) => return Err(Error::Limit),
+        };
+        let min_key = match self.index_entries.as_slice().first() {
+            Some(first) => Some(first.min_key),
+            None => None,
+        };
+        let max_key = match self.index_entries.as_slice().last() {
+            Some(last) => Some(last.max_key),
+            None => None,
+        };
+        self.finished = true;
+        Ok(FinishedRun {
+            last_page,
+            index_bytes,
+            summary: RunSummary {
+                identity: self.identity,
+                page_count,
+                total_entries: self.total_entries,
+                total_live: self.total_live,
+                total_tombstones: self.total_tombstones,
+                total_live_value: self.total_live_value,
+                total_page_bytes: self.next_offset,
+                min_key,
+                max_key,
+                index_checksum,
+            },
+        })
+    }
+}
+
+#[total]
+fn encode_page_index(
+    identity: &RunIdentity,
+    entries: &[PageIndexEntry],
+    total_entries: u64,
+    total_live: u64,
+    total_tombstones: u64,
+    total_live_value: i64,
+    total_page_bytes: u64,
+    max_index_bytes: usize,
+) -> Result<(Vec<u8>, [u8; 32]), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let total_len = index_encoded_len(entries.len(), max_index_bytes)?;
+    let page_count = match u32::try_from(entries.len()) {
+        Ok(n) => n,
+        Err(_) => return Err(Error::Limit),
+    };
+    let live_value_u64 = match u64::try_from(total_live_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+
+    let mut out = Vec::new();
+    reserve_bytes(&mut out, total_len)?;
+    extend_bytes(&mut out, INDEX_MAGIC.as_slice())?;
+    extend_bytes(&mut out, FORMAT_VERSION.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, FLAGS_NONE.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, identity.network.as_slice())?;
+    extend_bytes(&mut out, identity.run_id.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, identity.generation.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, page_count.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, total_entries.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, total_live.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, total_tombstones.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, live_value_u64.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, total_page_bytes.to_le_bytes().as_slice())?;
+    if out.len() != INDEX_HEADER_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    for entry in entries.iter() {
+        write_index_entry(&mut out, entry)?;
+    }
+
+    let covered_expected = checked_sub_usize(total_len, CHECKSUM_BYTES, Error::Corrupt)?;
+    if out.len() != covered_expected {
+        return Err(Error::Corrupt);
+    }
+    let checksum = digest::sha256d(out.as_slice());
+    extend_bytes(&mut out, checksum.as_slice())?;
+    if out.len() != total_len {
+        return Err(Error::Corrupt);
+    }
+    Ok((out, checksum))
+}
+
+#[total]
+fn write_index_entry(out: &mut Vec<u8>, entry: &PageIndexEntry) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let live_value_u64 = match u64::try_from(entry.live_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    extend_bytes(out, entry.page_no.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.byte_len.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.offset.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.entry_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.live_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.tombstone_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, live_value_u64.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.min_key.txid.as_slice())?;
+    extend_bytes(out, entry.min_key.index.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.max_key.txid.as_slice())?;
+    extend_bytes(out, entry.max_key.index.to_le_bytes().as_slice())?;
+    extend_bytes(out, entry.page_checksum.as_slice())
+}
+
+// ---- Zero-copy checksum-verified sparse page index view
+
+/// Zero-copy view of one checksum-verified, structurally validated sparse page index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageIndexView<'a> {
+    bytes: &'a [u8],
+    header: PageIndexHeader,
+    checksum: [u8; 32],
+}
+
+impl<'a> PageIndexView<'a> {
+    /// Open and fully verify a sparse page index against `expected` identity and generation.
+    #[total]
+    pub fn open_checked(
+        bytes: &'a [u8],
+        expected: &RunIdentity,
+        max_index_bytes: usize,
+    ) -> Result<PageIndexView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_index_bytes < MIN_INDEX_BYTES || max_index_bytes > MAX_INDEX_BYTES {
+            return Err(Error::Limit);
+        }
+        if bytes.len() > max_index_bytes {
+            return Err(Error::Limit);
+        }
+        check_magic_prefix(bytes, &INDEX_MAGIC, MIN_INDEX_BYTES)?;
+
+        let covered_len = checked_sub_usize(bytes.len(), CHECKSUM_BYTES, Error::Corrupt)?;
+        let Some((covered, tail_check)) = bytes.split_at_checked(covered_len) else {
+            return Err(Error::Corrupt);
+        };
+        let computed = digest::sha256d(covered);
+        if computed.as_slice() != tail_check {
+            return Err(Error::Corrupt);
+        }
+
+        let header = parse_index_header(covered)?;
+        check_run_identity_match(
+            header.identity.is_mainnet(),
+            expected.is_mainnet(),
+            header.identity.run_id,
+            expected.run_id,
+            header.identity.generation,
+            expected.generation,
+        )?;
+
+        let page_count = header.page_count as usize;
+        let expected_len = match index_encoded_len(page_count, max_index_bytes) {
+            Ok(len) => len,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if expected_len != bytes.len() {
+            return Err(Error::Corrupt);
+        }
+
+        let Some(entries_slice) = covered.get(INDEX_HEADER_BYTES..) else {
+            return Err(Error::Corrupt);
+        };
+        verify_index_entries(entries_slice, &header)?;
+
+        Ok(PageIndexView {
+            bytes,
+            header,
+            checksum: computed,
+        })
+    }
+
+    #[total]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[total]
+    pub fn header(&self) -> PageIndexHeader {
+        self.header
+    }
+
+    #[total]
+    pub fn identity(&self) -> RunIdentity {
+        self.header.identity
+    }
+
+    #[total]
+    pub fn checksum(&self) -> [u8; 32] {
+        self.checksum
+    }
+
+    #[total]
+    pub fn page_count(&self) -> usize {
+        self.header.page_count as usize
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.header.page_count == 0
+    }
+
+    /// Re-verify explicit mainnet network, run ID and generation before trusting any answer.
+    #[total]
+    pub fn verify_expected(&self, expected: &RunIdentity) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_run_identity_match(
+            self.header.identity.is_mainnet(),
+            expected.is_mainnet(),
+            self.header.identity.run_id,
+            expected.run_id,
+            self.header.identity.generation,
+            expected.generation,
+        )
+    }
+
+    /// O(1) zero-copy decode of sparse index entry `page_index` (`0..self.page_count()`).
+    #[total]
+    pub fn entry_at(&self, page_index: usize) -> Result<PageIndexEntry, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if page_index >= self.page_count() {
+            return Err(Error::Corrupt);
+        }
+        let rel = checked_mul_usize(page_index, INDEX_ENTRY_BYTES, Error::Corrupt)?;
+        let start = checked_add_usize(INDEX_HEADER_BYTES, rel, Error::Corrupt)?;
+        let end = checked_add_usize(start, INDEX_ENTRY_BYTES, Error::Corrupt)?;
+        let Some(slice) = self.bytes.get(start..end) else {
+            return Err(Error::Corrupt);
+        };
+        parse_index_entry(slice)
+    }
+
+    #[total]
+    pub fn min_key(&self) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.entry_at(0)?.min_key))
+    }
+
+    #[total]
+    pub fn max_key(&self) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.page_count();
+        if count == 0 {
+            return Ok(None);
+        }
+        let last = checked_sub_usize(count, 1, Error::Corrupt)?;
+        Ok(Some(self.entry_at(last)?.max_key))
+    }
+
+    /// Locate the unique candidate page for exact point lookup of `key`, or prove absence
+    /// without reading any page after checking identity, generation and range.
+    #[total]
+    pub fn locate_exact(
+        &self,
+        expected: &RunIdentity,
+        key: &OutPoint,
+    ) -> Result<IndexLocate, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_expected(expected)?;
+        let count = self.page_count();
+        if count == 0 {
+            return Ok(IndexLocate::Absent(AbsenceReason::EmptyRun));
+        }
+        let first = self.entry_at(0)?;
+        if compare_outpoint(key, &first.min_key).is_lt() {
+            return Ok(IndexLocate::Absent(AbsenceReason::BeforeFirstPage));
+        }
+        let last_idx = checked_sub_usize(count, 1, Error::Corrupt)?;
+        let last = self.entry_at(last_idx)?;
+        if compare_outpoint(key, &last.max_key).is_gt() {
+            return Ok(IndexLocate::Absent(AbsenceReason::AfterLastPage));
+        }
+        let idx = self.find_first_page_with_max_ge(key)?;
+        let candidate = self.entry_at(idx)?;
+        if compare_outpoint(key, &candidate.min_key).is_lt() {
+            return Ok(IndexLocate::Absent(AbsenceReason::BetweenPages));
+        }
+        Ok(IndexLocate::Page(candidate))
+    }
+
+    /// Locate the first page containing any key `>= target` (for general `lower_bound`).
+    #[total]
+    pub fn locate_lower_bound(
+        &self,
+        expected: &RunIdentity,
+        target: &OutPoint,
+    ) -> Result<IndexLowerBound, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_expected(expected)?;
+        let count = self.page_count();
+        if count == 0 {
+            return Ok(IndexLowerBound::Absent(AbsenceReason::EmptyRun));
+        }
+        let last_idx = checked_sub_usize(count, 1, Error::Corrupt)?;
+        let last = self.entry_at(last_idx)?;
+        if compare_outpoint(target, &last.max_key).is_gt() {
+            return Ok(IndexLowerBound::Absent(AbsenceReason::AfterLastPage));
+        }
+        let idx = self.find_first_page_with_max_ge(target)?;
+        let entry = self.entry_at(idx)?;
+        let in_gap = compare_outpoint(target, &entry.min_key).is_lt();
+        Ok(IndexLowerBound::Page { entry, in_gap })
+    }
+
+    /// Locate the first page that can contain `(txid, index >= start_index)` for BIP30.
+    /// Short-circuits with `AbsenceReason::TxidGap` without page reads when the first
+    /// page with `max_key >= (txid, start_index)` already starts at a strictly greater `txid`.
+    #[total]
+    pub fn locate_txid_lower_bound(
+        &self,
+        expected: &RunIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<IndexLowerBound, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let target = OutPoint::new(*txid, start_index);
+        match self.locate_lower_bound(expected, &target)? {
+            IndexLowerBound::Absent(reason) => Ok(IndexLowerBound::Absent(reason)),
+            IndexLowerBound::Page { entry, in_gap } => {
+                if txid_gap_skippable(entry.min_key.txid > *txid) {
+                    return Ok(IndexLowerBound::Absent(AbsenceReason::TxidGap));
+                }
+                Ok(IndexLowerBound::Page { entry, in_gap })
+            }
+        }
+    }
+
+    #[total]
+    fn find_first_page_with_max_ge(&self, target: &OutPoint) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.page_count();
+        let mut lo: usize = 0;
+        let mut hi: usize = count;
+        for _ in 0..33 {
+            if lo >= hi {
+                break;
+            }
+            let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+            let half = span >> 1;
+            let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+            let mid_entry = self.entry_at(mid)?;
+            if compare_outpoint(&mid_entry.max_key, target).is_lt() {
+                lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < hi || lo >= count {
+            return Err(Error::Corrupt);
+        }
+        Ok(lo)
+    }
+}
+
+#[total]
+fn parse_index_header(covered: &[u8]) -> Result<PageIndexHeader, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut cursor: usize = 0;
+    let magic = match take(covered, &mut cursor, 4) {
+        Ok(slice) => slice,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if magic != INDEX_MAGIC.as_slice() {
+        return Err(Error::Corrupt);
+    }
+    let version = match read_u16(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let flags = match read_u16(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    check_version_flags(version, flags)?;
+
+    let net_slice = match take(covered, &mut cursor, 4) {
+        Ok(slice) => slice,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let Some(net_arr) = net_slice.as_array::<4>() else {
+        return Err(Error::Corrupt);
+    };
+    let network = *net_arr;
+    let run_id = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let generation = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let page_count = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let total_entries = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let total_live = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let total_tombstones = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let total_live_value_u64 = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let total_page_bytes = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if cursor != INDEX_HEADER_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    let sum_counts = checked_add_u64(total_live, total_tombstones, Error::Corrupt)?;
+    if sum_counts != total_entries {
+        return Err(Error::Corrupt);
+    }
+    let total_live_value = match i64::try_from(total_live_value_u64) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    if !utxo::money_range(total_live_value) {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(PageIndexHeader {
+        version,
+        identity: RunIdentity::new(network, run_id, generation),
+        page_count,
+        total_entries,
+        total_live,
+        total_tombstones,
+        total_live_value,
+        total_page_bytes,
+    })
+}
+
+#[total]
+fn parse_index_entry(slice: &[u8]) -> Result<PageIndexEntry, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if slice.len() != INDEX_ENTRY_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let mut cursor: usize = 0;
+    let page_no = match read_u32(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let byte_len = match read_u32(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let offset = match read_u64(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let entry_count = match read_u32(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let live_count = match read_u32(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let tombstone_count = match read_u32(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let live_value_u64 = match read_u64(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let min_key = match read_outpoint(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let max_key = match read_outpoint(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let page_checksum = match read_hash(slice, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if cursor != INDEX_ENTRY_BYTES {
+        return Err(Error::Corrupt);
+    }
+    check_page_counts(entry_count, live_count, tombstone_count)?;
+    let live_value = match i64::try_from(live_value_u64) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    if !utxo::money_range(live_value) {
+        return Err(Error::Corrupt);
+    }
+    if min_key.is_null() || max_key.is_null() || compare_outpoint(&min_key, &max_key).is_gt() {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(PageIndexEntry {
+        page_no,
+        byte_len,
+        offset,
+        entry_count,
+        live_count,
+        tombstone_count,
+        live_value,
+        min_key,
+        max_key,
+        page_checksum,
+    })
+}
+
+#[total]
+fn verify_index_entries(entries_slice: &[u8], header: &PageIndexHeader) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = header.page_count as usize;
+    let expected_slice_len = checked_mul_usize(count, INDEX_ENTRY_BYTES, Error::Corrupt)?;
+    if entries_slice.len() != expected_slice_len {
+        return Err(Error::Corrupt);
+    }
+
+    let mut running_offset: u64 = 0;
+    let mut sum_entries: u64 = 0;
+    let mut sum_live: u64 = 0;
+    let mut sum_tomb: u64 = 0;
+    let mut sum_value: i64 = 0;
+    let mut prev_max_key: Option<OutPoint> = None;
+
+    for idx in 0..count {
+        let start = checked_mul_usize(idx, INDEX_ENTRY_BYTES, Error::Corrupt)?;
+        let end = checked_add_usize(start, INDEX_ENTRY_BYTES, Error::Corrupt)?;
+        let Some(entry_slice) = entries_slice.get(start..end) else {
+            return Err(Error::Corrupt);
+        };
+        let entry = parse_index_entry(entry_slice)?;
+        if (entry.page_no as usize) != idx {
+            return Err(Error::Corrupt);
+        }
+        running_offset = check_committed_extent(
+            entry.offset,
+            entry.byte_len,
+            running_offset,
+            MAX_PAGE_BYTES,
+        )?;
+        if let Some(prev_max) = prev_max_key {
+            if !compare_outpoint(&prev_max, &entry.min_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+        }
+        prev_max_key = Some(entry.max_key);
+        sum_entries = checked_add_u64(sum_entries, entry.entry_count as u64, Error::Corrupt)?;
+        sum_live = checked_add_u64(sum_live, entry.live_count as u64, Error::Corrupt)?;
+        sum_tomb = checked_add_u64(sum_tomb, entry.tombstone_count as u64, Error::Corrupt)?;
+        sum_value = checked_add_live_value(sum_value, entry.live_value, true)?;
+    }
+
+    if running_offset != header.total_page_bytes
+        || sum_entries != header.total_entries
+        || sum_live != header.total_live
+        || sum_tomb != header.total_tombstones
+        || sum_value != header.total_live_value
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+// ---- Zero-copy slice-backed RunView and utxo::UtxoView adapter
+
+/// Zero-copy slice-backed reader combining a verified sparse `PageIndexView`
+/// with its contiguous encoded page bytes (no filesystem I/O).
+///
+/// The `utxo::UtxoView` implementation treats this view as a single standalone run
+/// where tombstones represent absent outputs; multi-run LSM stores should merge
+/// `get` and `lower_bound` from newest to oldest so tombstones shadow older runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunView<'a> {
+    expected: RunIdentity,
+    index: PageIndexView<'a>,
+    pages: &'a [u8],
+    max_page_bytes: usize,
+}
+
+impl<'a> RunView<'a> {
+    /// Open and verify a sparse page index against `expected` and bind it to `pages`.
+    /// Individual pages are verified on demand via `open_page` or upfront via `verify_all_pages`.
+    #[total]
+    pub fn open_checked(
+        expected: RunIdentity,
+        index_bytes: &'a [u8],
+        pages: &'a [u8],
+        max_page_bytes: usize,
+        max_index_bytes: usize,
+    ) -> Result<RunView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+            return Err(Error::Limit);
+        }
+        let index = PageIndexView::open_checked(index_bytes, &expected, max_index_bytes)?;
+        if (pages.len() as u64) != index.header().total_page_bytes {
+            return Err(Error::Corrupt);
+        }
+        Ok(RunView {
+            expected,
+            index,
+            pages,
+            max_page_bytes,
+        })
+    }
+
+    #[total]
+    pub fn expected(&self) -> RunIdentity {
+        self.expected
+    }
+
+    #[total]
+    pub fn index(&self) -> PageIndexView<'a> {
+        self.index
+    }
+
+    #[total]
+    pub fn pages(&self) -> &'a [u8] {
+        self.pages
+    }
+
+    /// Slice and fully verify the page described by `entry` under `expected`.
+    #[total]
+    pub fn open_page(
+        &self,
+        expected: &RunIdentity,
+        entry: &PageIndexEntry,
+    ) -> Result<PageView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.index.verify_expected(expected)?;
+        let start = match usize::try_from(entry.offset) {
+            Ok(s) => s,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        let len = entry.byte_len as usize;
+        let end = checked_add_usize(start, len, Error::Corrupt)?;
+        let Some(page_slice) = self.pages.get(start..end) else {
+            return Err(Error::Corrupt);
+        };
+        PageView::open_for_index_entry(page_slice, *expected, entry, self.max_page_bytes)
+    }
+
+    /// Eagerly verify every page in this run against its sparse index entry.
+    #[total]
+    pub fn verify_all_pages(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.index.page_count();
+        for idx in 0..count {
+            let entry = self.index.entry_at(idx)?;
+            let _ = self.open_page(&self.expected, &entry)?;
+        }
+        Ok(())
+    }
+
+    /// Exact point lookup across the run with explicit identity, generation and range checks.
+    #[total]
+    pub fn get(&self, expected: &RunIdentity, key: &OutPoint) -> Result<RunLookup<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.index.locate_exact(expected, key)? {
+            IndexLocate::Absent(reason) => Ok(RunLookup::Absent(reason)),
+            IndexLocate::Page(entry) => {
+                let page = self.open_page(expected, &entry)?;
+                let expect = PageExpectation::from_index_entry(*expected, &entry);
+                match page.lookup(&expect, key)? {
+                    PageLookup::Coin(coin) => Ok(RunLookup::Coin(coin)),
+                    PageLookup::Tombstone => Ok(RunLookup::Tombstone),
+                    PageLookup::AbsentInRange => Ok(RunLookup::Absent(AbsenceReason::AbsentInPage)),
+                    PageLookup::OutOfRange => Err(Error::Corrupt),
+                }
+            }
+        }
+    }
+
+    /// Run-wide `lower_bound` returning the smallest entry (coin or tombstone) with `key >= target`.
+    #[total]
+    pub fn lower_bound(
+        &self,
+        expected: &RunIdentity,
+        target: &OutPoint,
+    ) -> Result<RunLowerBound<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.index.locate_lower_bound(expected, target)? {
+            IndexLowerBound::Absent(reason) => Ok(RunLowerBound::Absent(reason)),
+            IndexLowerBound::Page { entry, in_gap } => {
+                let page = self.open_page(expected, &entry)?;
+                let expect = PageExpectation::from_index_entry(*expected, &entry);
+                match page.lower_bound(&expect, target)? {
+                    LowerBound::BeforeStart(ev) => {
+                        if !in_gap {
+                            return Err(Error::Corrupt);
+                        }
+                        Ok(RunLowerBound::Entry(ev))
+                    }
+                    LowerBound::InRange(ev) => {
+                        if in_gap {
+                            return Err(Error::Corrupt);
+                        }
+                        Ok(RunLowerBound::Entry(ev))
+                    }
+                    LowerBound::PastEnd => Err(Error::Corrupt),
+                }
+            }
+        }
+    }
+
+    /// Find the lowest-indexed live coin outpoint for `txid` with `index >= start_index`
+    /// for BIP30 duplicate-txid checks, skipping tombstones even across page boundaries.
+    #[total]
+    pub fn next_live_outpoint_for_txid(
+        &self,
+        expected: &RunIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let start_entry = match self.index.locate_txid_lower_bound(expected, txid, start_index)? {
+            IndexLowerBound::Absent(_) => return Ok(None),
+            IndexLowerBound::Page { entry, .. } => entry,
+        };
+        let start_page = start_entry.page_no as usize;
+        let total_pages = self.index.page_count();
+        let rem_pages = checked_sub_usize(total_pages, start_page, Error::Corrupt)?;
+        let target = OutPoint::new(*txid, start_index);
+
+        for step in 0..rem_pages {
+            let page_idx = checked_add_usize(start_page, step, Error::Corrupt)?;
+            let cur_entry = self.index.entry_at(page_idx)?;
+            if txid_gap_skippable(cur_entry.min_key.txid > *txid) {
+                return Ok(None);
+            }
+            let page = self.open_page(expected, &cur_entry)?;
+            let expect = PageExpectation::from_index_entry(*expected, &cur_entry);
+            let start_slot = if step == 0 {
+                page.lower_bound_index(&expect, &target)?
+            } else {
+                0
+            };
+            let count = page.entry_count();
+            let rem_entries = checked_sub_usize(count, start_slot, Error::Corrupt)?;
+            for offset in 0..rem_entries {
+                let slot = checked_add_usize(start_slot, offset, Error::Corrupt)?;
+                let ev = page.entry_at(slot)?;
+                if ev.outpoint.txid != *txid {
+                    return Ok(None);
+                }
+                match ev.kind {
+                    EntryKind::Coin(_) => return Ok(Some(ev.outpoint)),
+                    EntryKind::Tombstone => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<'a> UtxoView for RunView<'a> {
+    #[total]
+    fn generation(&self) -> u64 {
+        self.expected.generation
+    }
+
+    #[total]
+    fn totals(&self) -> UtxoTotals {
+        UtxoTotals {
+            count: self.index.header().total_live,
+            total_value: self.index.header().total_live_value,
+        }
+    }
+
+    #[total]
+    fn get_coin(&self, outpoint: &OutPoint) -> Result<Option<Coin>, Error> {
+        match self.get(&self.expected, outpoint)? {
+            RunLookup::Coin(view) => Ok(Some(view.to_coin()?)),
+            RunLookup::Tombstone | RunLookup::Absent(_) => Ok(None),
+        }
+    }
+
+    #[total]
+    fn next_outpoint_for_txid(
+        &self,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error> {
+        self.next_live_outpoint_for_txid(&self.expected, txid, start_index)
+    }
+}

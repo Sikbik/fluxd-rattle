@@ -1,0 +1,412 @@
+//! Validated multi-layer disk opening and bounded O(K) K-way cursor merge
+//! primitives over `coinfile::DiskRun` and `coinfile::DiskRunCursor`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinfile::{DiskRun, DiskRunCursor, OwnedEntry, RunPaths};
+use coinpage::{EntryKind, MIN_INDEX_BYTES, compare_outpoint};
+use outcome::Error;
+use utxo::OutPoint;
+
+use crate::rules::{
+    LayerDescriptor, LayerLimits, SnapshotIdentity, check_aggregate_index_bytes,
+    check_layer_continuity, check_layer_membership, check_layer_order_pair, check_manifest_binding,
+    check_receipt_consistency, check_stack_coverage, checked_add_u64, checked_sub_u64,
+    checked_sub_usize, min_usize, paths_disjoint,
+};
+
+/// One opened, receipt-verified immutable disk run layer inside a `DiskSnapshot`.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct OpenedLayer {
+    pub(crate) paths: RunPaths,
+    pub(crate) run: DiskRun,
+    pub(crate) base_generation: u64,
+}
+
+/// Validated stack of opened immutable disk runs ready for `DiskSnapshot` or totals recompute.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct ValidatedLayers {
+    pub(crate) layers: Vec<OpenedLayer>,
+    pub(crate) resident_index_bytes: usize,
+    pub(crate) total_input_entries: u64,
+    pub(crate) min_live: u64,
+    pub(crate) max_live: u64,
+    pub(crate) min_live_value: u64,
+    pub(crate) max_live_value: u64,
+}
+
+/// One resolved owned entry yielded by a K-way disk cursor merge step.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub(crate) struct MergedOwned {
+    pub(crate) entry: OwnedEntry,
+    pub(crate) shadowed: u64,
+}
+
+/// Zero-copy key and value summary yielded by a K-way disk cursor merge step
+/// (avoids copying script bytes during BIP30 txid scans and totals recompute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MergedMeta {
+    pub(crate) outpoint: OutPoint,
+    pub(crate) coin_value: Option<i64>,
+    pub(crate) shadowed: u64,
+}
+
+#[unconfined]
+fn reserve_opened_layers(out: &mut Vec<OpenedLayer>, additional: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[unconfined]
+fn push_opened_layer(out: &mut Vec<OpenedLayer>, layer: OpenedLayer) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(layer) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn reserve_cursors<'a>(
+    out: &mut Vec<DiskRunCursor<'a>>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn push_cursor<'a>(
+    out: &mut Vec<DiskRunCursor<'a>>,
+    cursor: DiskRunCursor<'a>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(cursor) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+/// Validate manifest metadata, branch/generation/run-ID pins, gap-free continuity,
+/// receipt self-consistency and aggregate index budget, then open each backing
+/// `coinfile::DiskRun` on disk without loading any coin pages.
+#[unconfined]
+pub(crate) fn open_validated_layers(
+    expected: &SnapshotIdentity,
+    manifest_identity: &SnapshotIdentity,
+    descriptors: &[LayerDescriptor],
+    limits: LayerLimits,
+) -> Result<ValidatedLayers, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_manifest_binding(
+        manifest_identity.is_mainnet(),
+        expected.is_mainnet(),
+        manifest_identity.is_branch_nonzero(),
+        expected.is_branch_nonzero(),
+        manifest_identity.branch == expected.branch,
+        manifest_identity.generation,
+        expected.generation,
+    )?;
+    if descriptors.len() > limits.max_runs {
+        return Err(Error::Limit);
+    }
+
+    // Phase 1: pre-validate every manifest descriptor, ordering, continuity,
+    // path disjointness and aggregate index byte budget before opening any file.
+    let mut planned_index_bytes: usize = 0;
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+
+    for i in 0..descriptors.len() {
+        let Some(cur) = descriptors.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let cur_id = cur.identity();
+        check_layer_membership(
+            cur_id.is_mainnet(),
+            manifest_identity.is_mainnet(),
+            cur.branch != [0u8; 32],
+            cur.branch == manifest_identity.branch,
+            cur.base_generation,
+            cur_id.generation,
+            manifest_identity.generation,
+        )?;
+        if i == 0 {
+            newest_gen = cur_id.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev) = descriptors.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_layer_continuity(prev.base_generation, cur_id.generation)?;
+        }
+        oldest_base_gen = cur.base_generation;
+
+        for prev_idx in 0..i {
+            let Some(prev) = descriptors.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.identity();
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                cur_id.generation,
+                cur_id.run_id,
+            )?;
+            if !paths_disjoint(&prev.paths, &cur.paths) {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        check_receipt_consistency(&cur.receipt, limits.max_index_bytes)?;
+        planned_index_bytes = check_aggregate_index_bytes(
+            planned_index_bytes,
+            cur.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+    }
+
+    check_stack_coverage(
+        descriptors.len(),
+        manifest_identity.generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+
+    // Phase 2: open each DiskRun pinned to its receipt expectation and bounded
+    // by the remaining aggregate resident index budget (zero coin pages read).
+    let mut opened = Vec::new();
+    reserve_opened_layers(&mut opened, descriptors.len())?;
+
+    let mut used_index_bytes: usize = 0;
+    let mut total_input_entries: u64 = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..descriptors.len() {
+        let Some(desc) = descriptors.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let rem_budget = checked_sub_usize(limits.max_total_index_bytes, used_index_bytes, Error::Limit)?;
+        let open_index_cap = min_usize(limits.max_index_bytes, rem_budget);
+        if open_index_cap < MIN_INDEX_BYTES {
+            return Err(Error::Limit);
+        }
+
+        let disk_run = DiskRun::open_checked(
+            &desc.paths,
+            desc.receipt.expectation(),
+            limits.max_page_bytes,
+            open_index_cap,
+        )?;
+        if disk_run.receipt() != desc.receipt {
+            return Err(Error::Corrupt);
+        }
+        used_index_bytes = check_aggregate_index_bytes(
+            used_index_bytes,
+            disk_run.index_file_bytes(),
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+
+        let hdr = disk_run.index_header();
+        let live_val_u64 = match u64::try_from(hdr.total_live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if i == 0 {
+            min_live = hdr.total_live;
+            min_live_value = live_val_u64;
+        }
+        total_input_entries =
+            checked_add_u64(total_input_entries, hdr.total_entries, Error::Corrupt)?;
+        max_live = checked_add_u64(max_live, hdr.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+
+        push_opened_layer(
+            &mut opened,
+            OpenedLayer {
+                paths: desc.paths.clone(),
+                run: disk_run,
+                base_generation: desc.base_generation,
+            },
+        )?;
+    }
+
+    if used_index_bytes != planned_index_bytes {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(ValidatedLayers {
+        layers: opened,
+        resident_index_bytes: used_index_bytes,
+        total_input_entries,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    })
+}
+
+#[total]
+pub(crate) fn has_active_cursor(cursors: &[DiskRunCursor<'_>]) -> bool {
+    for i in 0..cursors.len() {
+        if let Some(cursor) = cursors.get(i) {
+            if cursor.is_active() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find the smallest canonical `OutPoint` currently positioned across newest-to-oldest
+/// cursors. Ties keep the lowest layer index (newest run wins).
+#[total]
+pub(crate) fn find_min_cursor(
+    cursors: &[DiskRunCursor<'_>],
+) -> Result<Option<(usize, OutPoint)>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut best: Option<(usize, OutPoint)> = None;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(key) = cursor.current_key()? {
+            match best {
+                None => {
+                    best = Some((layer, key));
+                }
+                Some((_, cur_best)) => {
+                    if compare_outpoint(&key, &cur_best).is_lt() {
+                        best = Some((layer, key));
+                    }
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Advance every cursor positioned on `winner_key`, returning the number of
+/// shadowed older duplicates (`matched - 1`).
+#[unconfined]
+pub(crate) fn advance_matching_cursors(
+    cursors: &mut [DiskRunCursor<'_>],
+    winner_key: &OutPoint,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut matched: u64 = 0;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get_mut(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(key) = cursor.current_key()? {
+            if key == *winner_key {
+                cursor.advance()?;
+                matched = checked_add_u64(matched, 1, Error::Corrupt)?;
+            }
+        }
+    }
+    if matched == 0 {
+        return Err(Error::Corrupt);
+    }
+    checked_sub_u64(matched, 1, Error::Corrupt)
+}
+
+/// Resolve and materialize the next minimum canonical `OutPoint` across newest-to-oldest
+/// disk cursors, advancing every cursor holding that key in lockstep.
+#[unconfined]
+pub(crate) fn merge_next_owned(
+    cursors: &mut Vec<DiskRunCursor<'_>>,
+    last_key: &mut Option<OutPoint>,
+) -> Result<Option<MergedOwned>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some((winner_layer, winner_key)) = find_min_cursor(cursors.as_slice())? else {
+        return Ok(None);
+    };
+    if let Some(prev) = *last_key {
+        if !compare_outpoint(&prev, &winner_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let entry = {
+        let Some(cursor) = cursors.as_slice().get(winner_layer) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(owned) = cursor.current_owned()? else {
+            return Err(Error::Corrupt);
+        };
+        if owned.outpoint != winner_key {
+            return Err(Error::Corrupt);
+        }
+        owned
+    };
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), &winner_key)?;
+    *last_key = Some(winner_key);
+    Ok(Some(MergedOwned { entry, shadowed }))
+}
+
+/// Resolve the next minimum canonical `OutPoint` and optional coin value without
+/// allocating script bytes, advancing every cursor holding that key in lockstep.
+#[unconfined]
+pub(crate) fn merge_next_meta(
+    cursors: &mut Vec<DiskRunCursor<'_>>,
+    last_key: &mut Option<OutPoint>,
+) -> Result<Option<MergedMeta>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some((winner_layer, winner_key)) = find_min_cursor(cursors.as_slice())? else {
+        return Ok(None);
+    };
+    if let Some(prev) = *last_key {
+        if !compare_outpoint(&prev, &winner_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let coin_value = {
+        let Some(cursor) = cursors.as_slice().get(winner_layer) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(ev) = cursor.current_view()? else {
+            return Err(Error::Corrupt);
+        };
+        if ev.outpoint != winner_key {
+            return Err(Error::Corrupt);
+        }
+        match ev.kind {
+            EntryKind::Coin(coin) => Some(coin.value),
+            EntryKind::Tombstone => None,
+        }
+    };
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), &winner_key)?;
+    *last_key = Some(winner_key);
+    Ok(Some(MergedMeta {
+        outpoint: winner_key,
+        coin_value,
+        shadowed,
+    }))
+}

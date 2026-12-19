@@ -1,0 +1,1077 @@
+//! Bounded immutable sorted mainnet coin/tombstone page builder and zero-copy reader.
+//!
+//! Layout for format version 1:
+//!   header[128]      = magic("FLXP") | version(u16=1) | flags(u16=0) | network[4] |
+//!                      run_id(u64) | generation(u64) | page_no(u32) | entry_count(u32) |
+//!                      live_count(u32) | tombstone_count(u32) | live_value(u64) |
+//!                      entries_bytes(u32) | min_key(36) | max_key(36)
+//!   entries[len]     = strictly ascending `utxo::OutPoint` entries (numeric `vout` order):
+//!                      txid[32] | index(u32 LE) | tag(u8: 0=tombstone, 1=coin, 2=coinbase) |
+//!                      [coin: CompactSize(value) | CompactSize(height) |
+//!                       CompactSize(script_len) | script[script_len]]
+//!   dir[4 * count]   = little-endian `u32` relative start offset of each entry in `entries`
+//!   checksum[32]     = `digest::sha256d` over all preceding bytes of this page
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::cmp::Ordering;
+
+use outcome::Error;
+use utxo::{Coin, OutPoint};
+
+use crate::format::{
+    CHECKSUM_BYTES, CoinView, DIR_ENTRY_BYTES, EncodedPage, EntryKind, EntryView, FLAGS_NONE,
+    FORMAT_VERSION, LowerBound, MAX_ENTRIES_PER_PAGE, MAX_PAGE_BYTES, MAX_SCRIPT_SIZE,
+    MIN_ENTRY_BYTES, MIN_PAGE_BYTES, PAGE_HEADER_BYTES, PAGE_MAGIC, PageExpectation, PageHeader,
+    PageIdentity, PageIndexEntry, PageLookup, RunIdentity, check_magic_prefix, check_page_counts,
+    check_page_identity_match, check_version_flags, checked_add_live_value, checked_add_u32,
+    checked_add_usize, checked_mul_usize, checked_sub_usize, classify_committed_error,
+    coin_entry_encoded_len, compare_outpoint, decode_entry_tag, encode_entry_tag, extend_bytes,
+    in_key_range, page_encoded_len, push_byte, push_u32, put_compact_checked, read_compact,
+    read_count, read_outpoint, read_u16, read_u32, read_u64, read_u8, reserve_bytes,
+    reserve_u32s, take,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryPlan {
+    encoded_len: usize,
+    is_live: bool,
+    new_live_value: i64,
+}
+
+/// Bounded builder for one immutable, checksummed sorted mainnet coin/tombstone page.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PageBuilder {
+    identity: PageIdentity,
+    max_page_bytes: usize,
+    max_entries: usize,
+    max_script_bytes: usize,
+    entries_buf: Vec<u8>,
+    offsets: Vec<u32>,
+    min_key: Option<OutPoint>,
+    max_key: Option<OutPoint>,
+    live_count: u32,
+    tombstone_count: u32,
+    live_value: i64,
+}
+
+impl PageBuilder {
+    /// Start an empty bounded page builder for one mainnet page identity.
+    #[total]
+    pub fn new(
+        identity: PageIdentity,
+        max_page_bytes: usize,
+        max_entries: usize,
+        max_script_bytes: usize,
+    ) -> Result<PageBuilder, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if !identity.run.is_mainnet() {
+            return Err(Error::Unsupported);
+        }
+        if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+            return Err(Error::Limit);
+        }
+        if max_entries == 0 || max_entries > MAX_ENTRIES_PER_PAGE {
+            return Err(Error::Limit);
+        }
+        if max_script_bytes > MAX_SCRIPT_SIZE {
+            return Err(Error::Limit);
+        }
+        Ok(PageBuilder {
+            identity,
+            max_page_bytes,
+            max_entries,
+            max_script_bytes,
+            entries_buf: Vec::new(),
+            offsets: Vec::new(),
+            min_key: None,
+            max_key: None,
+            live_count: 0,
+            tombstone_count: 0,
+            live_value: 0,
+        })
+    }
+
+    #[total]
+    pub fn identity(&self) -> PageIdentity {
+        self.identity
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+
+    #[total]
+    pub fn entry_count(&self) -> usize {
+        self.offsets.len()
+    }
+
+    #[total]
+    pub fn live_count(&self) -> u32 {
+        self.live_count
+    }
+
+    #[total]
+    pub fn tombstone_count(&self) -> u32 {
+        self.tombstone_count
+    }
+
+    #[total]
+    pub fn live_value(&self) -> i64 {
+        self.live_value
+    }
+
+    #[total]
+    pub fn min_key(&self) -> Option<OutPoint> {
+        self.min_key
+    }
+
+    #[total]
+    pub fn max_key(&self) -> Option<OutPoint> {
+        self.max_key
+    }
+
+    #[total]
+    pub fn entries_bytes(&self) -> usize {
+        self.entries_buf.len()
+    }
+
+    /// Exact encoded page length if finished now (`0` while empty).
+    #[total]
+    pub fn encoded_bytes_if_finished(&self) -> usize {
+        if self.offsets.is_empty() {
+            return 0;
+        }
+        match page_encoded_len(self.entries_buf.len(), self.offsets.len(), self.max_page_bytes) {
+            Ok(total) => total,
+            Err(_) => self.max_page_bytes,
+        }
+    }
+
+    #[total]
+    pub(crate) fn projected_encoded_bytes(&self, next_entry_len: usize) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let next_count = checked_add_usize(self.offsets.len(), 1, Error::Limit)?;
+        if next_count > self.max_entries {
+            return Err(Error::Limit);
+        }
+        let next_entries = checked_add_usize(self.entries_buf.len(), next_entry_len, Error::Limit)?;
+        page_encoded_len(next_entries, next_count, self.max_page_bytes)
+    }
+
+    #[total]
+    pub(crate) fn can_fit_within(
+        &self,
+        next_entry_len: usize,
+        byte_ceiling: usize,
+    ) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let next_count = match self.offsets.len().checked_add(1) {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        if next_count > self.max_entries {
+            return Ok(false);
+        }
+        let next_entries = match self.entries_buf.len().checked_add(next_entry_len) {
+            Some(b) => b,
+            None => return Ok(false),
+        };
+        let cap = if byte_ceiling < self.max_page_bytes {
+            byte_ceiling
+        } else {
+            self.max_page_bytes
+        };
+        match page_encoded_len(next_entries, next_count, cap) {
+            Ok(_) => Ok(true),
+            Err(Error::Limit) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[total]
+    fn plan_entry(&self, entry: EntryView<'_>) -> Result<EntryPlan, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if entry.outpoint.is_null() {
+            return Err(Error::Malformed);
+        }
+        if let Some(prev) = self.max_key {
+            if !compare_outpoint(&prev, &entry.outpoint).is_lt() {
+                return Err(Error::Malformed);
+            }
+        }
+        match entry.kind {
+            EntryKind::Tombstone => Ok(EntryPlan {
+                encoded_len: MIN_ENTRY_BYTES,
+                is_live: false,
+                new_live_value: self.live_value,
+            }),
+            EntryKind::Coin(coin) => {
+                if !utxo::money_range(coin.value) {
+                    return Err(Error::Malformed);
+                }
+                let raw_val = match u64::try_from(coin.value) {
+                    Ok(v) => v,
+                    Err(_) => return Err(Error::Malformed),
+                };
+                if coin.height == 0 {
+                    return Err(Error::Malformed);
+                }
+                if coin.script_pubkey.len() > self.max_script_bytes {
+                    return Err(Error::Limit);
+                }
+                if utxo::is_unspendable_script(coin.script_pubkey) {
+                    return Err(Error::Malformed);
+                }
+                let encoded_len =
+                    coin_entry_encoded_len(raw_val, coin.height, coin.script_pubkey.len())?;
+                let new_live_value = checked_add_live_value(self.live_value, coin.value, false)?;
+                Ok(EntryPlan {
+                    encoded_len,
+                    is_live: true,
+                    new_live_value,
+                })
+            }
+        }
+    }
+
+    /// Append one strictly ascending entry (`Coin` or `Tombstone`) to this page.
+    /// Leaves the builder unchanged on any error.
+    #[total]
+    pub fn push_entry(&mut self, entry: EntryView<'_>) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let plan = self.plan_entry(entry)?;
+        let next_count = checked_add_usize(self.offsets.len(), 1, Error::Limit)?;
+        if next_count > self.max_entries {
+            return Err(Error::Limit);
+        }
+        if u32::try_from(next_count).is_err() {
+            return Err(Error::Limit);
+        }
+        let next_entries_bytes =
+            checked_add_usize(self.entries_buf.len(), plan.encoded_len, Error::Limit)?;
+        let _ = page_encoded_len(next_entries_bytes, next_count, self.max_page_bytes)?;
+        let offset_u32 = match u32::try_from(self.entries_buf.len()) {
+            Ok(off) => off,
+            Err(_) => return Err(Error::Limit),
+        };
+        let next_live = if plan.is_live {
+            checked_add_u32(self.live_count, 1, Error::Limit)?
+        } else {
+            self.live_count
+        };
+        let next_tomb = if plan.is_live {
+            self.tombstone_count
+        } else {
+            checked_add_u32(self.tombstone_count, 1, Error::Limit)?
+        };
+
+        reserve_bytes(&mut self.entries_buf, plan.encoded_len)?;
+        reserve_u32s(&mut self.offsets, 1)?;
+
+        let start_len = self.entries_buf.len();
+        if let Err(err) = write_entry_bytes(&mut self.entries_buf, entry) {
+            self.entries_buf.truncate(start_len);
+            return Err(err);
+        }
+        if self.entries_buf.len() != next_entries_bytes {
+            self.entries_buf.truncate(start_len);
+            return Err(Error::Corrupt);
+        }
+        if let Err(err) = push_u32(&mut self.offsets, offset_u32) {
+            self.entries_buf.truncate(start_len);
+            return Err(err);
+        }
+        if self.min_key.is_none() {
+            self.min_key = Some(entry.outpoint);
+        }
+        self.max_key = Some(entry.outpoint);
+        self.live_count = next_live;
+        self.tombstone_count = next_tomb;
+        self.live_value = plan.new_live_value;
+        Ok(())
+    }
+
+    #[total]
+    pub fn push_coin(&mut self, outpoint: OutPoint, coin: &Coin) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_coin_view(outpoint, CoinView::from_coin(coin))
+    }
+
+    #[total]
+    pub fn push_coin_view(&mut self, outpoint: OutPoint, coin: CoinView<'_>) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Coin(coin),
+        })
+    }
+
+    #[total]
+    pub fn push_tombstone(&mut self, outpoint: OutPoint) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Tombstone,
+        })
+    }
+
+    /// Encode the buffered entries into a checksummed immutable `EncodedPage`
+    /// without mutating this builder.
+    #[total]
+    pub fn encode_snapshot(&self) -> Result<EncodedPage, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (Some(min_key), Some(max_key)) = (self.min_key, self.max_key) else {
+            return Err(Error::Malformed);
+        };
+        let count_usize = self.offsets.len();
+        let total_len = page_encoded_len(self.entries_buf.len(), count_usize, self.max_page_bytes)?;
+        let entry_count = match u32::try_from(count_usize) {
+            Ok(n) => n,
+            Err(_) => return Err(Error::Limit),
+        };
+        let entries_bytes = match u32::try_from(self.entries_buf.len()) {
+            Ok(n) => n,
+            Err(_) => return Err(Error::Limit),
+        };
+        check_page_counts(entry_count, self.live_count, self.tombstone_count)?;
+        let live_value_u64 = match u64::try_from(self.live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+
+        let header = PageHeader {
+            version: FORMAT_VERSION,
+            identity: self.identity,
+            entry_count,
+            live_count: self.live_count,
+            tombstone_count: self.tombstone_count,
+            live_value: self.live_value,
+            entries_bytes,
+            min_key,
+            max_key,
+        };
+
+        let mut out = Vec::new();
+        reserve_bytes(&mut out, total_len)?;
+        write_page_header(&mut out, &header, live_value_u64)?;
+        if out.len() != PAGE_HEADER_BYTES {
+            return Err(Error::Corrupt);
+        }
+        extend_bytes(&mut out, self.entries_buf.as_slice())?;
+        for &offset in self.offsets.iter() {
+            extend_bytes(&mut out, offset.to_le_bytes().as_slice())?;
+        }
+        let covered_expected = checked_sub_usize(total_len, CHECKSUM_BYTES, Error::Corrupt)?;
+        if out.len() != covered_expected {
+            return Err(Error::Corrupt);
+        }
+        let checksum = digest::sha256d(out.as_slice());
+        extend_bytes(&mut out, checksum.as_slice())?;
+        if out.len() != total_len {
+            return Err(Error::Corrupt);
+        }
+        Ok(EncodedPage {
+            header,
+            checksum,
+            bytes: out,
+        })
+    }
+
+    /// Consume this builder and produce the checksummed immutable `EncodedPage`.
+    #[total]
+    pub fn finish(self) -> Result<EncodedPage, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.encode_snapshot()
+    }
+}
+
+#[total]
+fn write_entry_bytes(out: &mut Vec<u8>, entry: EntryView<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    extend_bytes(out, entry.outpoint.txid.as_slice())?;
+    extend_bytes(out, entry.outpoint.index.to_le_bytes().as_slice())?;
+    match entry.kind {
+        EntryKind::Tombstone => push_byte(out, encode_entry_tag(None)),
+        EntryKind::Coin(coin) => {
+            let raw_val = match u64::try_from(coin.value) {
+                Ok(v) => v,
+                Err(_) => return Err(Error::Malformed),
+            };
+            push_byte(out, encode_entry_tag(Some(coin.coinbase)))?;
+            put_compact_checked(out, raw_val)?;
+            put_compact_checked(out, coin.height as u64)?;
+            put_compact_checked(out, coin.script_pubkey.len() as u64)?;
+            extend_bytes(out, coin.script_pubkey)
+        }
+    }
+}
+
+#[total]
+fn write_page_header(
+    out: &mut Vec<u8>,
+    header: &PageHeader,
+    live_value_u64: u64,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    extend_bytes(out, PAGE_MAGIC.as_slice())?;
+    extend_bytes(out, header.version.to_le_bytes().as_slice())?;
+    extend_bytes(out, FLAGS_NONE.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.identity.run.network.as_slice())?;
+    extend_bytes(out, header.identity.run.run_id.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.identity.run.generation.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.identity.page_no.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.entry_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.live_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.tombstone_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, live_value_u64.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.entries_bytes.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.min_key.txid.as_slice())?;
+    extend_bytes(out, header.min_key.index.to_le_bytes().as_slice())?;
+    extend_bytes(out, header.max_key.txid.as_slice())?;
+    extend_bytes(out, header.max_key.index.to_le_bytes().as_slice())
+}
+
+// ---- Zero-copy checksum-verified immutable page view
+
+/// Zero-copy view of one checksum-verified, structurally validated immutable coin page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageView<'a> {
+    bytes: &'a [u8],
+    header: PageHeader,
+    checksum: [u8; 32],
+    entries_end: usize,
+    dir_end: usize,
+}
+
+impl<'a> PageView<'a> {
+    /// Open and fully verify one immutable coin page against an explicit identity,
+    /// generation, optional range and optional checksum expectation.
+    ///
+    /// Checksum verification runs before version and field inspection so damaged
+    /// header bytes report `Corrupt` while intact future formats report `Unsupported`.
+    #[total]
+    pub fn open_checked(
+        bytes: &'a [u8],
+        expect: &PageExpectation,
+        max_page_bytes: usize,
+    ) -> Result<PageView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+            return Err(Error::Limit);
+        }
+        if bytes.len() > max_page_bytes {
+            return Err(Error::Limit);
+        }
+        check_magic_prefix(bytes, &PAGE_MAGIC, MIN_PAGE_BYTES)?;
+
+        let covered_len = checked_sub_usize(bytes.len(), CHECKSUM_BYTES, Error::Corrupt)?;
+        let Some((covered, tail_check)) = bytes.split_at_checked(covered_len) else {
+            return Err(Error::Corrupt);
+        };
+        let computed = digest::sha256d(covered);
+        if computed.as_slice() != tail_check {
+            return Err(Error::Corrupt);
+        }
+
+        let header = parse_page_header(covered)?;
+        verify_header_against_expectation(&header, &computed, expect)?;
+
+        let entries_len = header.entries_bytes as usize;
+        let count_usize = header.entry_count as usize;
+        let expected_total = match page_encoded_len(entries_len, count_usize, max_page_bytes) {
+            Ok(total) => total,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if expected_total != bytes.len() {
+            return Err(Error::Corrupt);
+        }
+
+        let entries_end = checked_add_usize(PAGE_HEADER_BYTES, entries_len, Error::Corrupt)?;
+        let dir_bytes = checked_mul_usize(count_usize, DIR_ENTRY_BYTES, Error::Corrupt)?;
+        let dir_end = checked_add_usize(entries_end, dir_bytes, Error::Corrupt)?;
+        if dir_end != covered_len {
+            return Err(Error::Corrupt);
+        }
+
+        let Some(entries_slice) = bytes.get(PAGE_HEADER_BYTES..entries_end) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(dir_slice) = bytes.get(entries_end..dir_end) else {
+            return Err(Error::Corrupt);
+        };
+        verify_page_entries(entries_slice, dir_slice, &header)?;
+
+        Ok(PageView {
+            bytes,
+            header,
+            checksum: computed,
+            entries_end,
+            dir_end,
+        })
+    }
+
+    /// Open and verify a page against its committed `PageIndexEntry`, enforcing exact
+    /// byte length, SHA256d checksum, identity, generation, range and counters.
+    #[total]
+    pub fn open_for_index_entry(
+        bytes: &'a [u8],
+        run: RunIdentity,
+        entry: &PageIndexEntry,
+        max_page_bytes: usize,
+    ) -> Result<PageView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+            return Err(Error::Limit);
+        }
+        if bytes.len() > max_page_bytes {
+            return Err(Error::Limit);
+        }
+        if bytes.len() != (entry.byte_len as usize) {
+            return Err(Error::Corrupt);
+        }
+        let expect = PageExpectation::from_index_entry(run, entry);
+        let view = PageView::open_checked(bytes, &expect, max_page_bytes)?;
+        if view.header.entry_count != entry.entry_count
+            || view.header.live_count != entry.live_count
+            || view.header.tombstone_count != entry.tombstone_count
+            || view.header.live_value != entry.live_value
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(view)
+    }
+
+    #[total]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[total]
+    pub fn header(&self) -> PageHeader {
+        self.header
+    }
+
+    #[total]
+    pub fn identity(&self) -> PageIdentity {
+        self.header.identity
+    }
+
+    #[total]
+    pub fn checksum(&self) -> [u8; 32] {
+        self.checksum
+    }
+
+    #[total]
+    pub fn entry_count(&self) -> usize {
+        self.header.entry_count as usize
+    }
+
+    #[total]
+    pub fn live_count(&self) -> u32 {
+        self.header.live_count
+    }
+
+    #[total]
+    pub fn tombstone_count(&self) -> u32 {
+        self.header.tombstone_count
+    }
+
+    #[total]
+    pub fn live_value(&self) -> i64 {
+        self.header.live_value
+    }
+
+    #[total]
+    pub fn min_key(&self) -> OutPoint {
+        self.header.min_key
+    }
+
+    #[total]
+    pub fn max_key(&self) -> OutPoint {
+        self.header.max_key
+    }
+
+    /// Re-verify explicit identity, generation, range and checksum expectations
+    /// before trusting cached lookups or declaring absence.
+    #[total]
+    pub fn verify_expectation(&self, expect: &PageExpectation) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        verify_header_against_expectation(&self.header, &self.checksum, expect)
+    }
+
+    #[total]
+    fn entries_slice(&self) -> Result<&'a [u8], Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.bytes.get(PAGE_HEADER_BYTES..self.entries_end) {
+            Some(slice) => Ok(slice),
+            None => Err(Error::Corrupt),
+        }
+    }
+
+    #[total]
+    fn dir_slice(&self) -> Result<&'a [u8], Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.bytes.get(self.entries_end..self.dir_end) {
+            Some(slice) => Ok(slice),
+            None => Err(Error::Corrupt),
+        }
+    }
+
+    /// Zero-copy read of only the `OutPoint` key at slot `slot_index`.
+    #[total]
+    pub fn key_at(&self, slot_index: usize) -> Result<OutPoint, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if slot_index >= self.entry_count() {
+            return Err(Error::Corrupt);
+        }
+        let entries = self.entries_slice()?;
+        let dir = self.dir_slice()?;
+        let mut cursor = read_dir_offset(dir, slot_index)?;
+        match read_outpoint(entries, &mut cursor) {
+            Ok(key) => Ok(key),
+            Err(err) => Err(classify_committed_error(err)),
+        }
+    }
+
+    /// Zero-copy decode of entry `slot_index` (`0..self.entry_count()`).
+    #[total]
+    pub fn entry_at(&self, slot_index: usize) -> Result<EntryView<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.entry_count();
+        if slot_index >= count {
+            return Err(Error::Corrupt);
+        }
+        let entries = self.entries_slice()?;
+        let dir = self.dir_slice()?;
+        let start = read_dir_offset(dir, slot_index)?;
+        let next_slot = checked_add_usize(slot_index, 1, Error::Corrupt)?;
+        let end = if next_slot < count {
+            read_dir_offset(dir, next_slot)?
+        } else {
+            entries.len()
+        };
+        if start > end || end > entries.len() {
+            return Err(Error::Corrupt);
+        }
+        let Some(entry_slice) = entries.get(start..end) else {
+            return Err(Error::Corrupt);
+        };
+        let mut pos: usize = 0;
+        let entry = decode_entry_view(entry_slice, &mut pos)?;
+        if pos != entry_slice.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(entry)
+    }
+
+    /// Exact point lookup for `key` after explicit identity, generation and range checks.
+    ///
+    /// Returns `OutOfRange` whenever `key` falls outside `[min_key, max_key]`, so a
+    /// single page never reports false absence for keys belonging to other pages.
+    #[total]
+    pub fn lookup(
+        &self,
+        expect: &PageExpectation,
+        key: &OutPoint,
+    ) -> Result<PageLookup<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_expectation(expect)?;
+        let ge_min = !compare_outpoint(key, &self.header.min_key).is_lt();
+        let le_max = !compare_outpoint(key, &self.header.max_key).is_gt();
+        if !in_key_range(ge_min, le_max) {
+            return Ok(PageLookup::OutOfRange);
+        }
+
+        let count = self.entry_count();
+        let mut lo: usize = 0;
+        let mut hi: usize = count;
+        for _ in 0..33 {
+            if lo >= hi {
+                break;
+            }
+            let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+            let half = span >> 1;
+            let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+            let mid_key = self.key_at(mid)?;
+            match compare_outpoint(&mid_key, key) {
+                Ordering::Equal => {
+                    let entry = self.entry_at(mid)?;
+                    return match entry.kind {
+                        EntryKind::Coin(coin) => Ok(PageLookup::Coin(coin)),
+                        EntryKind::Tombstone => Ok(PageLookup::Tombstone),
+                    };
+                }
+                Ordering::Less => {
+                    lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+                }
+                Ordering::Greater => {
+                    hi = mid;
+                }
+            }
+        }
+        if lo < hi {
+            return Err(Error::Corrupt);
+        }
+        Ok(PageLookup::AbsentInRange)
+    }
+
+    /// Binary search for the smallest slot index `i` in `0..=entry_count()` whose key is `>= target`.
+    #[total]
+    pub fn lower_bound_index(
+        &self,
+        expect: &PageExpectation,
+        target: &OutPoint,
+    ) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_expectation(expect)?;
+        self.lower_bound_index_inner(target)
+    }
+
+    /// Lower-bound lookup returning the smallest entry (coin or tombstone) with `key >= target`,
+    /// explicitly distinguishing `BeforeStart`, `InRange`, and `PastEnd`.
+    #[total]
+    pub fn lower_bound(
+        &self,
+        expect: &PageExpectation,
+        target: &OutPoint,
+    ) -> Result<LowerBound<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_expectation(expect)?;
+        if compare_outpoint(target, &self.header.max_key).is_gt() {
+            return Ok(LowerBound::PastEnd);
+        }
+        if compare_outpoint(target, &self.header.min_key).is_lt() {
+            let first = self.entry_at(0)?;
+            return Ok(LowerBound::BeforeStart(first));
+        }
+        let idx = self.lower_bound_index_inner(target)?;
+        let entry = self.entry_at(idx)?;
+        if compare_outpoint(&entry.outpoint, target).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        Ok(LowerBound::InRange(entry))
+    }
+
+    #[total]
+    fn lower_bound_index_inner(&self, target: &OutPoint) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.entry_count();
+        let mut lo: usize = 0;
+        let mut hi: usize = count;
+        for _ in 0..33 {
+            if lo >= hi {
+                break;
+            }
+            let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+            let half = span >> 1;
+            let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+            let mid_key = self.key_at(mid)?;
+            if compare_outpoint(&mid_key, target).is_lt() {
+                lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < hi || lo > count {
+            return Err(Error::Corrupt);
+        }
+        Ok(lo)
+    }
+}
+
+#[total]
+fn parse_page_header(covered: &[u8]) -> Result<PageHeader, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut cursor: usize = 0;
+    let magic = match take(covered, &mut cursor, 4) {
+        Ok(slice) => slice,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if magic != PAGE_MAGIC.as_slice() {
+        return Err(Error::Corrupt);
+    }
+    let version = match read_u16(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let flags = match read_u16(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    check_version_flags(version, flags)?;
+
+    let net_slice = match take(covered, &mut cursor, 4) {
+        Ok(slice) => slice,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let Some(net_arr) = net_slice.as_array::<4>() else {
+        return Err(Error::Corrupt);
+    };
+    let network = *net_arr;
+    let run_id = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let generation = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let page_no = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let entry_count = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let live_count = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let tombstone_count = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let live_value_u64 = match read_u64(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let entries_bytes = match read_u32(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let min_key = match read_outpoint(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let max_key = match read_outpoint(covered, &mut cursor) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if cursor != PAGE_HEADER_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    check_page_counts(entry_count, live_count, tombstone_count)?;
+    let live_value = match i64::try_from(live_value_u64) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    if !utxo::money_range(live_value) {
+        return Err(Error::Corrupt);
+    }
+    if min_key.is_null() || max_key.is_null() || compare_outpoint(&min_key, &max_key).is_gt() {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(PageHeader {
+        version,
+        identity: PageIdentity {
+            run: RunIdentity::new(network, run_id, generation),
+            page_no,
+        },
+        entry_count,
+        live_count,
+        tombstone_count,
+        live_value,
+        entries_bytes,
+        min_key,
+        max_key,
+    })
+}
+
+#[total]
+fn verify_header_against_expectation(
+    header: &PageHeader,
+    checksum: &[u8; 32],
+    expect: &PageExpectation,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_page_identity_match(
+        header.identity.run.is_mainnet(),
+        expect.identity.run.is_mainnet(),
+        header.identity.run.run_id,
+        expect.identity.run.run_id,
+        header.identity.run.generation,
+        expect.identity.run.generation,
+        header.identity.page_no,
+        expect.identity.page_no,
+    )?;
+    if let Some(exp_check) = expect.expected_checksum {
+        if *checksum != exp_check {
+            return Err(Error::Corrupt);
+        }
+    }
+    if let Some((exp_min, exp_max)) = expect.expected_range {
+        if header.min_key != exp_min || header.max_key != exp_max {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn read_dir_offset(dir_slice: &[u8], slot_index: usize) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut pos = checked_mul_usize(slot_index, DIR_ENTRY_BYTES, Error::Corrupt)?;
+    let offset = match read_u32(dir_slice, &mut pos) {
+        Ok(v) => v,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    Ok(offset as usize)
+}
+
+#[total]
+fn decode_entry_view<'a>(
+    entries_slice: &'a [u8],
+    cursor: &mut usize,
+) -> Result<EntryView<'a>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let outpoint = match read_outpoint(entries_slice, cursor) {
+        Ok(op) => op,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    if outpoint.is_null() {
+        return Err(Error::Corrupt);
+    }
+    let tag_raw = match read_u8(entries_slice, cursor) {
+        Ok(t) => t,
+        Err(err) => return Err(classify_committed_error(err)),
+    };
+    let tag_kind = decode_entry_tag(tag_raw)?;
+    match tag_kind {
+        None => Ok(EntryView {
+            outpoint,
+            kind: EntryKind::Tombstone,
+        }),
+        Some(coinbase) => {
+            let raw_val = match read_compact(entries_slice, cursor) {
+                Ok(v) => v,
+                Err(err) => return Err(classify_committed_error(err)),
+            };
+            let value = match i64::try_from(raw_val) {
+                Ok(v) => v,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            if !utxo::money_range(value) {
+                return Err(Error::Corrupt);
+            }
+            let raw_height = match read_compact(entries_slice, cursor) {
+                Ok(h) => h,
+                Err(err) => return Err(classify_committed_error(err)),
+            };
+            let height = match u32::try_from(raw_height) {
+                Ok(h) => h,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            if height == 0 {
+                return Err(Error::Corrupt);
+            }
+            let script_len = match read_count(entries_slice, cursor, MAX_SCRIPT_SIZE) {
+                Ok(n) => n,
+                Err(err) => return Err(classify_committed_error(err)),
+            };
+            let script_pubkey = match take(entries_slice, cursor, script_len) {
+                Ok(s) => s,
+                Err(err) => return Err(classify_committed_error(err)),
+            };
+            if utxo::is_unspendable_script(script_pubkey) {
+                return Err(Error::Corrupt);
+            }
+            Ok(EntryView {
+                outpoint,
+                kind: EntryKind::Coin(CoinView {
+                    value,
+                    script_pubkey,
+                    height,
+                    coinbase,
+                }),
+            })
+        }
+    }
+}
+
+#[total]
+fn verify_page_entries(
+    entries_slice: &[u8],
+    dir_slice: &[u8],
+    header: &PageHeader,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = header.entry_count as usize;
+    let mut cur_offset: usize = 0;
+    let mut prev_key: Option<OutPoint> = None;
+    let mut seen_live: u32 = 0;
+    let mut seen_tomb: u32 = 0;
+    let mut seen_value: i64 = 0;
+
+    for idx in 0..count {
+        let slot_offset = read_dir_offset(dir_slice, idx)?;
+        if slot_offset != cur_offset {
+            return Err(Error::Corrupt);
+        }
+        let entry = decode_entry_view(entries_slice, &mut cur_offset)?;
+        if idx == 0 && entry.outpoint != header.min_key {
+            return Err(Error::Corrupt);
+        }
+        if let Some(prev) = prev_key {
+            if !compare_outpoint(&prev, &entry.outpoint).is_lt() {
+                return Err(Error::Corrupt);
+            }
+        }
+        prev_key = Some(entry.outpoint);
+        match entry.kind {
+            EntryKind::Tombstone => {
+                seen_tomb = checked_add_u32(seen_tomb, 1, Error::Corrupt)?;
+            }
+            EntryKind::Coin(coin) => {
+                seen_live = checked_add_u32(seen_live, 1, Error::Corrupt)?;
+                seen_value = checked_add_live_value(seen_value, coin.value, true)?;
+            }
+        }
+    }
+
+    if cur_offset != entries_slice.len() {
+        return Err(Error::Corrupt);
+    }
+    if prev_key != Some(header.max_key) {
+        return Err(Error::Corrupt);
+    }
+    if seen_live != header.live_count
+        || seen_tomb != header.tombstone_count
+        || seen_value != header.live_value
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}

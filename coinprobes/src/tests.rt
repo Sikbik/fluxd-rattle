@@ -1,0 +1,1252 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::path::{PathBuf, RefPath};
+
+use coinfile::{DiskRunWriter, OwnedEntry, OwnedEntryKind, RunPaths};
+use coinlayers::{
+    DiskSnapshot, LayerDescriptor, LayerLimits, LayerManifest, SnapshotIdentity,
+    compute_layers_totals,
+};
+use coinpage::{RunIdentity, RunLimits};
+use outcome::Error;
+use utxo::{
+    BlockTx, Coin, OutPoint, OverlayLimits, TxOutput, UtxoDelta, UtxoOverlay, UtxoTable,
+    UtxoTotals, UtxoView,
+};
+
+use super::*;
+
+#[unconfined]
+fn scratch_dir(name: &str) -> PathBuf {
+    let base = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    dir
+}
+
+fn txid(tag: u8) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    if let Some(first) = id.as_mut_slice().get_mut(0) {
+        *first = tag;
+    }
+    if let Some(last) = id.as_mut_slice().get_mut(31) {
+        *last = tag;
+    }
+    id
+}
+
+fn branch(tag: u8) -> [u8; 32] {
+    [tag; 32]
+}
+
+fn p2pkh_script(tag: u8) -> Vec<u8> {
+    vec![0x76u8, 0xa9u8, 0x14u8, tag, 0x88u8, 0xacu8]
+}
+
+fn make_coin(value: i64, tag: u8, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, p2pkh_script(tag), height, coinbase)
+}
+
+fn small_page_limits(max_entries_per_page: usize) -> RunLimits {
+    let mut lim = RunLimits::default_bounds();
+    lim.max_entries_per_page = max_entries_per_page;
+    lim
+}
+
+fn overwrite_slice(bytes: &mut [u8], start: usize, src: &[u8]) {
+    let end = start.checked_add(src.len()).unwrap();
+    let dst = bytes.get_mut(start..end).unwrap();
+    for i in 0..src.len() {
+        let b = *src.get(i).unwrap();
+        *dst.get_mut(i).unwrap() = b;
+    }
+}
+
+#[unconfined]
+fn mutate_file_byte(path: RefPath<'_>, offset: u64, mask: u8) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    let cur = *byte.as_slice().get(0).unwrap();
+    *byte.as_mut_slice().get_mut(0).unwrap() = cur ^ mask;
+    file.write_all_at(&byte, offset).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn write_file_bytes(path: RefPath<'_>, data: &[u8]) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    let file = options.open(path).unwrap();
+    file.write_all_at(data, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// Write entries into a verified `DiskRunWriter` in canonical `OutPoint::Ord` order.
+#[unconfined]
+fn write_layer(
+    dir: RefPath<'_>,
+    identity: RunIdentity,
+    br: [u8; 32],
+    base_generation: u64,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> LayerDescriptor {
+    let mut sorted: BTreeMap<OutPoint, OwnedEntryKind> = BTreeMap::new();
+    for entry in entries.iter() {
+        assert!(sorted.insert(entry.outpoint, entry.kind.clone()).is_none());
+    }
+    let paths = RunPaths::for_run(dir, identity.run_id).unwrap();
+    let mut writer = DiskRunWriter::create(paths.clone(), identity, limits).unwrap();
+    for (outpoint, kind) in sorted {
+        let owned = OwnedEntry { outpoint, kind };
+        let _ = writer.push_entry(owned.as_view()).unwrap();
+    }
+    let receipt = writer.finish().unwrap();
+    LayerDescriptor::new(paths, receipt, br, base_generation)
+}
+
+#[unconfined]
+fn open_snapshot_from_layers(
+    id: SnapshotIdentity,
+    layers: Vec<LayerDescriptor>,
+    limits: LayerLimits,
+) -> DiskSnapshot {
+    let summary = compute_layers_totals(id, layers.as_slice(), limits).unwrap();
+    let manifest = LayerManifest::new(id, summary.live_totals, layers);
+    DiskSnapshot::open_checked(id, &manifest, limits).unwrap()
+}
+
+/// Build a canonical in-memory `UtxoTable` pinned to `generation` with exact live coins.
+fn build_ground_truth_table(live_coins: &[(OutPoint, Coin)], generation: u64) -> UtxoTable {
+    let mut sorted: BTreeMap<OutPoint, Coin> = BTreeMap::new();
+    for item in live_coins.iter() {
+        assert!(sorted.insert(item.0, item.1.clone()).is_none());
+    }
+    let mut table = UtxoTable::new();
+    let mut delta_entries = Vec::new();
+    for (outpoint, coin) in sorted {
+        delta_entries.push(utxo::DeltaEntry {
+            outpoint,
+            before: None,
+            after: Some(coin),
+        });
+    }
+    let mut cur_gen: u64 = 0;
+    if !delta_entries.is_empty() {
+        let delta = utxo::UtxoDelta {
+            base_generation: 0,
+            entries: delta_entries,
+        };
+        table.apply_delta(&delta).unwrap();
+        cur_gen = 1;
+    }
+    let rem_gens = generation.checked_sub(cur_gen).unwrap();
+    for _ in 0..rem_gens {
+        let empty = utxo::UtxoDelta {
+            base_generation: cur_gen,
+            entries: Vec::new(),
+        };
+        table.apply_delta(&empty).unwrap();
+        cur_gen = cur_gen.checked_add(1).unwrap();
+    }
+    table
+}
+
+fn decoded_txid(raw_tx: &[u8]) -> [u8; 32] {
+    let mut pos: usize = 0;
+    let tx = transaction::decode(raw_tx, &mut pos).unwrap();
+    assert_eq!(pos, raw_tx.len());
+    tx.id
+}
+
+fn make_coinbase(tag: u8, value: i64) -> Vec<u8> {
+    let mut raw = vec![1u8, 0, 0, 0, 1];
+    let null = OutPoint::null();
+    raw.extend_from_bytes(&null.txid);
+    raw.extend_from_bytes(&null.index.to_le_bytes());
+    raw.push(2);
+    raw.push(1);
+    raw.push(tag);
+    raw.extend_from_bytes(&u32::MAX.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_bytes(&value.to_le_bytes());
+    raw.push(1);
+    raw.push(0x51);
+    raw.extend_from_bytes(&[0u8; 4]);
+    raw
+}
+
+fn make_tx(inputs: &[OutPoint], outputs: &[(i64, &[u8])]) -> Vec<u8> {
+    let mut raw = vec![1u8, 0, 0, 0];
+    wire::put_compact(&mut raw, inputs.len() as u64);
+    for input in inputs.iter() {
+        raw.extend_from_bytes(&input.txid);
+        raw.extend_from_bytes(&input.index.to_le_bytes());
+        raw.push(0);
+        raw.extend_from_bytes(&u32::MAX.to_le_bytes());
+    }
+    wire::put_compact(&mut raw, outputs.len() as u64);
+    for item in outputs.iter() {
+        raw.extend_from_bytes(&item.0.to_le_bytes());
+        wire::put_compact(&mut raw, item.1.len() as u64);
+        raw.extend_from_bytes(item.1);
+    }
+    raw.extend_from_bytes(&[0u8; 4]);
+    raw
+}
+
+fn make_compressed_pubkey(lead: u8, tag: u8) -> [u8; 33] {
+    let mut pk = [tag; 33];
+    if let Some(first) = pk.as_mut_slice().get_mut(0) {
+        *first = lead;
+    }
+    pk
+}
+
+fn make_fluxnode_start_v5(collateral: OutPoint, tag: u8) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_bytes(&5u32.to_le_bytes());
+    raw.push(2);
+    raw.extend_from_bytes(&collateral.txid);
+    raw.extend_from_bytes(&collateral.index.to_le_bytes());
+    let cpk = make_compressed_pubkey(0x02, tag);
+    let opk = make_compressed_pubkey(0x03, tag);
+    raw.push(33);
+    raw.extend_from_bytes(&cpk);
+    raw.push(33);
+    raw.extend_from_bytes(&opk);
+    raw.extend_from_bytes(&1_700_000_000u32.to_le_bytes());
+    raw.push(0);
+    raw
+}
+
+fn make_fluxnode_start_v6_normal(collateral: OutPoint, tag: u8) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_bytes(&6u32.to_le_bytes());
+    raw.push(2);
+    raw.extend_from_bytes(&1u32.to_le_bytes());
+    raw.extend_from_bytes(&collateral.txid);
+    raw.extend_from_bytes(&collateral.index.to_le_bytes());
+    let cpk = make_compressed_pubkey(0x02, tag);
+    let opk = make_compressed_pubkey(0x03, tag);
+    raw.push(33);
+    raw.extend_from_bytes(&cpk);
+    raw.push(33);
+    raw.extend_from_bytes(&opk);
+    raw.extend_from_bytes(&1_700_000_001u32.to_le_bytes());
+    raw.push(0);
+    raw
+}
+
+fn make_fluxnode_start_v6_p2sh(collateral: OutPoint, tag: u8) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_bytes(&6u32.to_le_bytes());
+    raw.push(2);
+    raw.extend_from_bytes(&2u32.to_le_bytes());
+    raw.extend_from_bytes(&collateral.txid);
+    raw.extend_from_bytes(&collateral.index.to_le_bytes());
+    let opk = make_compressed_pubkey(0x03, tag);
+    let mpk = make_compressed_pubkey(0x02, tag);
+    raw.push(33);
+    raw.extend_from_bytes(&opk);
+    raw.push(37);
+    raw.push(0x51);
+    raw.push(33);
+    raw.extend_from_bytes(&mpk);
+    raw.push(0x51);
+    raw.push(0xae);
+    raw.extend_from_bytes(&1_700_000_002u32.to_le_bytes());
+    raw.push(0);
+    raw
+}
+
+fn make_fluxnode_confirm(version: u32, collateral: OutPoint, sig_time: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_bytes(&version.to_le_bytes());
+    raw.push(4);
+    raw.extend_from_bytes(&collateral.txid);
+    raw.extend_from_bytes(&collateral.index.to_le_bytes());
+    raw.extend_from_bytes(&sig_time.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_bytes(&sig_time.to_le_bytes());
+    raw.push(0);
+    let ip = b"1.2.3.4";
+    raw.push(7);
+    raw.extend_from_bytes(ip);
+    raw.push(0);
+    raw.push(0);
+    raw
+}
+
+fn build_block(txs: &[Vec<u8>]) -> Vec<u8> {
+    let mut raw = genesis::block().unwrap();
+    raw.truncate(1487);
+    wire::put_compact(&mut raw, txs.len() as u64);
+    let mut leaves = Vec::new();
+    for tx in txs.iter() {
+        raw.extend_from_bytes(tx.as_slice());
+        leaves.push(decoded_txid(tx.as_slice()));
+    }
+    let (root, mutated) = digest::merkle(&mut leaves).unwrap();
+    assert!(!mutated);
+    overwrite_slice(raw.as_mut_slice(), 36, root.as_slice());
+    raw
+}
+
+fn block_to_utxo_txs(view: &block::Block<'_>) -> Vec<BlockTx> {
+    let raw = view.raw();
+    let mut out = Vec::new();
+    for tx in view.transactions().iter() {
+        let mut inputs = Vec::new();
+        if !tx.coinbase {
+            for inp in tx.inputs.as_slice() {
+                inputs.push(OutPoint::new(inp.prevout.hash, inp.prevout.index));
+            }
+        }
+        let mut outputs = Vec::new();
+        for o in tx.outputs.as_slice() {
+            let script = o.script_pubkey.slice(raw).unwrap();
+            let mut owned = Vec::new();
+            owned.extend_from_bytes(script);
+            outputs.push(TxOutput::new(o.value, owned));
+        }
+        out.push(BlockTx {
+            txid: tx.id,
+            coinbase: tx.coinbase,
+            inputs,
+            outputs,
+            enforce_transparent_balance: !tx.coinbase && !tx.has_shielded() && !tx.is_fluxnode(),
+        });
+    }
+    out
+}
+
+fn stage_block_overlay_direct<V: UtxoView>(
+    base: &V,
+    view: &block::Block<'_>,
+    height: u32,
+) -> Result<UtxoDelta, Error> {
+    let mut overlay = UtxoOverlay::for_block(base, OverlayLimits::default_bounds())?;
+    let raw = view.raw();
+    for tx in view.transactions().iter() {
+        if !tx.coinbase {
+            for inp in tx.inputs.as_slice() {
+                let pt = OutPoint::new(inp.prevout.hash, inp.prevout.index);
+                let _ = overlay.spend(base, pt)?;
+            }
+        }
+        let mut vout: u32 = 0;
+        for o in tx.outputs.as_slice() {
+            let script = o.script_pubkey.slice(raw).ok_or(Error::Incomplete)?;
+            if !utxo::is_unspendable_script(script) {
+                let mut owned = Vec::new();
+                owned.extend_from_bytes(script);
+                let coin = Coin::new(o.value, owned, height, tx.coinbase);
+                overlay.create(base, OutPoint::new(tx.id, vout), coin)?;
+            }
+            vout = vout.checked_add(1).ok_or(Error::Limit)?;
+        }
+    }
+    overlay.into_delta()
+}
+
+#[test]
+fn pure_rules_limits_budgets_and_coverage_classification() {
+    assert_eq!(OUTPOINT_BYTES, utxo::OUTPOINT_BYTES);
+    assert_eq!(MAX_SCRIPT_SIZE, utxo::MAX_SCRIPT_SIZE);
+    assert_eq!(Limits::default_mainnet().validate(), Ok(()));
+
+    assert_eq!(check_limits(0, 0, 1, 0, TXID_BYTES, 0, 1), Ok(()));
+    assert_eq!(
+        check_limits(
+            MAX_POSITIVE_COINS,
+            MAX_ABSENT_OUTPOINTS,
+            MAX_BIP30_TXIDS,
+            MAX_BIP30_LIVE_KEYS,
+            MAX_KEY_BYTES,
+            MAX_SCRIPT_BYTES,
+            MAX_SCAN_STEPS,
+        ),
+        Ok(())
+    );
+    assert_eq!(check_limits(MAX_POSITIVE_COINS.checked_add(1).unwrap(), 0, 1, 0, 32, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, MAX_ABSENT_OUTPOINTS.checked_add(1).unwrap(), 1, 0, 32, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 0, 0, 32, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, MAX_BIP30_TXIDS.checked_add(1).unwrap(), 0, 32, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, MAX_BIP30_LIVE_KEYS.checked_add(1).unwrap(), 32, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, 0, 31, 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, 0, MAX_KEY_BYTES.checked_add(1).unwrap(), 0, 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, 0, 32, MAX_SCRIPT_BYTES.checked_add(1).unwrap(), 1), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, 0, 32, 0, 0), Err(Error::Limit));
+    assert_eq!(check_limits(0, 0, 1, 0, 32, 0, MAX_SCAN_STEPS.checked_add(1).unwrap()), Err(Error::Limit));
+
+    assert_eq!(check_slot_budget(0, 1), Ok(1));
+    assert_eq!(check_slot_budget(1, 1), Err(Error::Limit));
+    assert_eq!(check_byte_budget(32, 36, 68), Ok(68));
+    assert_eq!(check_byte_budget(32, 36, 67), Err(Error::Limit));
+    assert_eq!(check_txid_batch_budget(0, 1, 32), Err(Error::Malformed));
+    assert_eq!(check_txid_batch_budget(2, 2, 64), Ok(64));
+    assert_eq!(check_txid_batch_budget(2, 2, 63), Err(Error::Limit));
+
+    assert_eq!(check_positive_admission(0, 1, 32, 68, 10, 0, 10), Ok(()));
+    assert_eq!(check_positive_admission(0, 1, 32, 68, MAX_SCRIPT_SIZE.checked_add(1).unwrap(), 0, 20_000), Err(Error::Corrupt));
+    assert_eq!(check_positive_admission(1, 1, 32, 68, 10, 0, 10), Err(Error::Limit));
+    assert_eq!(check_positive_admission(0, 1, 33, 68, 10, 0, 10), Err(Error::Limit));
+    assert_eq!(check_positive_admission(0, 1, 32, 68, 11, 0, 10), Err(Error::Limit));
+
+    // Exhaustive point query coverage matrix: unknown NEVER classified as absent.
+    assert_eq!(classify_point_query(true, false, false, false), LOOKUP_POSITIVE);
+    assert_eq!(classify_point_query(true, true, true, true), LOOKUP_POSITIVE);
+    assert_eq!(classify_point_query(false, true, false, false), LOOKUP_ABSENT);
+    assert_eq!(classify_point_query(false, false, true, false), LOOKUP_ABSENT);
+    assert_eq!(classify_point_query(false, false, true, true), LOOKUP_INCOMPLETE);
+    assert_eq!(classify_point_query(false, false, false, false), LOOKUP_INCOMPLETE);
+    assert_eq!(classify_point_query(false, false, false, true), LOOKUP_INCOMPLETE);
+
+    // Exhaustive txid query coverage matrix: unknown NEVER classified as absent.
+    assert_eq!(classify_txid_query(false, false), LOOKUP_INCOMPLETE);
+    assert_eq!(classify_txid_query(false, true), LOOKUP_INCOMPLETE);
+    assert_eq!(classify_txid_query(true, false), LOOKUP_ABSENT);
+    assert_eq!(classify_txid_query(true, true), LOOKUP_POSITIVE);
+
+    assert_eq!(check_block_binding(true), Ok(()));
+    assert_eq!(check_block_binding(false), Err(Error::Stale));
+    assert_eq!(effective_scan_cap(10, 50), 10);
+    assert_eq!(effective_scan_cap(50, 10), 10);
+}
+
+#[test]
+#[unconfined]
+fn empty_snapshot_and_genesis_block_parity() {
+    let br = branch(0x11);
+    let id0 = SnapshotIdentity::mainnet(br, 0);
+    let manifest0 = LayerManifest::new(id0, UtxoTotals::empty(), Vec::new());
+    let snap0 = DiskSnapshot::open_checked(id0, &manifest0, LayerLimits::default_bounds()).unwrap();
+
+    let gen_raw = genesis::block().unwrap();
+    let gen_view = block::decode(gen_raw.as_slice()).unwrap();
+    let gen_txid = gen_view.transactions().first().unwrap().id;
+
+    let minimal = Limits {
+        max_positive_coins: 0,
+        max_absent_outpoints: 0,
+        max_bip30_txids: 1,
+        max_bip30_live_keys: 0,
+        max_key_bytes: TXID_BYTES,
+        max_script_bytes: 0,
+        max_scan_steps: 1,
+    };
+    let probes = prepare(&snap0, id0, &gen_view, minimal).unwrap();
+    let table = UtxoTable::new();
+
+    assert_eq!(probes.identity(), id0);
+    assert_eq!(probes.identity().network, params::MESSAGE_START);
+    assert_eq!(probes.branch(), br);
+    assert_eq!(probes.generation(), 0);
+    assert_eq!(probes.totals(), UtxoTotals::empty());
+    assert_eq!(probes.block_id(), gen_view.header().id);
+    assert_eq!(probes.verify_identity(&id0), Ok(()));
+    assert_eq!(probes.verify_block(&gen_view), Ok(()));
+    assert_eq!(probes.stats().bip30_txids, 1);
+    assert_eq!(probes.stats().bip30_live_keys, 0);
+    assert_eq!(probes.stats().referenced_outpoints, 0);
+    assert_eq!(probes.stats().key_bytes, 32);
+    assert_eq!(probes.stats().script_bytes, 0);
+
+    assert!(probes.covers_txid(&gen_txid));
+    assert!(probes.covers_outpoint(&OutPoint::new(gen_txid, 0)));
+    assert_eq!(probes.next_outpoint_for_txid(&gen_txid, 0), Ok(None));
+    assert_eq!(probes.next_outpoint_for_txid(&gen_txid, u32::MAX), Ok(None));
+    assert_eq!(probes.get_coin(&OutPoint::new(gen_txid, 0)), Ok(None));
+
+    // Unknown queries must fail closed as Incomplete, never Ok(None).
+    let unknown_tx = txid(0xee);
+    assert!(!probes.covers_txid(&unknown_tx));
+    assert!(!probes.covers_outpoint(&OutPoint::new(unknown_tx, 0)));
+    assert_eq!(probes.get_coin(&OutPoint::new(unknown_tx, 0)), Err(Error::Incomplete));
+    assert_eq!(probes.next_outpoint_for_txid(&unknown_tx, 0), Err(Error::Incomplete));
+
+    // Exact utxo::stage_block parity with UtxoTable at height 0.
+    let block_txs = block_to_utxo_txs(&gen_view);
+    assert_eq!(
+        utxo::stage_block(&probes, 0, block_txs.as_slice(), OverlayLimits::default_bounds()),
+        utxo::stage_block(&table, 0, block_txs.as_slice(), OverlayLimits::default_bounds())
+    );
+}
+
+#[test]
+#[unconfined]
+fn multilayer_overlay_table_parity_same_block_order_missing_and_tombstones() {
+    let dir = scratch_dir("coinprobes-parity");
+    let br = branch(0x22);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+
+    // Three layers: live coins, replacements, tombstones shadowing older coins,
+    // re-inserted coins overriding tombstones, and unreferenced coins.
+    let op_a0 = OutPoint::new(txid(0x10), 0);
+    let op_a1 = OutPoint::new(txid(0x10), 1);
+    let op_b0 = OutPoint::new(txid(0x20), 0);
+    let op_tomb = OutPoint::new(txid(0x30), 0);
+    let op_re = OutPoint::new(txid(0x40), 0);
+    let op_unreferenced = OutPoint::new(txid(0x50), 0);
+    let op_missing = OutPoint::new(txid(0x60), 0);
+
+    let c_a0 = make_coin(1_000, 1, 1, false);
+    let c_a1 = make_coin(1_500, 2, 1, false);
+    let c_b0_old = make_coin(2_000, 3, 1, false);
+    let c_b0_new = make_coin(2_500, 4, 3, false);
+    let c_tomb_old = make_coin(3_000, 5, 1, false);
+    let c_re_old = make_coin(4_000, 6, 1, false);
+    let c_re_new = make_coin(4_500, 7, 3, false);
+    let c_unref = make_coin(5_000, 8, 1, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a0, kind: OwnedEntryKind::Coin(c_a0.clone()) },
+            OwnedEntry { outpoint: op_a1, kind: OwnedEntryKind::Coin(c_a1.clone()) },
+            OwnedEntry { outpoint: op_b0, kind: OwnedEntryKind::Coin(c_b0_old) },
+            OwnedEntry { outpoint: op_tomb, kind: OwnedEntryKind::Coin(c_tomb_old) },
+            OwnedEntry { outpoint: op_re, kind: OwnedEntryKind::Coin(c_re_old) },
+            OwnedEntry { outpoint: op_unreferenced, kind: OwnedEntryKind::Coin(c_unref.clone()) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_tomb, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_re, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_b0, kind: OwnedEntryKind::Coin(c_b0_new.clone()) },
+            OwnedEntry { outpoint: op_re, kind: OwnedEntryKind::Coin(c_re_new.clone()) },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let snap = open_snapshot_from_layers(snap_id, vec![l0, l1, l2], disk_lim);
+    let table = build_ground_truth_table(
+        &[
+            (op_a0, c_a0.clone()),
+            (op_a1, c_a1.clone()),
+            (op_b0, c_b0_new.clone()),
+            (op_re, c_re_new.clone()),
+            (op_unreferenced, c_unref),
+        ],
+        3,
+    );
+    assert_eq!(snap.totals(), table.totals());
+
+    // 1. Valid block with same-page spends (op_a0, op_a1), replaced coin (op_b0),
+    //    re-inserted coin (op_re), OP_RETURN output, and 2-hop same-block spend chain.
+    let cb = make_coinbase(10, 500);
+    let tx1 = make_tx(
+        &[op_a0, op_a1],
+        &[(2_000, &[0x51]), (0, &[0x6a, 0x02, 0xaa, 0xbb])],
+    );
+    let out1 = OutPoint::new(decoded_txid(tx1.as_slice()), 0);
+    let tx2 = make_tx(&[out1, op_b0], &[(4_000, &[0x51])]);
+    let out2 = OutPoint::new(decoded_txid(tx2.as_slice()), 0);
+    let tx3 = make_tx(&[out2, op_re], &[(8_000, &[0x51])]);
+
+    let raw = build_block(&[cb.clone(), tx1.clone(), tx2.clone(), tx3.clone()]);
+    let view = block::decode(raw.as_slice()).unwrap();
+    let probes = prepare(&snap, snap_id, &view, Limits::default_mainnet()).unwrap();
+
+    assert_eq!(probes.generation(), table.generation());
+    assert_eq!(probes.totals(), table.totals());
+    assert_eq!(probes.stats().bip30_txids, 4);
+    assert_eq!(probes.stats().bip30_live_keys, 0);
+    assert_eq!(probes.stats().referenced_outpoints, 6);
+    assert_eq!(probes.stats().same_block_elided, 2);
+    assert_eq!(probes.stats().positive_coins, 4);
+    assert_eq!(probes.stats().absent_outpoints, 0);
+    // op_a0 and op_a1 share L2 page 0 -> ordered seek reuses verified LoadedPage!
+    assert!(probes.stats().page_reuses >= 1);
+
+    assert_eq!(probes.get_coin(&op_a0), table.get_coin(&op_a0));
+    assert_eq!(probes.get_coin(&op_a1), table.get_coin(&op_a1));
+    assert_eq!(probes.get_coin(&op_b0), table.get_coin(&op_b0));
+    assert_eq!(probes.get_coin(&op_re), table.get_coin(&op_re));
+    assert_eq!(probes.get_coin(&out1), table.get_coin(&out1));
+    assert_eq!(probes.get_coin(&out2), table.get_coin(&out2));
+    // Unreferenced live coin on disk MUST return Incomplete, never Ok(None) or Ok(Some).
+    assert_eq!(probes.get_coin(&op_unreferenced), Err(Error::Incomplete));
+
+    // Exact UtxoOverlay and utxo::stage_block parity with direct UtxoTable.
+    assert_eq!(
+        stage_block_overlay_direct(&probes, &view, 200).unwrap(),
+        stage_block_overlay_direct(&table, &view, 200).unwrap()
+    );
+    let block_txs = block_to_utxo_txs(&view);
+    assert_eq!(
+        utxo::stage_block(&probes, 200, block_txs.as_slice(), OverlayLimits::default_bounds()).unwrap(),
+        utxo::stage_block(&table, 200, block_txs.as_slice(), OverlayLimits::default_bounds()).unwrap()
+    );
+
+    // 2. Out-of-order same-block spend [cb, tx2, tx1]: prepare succeeds (projection only),
+    //    and both UtxoOverlay and utxo::stage_block reject identically with Invalid.
+    let bad_order_raw = build_block(&[cb.clone(), tx2.clone(), tx1.clone()]);
+    let bad_order_view = block::decode(bad_order_raw.as_slice()).unwrap();
+    let bad_order_probes =
+        prepare(&snap, snap_id, &bad_order_view, Limits::default_mainnet()).unwrap();
+    assert_eq!(bad_order_probes.get_coin(&out1), Ok(None));
+    assert_eq!(
+        stage_block_overlay_direct(&bad_order_probes, &bad_order_view, 200),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        stage_block_overlay_direct(&table, &bad_order_view, 200),
+        Err(Error::Invalid)
+    );
+    let bad_order_txs = block_to_utxo_txs(&bad_order_view);
+    assert_eq!(
+        utxo::stage_block(&bad_order_probes, 200, bad_order_txs.as_slice(), OverlayLimits::default_bounds()),
+        utxo::stage_block(&table, 200, bad_order_txs.as_slice(), OverlayLimits::default_bounds())
+    );
+
+    // 3. Double-spend within the same block: prepare deduplicates to 1 positive coin;
+    //    UtxoOverlay catches double-spend in order identically to UtxoTable.
+    let ds1 = make_tx(&[op_a0], &[(900, &[0x51])]);
+    let ds2 = make_tx(&[op_a0], &[(850, &[0x51])]);
+    let ds_raw = build_block(&[cb.clone(), ds1, ds2]);
+    let ds_view = block::decode(ds_raw.as_slice()).unwrap();
+    let ds_probes = prepare(&snap, snap_id, &ds_view, Limits::default_mainnet()).unwrap();
+    assert_eq!(ds_probes.stats().referenced_outpoints, 1);
+    assert_eq!(ds_probes.stats().positive_coins, 1);
+    assert_eq!(stage_block_overlay_direct(&ds_probes, &ds_view, 200), Err(Error::Invalid));
+    assert_eq!(stage_block_overlay_direct(&table, &ds_view, 200), Err(Error::Invalid));
+
+    // 4. Tombstoned spent input and missing spent input: prepare caches exact absence
+    //    (never emits Invalid), matching UtxoTable's Ok(None) and UtxoOverlay's Invalid.
+    let spend_tomb = make_tx(&[op_tomb], &[(100, &[0x51])]);
+    let spend_miss = make_tx(&[op_missing], &[(100, &[0x51])]);
+    let absent_raw = build_block(&[cb, spend_tomb, spend_miss]);
+    let absent_view = block::decode(absent_raw.as_slice()).unwrap();
+    let absent_probes = prepare(&snap, snap_id, &absent_view, Limits::default_mainnet()).unwrap();
+    assert_eq!(absent_probes.stats().positive_coins, 0);
+    assert_eq!(absent_probes.stats().absent_outpoints, 2);
+    assert_eq!(absent_probes.stats().tombstone_hits, 1);
+    assert_eq!(absent_probes.get_coin(&op_tomb), Ok(None));
+    assert_eq!(absent_probes.get_coin(&op_missing), Ok(None));
+    assert_eq!(absent_probes.get_coin(&op_tomb), table.get_coin(&op_tomb));
+    assert_eq!(absent_probes.get_coin(&op_missing), table.get_coin(&op_missing));
+    assert_eq!(stage_block_overlay_direct(&absent_probes, &absent_view, 200), Err(Error::Invalid));
+    assert_eq!(stage_block_overlay_direct(&table, &absent_view, 200), Err(Error::Invalid));
+}
+
+#[test]
+#[unconfined]
+fn fluxnode_v5_v6_collateral_probing_live_tombstoned_missing_and_same_block() {
+    let dir = scratch_dir("coinprobes-fluxnode");
+    let br = branch(0x33);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+
+    let op_in = OutPoint::new(txid(0x05), 0);
+    let col_v5_start = OutPoint::new(txid(0x11), 0);
+    let col_v6_norm = OutPoint::new(txid(0x12), 0);
+    let col_v6_p2sh = OutPoint::new(txid(0x13), 1);
+    let col_v5_conf = OutPoint::new(txid(0x14), 0);
+    let col_v6_tomb = OutPoint::new(txid(0x15), 0);
+    let col_missing = OutPoint::new(txid(0x16), 0);
+    let col_unreferenced = OutPoint::new(txid(0x17), 0);
+
+    let c_in = make_coin(5_000, 1, 1, false);
+    let c_v5s = make_coin(100_000_000_000, 2, 10, false);
+    let c_v6n = make_coin(1_250_000_000_000, 3, 20, false);
+    let c_v6p = make_coin(4_000_000_000_000, 4, 30, false);
+    let c_v5c = make_coin(100_000_000_000, 5, 40, false);
+    let c_tomb = make_coin(100_000_000_000, 6, 50, false);
+    let c_unref = make_coin(100_000_000_000, 7, 60, false);
+
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_in, kind: OwnedEntryKind::Coin(c_in.clone()) },
+            OwnedEntry { outpoint: col_v5_start, kind: OwnedEntryKind::Coin(c_v5s.clone()) },
+            OwnedEntry { outpoint: col_v6_norm, kind: OwnedEntryKind::Coin(c_v6n.clone()) },
+            OwnedEntry { outpoint: col_v6_p2sh, kind: OwnedEntryKind::Coin(c_v6p.clone()) },
+            OwnedEntry { outpoint: col_v5_conf, kind: OwnedEntryKind::Coin(c_v5c.clone()) },
+            OwnedEntry { outpoint: col_v6_tomb, kind: OwnedEntryKind::Coin(c_tomb) },
+            OwnedEntry { outpoint: col_unreferenced, kind: OwnedEntryKind::Coin(c_unref.clone()) },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry { outpoint: col_v6_tomb, kind: OwnedEntryKind::Tombstone }],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 2);
+    let snap = open_snapshot_from_layers(snap_id, vec![l0, l1], disk_lim);
+    let table = build_ground_truth_table(
+        &[
+            (op_in, c_in.clone()),
+            (col_v5_start, c_v5s.clone()),
+            (col_v6_norm, c_v6n.clone()),
+            (col_v6_p2sh, c_v6p.clone()),
+            (col_v5_conf, c_v5c.clone()),
+            (col_unreferenced, c_unref),
+        ],
+        2,
+    );
+
+    let cb = make_coinbase(15, 500);
+    let tx_create = make_tx(&[op_in], &[(4_000, &[0x51])]);
+    let same_block_col = OutPoint::new(decoded_txid(tx_create.as_slice()), 0);
+    let fn_v5_start = make_fluxnode_start_v5(col_v5_start, 0x21);
+    let fn_v6_norm = make_fluxnode_start_v6_normal(col_v6_norm, 0x22);
+    let fn_v6_p2sh = make_fluxnode_start_v6_p2sh(col_v6_p2sh, 0x23);
+    let fn_v5_conf = make_fluxnode_confirm(5, col_v5_conf, 1_700_000_010);
+    let fn_v6_tomb = make_fluxnode_confirm(6, col_v6_tomb, 1_700_000_011);
+    let fn_missing = make_fluxnode_start_v5(col_missing, 0x24);
+    let fn_same_block = make_fluxnode_start_v5(same_block_col, 0x25);
+
+    let raw = build_block(&[
+        cb,
+        tx_create,
+        fn_v5_start,
+        fn_v6_norm,
+        fn_v6_p2sh,
+        fn_v5_conf,
+        fn_v6_tomb,
+        fn_missing,
+        fn_same_block,
+    ]);
+    let view = block::decode(raw.as_slice()).unwrap();
+    let probes = prepare(&snap, snap_id, &view, Limits::default_mainnet()).unwrap();
+
+    assert_eq!(probes.stats().bip30_txids, 9);
+    assert_eq!(probes.stats().fluxnode_collaterals, 7);
+    assert_eq!(probes.stats().referenced_outpoints, 8);
+    assert_eq!(probes.stats().same_block_elided, 1);
+    assert_eq!(probes.stats().positive_coins, 5);
+    assert_eq!(probes.stats().absent_outpoints, 2);
+    assert_eq!(probes.stats().tombstone_hits, 1);
+
+    // Exact match against UtxoTable for every referenced FluxNode collateral.
+    assert_eq!(probes.get_coin(&col_v5_start), table.get_coin(&col_v5_start));
+    assert_eq!(probes.get_coin(&col_v6_norm), table.get_coin(&col_v6_norm));
+    assert_eq!(probes.get_coin(&col_v6_p2sh), table.get_coin(&col_v6_p2sh));
+    assert_eq!(probes.get_coin(&col_v5_conf), table.get_coin(&col_v5_conf));
+    assert_eq!(probes.get_coin(&col_v6_tomb), Ok(None));
+    assert_eq!(probes.get_coin(&col_missing), Ok(None));
+    assert_eq!(probes.get_coin(&same_block_col), Ok(None));
+    // Unreferenced collateral not in view must return Incomplete.
+    assert_eq!(probes.get_coin(&col_unreferenced), Err(Error::Incomplete));
+
+    // Same-block collateral resolved through UtxoOverlay matches direct UtxoTable.
+    let mut ov_p = UtxoOverlay::for_block(&probes, OverlayLimits::default_bounds()).unwrap();
+    let mut ov_t = UtxoOverlay::for_block(&table, OverlayLimits::default_bounds()).unwrap();
+    let _ = ov_p.spend(&probes, op_in).unwrap();
+    let _ = ov_t.spend(&table, op_in).unwrap();
+    let created = Coin::new(4_000, vec![0x51], 250, false);
+    ov_p.create(&probes, same_block_col, created.clone()).unwrap();
+    ov_t.create(&table, same_block_col, created).unwrap();
+    assert_eq!(ov_p.get(&probes, &same_block_col), ov_t.get(&table, &same_block_col));
+    assert_eq!(ov_p.get(&probes, &col_v6_p2sh), ov_t.get(&table, &col_v6_p2sh));
+    assert_eq!(ov_p.get(&probes, &col_v6_tomb), ov_t.get(&table, &col_v6_tomb));
+}
+
+#[test]
+#[unconfined]
+fn bip30_multi_vout_start_indexes_tombstones_u32_max_and_overlay_shadowing() {
+    let dir = scratch_dir("coinprobes-bip30");
+    let br = branch(0x44);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+
+    let cb = make_coinbase(20, 100);
+    let src_seed = OutPoint::new(txid(0x02), 0);
+    let tx_a = make_tx(&[src_seed], &[(90, &[0x51])]);
+    let tx_a_id = decoded_txid(tx_a.as_slice());
+    let tx_b = make_tx(&[OutPoint::new(txid(0x03), 0)], &[(80, &[0x51])]);
+    let tx_b_id = decoded_txid(tx_b.as_slice());
+    let tx_c = make_tx(&[OutPoint::new(txid(0x04), 0)], &[(70, &[0x51])]);
+    let tx_c_id = decoded_txid(tx_c.as_slice());
+
+    // Spend two of tx_a's pre-block live outputs earlier in the same block.
+    let op_a_0 = OutPoint::new(tx_a_id, 0);
+    let op_a_1 = OutPoint::new(tx_a_id, 1);
+    let op_a_2 = OutPoint::new(tx_a_id, 2);
+    let op_a_3 = OutPoint::new(tx_a_id, 3);
+    let op_a_256 = OutPoint::new(tx_a_id, 256);
+    let op_a_300 = OutPoint::new(tx_a_id, 300);
+    let op_a_max = OutPoint::new(tx_a_id, u32::MAX);
+    let tx_spend_a = make_tx(&[op_a_0, op_a_2], &[(150, &[0x51])]);
+
+    let unprobed_tx = txid(0x99);
+    let op_unprobed = OutPoint::new(unprobed_tx, 5);
+
+    let c_seed = make_coin(1_000, 1, 1, false);
+    let c_a0 = make_coin(100, 2, 1, false);
+    let c_a1 = make_coin(110, 3, 1, false);
+    let c_a2 = make_coin(120, 4, 2, false);
+    let c_a3 = make_coin(130, 5, 1, false);
+    let c_a256 = make_coin(256, 6, 1, false);
+    let c_a300_old = make_coin(300, 7, 1, false);
+    let c_a300_new = make_coin(305, 8, 3, false);
+    let c_amax = make_coin(399, 9, 1, false);
+    let c_b0 = make_coin(50, 10, 1, false);
+    let c_unp = make_coin(77, 11, 1, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: src_seed, kind: OwnedEntryKind::Coin(c_seed.clone()) },
+            OwnedEntry { outpoint: op_a_0, kind: OwnedEntryKind::Coin(c_a0.clone()) },
+            OwnedEntry { outpoint: op_a_1, kind: OwnedEntryKind::Coin(c_a1) },
+            OwnedEntry { outpoint: op_a_3, kind: OwnedEntryKind::Coin(c_a3) },
+            OwnedEntry { outpoint: op_a_256, kind: OwnedEntryKind::Coin(c_a256.clone()) },
+            OwnedEntry { outpoint: op_a_300, kind: OwnedEntryKind::Coin(c_a300_old) },
+            OwnedEntry { outpoint: op_a_max, kind: OwnedEntryKind::Coin(c_amax.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(tx_b_id, 0), kind: OwnedEntryKind::Coin(c_b0) },
+            OwnedEntry { outpoint: op_unprobed, kind: OwnedEntryKind::Coin(c_unp.clone()) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a_1, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_a_2, kind: OwnedEntryKind::Coin(c_a2.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(tx_b_id, 0), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a_3, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_a_300, kind: OwnedEntryKind::Coin(c_a300_new.clone()) },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let snap = open_snapshot_from_layers(snap_id, vec![l0, l1, l2], disk_lim);
+    let table = build_ground_truth_table(
+        &[
+            (src_seed, c_seed),
+            (op_a_0, c_a0.clone()),
+            (op_a_2, c_a2.clone()),
+            (op_a_256, c_a256),
+            (op_a_300, c_a300_new),
+            (op_a_max, c_amax),
+            (op_unprobed, c_unp),
+        ],
+        3,
+    );
+
+    let raw = build_block(&[cb, tx_spend_a, tx_a, tx_b, tx_c]);
+    let view = block::decode(raw.as_slice()).unwrap();
+    // prepare must NOT reject BIP30 as Invalid; it projects all 5 live keys of tx_a.
+    let probes = prepare(&snap, snap_id, &view, Limits::default_mainnet()).unwrap();
+    assert_eq!(probes.stats().bip30_txids, 5);
+    assert_eq!(probes.stats().bip30_live_keys, 5);
+
+    // Exact multi-start-index BIP30 parity with UtxoTable across numeric and u32::MAX boundaries.
+    let start_indexes = [0u32, 1, 2, 3, 4, 255, 256, 257, 300, 301, u32::MAX];
+    for &idx in start_indexes.iter() {
+        assert_eq!(
+            probes.next_outpoint_for_txid(&tx_a_id, idx),
+            table.next_outpoint_for_txid(&tx_a_id, idx)
+        );
+        assert_eq!(
+            probes.next_outpoint_for_txid(&tx_b_id, idx),
+            table.next_outpoint_for_txid(&tx_b_id, idx)
+        );
+        assert_eq!(
+            probes.next_outpoint_for_txid(&tx_c_id, idx),
+            table.next_outpoint_for_txid(&tx_c_id, idx)
+        );
+    }
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, 0), Ok(Some(op_a_0)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, 1), Ok(Some(op_a_2)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, 3), Ok(Some(op_a_256)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, 257), Ok(Some(op_a_300)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, 301), Ok(Some(op_a_max)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_a_id, u32::MAX), Ok(Some(op_a_max)));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_b_id, 0), Ok(None));
+    assert_eq!(probes.next_outpoint_for_txid(&tx_c_id, 0), Ok(None));
+    assert_eq!(probes.next_outpoint_for_txid(&unprobed_tx, 0), Err(Error::Incomplete));
+
+    // Referenced pre-block BIP30 coins (op_a_0, op_a_2) are materialized; tombstoned op_a_1 is
+    // proved absent; unreferenced live BIP30 key op_a_256 MUST return Incomplete, never Ok(None).
+    assert_eq!(probes.get_coin(&op_a_0), Ok(Some(c_a0)));
+    assert_eq!(probes.get_coin(&op_a_2), Ok(Some(c_a2)));
+    assert_eq!(probes.get_coin(&op_a_1), Ok(None));
+    assert!(!probes.covers_outpoint(&op_a_256));
+    assert_eq!(probes.get_coin(&op_a_256), Err(Error::Incomplete));
+
+    // UtxoOverlay::has_unspent_txid advances across multiple vout start indexes when
+    // earlier outputs are spent in the overlay.
+    let mut ov_p = UtxoOverlay::for_block(&probes, OverlayLimits::default_bounds()).unwrap();
+    let mut ov_t = UtxoOverlay::for_block(&table, OverlayLimits::default_bounds()).unwrap();
+    assert_eq!(ov_p.has_unspent_txid(&probes, &tx_a_id), Ok(true));
+    assert_eq!(ov_t.has_unspent_txid(&table, &tx_a_id), Ok(true));
+    let _ = ov_p.spend(&probes, op_a_0).unwrap();
+    let _ = ov_t.spend(&table, op_a_0).unwrap();
+    let _ = ov_p.spend(&probes, op_a_2).unwrap();
+    let _ = ov_t.spend(&table, op_a_2).unwrap();
+    assert_eq!(ov_p.has_unspent_txid(&probes, &tx_a_id), Ok(true));
+    assert_eq!(ov_t.has_unspent_txid(&table, &tx_a_id), Ok(true));
+    assert_eq!(ov_p.has_unspent_txid(&probes, &tx_b_id), Ok(false));
+    assert_eq!(ov_t.has_unspent_txid(&table, &tx_b_id), Ok(false));
+
+    // utxo::stage_block rejects the BIP30 collision identically on Probes and UtxoTable.
+    let block_txs = block_to_utxo_txs(&view);
+    assert_eq!(
+        utxo::stage_block(&probes, 200, block_txs.as_slice(), OverlayLimits::default_bounds()),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        utxo::stage_block(&table, 200, block_txs.as_slice(), OverlayLimits::default_bounds()),
+        Err(Error::Invalid)
+    );
+}
+
+#[test]
+#[unconfined]
+fn unknown_queries_unsupported_requests_and_stale_identity_or_block() {
+    let dir = scratch_dir("coinprobes-stale");
+    let br_a = branch(0x55);
+    let br_b = branch(0x66);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+
+    let op_live = OutPoint::new(txid(0x10), 0);
+    let op_other_live = OutPoint::new(txid(0x20), 0);
+    let op_other_absent = OutPoint::new(txid(0x30), 0);
+
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 5),
+        br_a,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_live, kind: OwnedEntryKind::Coin(make_coin(500, 1, 1, false)) },
+            OwnedEntry { outpoint: op_other_live, kind: OwnedEntryKind::Coin(make_coin(600, 2, 1, false)) },
+        ],
+    );
+    let id_ok = SnapshotIdentity::mainnet(br_a, 5);
+    let snap = open_snapshot_from_layers(id_ok, vec![l0], disk_lim);
+
+    let cb1 = make_coinbase(30, 100);
+    let tx1 = make_tx(&[op_live], &[(400, &[0x51])]);
+    let raw1 = build_block(&[cb1, tx1]);
+    let view1 = block::decode(raw1.as_slice()).unwrap();
+
+    let cb2 = make_coinbase(31, 100);
+    let raw2 = build_block(&[cb2]);
+    let view2 = block::decode(raw2.as_slice()).unwrap();
+
+    // Unsupported network magic, malformed zero branch, stale branch, stale generation on prepare.
+    let bad_net = SnapshotIdentity::new([0xfa, 0xbf, 0xb5, 0xda], br_a, 5);
+    let zero_br = SnapshotIdentity::mainnet([0u8; 32], 5);
+    let stale_br = SnapshotIdentity::mainnet(br_b, 5);
+    let stale_gen = SnapshotIdentity::mainnet(br_a, 6);
+    assert!(matches!(prepare(&snap, bad_net, &view1, Limits::default_mainnet()), Err(Error::Unsupported)));
+    assert!(matches!(prepare(&snap, zero_br, &view1, Limits::default_mainnet()), Err(Error::Malformed)));
+    assert!(matches!(prepare(&snap, stale_br, &view1, Limits::default_mainnet()), Err(Error::Stale)));
+    assert!(matches!(prepare(&snap, stale_gen, &view1, Limits::default_mainnet()), Err(Error::Stale)));
+
+    let probes = prepare(&snap, id_ok, &view1, Limits::default_mainnet()).unwrap();
+    assert_eq!(probes.verify_identity(&id_ok), Ok(()));
+    assert_eq!(probes.verify_identity(&bad_net), Err(Error::Unsupported));
+    assert_eq!(probes.verify_identity(&zero_br), Err(Error::Malformed));
+    assert_eq!(probes.verify_identity(&stale_br), Err(Error::Stale));
+    assert_eq!(probes.verify_identity(&stale_gen), Err(Error::Stale));
+    assert_eq!(probes.get_coin_checked(&stale_br, &op_live), Err(Error::Stale));
+    assert_eq!(probes.get_coin_checked(&bad_net, &op_live), Err(Error::Unsupported));
+    assert_eq!(
+        probes.next_outpoint_for_txid_checked(&stale_gen, &view1.transactions().first().unwrap().id, 0),
+        Err(Error::Stale)
+    );
+    assert_eq!(probes.verify_block(&view1), Ok(()));
+    assert_eq!(probes.verify_block(&view2), Err(Error::Stale));
+
+    // Unknown queries (both live on disk and absent on disk) must return Incomplete, NEVER Ok(None).
+    assert_eq!(probes.get_coin(&op_other_live), Err(Error::Incomplete));
+    assert_eq!(probes.get_coin(&op_other_absent), Err(Error::Incomplete));
+    assert_eq!(probes.next_outpoint_for_txid(&op_live.txid, 0), Err(Error::Incomplete));
+    assert_eq!(probes.next_outpoint_for_txid(&op_other_live.txid, 0), Err(Error::Incomplete));
+    assert_eq!(probes.next_outpoint_for_txid(&op_other_absent.txid, 0), Err(Error::Incomplete));
+
+    // Generation mismatch between UtxoOverlay and Probes fails closed with Stale.
+    let older_table = UtxoTable::new();
+    let overlay_gen0 = UtxoOverlay::new(&older_table, OverlayLimits::default_bounds()).unwrap();
+    assert_eq!(overlay_gen0.get(&probes, &op_live), Err(Error::Stale));
+}
+
+#[test]
+#[unconfined]
+fn disk_corruption_file_replacement_truncation_and_on_demand_isolation() {
+    let dir = scratch_dir("coinprobes-corrupt");
+    let br = branch(0x77);
+    let run_lim = small_page_limits(1);
+    let disk_lim = LayerLimits::default_bounds();
+
+    let op_needed = OutPoint::new(txid(0x10), 0);
+    let op_shadowed = OutPoint::new(txid(0x20), 0);
+    let op_unneeded = OutPoint::new(txid(0x30), 0);
+
+    let cb = make_coinbase(40, 100);
+    let tx_spend = make_tx(&[op_needed, op_shadowed], &[(50, &[0x51])]);
+    let tx_bip30_hit = make_tx(&[op_needed], &[(40, &[0x51])]);
+    let bip30_hit_id = decoded_txid(tx_bip30_hit.as_slice());
+
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_needed, kind: OwnedEntryKind::Coin(make_coin(100, 1, 1, false)) },
+            OwnedEntry { outpoint: op_shadowed, kind: OwnedEntryKind::Coin(make_coin(200, 2, 1, false)) },
+            OwnedEntry { outpoint: op_unneeded, kind: OwnedEntryKind::Coin(make_coin(300, 3, 1, false)) },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry { outpoint: op_shadowed, kind: OwnedEntryKind::Tombstone }],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 2);
+    let snap = open_snapshot_from_layers(snap_id, vec![l0.clone(), l1.clone()], disk_lim);
+
+    let raw_spend = build_block(&[cb.clone(), tx_spend]);
+    let view_spend = block::decode(raw_spend.as_slice()).unwrap();
+
+    let orig_l1_pages = fs::read(l1.paths.pages_path()).unwrap();
+    let p0_off = snap.run_at(1).unwrap().entry_at(0).unwrap().offset;
+    let p1_off = snap.run_at(1).unwrap().entry_at(1).unwrap().offset;
+    let p2_off = snap.run_at(1).unwrap().entry_at(2).unwrap().offset;
+
+    // A. Corrupting an unreferenced page (page 2) does not break on-demand prepare (no full scan).
+    mutate_file_byte(l1.paths.pages_path(), p2_off.checked_add(12).unwrap(), 0x40);
+    let ok_iso = prepare(&snap, snap_id, &view_spend, Limits::default_mainnet()).unwrap();
+    assert_eq!(ok_iso.get_coin(&op_needed), Ok(Some(make_coin(100, 1, 1, false))));
+    assert_eq!(ok_iso.get_coin(&op_shadowed), Ok(None));
+
+    // B. Corrupting shadowed L1 page 1 does not break prepare because L0 tombstone stops early.
+    write_file_bytes(l1.paths.pages_path(), orig_l1_pages.as_slice());
+    mutate_file_byte(l1.paths.pages_path(), p1_off.checked_add(12).unwrap(), 0x40);
+    let ok_shadow = prepare(&snap, snap_id, &view_spend, Limits::default_mainnet()).unwrap();
+    assert_eq!(ok_shadow.get_coin(&op_shadowed), Ok(None));
+
+    // C. Corrupting a referenced L1 page (page 0) fails closed as Corrupt (never Invalid).
+    write_file_bytes(l1.paths.pages_path(), orig_l1_pages.as_slice());
+    mutate_file_byte(l1.paths.pages_path(), p0_off.checked_add(12).unwrap(), 0x40);
+    assert!(matches!(
+        prepare(&snap, snap_id, &view_spend, Limits::default_mainnet()),
+        Err(Error::Corrupt)
+    ));
+
+    // D. Corrupting a page needed during BIP30 ordered seek fails closed as Corrupt.
+    let bip30_l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: OutPoint::new(bip30_hit_id, 0),
+            kind: OwnedEntryKind::Coin(make_coin(50, 9, 1, false)),
+        }],
+    );
+    let bip30_id = SnapshotIdentity::mainnet(br, 1);
+    let bip30_snap = open_snapshot_from_layers(bip30_id, vec![bip30_l0.clone()], disk_lim);
+    let bip30_raw = build_block(&[cb, tx_bip30_hit]);
+    let bip30_view = block::decode(bip30_raw.as_slice()).unwrap();
+    let bip30_off = bip30_snap.run_at(0).unwrap().entry_at(0).unwrap().offset;
+    mutate_file_byte(bip30_l0.paths.pages_path(), bip30_off.checked_add(12).unwrap(), 0x80);
+    assert!(matches!(
+        prepare(&bip30_snap, bip30_id, &bip30_view, Limits::default_mainnet()),
+        Err(Error::Corrupt)
+    ));
+
+    // E. Atomic index file replacement via rename -> check_paths fails closed as Stale.
+    write_file_bytes(l1.paths.pages_path(), orig_l1_pages.as_slice());
+    let l0_idx_bytes = fs::read(l0.paths.index_path()).unwrap();
+    let repl = dir.as_path().join("repl.index.flx");
+    write_file_bytes(repl.as_path(), l0_idx_bytes.as_slice());
+    fs::rename(repl.as_path(), l0.paths.index_path()).unwrap();
+    assert!(matches!(
+        prepare(&snap, snap_id, &view_spend, Limits::default_mainnet()),
+        Err(Error::Stale)
+    ));
+
+    // F. Truncating a backing pages file -> fails closed as Corrupt.
+    let snap2 = open_snapshot_from_layers(snap_id, vec![l0.clone(), l1.clone()], disk_lim);
+    let orig_l0_pages = fs::read(l0.paths.pages_path()).unwrap();
+    let short_len = orig_l0_pages.len().checked_sub(1).unwrap();
+    write_file_bytes(
+        l0.paths.pages_path(),
+        orig_l0_pages.as_slice().get(0..short_len).unwrap(),
+    );
+    assert!(matches!(
+        prepare(&snap2, snap_id, &view_spend, Limits::default_mainnet()),
+        Err(Error::Corrupt)
+    ));
+
+    // G. Unlinking a backing pages file -> fails closed as Corrupt.
+    write_file_bytes(l0.paths.pages_path(), orig_l0_pages.as_slice());
+    let snap3 = open_snapshot_from_layers(snap_id, vec![l0.clone(), l1], disk_lim);
+    fs::remove_file(l0.paths.pages_path()).unwrap();
+    assert!(matches!(
+        prepare(&snap3, snap_id, &view_spend, Limits::default_mainnet()),
+        Err(Error::Corrupt)
+    ));
+}
+
+#[test]
+#[unconfined]
+fn tight_caps_positive_negative_key_script_bip30_and_scan_steps() {
+    let dir = scratch_dir("coinprobes-caps");
+    let br = branch(0x88);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+
+    let op_live_1 = OutPoint::new(txid(0x10), 0);
+    let op_live_2 = OutPoint::new(txid(0x10), 1);
+    let op_tomb = OutPoint::new(txid(0x20), 0);
+    let op_miss = OutPoint::new(txid(0x25), 0);
+
+    let cb = make_coinbase(50, 100);
+    let cb_id = decoded_txid(cb.as_slice());
+    let tx_dup = make_tx(&[op_live_1, op_live_2, op_tomb, op_miss], &[(50, &[0x51])]);
+    let tx_dup_id = decoded_txid(tx_dup.as_slice());
+    let tx_same = make_tx(&[OutPoint::new(cb_id, 0)], &[(40, &[0x51])]);
+
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_live_1, kind: OwnedEntryKind::Coin(make_coin(100, 1, 1, false)) },
+            OwnedEntry { outpoint: op_live_2, kind: OwnedEntryKind::Coin(make_coin(200, 2, 1, false)) },
+            OwnedEntry { outpoint: op_tomb, kind: OwnedEntryKind::Coin(make_coin(300, 3, 1, false)) },
+            OwnedEntry { outpoint: OutPoint::new(tx_dup_id, 0), kind: OwnedEntryKind::Coin(make_coin(10, 4, 1, false)) },
+            OwnedEntry { outpoint: OutPoint::new(tx_dup_id, 1), kind: OwnedEntryKind::Coin(make_coin(20, 5, 1, false)) },
+            OwnedEntry { outpoint: OutPoint::new(tx_dup_id, 2), kind: OwnedEntryKind::Coin(make_coin(30, 6, 1, false)) },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_tomb, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(tx_dup_id, 1), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 2);
+    let snap = open_snapshot_from_layers(snap_id, vec![l0, l1], disk_lim);
+    let raw = build_block(&[cb, tx_dup, tx_same]);
+    let view = block::decode(raw.as_slice()).unwrap();
+
+    // Exact resource footprint:
+    // - 3 bip30_txids (96B)
+    // - 2 bip30_live_keys (72B), 3 bip30_scan_steps (vout 0 live, vout 1 tomb, vout 2 live)
+    // - 2 positive_coins (72B keys, 12B scripts)
+    // - 2 absent_outpoints (72B keys; same-block (cb_id, 0) is elided and takes 0 negative slots)
+    // Total key_bytes = 96 + 72 + 72 + 72 = 312.
+    let exact = Limits {
+        max_positive_coins: 2,
+        max_absent_outpoints: 2,
+        max_bip30_txids: 3,
+        max_bip30_live_keys: 2,
+        max_key_bytes: 312,
+        max_script_bytes: 12,
+        max_scan_steps: 3,
+    };
+    let ok = prepare(&snap, snap_id, &view, exact).unwrap();
+    assert_eq!(ok.stats().bip30_txids, 3);
+    assert_eq!(ok.stats().bip30_live_keys, 2);
+    assert_eq!(ok.stats().bip30_scan_steps, 3);
+    assert_eq!(ok.stats().positive_coins, 2);
+    assert_eq!(ok.stats().absent_outpoints, 2);
+    assert_eq!(ok.stats().same_block_elided, 1);
+    assert_eq!(ok.stats().key_bytes, 312);
+    assert_eq!(ok.stats().script_bytes, 12);
+
+    // Every single dimension reduced by 1 must fail closed with Error::Limit.
+    let mut cap_pos = exact;
+    cap_pos.max_positive_coins = 1;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_pos), Err(Error::Limit)));
+
+    let mut cap_abs = exact;
+    cap_abs.max_absent_outpoints = 1;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_abs), Err(Error::Limit)));
+
+    let mut cap_txids = exact;
+    cap_txids.max_bip30_txids = 2;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_txids), Err(Error::Limit)));
+
+    let mut cap_live = exact;
+    cap_live.max_bip30_live_keys = 1;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_live), Err(Error::Limit)));
+
+    let mut cap_keys = exact;
+    cap_keys.max_key_bytes = 311;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_keys), Err(Error::Limit)));
+
+    let mut cap_scripts = exact;
+    cap_scripts.max_script_bytes = 11;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_scripts), Err(Error::Limit)));
+
+    let mut cap_scan = exact;
+    cap_scan.max_scan_steps = 2;
+    assert!(matches!(prepare(&snap, snap_id, &view, cap_scan), Err(Error::Limit)));
+}

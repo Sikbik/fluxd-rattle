@@ -84,6 +84,16 @@ Two commands opt into public networking. Both take an absolute archive path and 
 
 The seed pool admits up to eight active peers. Both modes make at most 32 connection attempts per invocation, with at most two parallel handshakes. Protocol v1 is unencrypted. Neither mode runs an inbound peer server. Tests use isolated loopback sockets and offline address fixtures. Public peer availability and successful live sync have yet to be established.
 
+## Check disk-backed UTXO lookups
+
+The archive currently keeps the active UTXOs in memory. The [immutable coin runs](docs/COINS.md) are a separate storage implementation under test. The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
+
+```sh
+bazel build //coinbench:coinbench_runner
+scratch="$(mktemp -d)"
+bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
+```
+
 ## Check the reference inputs
 
 The manifest identifies 25 upstream files, including raw headers and blocks, script cases, shielded verification vectors and verifying keys. From the project root, check a clean export of the pinned Rust source in an empty directory. Set `FLUXD_RUST` to a local clone containing the commit.

@@ -1,0 +1,965 @@
+//! Block reference extraction, bounded ordered disk seeks over
+//! `//coinlayers::DiskSnapshot`, single-page per-layer caching, and pure
+//! binary search queries for `Probes`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use block::Block;
+use coinfile::{DiskRun, LoadedPage};
+use coinlayers::DiskSnapshot;
+use coinpage::{
+    EntryKind, IndexLocate, IndexLowerBound, PageIndexEntry, RunIdentity, compare_outpoint,
+    txid_gap_skippable,
+};
+use outcome::Error;
+use transaction::{Fluxnode, FluxnodeStartVariantV6, Transaction};
+use utxo::{Coin, OutPoint};
+
+use crate::rules::{
+    Limits, MAX_RAW_REFS, MAX_SCRIPT_SIZE, OUTPOINT_BYTES, Stats, check_byte_budget,
+    check_positive_admission, check_slot_budget, check_txid_batch_budget, checked_add_usize,
+    checked_sub_usize, effective_scan_cap,
+};
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub(crate) struct PositiveCoin {
+    pub(crate) outpoint: OutPoint,
+    pub(crate) coin: Coin,
+}
+
+#[derive(Drop)]
+pub(crate) struct PreparedData {
+    pub(crate) bip30_txids: Vec<[u8; 32]>,
+    pub(crate) bip30_live_keys: Vec<OutPoint>,
+    pub(crate) positive_coins: Vec<PositiveCoin>,
+    pub(crate) absent_outpoints: Vec<OutPoint>,
+    pub(crate) stats: Stats,
+}
+
+#[derive(Drop)]
+struct BlockPlan {
+    bip30_txids: Vec<[u8; 32]>,
+    unique_refs: Vec<OutPoint>,
+    fluxnode_collaterals: usize,
+    key_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerCursor {
+    active: bool,
+    page_idx: usize,
+    slot_idx: usize,
+}
+
+impl LayerCursor {
+    #[total]
+    const fn inactive() -> LayerCursor {
+        LayerCursor {
+            active: false,
+            page_idx: 0,
+            slot_idx: 0,
+        }
+    }
+}
+
+/// Bounded per-layer single-page cache (`O(K * max_page_bytes)`) reused across
+/// ordered BIP30 and point seeks so consecutive keys on the same page read and
+/// verify each disk page at most once.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct LayerCache {
+    pages: Vec<Option<LoadedPage>>,
+    pages_loaded: usize,
+    page_reuses: usize,
+}
+
+impl LayerCache {
+    #[unconfined]
+    fn new(run_count: usize) -> Result<LayerCache, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let mut pages = Vec::new();
+        if pages.try_reserve_exact(run_count).is_err() {
+            return Err(Error::Temporary);
+        }
+        for _ in 0..run_count {
+            if pages.try_push(None).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(LayerCache {
+            pages,
+            pages_loaded: 0,
+            page_reuses: 0,
+        })
+    }
+
+    #[unconfined]
+    fn ensure_loaded(
+        &mut self,
+        layer: usize,
+        run: &DiskRun,
+        run_id: &RunIdentity,
+        entry: &PageIndexEntry,
+    ) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let hit = match self.pages.as_slice().get(layer) {
+            Some(Some(existing)) => {
+                existing.run() == *run_id && existing.index_entry() == *entry
+            }
+            Some(None) => false,
+            None => return Err(Error::Corrupt),
+        };
+        if hit {
+            self.page_reuses = checked_add_usize(self.page_reuses, 1, Error::Limit)?;
+            return Ok(());
+        }
+        let loaded = run.load_page(run_id, entry)?;
+        let Some(slot) = self.pages.as_mut_slice().get_mut(layer) else {
+            return Err(Error::Corrupt);
+        };
+        *slot = Some(loaded);
+        self.pages_loaded = checked_add_usize(self.pages_loaded, 1, Error::Limit)?;
+        Ok(())
+    }
+
+    #[total]
+    fn page_at(&self, layer: usize) -> Result<&LoadedPage, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.pages.as_slice().get(layer) {
+            Some(Some(page)) => Ok(page),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
+#[derive(Drop)]
+enum PointOutcome {
+    Coin(Coin),
+    Tombstone,
+}
+
+// ---- Pure fallible cloning and sorted binary searches
+
+#[total]
+pub(crate) fn clone_coin(coin: &Coin) -> Result<Coin, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !utxo::money_range(coin.value) || coin.script_pubkey.len() > MAX_SCRIPT_SIZE {
+        return Err(Error::Corrupt);
+    }
+    let mut script = Vec::new();
+    if script
+        .try_extend_from_copies(coin.script_pubkey.as_slice())
+        .is_err()
+    {
+        return Err(Error::Temporary);
+    }
+    Ok(Coin::new(coin.value, script, coin.height, coin.coinbase))
+}
+
+#[total]
+pub(crate) fn contains_txid(sorted: &[[u8; 32]], target: &[u8; 32]) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    for _ in 0..64 {
+        if lo >= hi {
+            return Ok(false);
+        }
+        let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+        let half = span >> 1;
+        let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+        let Some(cur) = sorted.get(mid) else {
+            return Err(Error::Corrupt);
+        };
+        if *cur < *target {
+            lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+        } else if *cur > *target {
+            hi = mid;
+        } else {
+            return Ok(true);
+        }
+    }
+    Err(Error::Corrupt)
+}
+
+#[total]
+pub(crate) fn lower_bound_outpoint(
+    sorted: &[OutPoint],
+    target: &OutPoint,
+) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = sorted.len();
+    let mut lo: usize = 0;
+    let mut hi: usize = count;
+    for _ in 0..64 {
+        if lo >= hi {
+            break;
+        }
+        let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+        let half = span >> 1;
+        let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+        let Some(cur) = sorted.get(mid) else {
+            return Err(Error::Corrupt);
+        };
+        if compare_outpoint(cur, target).is_lt() {
+            lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < hi || lo > count {
+        return Err(Error::Corrupt);
+    }
+    Ok(lo)
+}
+
+#[total]
+pub(crate) fn contains_outpoint(sorted: &[OutPoint], target: &OutPoint) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let idx = lower_bound_outpoint(sorted, target)?;
+    match sorted.get(idx) {
+        Some(found) => Ok(*found == *target),
+        None => Ok(false),
+    }
+}
+
+#[total]
+pub(crate) fn find_positive_coin<'a>(
+    sorted: &'a [PositiveCoin],
+    target: &OutPoint,
+) -> Result<Option<&'a Coin>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    for _ in 0..64 {
+        if lo >= hi {
+            return Ok(None);
+        }
+        let span = checked_sub_usize(hi, lo, Error::Corrupt)?;
+        let half = span >> 1;
+        let mid = checked_add_usize(lo, half, Error::Corrupt)?;
+        let Some(cur) = sorted.get(mid) else {
+            return Err(Error::Corrupt);
+        };
+        let ord = compare_outpoint(&cur.outpoint, target);
+        if ord.is_lt() {
+            lo = checked_add_usize(mid, 1, Error::Corrupt)?;
+        } else if ord.is_gt() {
+            hi = mid;
+        } else {
+            return Ok(Some(&cur.coin));
+        }
+    }
+    Err(Error::Corrupt)
+}
+
+#[total]
+pub(crate) fn find_next_live_for_txid(
+    bip30_live_keys: &[OutPoint],
+    txid: &[u8; 32],
+    start_index: u32,
+) -> Result<Option<OutPoint>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let target = OutPoint::new(*txid, start_index);
+    let idx = lower_bound_outpoint(bip30_live_keys, &target)?;
+    let Some(&found) = bip30_live_keys.get(idx) else {
+        return Ok(None);
+    };
+    if found.txid == *txid {
+        if found.index < start_index {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(found))
+    } else if found.txid < *txid {
+        Err(Error::Corrupt)
+    } else {
+        Ok(None)
+    }
+}
+
+// ---- Pure block reference extraction
+
+#[total]
+fn extract_fluxnode_collateral(tx: &Transaction) -> Option<OutPoint> {
+    match tx.fluxnode.as_ref() {
+        Some(Fluxnode::StartV5(s)) => Some(OutPoint::new(s.collateral.hash, s.collateral.index)),
+        Some(Fluxnode::StartV6(s)) => match s.variant {
+            FluxnodeStartVariantV6::Normal { collateral, .. } => {
+                Some(OutPoint::new(collateral.hash, collateral.index))
+            }
+            FluxnodeStartVariantV6::P2sh { collateral, .. } => {
+                Some(OutPoint::new(collateral.hash, collateral.index))
+            }
+        },
+        Some(Fluxnode::ConfirmV5(c)) => {
+            Some(OutPoint::new(c.collateral.hash, c.collateral.index))
+        }
+        Some(Fluxnode::ConfirmV6(c)) => {
+            Some(OutPoint::new(c.collateral.hash, c.collateral.index))
+        }
+        None => None,
+    }
+}
+
+#[total]
+fn verify_strictly_sorted_txids(items: &[[u8; 32]]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if items.len() <= 1 {
+        return Ok(());
+    }
+    for i in 1..items.len() {
+        let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+        let Some(prev) = items.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(cur) = items.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if !(*prev < *cur) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn dedup_sorted_outpoints(items: &mut Vec<OutPoint>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let len = items.len();
+    if len <= 1 {
+        return Ok(());
+    }
+    let mut write: usize = 1;
+    for read in 1..len {
+        let prev_idx = checked_sub_usize(write, 1, Error::Corrupt)?;
+        let prev = match items.as_slice().get(prev_idx) {
+            Some(&p) => p,
+            None => return Err(Error::Corrupt),
+        };
+        let cur = match items.as_slice().get(read) {
+            Some(&c) => c,
+            None => return Err(Error::Corrupt),
+        };
+        if compare_outpoint(&cur, &prev).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if cur != prev {
+            let Some(slot) = items.as_mut_slice().get_mut(write) else {
+                return Err(Error::Corrupt);
+            };
+            *slot = cur;
+            write = checked_add_usize(write, 1, Error::Corrupt)?;
+        }
+    }
+    items.truncate(write);
+    Ok(())
+}
+
+fn build_block_plan(view: &Block<'_>, limits: Limits) -> Result<BlockPlan, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let txs = view.transactions();
+    let key_bytes =
+        check_txid_batch_budget(txs.len(), limits.max_bip30_txids, limits.max_key_bytes)?;
+
+    let mut bip30_txids = Vec::new();
+    if bip30_txids.try_reserve_exact(txs.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut raw_ref_count: usize = 0;
+    let mut raw_col_count: usize = 0;
+    for tx in txs.iter() {
+        if bip30_txids.try_push(tx.id).is_err() {
+            return Err(Error::Temporary);
+        }
+        if !tx.coinbase {
+            raw_ref_count = checked_add_usize(raw_ref_count, tx.inputs.len(), Error::Limit)?;
+        }
+        if extract_fluxnode_collateral(tx).is_some() {
+            raw_ref_count = checked_add_usize(raw_ref_count, 1, Error::Limit)?;
+            raw_col_count = checked_add_usize(raw_col_count, 1, Error::Limit)?;
+        }
+        if raw_ref_count > MAX_RAW_REFS {
+            return Err(Error::Limit);
+        }
+    }
+    bip30_txids.as_mut_slice().sort_unstable();
+    verify_strictly_sorted_txids(bip30_txids.as_slice())?;
+
+    let mut unique_refs = Vec::new();
+    if unique_refs.try_reserve_exact(raw_ref_count).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut unique_cols = Vec::new();
+    if raw_col_count > 0 && unique_cols.try_reserve_exact(raw_col_count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for tx in txs.iter() {
+        if !tx.coinbase {
+            for inp in tx.inputs.as_slice() {
+                let pt = OutPoint::new(inp.prevout.hash, inp.prevout.index);
+                if unique_refs.try_push(pt).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        if let Some(col) = extract_fluxnode_collateral(tx) {
+            if unique_refs.try_push(col).is_err() {
+                return Err(Error::Temporary);
+            }
+            if unique_cols.try_push(col).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+    unique_refs.as_mut_slice().sort_unstable();
+    dedup_sorted_outpoints(&mut unique_refs)?;
+    unique_cols.as_mut_slice().sort_unstable();
+    dedup_sorted_outpoints(&mut unique_cols)?;
+
+    Ok(BlockPlan {
+        bip30_txids,
+        unique_refs,
+        fluxnode_collaterals: unique_cols.len(),
+        key_bytes,
+    })
+}
+
+// ---- Ordered multi-layer BIP30 cursor merge (zero script copying)
+
+#[unconfined]
+fn seek_bip30_cursors_for_txid(
+    snapshot: &DiskSnapshot,
+    txid: &[u8; 32],
+    cache: &mut LayerCache,
+    cursors: &mut [LayerCursor],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let target = OutPoint::new(*txid, 0);
+    let run_count = snapshot.run_count();
+    if cursors.len() != run_count {
+        return Err(Error::Corrupt);
+    }
+    for layer in 0..run_count {
+        let Some(run) = snapshot.run_at(layer) else {
+            return Err(Error::Corrupt);
+        };
+        let run_id = run.expected();
+        let located = run.locate_txid_lower_bound(&run_id, txid, 0)?;
+        let next_cursor = match located {
+            IndexLowerBound::Absent(_) => LayerCursor::inactive(),
+            IndexLowerBound::Page { entry, in_gap } => {
+                let page_idx = entry.page_no as usize;
+                if page_idx >= run.page_count() {
+                    return Err(Error::Corrupt);
+                }
+                cache.ensure_loaded(layer, run, &run_id, &entry)?;
+                let page = cache.page_at(layer)?;
+                let slot_idx = if in_gap {
+                    0
+                } else {
+                    page.lower_bound_index(&target)?
+                };
+                if slot_idx >= page.entry_count() {
+                    return Err(Error::Corrupt);
+                }
+                let key = page.key_at(slot_idx)?;
+                if compare_outpoint(&key, &target).is_lt() {
+                    return Err(Error::Corrupt);
+                }
+                if key.txid == *txid {
+                    LayerCursor {
+                        active: true,
+                        page_idx,
+                        slot_idx,
+                    }
+                } else {
+                    LayerCursor::inactive()
+                }
+            }
+        };
+        let Some(dst) = cursors.get_mut(layer) else {
+            return Err(Error::Corrupt);
+        };
+        *dst = next_cursor;
+    }
+    Ok(())
+}
+
+#[total]
+fn find_min_bip30_cursor(
+    cache: &LayerCache,
+    cursors: &[LayerCursor],
+) -> Result<Option<(usize, OutPoint)>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut best: Option<(usize, OutPoint)> = None;
+    for layer in 0..cursors.len() {
+        let Some(cur) = cursors.get(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if !cur.active {
+            continue;
+        }
+        let page = cache.page_at(layer)?;
+        let key = page.key_at(cur.slot_idx)?;
+        match best {
+            None => {
+                best = Some((layer, key));
+            }
+            Some((_, best_key)) => {
+                if compare_outpoint(&key, &best_key).is_lt() {
+                    best = Some((layer, key));
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+#[unconfined]
+fn advance_one_bip30_cursor(
+    snapshot: &DiskSnapshot,
+    layer: usize,
+    txid: &[u8; 32],
+    winner_key: &OutPoint,
+    cache: &mut LayerCache,
+    cur: &mut LayerCursor,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let next_slot = checked_add_usize(cur.slot_idx, 1, Error::Corrupt)?;
+    let stayed_on_page = {
+        let page = cache.page_at(layer)?;
+        if next_slot < page.entry_count() {
+            let next_key = page.key_at(next_slot)?;
+            if !compare_outpoint(winner_key, &next_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+            if next_key.txid == *txid {
+                cur.slot_idx = next_slot;
+            } else {
+                *cur = LayerCursor::inactive();
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if stayed_on_page {
+        return Ok(());
+    }
+
+    let Some(run) = snapshot.run_at(layer) else {
+        return Err(Error::Corrupt);
+    };
+    let next_page = checked_add_usize(cur.page_idx, 1, Error::Corrupt)?;
+    if next_page >= run.page_count() {
+        *cur = LayerCursor::inactive();
+        return Ok(());
+    }
+    let next_entry = run.entry_at(next_page)?;
+    if (next_entry.page_no as usize) != next_page {
+        return Err(Error::Corrupt);
+    }
+    if next_entry.min_key.txid < *txid {
+        return Err(Error::Corrupt);
+    }
+    if txid_gap_skippable(next_entry.min_key.txid > *txid) {
+        *cur = LayerCursor::inactive();
+        return Ok(());
+    }
+    let run_id = run.expected();
+    cache.ensure_loaded(layer, run, &run_id, &next_entry)?;
+    let loaded = cache.page_at(layer)?;
+    if loaded.entry_count() == 0 {
+        return Err(Error::Corrupt);
+    }
+    let first_key = loaded.key_at(0)?;
+    if !compare_outpoint(winner_key, &first_key).is_lt() {
+        return Err(Error::Corrupt);
+    }
+    if first_key.txid == *txid {
+        cur.page_idx = next_page;
+        cur.slot_idx = 0;
+    } else {
+        *cur = LayerCursor::inactive();
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn advance_matching_bip30_cursors(
+    snapshot: &DiskSnapshot,
+    txid: &[u8; 32],
+    winner_key: &OutPoint,
+    cache: &mut LayerCache,
+    cursors: &mut [LayerCursor],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut matched: usize = 0;
+    for layer in 0..cursors.len() {
+        let mut cur = match cursors.get(layer) {
+            Some(&c) => c,
+            None => return Err(Error::Corrupt),
+        };
+        if !cur.active {
+            continue;
+        }
+        let key = cache.page_at(layer)?.key_at(cur.slot_idx)?;
+        if key == *winner_key {
+            advance_one_bip30_cursor(snapshot, layer, txid, winner_key, cache, &mut cur)?;
+            let Some(dst) = cursors.get_mut(layer) else {
+                return Err(Error::Corrupt);
+            };
+            *dst = cur;
+            matched = checked_add_usize(matched, 1, Error::Corrupt)?;
+        }
+    }
+    if matched == 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+#[total]
+fn has_active_bip30_cursor(cursors: &[LayerCursor]) -> bool {
+    for cur in cursors.iter() {
+        if cur.active {
+            return true;
+        }
+    }
+    false
+}
+
+#[unconfined]
+fn collect_bip30_for_txid(
+    snapshot: &DiskSnapshot,
+    txid: &[u8; 32],
+    limits: Limits,
+    cache: &mut LayerCache,
+    cursors: &mut [LayerCursor],
+    remaining_steps: &mut usize,
+    scan_steps: &mut usize,
+    key_bytes: &mut usize,
+    bip30_live_keys: &mut Vec<OutPoint>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    seek_bip30_cursors_for_txid(snapshot, txid, cache, cursors)?;
+    let iterations = checked_add_usize(*remaining_steps, 1, Error::Limit)?;
+    let mut last_key: Option<OutPoint> = None;
+
+    for _ in 0..iterations {
+        let Some((winner_layer, winner_key)) = find_min_bip30_cursor(cache, cursors)? else {
+            return Ok(());
+        };
+        if *remaining_steps == 0 {
+            return Err(Error::Limit);
+        }
+        *remaining_steps = checked_sub_usize(*remaining_steps, 1, Error::Limit)?;
+        *scan_steps = checked_add_usize(*scan_steps, 1, Error::Limit)?;
+
+        if winner_key.txid != *txid {
+            return Err(Error::Corrupt);
+        }
+        if let Some(prev) = last_key {
+            if !compare_outpoint(&prev, &winner_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+        }
+        let winner_slot = match cursors.get(winner_layer) {
+            Some(c) => {
+                if !c.active {
+                    return Err(Error::Corrupt);
+                }
+                c.slot_idx
+            }
+            None => return Err(Error::Corrupt),
+        };
+        let is_live = {
+            let page = cache.page_at(winner_layer)?;
+            let ev = page.entry_at(winner_slot)?;
+            if ev.outpoint != winner_key {
+                return Err(Error::Corrupt);
+            }
+            match ev.kind {
+                EntryKind::Tombstone => false,
+                EntryKind::Coin(cv) => {
+                    if !utxo::money_range(cv.value)
+                        || cv.height == 0
+                        || cv.script_pubkey.len() > MAX_SCRIPT_SIZE
+                        || utxo::is_unspendable_script(cv.script_pubkey)
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    true
+                }
+            }
+        };
+        if is_live {
+            if let Some(prev_live) = bip30_live_keys.as_slice().last() {
+                if !compare_outpoint(prev_live, &winner_key).is_lt() {
+                    return Err(Error::Corrupt);
+                }
+            }
+            let _ = check_slot_budget(bip30_live_keys.len(), limits.max_bip30_live_keys)?;
+            let next_keys = check_byte_budget(*key_bytes, OUTPOINT_BYTES, limits.max_key_bytes)?;
+            if bip30_live_keys.try_push(winner_key).is_err() {
+                return Err(Error::Temporary);
+            }
+            *key_bytes = next_keys;
+        }
+        advance_matching_bip30_cursors(snapshot, txid, &winner_key, cache, cursors)?;
+        last_key = Some(winner_key);
+    }
+    if has_active_bip30_cursor(cursors) {
+        Err(Error::Limit)
+    } else {
+        Ok(())
+    }
+}
+
+// ---- Ordered multi-layer point lookup (newest layer wins, tombstones shadow older)
+
+#[unconfined]
+fn probe_point_from_snapshot(
+    snapshot: &DiskSnapshot,
+    key: &OutPoint,
+    limits: Limits,
+    used_pos: usize,
+    used_keys: usize,
+    used_scripts: usize,
+    cache: &mut LayerCache,
+) -> Result<Option<PointOutcome>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let run_count = snapshot.run_count();
+    for layer in 0..run_count {
+        let Some(run) = snapshot.run_at(layer) else {
+            return Err(Error::Corrupt);
+        };
+        let run_id = run.expected();
+        match run.locate_exact(&run_id, key)? {
+            IndexLocate::Absent(_) => {}
+            IndexLocate::Page(entry) => {
+                cache.ensure_loaded(layer, run, &run_id, &entry)?;
+                let page = cache.page_at(layer)?;
+                if compare_outpoint(key, &page.min_key()).is_lt()
+                    || compare_outpoint(key, &page.max_key()).is_gt()
+                {
+                    return Err(Error::Corrupt);
+                }
+                let slot = page.lower_bound_index(key)?;
+                if slot >= page.entry_count() {
+                    return Err(Error::Corrupt);
+                }
+                let ev = page.entry_at(slot)?;
+                if compare_outpoint(&ev.outpoint, key).is_lt() {
+                    return Err(Error::Corrupt);
+                }
+                if ev.outpoint == *key {
+                    return match ev.kind {
+                        EntryKind::Tombstone => Ok(Some(PointOutcome::Tombstone)),
+                        EntryKind::Coin(cv) => {
+                            if !utxo::money_range(cv.value)
+                                || cv.height == 0
+                                || utxo::is_unspendable_script(cv.script_pubkey)
+                            {
+                                return Err(Error::Corrupt);
+                            }
+                            check_positive_admission(
+                                used_pos,
+                                limits.max_positive_coins,
+                                used_keys,
+                                limits.max_key_bytes,
+                                cv.script_pubkey.len(),
+                                used_scripts,
+                                limits.max_script_bytes,
+                            )?;
+                            let coin = cv.to_coin()?;
+                            Ok(Some(PointOutcome::Coin(coin)))
+                        }
+                    };
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+// ---- Full single-block ordered projection pass
+
+#[unconfined]
+pub(crate) fn run_prepare(
+    snapshot: &DiskSnapshot,
+    view: &Block<'_>,
+    limits: Limits,
+) -> Result<PreparedData, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let plan = build_block_plan(view, limits)?;
+    let run_count = snapshot.run_count();
+    let mut cache = LayerCache::new(run_count)?;
+
+    let mut cursors = Vec::new();
+    if cursors.try_reserve_exact(run_count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for _ in 0..run_count {
+        if cursors.try_push(LayerCursor::inactive()).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    let mut key_bytes = plan.key_bytes;
+    let mut script_bytes: usize = 0;
+    let mut remaining_steps =
+        effective_scan_cap(limits.max_scan_steps, snapshot.limits().max_scan_steps);
+    let mut bip30_scan_steps: usize = 0;
+    let mut bip30_live_keys: Vec<OutPoint> = Vec::new();
+
+    // Pass 1: ordered seek for all pre-block live keys of every block txid (BIP30).
+    if run_count > 0 {
+        for txid in plan.bip30_txids.as_slice() {
+            collect_bip30_for_txid(
+                snapshot,
+                txid,
+                limits,
+                &mut cache,
+                cursors.as_mut_slice(),
+                &mut remaining_steps,
+                &mut bip30_scan_steps,
+                &mut key_bytes,
+                &mut bip30_live_keys,
+            )?;
+        }
+    }
+
+    // Pass 2: ordered seek for exact referenced spent outpoints (inputs + FluxNode collaterals).
+    let mut positive_coins: Vec<PositiveCoin> = Vec::new();
+    let mut absent_outpoints: Vec<OutPoint> = Vec::new();
+    let mut same_block_elided: usize = 0;
+    let mut tombstone_hits: usize = 0;
+
+    for key in plan.unique_refs.as_slice() {
+        let is_block_txid = contains_txid(plan.bip30_txids.as_slice(), &key.txid)?;
+        let known_live_bip30 = if is_block_txid {
+            contains_outpoint(bip30_live_keys.as_slice(), key)?
+        } else {
+            false
+        };
+        if is_block_txid && !known_live_bip30 {
+            same_block_elided = checked_add_usize(same_block_elided, 1, Error::Limit)?;
+            continue;
+        }
+
+        let outcome = probe_point_from_snapshot(
+            snapshot,
+            key,
+            limits,
+            positive_coins.len(),
+            key_bytes,
+            script_bytes,
+            &mut cache,
+        )?;
+        match outcome {
+            Some(PointOutcome::Coin(coin)) => {
+                if let Some(prev) = positive_coins.as_slice().last() {
+                    if !compare_outpoint(&prev.outpoint, key).is_lt() {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                let script_len = coin.script_pubkey.len();
+                let next_keys = check_byte_budget(key_bytes, OUTPOINT_BYTES, limits.max_key_bytes)?;
+                let next_scripts =
+                    check_byte_budget(script_bytes, script_len, limits.max_script_bytes)?;
+                if positive_coins
+                    .try_push(PositiveCoin {
+                        outpoint: *key,
+                        coin,
+                    })
+                    .is_err()
+                {
+                    return Err(Error::Temporary);
+                }
+                key_bytes = next_keys;
+                script_bytes = next_scripts;
+            }
+            Some(PointOutcome::Tombstone) => {
+                if known_live_bip30 {
+                    return Err(Error::Corrupt);
+                }
+                tombstone_hits = checked_add_usize(tombstone_hits, 1, Error::Limit)?;
+                record_absent_outpoint(key, limits, &mut key_bytes, &mut absent_outpoints)?;
+            }
+            None => {
+                if known_live_bip30 {
+                    return Err(Error::Corrupt);
+                }
+                record_absent_outpoint(key, limits, &mut key_bytes, &mut absent_outpoints)?;
+            }
+        }
+    }
+
+    let stats = Stats {
+        bip30_txids: plan.bip30_txids.len(),
+        bip30_live_keys: bip30_live_keys.len(),
+        referenced_outpoints: plan.unique_refs.len(),
+        fluxnode_collaterals: plan.fluxnode_collaterals,
+        same_block_elided,
+        positive_coins: positive_coins.len(),
+        absent_outpoints: absent_outpoints.len(),
+        tombstone_hits,
+        key_bytes,
+        script_bytes,
+        bip30_scan_steps,
+        pages_loaded: cache.pages_loaded,
+        page_reuses: cache.page_reuses,
+    };
+
+    Ok(PreparedData {
+        bip30_txids: plan.bip30_txids,
+        bip30_live_keys,
+        positive_coins,
+        absent_outpoints,
+        stats,
+    })
+}
+
+#[total]
+fn record_absent_outpoint(
+    key: &OutPoint,
+    limits: Limits,
+    key_bytes: &mut usize,
+    absent_outpoints: &mut Vec<OutPoint>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if let Some(prev) = absent_outpoints.as_slice().last() {
+        if !compare_outpoint(prev, key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let _ = check_slot_budget(absent_outpoints.len(), limits.max_absent_outpoints)?;
+    let next_keys = check_byte_budget(*key_bytes, OUTPOINT_BYTES, limits.max_key_bytes)?;
+    if absent_outpoints.try_push(*key).is_err() {
+        return Err(Error::Temporary);
+    }
+    *key_bytes = next_keys;
+    Ok(())
+}

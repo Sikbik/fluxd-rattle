@@ -1,0 +1,314 @@
+//! Bounded ordered streaming walk over a disk-backed multi-run UTXO snapshot
+//! with exact live totals recomputation and entry conservation checking.
+//!
+//! Holds at most one verified `coinfile::LoadedPage` per run layer in RAM
+//! (`O(K * max_page_bytes)`), yields unshadowed live coins in strict canonical
+//! `utxo::OutPoint::Ord` order, enforces an explicit merged-key step ceiling,
+//! and latches failed on any corruption, I/O error or budget exhaustion.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinfile::{DiskRunCursor, OwnedEntryKind};
+use outcome::Error;
+use utxo::OutPoint;
+
+use crate::merge::{
+    OpenedLayer, has_active_cursor, merge_next_meta, merge_next_owned, push_cursor,
+    reserve_cursors,
+};
+use crate::rules::{
+    LiveCoin, WalkSummary, check_entry_conservation, checked_add_live_value, checked_add_u64,
+    checked_add_usize, checked_sub_usize,
+};
+
+/// Bounded-memory ordered streaming walker over an immutable `DiskSnapshot`.
+#[derive(Drop)]
+pub struct DiskSnapshotWalk<'a> {
+    cursors: Vec<DiskRunCursor<'a>>,
+    full_walk: bool,
+    expected_input_entries: u64,
+    remaining_steps: usize,
+    last_key: Option<OutPoint>,
+    summary: WalkSummary,
+    finished: bool,
+    failed: bool,
+}
+
+impl<'a> DiskSnapshotWalk<'a> {
+    #[unconfined]
+    pub(crate) fn open_from_start(
+        layers: &'a [OpenedLayer],
+        total_input_entries: u64,
+        max_scan_steps: usize,
+    ) -> Result<DiskSnapshotWalk<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_scan_steps == 0 {
+            return Err(Error::Limit);
+        }
+        let mut cursors = Vec::new();
+        reserve_cursors(&mut cursors, layers.len())?;
+        for i in 0..layers.len() {
+            let Some(layer) = layers.get(i) else {
+                return Err(Error::Corrupt);
+            };
+            let run_id = layer.run.expected();
+            push_cursor(&mut cursors, layer.run.cursor_from_start(&run_id)?)?;
+        }
+        Ok(DiskSnapshotWalk {
+            cursors,
+            full_walk: true,
+            expected_input_entries: total_input_entries,
+            remaining_steps: max_scan_steps,
+            last_key: None,
+            summary: WalkSummary::empty(),
+            finished: false,
+            failed: false,
+        })
+    }
+
+    #[unconfined]
+    pub(crate) fn open_from_target(
+        layers: &'a [OpenedLayer],
+        target: &OutPoint,
+        max_scan_steps: usize,
+    ) -> Result<DiskSnapshotWalk<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if max_scan_steps == 0 {
+            return Err(Error::Limit);
+        }
+        let mut cursors = Vec::new();
+        reserve_cursors(&mut cursors, layers.len())?;
+        for i in 0..layers.len() {
+            let Some(layer) = layers.get(i) else {
+                return Err(Error::Corrupt);
+            };
+            let run_id = layer.run.expected();
+            push_cursor(&mut cursors, layer.run.cursor_lower_bound(&run_id, target)?)?;
+        }
+        Ok(DiskSnapshotWalk {
+            cursors,
+            full_walk: false,
+            expected_input_entries: 0,
+            remaining_steps: max_scan_steps,
+            last_key: None,
+            summary: WalkSummary::empty(),
+            finished: false,
+            failed: false,
+        })
+    }
+
+    #[total]
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    #[total]
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    #[total]
+    pub fn remaining_steps(&self) -> usize {
+        self.remaining_steps
+    }
+
+    /// Running or final walk counters and recomputed live `UtxoTotals`.
+    #[total]
+    pub fn summary(&self) -> WalkSummary {
+        self.summary
+    }
+
+    #[total]
+    fn record_step_common(&mut self, shadowed: u64) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.remaining_steps = checked_sub_usize(self.remaining_steps, 1, Error::Limit)?;
+        self.summary.scanned_keys = checked_add_u64(self.summary.scanned_keys, 1, Error::Corrupt)?;
+        let consumed = checked_add_u64(1, shadowed, Error::Corrupt)?;
+        self.summary.consumed_entries =
+            checked_add_u64(self.summary.consumed_entries, consumed, Error::Corrupt)?;
+        self.summary.shadowed_entries =
+            checked_add_u64(self.summary.shadowed_entries, shadowed, Error::Corrupt)?;
+        Ok(())
+    }
+
+    #[total]
+    fn record_live_coin(&mut self, value: i64) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.summary.live_totals.count =
+            checked_add_u64(self.summary.live_totals.count, 1, Error::Corrupt)?;
+        self.summary.live_totals.total_value =
+            checked_add_live_value(self.summary.live_totals.total_value, value)?;
+        Ok(())
+    }
+
+    #[total]
+    fn record_tombstone(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.summary.skipped_tombstones =
+            checked_add_u64(self.summary.skipped_tombstones, 1, Error::Corrupt)?;
+        Ok(())
+    }
+
+    #[total]
+    fn finalize(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.full_walk && self.summary.consumed_entries != self.expected_input_entries {
+            return Err(Error::Corrupt);
+        }
+        let verified_live = check_entry_conservation(
+            self.summary.consumed_entries,
+            self.summary.live_totals.count,
+            0,
+            self.summary.shadowed_entries,
+            self.summary.skipped_tombstones,
+        )?;
+        if verified_live != self.summary.live_totals.count {
+            return Err(Error::Corrupt);
+        }
+        let verified_keys = checked_add_u64(
+            self.summary.live_totals.count,
+            self.summary.skipped_tombstones,
+            Error::Corrupt,
+        )?;
+        if verified_keys != self.summary.scanned_keys {
+            return Err(Error::Corrupt);
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Yield the next unshadowed live coin in strict canonical `OutPoint::Ord` order.
+    ///
+    /// Skips tombstoned keys (counting them against `remaining_steps`), verifies
+    /// conservation on EOF, returns `Err(Error::Limit)` if active entries remain
+    /// when `remaining_steps` reaches zero, and latches `is_failed()` on any error.
+    #[unconfined]
+    pub fn next_live(&mut self) -> Result<Option<LiveCoin>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Stale);
+        }
+        if self.finished {
+            return Ok(None);
+        }
+        let iterations = match checked_add_usize(self.remaining_steps, 1, Error::Limit) {
+            Ok(n) => n,
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
+        };
+        for _ in 0..iterations {
+            if self.remaining_steps == 0 {
+                if has_active_cursor(self.cursors.as_slice()) {
+                    self.failed = true;
+                    return Err(Error::Limit);
+                }
+                return match self.finalize() {
+                    Ok(()) => Ok(None),
+                    Err(err) => {
+                        self.failed = true;
+                        Err(err)
+                    }
+                };
+            }
+            let next = match merge_next_owned(&mut self.cursors, &mut self.last_key) {
+                Ok(step) => step,
+                Err(err) => {
+                    self.failed = true;
+                    return Err(err);
+                }
+            };
+            match next {
+                None => {
+                    return match self.finalize() {
+                        Ok(()) => Ok(None),
+                        Err(err) => {
+                            self.failed = true;
+                            Err(err)
+                        }
+                    };
+                }
+                Some(step) => {
+                    if let Err(err) = self.record_step_common(step.shadowed) {
+                        self.failed = true;
+                        return Err(err);
+                    }
+                    match step.entry.kind {
+                        OwnedEntryKind::Tombstone => {
+                            if let Err(err) = self.record_tombstone() {
+                                self.failed = true;
+                                return Err(err);
+                            }
+                        }
+                        OwnedEntryKind::Coin(coin) => {
+                            if let Err(err) = self.record_live_coin(coin.value) {
+                                self.failed = true;
+                                return Err(err);
+                            }
+                            return Ok(Some(LiveCoin {
+                                outpoint: step.entry.outpoint,
+                                coin,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        self.failed = true;
+        Err(Error::Limit)
+    }
+
+    /// Drain all remaining entries without copying script bytes, verify exact
+    /// conservation, and return the final `WalkSummary` with exact `live_totals`.
+    #[unconfined]
+    pub fn finish_totals(mut self) -> Result<WalkSummary, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Stale);
+        }
+        if self.finished {
+            return Ok(self.summary);
+        }
+        let iterations = match checked_add_usize(self.remaining_steps, 1, Error::Limit) {
+            Ok(n) => n,
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
+        };
+        for _ in 0..iterations {
+            if self.remaining_steps == 0 {
+                if has_active_cursor(self.cursors.as_slice()) {
+                    self.failed = true;
+                    return Err(Error::Limit);
+                }
+                self.finalize()?;
+                return Ok(self.summary);
+            }
+            match merge_next_meta(&mut self.cursors, &mut self.last_key)? {
+                None => {
+                    self.finalize()?;
+                    return Ok(self.summary);
+                }
+                Some(step) => {
+                    self.record_step_common(step.shadowed)?;
+                    match step.coin_value {
+                        Some(val) => self.record_live_coin(val)?,
+                        None => self.record_tombstone()?,
+                    }
+                }
+            }
+        }
+        self.failed = true;
+        Err(Error::Limit)
+    }
+}

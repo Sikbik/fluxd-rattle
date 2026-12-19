@@ -1,0 +1,1799 @@
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, FileExt, symlink};
+use std::path::{PathBuf, RefPath};
+
+use coinpage::{
+    AbsenceReason, CHECKSUM_BYTES, CoinView, DEFAULT_MAX_INDEX_BYTES, DEFAULT_MAX_PAGE_BYTES,
+    FinishedRun, IndexLocate, MAX_INDEX_BYTES, MAX_MONEY_U64, MAX_PAGE_BYTES, MIN_INDEX_BYTES,
+    MIN_PAGE_BYTES, RunIdentity, RunLimits, RunLookup, RunLowerBound, RunStreamBuilder, RunView,
+};
+use outcome::Error;
+use utxo::{
+    Coin, DeltaEntry, OP_RETURN, OutPoint, OverlayLimits, UtxoOverlay, UtxoTotals, UtxoView,
+};
+
+use super::*;
+use crate::reader::read_exact_at_checked;
+use crate::writer::write_all_at_checked;
+
+#[unconfined]
+fn scratch_dir(name: &str) -> PathBuf {
+    let base = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    dir
+}
+
+fn txid(tag: u8) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    if let Some(first) = id.as_mut_slice().get_mut(0) {
+        *first = tag;
+    }
+    if let Some(last) = id.as_mut_slice().get_mut(31) {
+        *last = tag;
+    }
+    id
+}
+
+fn p2pkh_script(tag: u8) -> Vec<u8> {
+    vec![0x76u8, 0xa9u8, 0x14u8, tag, 0x88u8, 0xacu8]
+}
+
+fn make_coin(value: i64, tag: u8, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, p2pkh_script(tag), height, coinbase)
+}
+
+fn tight_limits() -> RunLimits {
+    let mut limits = RunLimits::default_bounds();
+    limits.target_page_bytes = 280;
+    limits.max_page_bytes = 1024;
+    limits
+}
+
+fn overwrite_slice(bytes: &mut [u8], start: usize, src: &[u8]) {
+    let end = start.checked_add(src.len()).unwrap();
+    let dst = bytes.get_mut(start..end).unwrap();
+    for i in 0..src.len() {
+        let b = *src.get(i).unwrap();
+        *dst.get_mut(i).unwrap() = b;
+    }
+}
+
+fn rechecksum(bytes: &mut [u8]) {
+    let covered_len = bytes.len().checked_sub(CHECKSUM_BYTES).unwrap();
+    let checksum = {
+        let covered = bytes.get(0..covered_len).unwrap();
+        digest::sha256d(covered)
+    };
+    overwrite_slice(bytes, covered_len, checksum.as_slice());
+}
+
+#[unconfined]
+fn mutate_file_byte(path: RefPath<'_>, offset: u64, mask: u8) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    byte[0] ^= mask;
+    file.write_all_at(&byte, offset).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn truncate_file(path: RefPath<'_>, new_len: u64) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    file.set_len(new_len).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn write_file_bytes(path: RefPath<'_>, data: &[u8]) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    let file = options.open(path).unwrap();
+    file.write_all_at(data, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn stream_memory_run(
+    identity: RunIdentity,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> (Vec<u8>, FinishedRun) {
+    let mut builder = RunStreamBuilder::new(identity, limits).unwrap();
+    let mut pages_blob = Vec::new();
+    for entry in entries.iter() {
+        if let Some(emitted) = builder.push_entry(entry.as_view()).unwrap() {
+            pages_blob.extend_from_copies(emitted.bytes.as_slice());
+        }
+    }
+    let finished = builder.finish().unwrap();
+    if let Some(last) = finished.last_page.as_ref() {
+        pages_blob.extend_from_copies(last.bytes.as_slice());
+    }
+    (pages_blob, finished)
+}
+
+#[unconfined]
+fn write_disk_run(
+    paths: RunPaths,
+    identity: RunIdentity,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> RunFileReceipt {
+    let mut writer = DiskRunWriter::create(paths, identity, limits).unwrap();
+    for entry in entries.iter() {
+        let _ = writer.push_entry(entry.as_view()).unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+fn assert_lookup_matches(disk: &DiskLookup, mem: &RunLookup<'_>) {
+    match (disk, mem) {
+        (DiskLookup::Coin(dc), RunLookup::Coin(mc)) => {
+            assert_eq!(CoinView::from_coin(dc), *mc);
+        }
+        (DiskLookup::Tombstone, RunLookup::Tombstone) => {}
+        (DiskLookup::Absent(dr), RunLookup::Absent(mr)) => {
+            assert_eq!(*dr, *mr);
+        }
+        _ => panic!(),
+    }
+}
+
+fn assert_lower_bound_matches(disk: &DiskLowerBound, mem: &RunLowerBound<'_>) {
+    match (disk, mem) {
+        (DiskLowerBound::Entry(de), RunLowerBound::Entry(me)) => {
+            assert_eq!(de.as_view(), *me);
+        }
+        (DiskLowerBound::Absent(dr), RunLowerBound::Absent(mr)) => {
+            assert_eq!(*dr, *mr);
+        }
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn pure_rules_paths_and_io_classification() {
+    assert_eq!(check_open_limits(MIN_PAGE_BYTES, MIN_INDEX_BYTES), Ok(()));
+    assert_eq!(check_open_limits(MAX_PAGE_BYTES, MAX_INDEX_BYTES), Ok(()));
+    assert_eq!(check_open_limits(200, MIN_INDEX_BYTES), Err(Error::Limit));
+    assert_eq!(check_open_limits(MIN_PAGE_BYTES, 103), Err(Error::Limit));
+
+    assert_eq!(check_file_metadata_regular(true, 1), Ok(()));
+    assert_eq!(check_file_metadata_regular(true, 0), Err(Error::Corrupt));
+    assert_eq!(check_file_metadata_regular(true, 2), Err(Error::Corrupt));
+    assert_eq!(check_file_metadata_regular(false, 1), Err(Error::Corrupt));
+
+    assert_eq!(check_index_file_len(104, 104), Ok(104));
+    assert_eq!(check_index_file_len(103, MAX_INDEX_BYTES), Err(Error::Corrupt));
+    assert_eq!(check_index_file_len(245, 244), Err(Error::Limit));
+
+    assert_eq!(check_pages_file_extent(0, 0, Some(0)), Ok(()));
+    assert_eq!(check_pages_file_extent(401, 402, None), Err(Error::Corrupt));
+    assert_eq!(check_pages_file_extent(403, 402, None), Err(Error::Corrupt));
+    assert_eq!(check_pages_file_extent(402, 402, Some(401)), Err(Error::Corrupt));
+
+    assert_eq!(check_page_read_extent(201, 201, 402, MAX_PAGE_BYTES), Ok(201));
+    assert_eq!(check_page_read_extent(201, 202, 402, MAX_PAGE_BYTES), Err(Error::Corrupt));
+    assert_eq!(check_page_read_extent(0, 300, 300, 250), Err(Error::Limit));
+
+    assert_eq!(check_file_identity_stable(7, 10, 7, 10), Ok(()));
+    assert_eq!(check_file_identity_stable(7, 10, 7, 11), Err(Error::Stale));
+    assert_eq!(check_file_identity_stable(7, 10, 8, 10), Err(Error::Stale));
+
+    // Canonical run filename length and formatting.
+    let pages_name = format_run_filename(0x0123_4567_89ab_cdef, PAGES_FILE_SUFFIX).unwrap();
+    let index_name = format_run_filename(0x0123_4567_89ab_cdef, INDEX_FILE_SUFFIX).unwrap();
+    assert_eq!(pages_name.len(), CANONICAL_RUN_FILENAME_BYTES);
+    assert_eq!(index_name.len(), CANONICAL_RUN_FILENAME_BYTES);
+    assert_eq!(pages_name.as_str(), "utxo-run-0123456789abcdef.pages.flx");
+    assert_eq!(index_name.as_str(), "utxo-run-0123456789abcdef.index.flx");
+
+    // Path safety checks reject relative paths, traversal, NULs, separators and collisions.
+    assert_eq!(check_data_dir_path(RefPath::new("")), Err(Error::Malformed));
+    assert_eq!(check_data_dir_path(RefPath::new("relative/path")), Err(Error::Malformed));
+    assert_eq!(check_data_dir_path(RefPath::new("/tmp/a/../b")), Err(Error::Malformed));
+    assert_eq!(check_data_dir_path(RefPath::new("/tmp/..")), Err(Error::Malformed));
+    assert_eq!(check_data_dir_path(RefPath::new("/tmp/ok\0bad")), Err(Error::Malformed));
+    assert_eq!(check_data_dir_path(RefPath::new("/tmp/valid-dir")), Ok(()));
+
+    assert_eq!(check_single_filename(""), Err(Error::Malformed));
+    assert_eq!(check_single_filename("."), Err(Error::Malformed));
+    assert_eq!(check_single_filename(".."), Err(Error::Malformed));
+    assert_eq!(check_single_filename("a/b"), Err(Error::Malformed));
+    assert_eq!(check_single_filename("a b"), Err(Error::Malformed));
+    assert_eq!(check_single_filename("a\0b"), Err(Error::Malformed));
+    assert_eq!(RunPaths::custom(RefPath::new("/tmp/x"), "same", "same"), Err(Error::Malformed));
+    assert_eq!(
+        RunPaths::custom(RefPath::new("/tmp/x"), "run.flx", "run.flx.tmp"),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        RunPaths::custom(RefPath::new("/tmp/x"), "run.flx.tmp", "run.flx"),
+        Err(Error::Malformed)
+    );
+    assert_eq!(RunPaths::for_run(RefPath::new("relative"), 1), Err(Error::Malformed));
+
+    // Distinct IO error classification: corrupt committed vs OS temporary vs stale vs unsupported.
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(40)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(2)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(20)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(21)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::UnexpectedEof)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::InvalidData)), Error::Corrupt);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::Unsupported)), Error::Unsupported);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(5)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(9)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(13)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from_raw_os_error(24)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::PermissionDenied)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::Interrupted)), Error::Temporary);
+    assert_eq!(classify_read_io_error(&io::Error::from(ErrorKind::OutOfMemory)), Error::Temporary);
+
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(40)), Error::Corrupt);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(20)), Error::Corrupt);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(21)), Error::Corrupt);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(17)), Error::Stale);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::AlreadyExists)), Error::Stale);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::Unsupported)), Error::Unsupported);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::FileTooLarge)), Error::Limit);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::InvalidInput)), Error::Malformed);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::UnexpectedEof)), Error::Incomplete);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(5)), Error::Temporary);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(28)), Error::Temporary);
+    assert_eq!(classify_write_io_error(&io::Error::from_raw_os_error(30)), Error::Temporary);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::StorageFull)), Error::Temporary);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::WriteZero)), Error::Temporary);
+    assert_eq!(classify_write_io_error(&io::Error::from(ErrorKind::PermissionDenied)), Error::Temporary);
+
+    // Exhaustive code check: neither classifier can ever emit Error::Invalid.
+    for code_usize in 0usize..16usize {
+        let code = u8::try_from(code_usize).unwrap();
+        assert_ne!(classify_read_io_code(code, false), Error::Invalid);
+        assert_ne!(classify_read_io_code(code, true), Error::Invalid);
+        assert_ne!(classify_write_io_code(code, false), Error::Invalid);
+        assert_ne!(classify_write_io_code(code, true), Error::Invalid);
+    }
+}
+
+#[test]
+#[unconfined]
+fn empty_run_disk_vs_memory_parity() {
+    let dir = scratch_dir("coinfile-empty");
+    let id = RunIdentity::mainnet(1, 0);
+    let limits = RunLimits::default_bounds();
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+
+    let (mem_pages, mem_finished) = stream_memory_run(id, limits, &[]);
+    let receipt = write_disk_run(paths.clone(), id, limits, &[]);
+
+    assert_eq!(receipt.summary, mem_finished.summary);
+    assert_eq!(receipt.pages_file_bytes, 0);
+    assert_eq!(receipt.index_file_bytes, MIN_INDEX_BYTES as u64);
+    assert_eq!(fs::read(paths.pages_path()).unwrap(), mem_pages);
+    assert_eq!(fs::read(paths.index_path()).unwrap(), mem_finished.index_bytes);
+    assert!(!fs::exists(paths.pages_temp_path()).unwrap());
+    assert!(!fs::exists(paths.index_temp_path()).unwrap());
+
+    let disk = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        DEFAULT_MAX_PAGE_BYTES,
+        DEFAULT_MAX_INDEX_BYTES,
+    )
+    .unwrap();
+    assert!(disk.is_empty());
+    assert_eq!(disk.page_count(), 0);
+    assert_eq!(disk.min_key(), None);
+    assert_eq!(disk.max_key(), None);
+    assert_eq!(disk.receipt(), receipt);
+    assert_eq!(disk.generation(), 0);
+    assert_eq!(disk.totals(), UtxoTotals::empty());
+    assert_eq!(disk.verify_all_pages(), Ok(()));
+    assert_eq!(disk.check_paths(&paths), Ok(()));
+
+    let probe = OutPoint::new(txid(0x10), 0);
+    assert_eq!(disk.get(&id, &probe), Ok(DiskLookup::Absent(AbsenceReason::EmptyRun)));
+    assert_eq!(disk.lower_bound(&id, &probe), Ok(DiskLowerBound::Absent(AbsenceReason::EmptyRun)));
+    assert_eq!(disk.next_live_outpoint_for_txid(&id, &txid(0x10), 0), Ok(None));
+    assert_eq!(disk.get_coin(&probe), Ok(None));
+    assert_eq!(disk.next_outpoint_for_txid(&txid(0x10), 0), Ok(None));
+
+    let mut cursor = disk.cursor_from_start(&id).unwrap();
+    assert!(!cursor.is_active());
+    assert_eq!(cursor.current_key(), Ok(None));
+    assert_eq!(cursor.current_view(), Ok(None));
+    assert_eq!(cursor.current_owned(), Ok(None));
+    assert_eq!(cursor.advance(), Ok(()));
+
+    // Appending 1 trailing byte to an empty pages file must fail closed as Corrupt.
+    write_file_bytes(paths.pages_path(), &[0xaa]);
+    assert_eq!(disk.check_backing_file(), Err(Error::Corrupt));
+    assert_eq!(disk.verify_all_pages(), Err(Error::Corrupt));
+    assert!(matches!(
+        DiskRun::open_checked(
+            &paths,
+            receipt.expectation(),
+            DEFAULT_MAX_PAGE_BYTES,
+            DEFAULT_MAX_INDEX_BYTES,
+        ),
+        Err(Error::Corrupt)
+    ));
+}
+
+fn build_rich_multipage_entries() -> Vec<OwnedEntry> {
+    let t1 = txid(0x10);
+    let t2 = txid(0x20);
+    let t3 = txid(0x30);
+    let t5 = txid(0x50);
+    let t6 = txid(0x60);
+
+    vec![
+        // txid 0x10: mixed tombstones and numeric vout ordering (0 < 1 < 255 < 256 < 65536 < MAX)
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, 0),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, 1),
+            kind: OwnedEntryKind::Coin(make_coin(1_000, 1, 10, true)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, 255),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, 256),
+            kind: OwnedEntryKind::Coin(Coin::new(2_500, Vec::new(), 11, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, 65_536),
+            kind: OwnedEntryKind::Coin(make_coin(3_000, 3, 12, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t1, u32::MAX),
+            kind: OwnedEntryKind::Coin(make_coin(4_000, 4, 13, false)),
+        },
+        // txid 0x20: long streak of tombstones spanning a page boundary, ending in a live coin
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 0),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 1),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 2),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 3),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 4),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t2, 5),
+            kind: OwnedEntryKind::Coin(make_coin(5_500, 5, 20, false)),
+        },
+        // txid 0x30: tombstone-only txid
+        OwnedEntry {
+            outpoint: OutPoint::new(t3, 0),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t3, 2),
+            kind: OwnedEntryKind::Tombstone,
+        },
+        // Gap at txid 0x40 (absent between pages / TxidGap)
+        // txid 0x50: coins with gaps inside page
+        OwnedEntry {
+            outpoint: OutPoint::new(t5, 2),
+            kind: OwnedEntryKind::Coin(make_coin(7_000, 7, 50, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t5, 10),
+            kind: OwnedEntryKind::Coin(make_coin(9_000, 9, 55, true)),
+        },
+        // txid 0x60: boundary value coin and trailing tombstone
+        OwnedEntry {
+            outpoint: OutPoint::new(t6, 0),
+            kind: OwnedEntryKind::Coin(make_coin(
+                i64::try_from(MAX_MONEY_U64).unwrap().checked_sub(100_000).unwrap(),
+                6,
+                60,
+                false,
+            )),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(t6, 1),
+            kind: OwnedEntryKind::Tombstone,
+        },
+    ]
+}
+
+#[test]
+#[unconfined]
+fn multipage_parity_vs_coinpage_offsets_tombstones_and_txid_seeking() {
+    let dir = scratch_dir("coinfile-parity");
+    let id = RunIdentity::mainnet(42, 7);
+    let limits = tight_limits();
+    let entries = build_rich_multipage_entries();
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+
+    let (mem_pages, mem_finished) = stream_memory_run(id, limits, entries.as_slice());
+    let receipt = write_disk_run(paths.clone(), id, limits, entries.as_slice());
+
+    assert!(receipt.summary.page_count >= 5);
+    assert_eq!(receipt.summary, mem_finished.summary);
+    assert_eq!(fs::read(paths.pages_path()).unwrap(), mem_pages);
+    assert_eq!(fs::read(paths.index_path()).unwrap(), mem_finished.index_bytes);
+
+    let mem = RunView::open_checked(
+        id,
+        mem_finished.index_bytes.as_slice(),
+        mem_pages.as_slice(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    let disk = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+
+    assert_eq!(disk.page_count(), mem.index().page_count());
+    assert_eq!(disk.summary(), receipt.summary);
+    assert_eq!(disk.generation(), mem.generation());
+    assert_eq!(disk.totals(), mem.totals());
+    assert_eq!(disk.verify_all_pages(), Ok(()));
+    assert_eq!(disk.check_paths(&paths), Ok(()));
+
+    // Verify exact contiguous non-zero page offsets and slot-level LoadedPage vs PageView parity
+    // using non-sequential page reads (reverse order).
+    let page_count = disk.page_count();
+    let mut expected_off: u64 = 0;
+    for p in 0..page_count {
+        let de = disk.entry_at(p).unwrap();
+        let me = mem.index().entry_at(p).unwrap();
+        assert_eq!(de, me);
+        assert_eq!(de.offset, expected_off);
+        if p > 0 {
+            assert!(de.offset > 0);
+        }
+        expected_off = expected_off.checked_add(de.byte_len as u64).unwrap();
+    }
+    assert_eq!(expected_off, disk.pages_file_bytes());
+
+    for rev in 0..page_count {
+        let p = page_count.checked_sub(1).unwrap().checked_sub(rev).unwrap();
+        let loaded = disk.load_page_at(&id, p).unwrap();
+        let me = mem.index().entry_at(p).unwrap();
+        let mview = mem.open_page(&id, &me).unwrap();
+        assert_eq!(loaded.bytes(), mview.bytes());
+        assert_eq!(loaded.header(), mview.header());
+        assert_eq!(loaded.checksum(), mview.checksum());
+        assert_eq!(loaded.entry_count(), mview.entry_count());
+        let rechecked = loaded.as_page_view().unwrap();
+        assert_eq!(rechecked.checksum(), mview.checksum());
+        for s in 0..loaded.entry_count() {
+            assert_eq!(loaded.key_at(s), mview.key_at(s));
+            assert_eq!(loaded.entry_at(s), mview.entry_at(s));
+        }
+    }
+
+    // Compare exact point lookups, lower_bound, and UtxoView across present, tombstone and absent keys.
+    let probe_keys = vec![
+        OutPoint::new(txid(0x01), 0),      // BeforeFirstPage
+        OutPoint::new(txid(0x10), 0),      // Tombstone
+        OutPoint::new(txid(0x10), 1),      // Coin (coinbase)
+        OutPoint::new(txid(0x10), 2),      // AbsentInPage / BetweenPages
+        OutPoint::new(txid(0x10), 255),    // Tombstone
+        OutPoint::new(txid(0x10), 256),    // Coin (numeric > 255)
+        OutPoint::new(txid(0x10), u32::MAX), // Coin at u32::MAX
+        OutPoint::new(txid(0x20), 0),      // Leading tombstone
+        OutPoint::new(txid(0x20), 4),      // Boundary tombstone
+        OutPoint::new(txid(0x20), 5),      // Live coin after tombstones
+        OutPoint::new(txid(0x30), 0),      // Tombstone-only txid
+        OutPoint::new(txid(0x30), 1),      // Gap inside/between txid 0x30
+        OutPoint::new(txid(0x40), 0),      // BetweenPages / TxidGap
+        OutPoint::new(txid(0x50), 2),      // Live coin
+        OutPoint::new(txid(0x50), 5),      // AbsentInPage
+        OutPoint::new(txid(0x50), 10),     // Live coin
+        OutPoint::new(txid(0x60), 0),      // Large live coin
+        OutPoint::new(txid(0x60), 1),      // Trailing tombstone
+        OutPoint::new(txid(0x70), 0),      // AfterLastPage
+    ];
+
+    for key in probe_keys.iter() {
+        assert_eq!(disk.locate_exact(&id, key), mem.index().locate_exact(&id, key));
+        assert_eq!(disk.locate_lower_bound(&id, key), mem.index().locate_lower_bound(&id, key));
+        let dg = disk.get(&id, key).unwrap();
+        let mg = mem.get(&id, key).unwrap();
+        assert_lookup_matches(&dg, &mg);
+
+        let dl = disk.lower_bound(&id, key).unwrap();
+        let ml = mem.lower_bound(&id, key).unwrap();
+        assert_lower_bound_matches(&dl, &ml);
+
+        assert_eq!(disk.get_coin(key), mem.get_coin(key));
+    }
+
+    // Verify BIP30 txid seeking across tombstones, page boundaries, numeric vouts, gaps and u32::MAX.
+    let txid_probes: Vec<([u8; 32], u32, Option<OutPoint>)> = vec![
+        (txid(0x01), 0, None),
+        (txid(0x10), 0, Some(OutPoint::new(txid(0x10), 1))),
+        (txid(0x10), 2, Some(OutPoint::new(txid(0x10), 256))),
+        (txid(0x10), 256, Some(OutPoint::new(txid(0x10), 256))),
+        (txid(0x10), 257, Some(OutPoint::new(txid(0x10), 65_536))),
+        (txid(0x10), u32::MAX, Some(OutPoint::new(txid(0x10), u32::MAX))),
+        (txid(0x20), 0, Some(OutPoint::new(txid(0x20), 5))),
+        (txid(0x20), 5, Some(OutPoint::new(txid(0x20), 5))),
+        (txid(0x20), 6, None),
+        (txid(0x30), 0, None),
+        (txid(0x40), 0, None),
+        (txid(0x50), 0, Some(OutPoint::new(txid(0x50), 2))),
+        (txid(0x50), 3, Some(OutPoint::new(txid(0x50), 10))),
+        (txid(0x60), 0, Some(OutPoint::new(txid(0x60), 0))),
+        (txid(0x60), 1, None),
+        (txid(0x70), 0, None),
+    ];
+
+    for probe in txid_probes.iter() {
+        let (tx, start_idx, want) = *probe;
+        assert_eq!(
+            disk.locate_txid_lower_bound(&id, &tx, start_idx),
+            mem.index().locate_txid_lower_bound(&id, &tx, start_idx)
+        );
+        assert_eq!(disk.next_live_outpoint_for_txid(&id, &tx, start_idx), Ok(want));
+        assert_eq!(disk.next_outpoint_for_txid(&tx, start_idx), Ok(want));
+        assert_eq!(mem.next_outpoint_for_txid(&tx, start_idx), Ok(want));
+    }
+
+    // Verify DiskRunCursor full scan reproduces every entry (coins and tombstones) in exact order.
+    let mut scan = Vec::new();
+    let mut cursor = disk.cursor_from_start(&id).unwrap();
+    for _ in 0..64 {
+        let Some(owned) = cursor.current_owned().unwrap() else {
+            break;
+        };
+        assert_eq!(cursor.current_key().unwrap(), Some(owned.outpoint));
+        assert_eq!(cursor.current_view().unwrap(), Some(owned.as_view()));
+        scan.push(owned);
+        cursor.advance().unwrap();
+    }
+    assert!(!cursor.is_active());
+    assert_eq!(scan, entries);
+
+    // Verify txid-bounded DiskRunCursor preserves all tombstones + final live coin across pages.
+    let mut tx2_cursor = disk.cursor_txid_lower_bound(&id, &txid(0x20), 0).unwrap();
+    let mut tx2_seen = Vec::new();
+    for _ in 0..16 {
+        let Some(owned) = tx2_cursor.current_owned().unwrap() else {
+            break;
+        };
+        tx2_seen.push(owned);
+        tx2_cursor.advance().unwrap();
+    }
+    assert!(!tx2_cursor.is_active());
+    assert_eq!(tx2_seen.len(), 6);
+    assert_eq!(tx2_seen.get(0).unwrap().kind, OwnedEntryKind::Tombstone);
+    assert_eq!(tx2_seen.get(4).unwrap().kind, OwnedEntryKind::Tombstone);
+    assert_eq!(tx2_seen.get(5).unwrap().outpoint, OutPoint::new(txid(0x20), 5));
+
+    // Verify cursor_lower_bound into a gap (txid 0x40) lands directly on (txid 0x50, 2).
+    let gap_cursor = disk
+        .cursor_lower_bound(&id, &OutPoint::new(txid(0x40), 0))
+        .unwrap();
+    assert_eq!(gap_cursor.current_key().unwrap(), Some(OutPoint::new(txid(0x50), 2)));
+}
+
+#[test]
+#[unconfined]
+fn on_demand_reads_and_file_mutation_truncation_extension() {
+    let dir = scratch_dir("coinfile-damage");
+    let id = RunIdentity::mainnet(99, 3);
+    let limits = tight_limits();
+    let entries = build_rich_multipage_entries();
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+    let receipt = write_disk_run(paths.clone(), id, limits, entries.as_slice());
+
+    let orig_pages = fs::read(paths.pages_path()).unwrap();
+    let orig_index = fs::read(paths.index_path()).unwrap();
+
+    let disk = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(disk.page_count() >= 4);
+
+    let p0 = disk.entry_at(0).unwrap();
+    let p1 = disk.entry_at(1).unwrap();
+    let p2 = disk.entry_at(2).unwrap();
+
+    // Mutate one byte inside page 2 on disk while DiskRun stays open.
+    let p2_target = p2.offset.checked_add(10).unwrap();
+    mutate_file_byte(paths.pages_path(), p2_target, 0x01);
+
+    // Proves on-demand page reads: page 0, page 1, and index-proven absences still succeed!
+    assert!(disk.get(&id, &p0.min_key).is_ok());
+    assert!(disk.get(&id, &p1.min_key).is_ok());
+    assert_eq!(
+        disk.get(&id, &OutPoint::new(txid(0x01), 0)),
+        Ok(DiskLookup::Absent(AbsenceReason::BeforeFirstPage))
+    );
+    assert_eq!(
+        disk.get(&id, &OutPoint::new(txid(0x40), 0)),
+        Ok(DiskLookup::Absent(AbsenceReason::BetweenPages))
+    );
+    assert_eq!(
+        disk.get(&id, &OutPoint::new(txid(0x70), 0)),
+        Ok(DiskLookup::Absent(AbsenceReason::AfterLastPage))
+    );
+    assert_eq!(disk.next_outpoint_for_txid(&txid(0x40), 0), Ok(None));
+
+    // Accessing page 2 fails closed with Error::Corrupt via checksum verification.
+    assert_eq!(disk.get(&id, &p2.min_key), Err(Error::Corrupt));
+    assert_eq!(disk.get_coin(&p2.min_key), Err(Error::Corrupt));
+    assert_eq!(disk.lower_bound(&id, &p2.min_key), Err(Error::Corrupt));
+    assert_eq!(disk.load_page_at(&id, 2), Err(Error::Corrupt));
+    assert_eq!(disk.verify_all_pages(), Err(Error::Corrupt));
+
+    // Cursor advancing from page 1 across boundary into damaged page 2 fails closed.
+    let mut cur = disk.cursor_lower_bound(&id, &p1.max_key).unwrap();
+    assert_eq!(cur.current_key(), Ok(Some(p1.max_key)));
+    assert_eq!(cur.advance(), Err(Error::Corrupt));
+
+    // Restore pages file, then truncate by 1 byte after open -> caught even on page 0 read.
+    write_file_bytes(paths.pages_path(), orig_pages.as_slice());
+    assert_eq!(disk.verify_all_pages(), Ok(()));
+
+    let short_len = receipt.pages_file_bytes.checked_sub(1).unwrap();
+    truncate_file(paths.pages_path(), short_len);
+    assert_eq!(disk.check_backing_file(), Err(Error::Corrupt));
+    assert_eq!(disk.get(&id, &p0.min_key), Err(Error::Corrupt));
+    assert!(matches!(
+        DiskRun::open_checked(&paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    // Extend pages file by 1 trailing byte after open -> caught as exact extent violation.
+    let mut extended_pages = orig_pages.clone();
+    extended_pages.push(0x55);
+    write_file_bytes(paths.pages_path(), extended_pages.as_slice());
+    assert_eq!(disk.check_backing_file(), Err(Error::Corrupt));
+    assert_eq!(disk.get(&id, &p0.min_key), Err(Error::Corrupt));
+    assert!(matches!(
+        DiskRun::open_checked(&paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+    write_file_bytes(paths.pages_path(), orig_pages.as_slice());
+
+    // Index file damage matrix: bit flip, truncation (0, 3, 103, len - 1), extra trailing byte.
+    mutate_file_byte(paths.index_path(), 16, 0x80);
+    assert!(matches!(
+        DiskRun::open_checked(&paths, OpenExpectation::for_identity(id), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    for cut in [0u64, 3u64, 103u64, receipt.index_file_bytes.checked_sub(1).unwrap()] {
+        write_file_bytes(paths.index_path(), orig_index.as_slice());
+        truncate_file(paths.index_path(), cut);
+        assert!(matches!(
+            DiskRun::open_checked(&paths, OpenExpectation::for_identity(id), limits.max_page_bytes, limits.max_index_bytes),
+            Err(Error::Corrupt)
+        ));
+    }
+
+    let mut extended_index = orig_index.clone();
+    extended_index.push(0x00);
+    write_file_bytes(paths.index_path(), extended_index.as_slice());
+    assert!(matches!(
+        DiskRun::open_checked(&paths, OpenExpectation::for_identity(id), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    // Intact future version in index -> Error::Unsupported (not Corrupt or Invalid).
+    let mut future_index = orig_index.clone();
+    overwrite_slice(future_index.as_mut_slice(), 4, 2u16.to_le_bytes().as_slice());
+    rechecksum(future_index.as_mut_slice());
+    write_file_bytes(paths.index_path(), future_index.as_slice());
+    assert!(matches!(
+        DiskRun::open_checked(&paths, OpenExpectation::for_identity(id), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Unsupported)
+    ));
+
+    // Restore valid index and check bounded RAM/page limits fail closed before allocation.
+    write_file_bytes(paths.index_path(), orig_index.as_slice());
+    assert!(matches!(
+        DiskRun::open_checked(&paths, receipt.expectation(), limits.max_page_bytes, MIN_INDEX_BYTES),
+        Err(Error::Limit)
+    ));
+    assert!(matches!(
+        DiskRun::open_checked(&paths, receipt.expectation(), MIN_PAGE_BYTES, limits.max_index_bytes),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
+#[unconfined]
+fn identity_generation_wrong_index_and_forged_entries() {
+    let dir = scratch_dir("coinfile-identity");
+    let limits = tight_limits();
+
+    // Two runs with identical entry counts and identical byte lengths, different identity/gen.
+    let id_a = RunIdentity::mainnet(10, 5);
+    let id_b = RunIdentity::mainnet(20, 6);
+    let id_c = RunIdentity::mainnet(30, 5);
+
+    let entries_a = vec![
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x11), 0),
+            kind: OwnedEntryKind::Coin(make_coin(100, 1, 10, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x11), 1),
+            kind: OwnedEntryKind::Coin(make_coin(110, 2, 10, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x12), 0),
+            kind: OwnedEntryKind::Coin(make_coin(120, 3, 10, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x12), 1),
+            kind: OwnedEntryKind::Coin(make_coin(130, 4, 10, false)),
+        },
+    ];
+    let entries_b = vec![
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x11), 0),
+            kind: OwnedEntryKind::Coin(make_coin(101, 5, 11, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x11), 1),
+            kind: OwnedEntryKind::Coin(make_coin(111, 6, 11, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x12), 0),
+            kind: OwnedEntryKind::Coin(make_coin(121, 7, 11, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x12), 1),
+            kind: OwnedEntryKind::Coin(make_coin(131, 8, 11, false)),
+        },
+    ];
+    let entries_c = vec![OwnedEntry {
+        outpoint: OutPoint::new(txid(0x11), 0),
+        kind: OwnedEntryKind::Tombstone,
+    }];
+
+    let paths_a = RunPaths::for_run(dir.as_path(), id_a.run_id).unwrap();
+    let paths_b = RunPaths::for_run(dir.as_path(), id_b.run_id).unwrap();
+    let paths_c = RunPaths::for_run(dir.as_path(), id_c.run_id).unwrap();
+
+    let rec_a = write_disk_run(paths_a.clone(), id_a, limits, entries_a.as_slice());
+    let rec_b = write_disk_run(paths_b.clone(), id_b, limits, entries_b.as_slice());
+    let _rec_c = write_disk_run(paths_c.clone(), id_c, limits, entries_c.as_slice());
+    assert_eq!(rec_a.pages_file_bytes, rec_b.pages_file_bytes);
+    assert_eq!(rec_a.summary.page_count, 2);
+
+    // Open-time identity, generation, network, checksum and extent pin checks.
+    let bad_net = RunIdentity::new([0xaa, 0xbb, 0xcc, 0xdd], id_a.run_id, id_a.generation);
+    assert!(matches!(
+        DiskRun::open_checked(&paths_a, OpenExpectation::for_identity(bad_net), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Unsupported)
+    ));
+    let wrong_gen = RunIdentity::mainnet(id_a.run_id, 4);
+    assert!(matches!(
+        DiskRun::open_checked(&paths_a, OpenExpectation::for_identity(wrong_gen), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Stale)
+    ));
+    let wrong_run = RunIdentity::mainnet(11, id_a.generation);
+    assert!(matches!(
+        DiskRun::open_checked(&paths_a, OpenExpectation::for_identity(wrong_run), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+    let mut bad_sum = rec_a.summary.index_checksum;
+    bad_sum[0] ^= 0xff;
+    assert!(matches!(
+        DiskRun::open_checked(
+            &paths_a,
+            OpenExpectation::pinned(id_a, bad_sum, rec_a.pages_file_bytes),
+            limits.max_page_bytes,
+            limits.max_index_bytes,
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(matches!(
+        DiskRun::open_checked(
+            &paths_a,
+            OpenExpectation::pinned(id_a, rec_a.summary.index_checksum, rec_a.pages_file_bytes.checked_add(1).unwrap()),
+            limits.max_page_bytes,
+            limits.max_index_bytes,
+        ),
+        Err(Error::Corrupt)
+    ));
+
+    // Query-time identity and generation checks fail closed before reading disk.
+    let run_a = DiskRun::open_checked(
+        &paths_a,
+        rec_a.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    let probe = OutPoint::new(txid(0x11), 0);
+    assert_eq!(run_a.get(&wrong_gen, &probe), Err(Error::Stale));
+    assert_eq!(run_a.get(&wrong_run, &probe), Err(Error::Corrupt));
+    assert_eq!(run_a.get(&bad_net, &probe), Err(Error::Unsupported));
+    assert_eq!(run_a.lower_bound(&wrong_gen, &probe), Err(Error::Stale));
+    assert_eq!(run_a.next_live_outpoint_for_txid(&wrong_gen, &txid(0x11), 0), Err(Error::Stale));
+    assert_eq!(run_a.load_page_at(&wrong_gen, 0), Err(Error::Stale));
+    assert!(matches!(run_a.cursor_from_start(&wrong_gen), Err(Error::Stale)));
+
+    // Forged PageIndexEntry rejected against resident index before reading disk.
+    let mut forged = run_a.entry_at(0).unwrap();
+    forged.offset = 1;
+    let mut scratch = Vec::new();
+    assert_eq!(run_a.read_page_into(&id_a, &forged, &mut scratch), Err(Error::Corrupt));
+    assert_eq!(run_a.load_page(&id_a, &forged), Err(Error::Corrupt));
+
+    // Wrong index paired with different-length pages file fails immediately on open.
+    let mismatch_len_paths = RunPaths::custom(
+        dir.as_path(),
+        format_run_filename(id_c.run_id, PAGES_FILE_SUFFIX).unwrap().as_str(),
+        format_run_filename(id_a.run_id, INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(
+            &mismatch_len_paths,
+            OpenExpectation::for_identity(id_a),
+            limits.max_page_bytes,
+            limits.max_index_bytes,
+        ),
+        Err(Error::Corrupt)
+    ));
+
+    // Wrong index paired with equal-length pages file (Run A index + Run B pages) fails on read.
+    let swapped_paths = RunPaths::custom(
+        dir.as_path(),
+        format_run_filename(id_b.run_id, PAGES_FILE_SUFFIX).unwrap().as_str(),
+        format_run_filename(id_a.run_id, INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    let mismatched = DiskRun::open_checked(
+        &swapped_paths,
+        rec_a.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert_eq!(mismatched.get(&id_a, &probe), Err(Error::Stale));
+    assert_eq!(mismatched.verify_all_pages(), Err(Error::Stale));
+
+    // Swapping two equal-length pages inside Run A's pages file fails closed as Corrupt.
+    let p0 = run_a.entry_at(0).unwrap();
+    let p1 = run_a.entry_at(1).unwrap();
+    assert_eq!(p0.byte_len, p1.byte_len);
+    let raw_a = fs::read(paths_a.pages_path()).unwrap();
+    let split = p0.byte_len as usize;
+    let mut reordered = Vec::new();
+    reordered.extend_from_copies(raw_a.get(split..).unwrap());
+    reordered.extend_from_copies(raw_a.get(0..split).unwrap());
+    write_file_bytes(paths_a.pages_path(), reordered.as_slice());
+    assert_eq!(run_a.get(&id_a, &probe), Err(Error::Corrupt));
+    assert_eq!(run_a.verify_all_pages(), Err(Error::Corrupt));
+
+    // Re-checksummed index with non-mainnet stored network fails closed as Corrupt.
+    let mut bad_net_index = fs::read(paths_a.index_path()).unwrap();
+    overwrite_slice(bad_net_index.as_mut_slice(), 8, [0x01, 0x02, 0x03, 0x04].as_slice());
+    assert_ne!(params::MESSAGE_START, [0x01, 0x02, 0x03, 0x04]);
+    rechecksum(bad_net_index.as_mut_slice());
+    write_file_bytes(paths_a.index_path(), bad_net_index.as_slice());
+    assert!(matches!(
+        DiskRun::open_checked(
+            &paths_a,
+            OpenExpectation::for_identity(id_a),
+            limits.max_page_bytes,
+            limits.max_index_bytes,
+        ),
+        Err(Error::Corrupt)
+    ));
+}
+
+#[test]
+#[unconfined]
+fn tombstone_only_run_and_overlay_delta_roundtrip() {
+    let dir = scratch_dir("coinfile-overlay");
+    let limits = tight_limits();
+
+    // 1. Tombstone-only multi-page run.
+    let id_tomb = RunIdentity::mainnet(50, 1);
+    let tomb_paths = RunPaths::for_run(dir.as_path(), id_tomb.run_id).unwrap();
+    let tomb_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 0), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 1), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 2), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 3), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 4), kind: OwnedEntryKind::Tombstone },
+    ];
+    let tomb_rec = write_disk_run(tomb_paths.clone(), id_tomb, limits, tomb_entries.as_slice());
+    let tomb_run = DiskRun::open_checked(
+        &tomb_paths,
+        tomb_rec.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(tomb_run.page_count() >= 2);
+    assert_eq!(tomb_run.totals(), UtxoTotals::empty());
+    for entry in tomb_entries.iter() {
+        assert_eq!(tomb_run.get(&id_tomb, &entry.outpoint), Ok(DiskLookup::Tombstone));
+        assert_eq!(tomb_run.get_coin(&entry.outpoint), Ok(None));
+    }
+    assert_eq!(tomb_run.next_outpoint_for_txid(&txid(0x31), 0), Ok(None));
+
+    // 2. Base disk run (gen 1) -> UtxoOverlay mutations -> folded UtxoDelta -> DiskRun (gen 2).
+    let id_base = RunIdentity::mainnet(100, 1);
+    let base_paths = RunPaths::for_run(dir.as_path(), id_base.run_id).unwrap();
+    let op_keep = OutPoint::new(txid(0x41), 0);
+    let op_spend = OutPoint::new(txid(0x41), 1);
+    let op_new = OutPoint::new(txid(0x42), 0);
+    let coin_keep = make_coin(500, 1, 10, false);
+    let coin_spend = make_coin(800, 2, 10, false);
+    let coin_new = make_coin(750, 3, 11, false);
+
+    let base_entries = vec![
+        OwnedEntry { outpoint: op_keep, kind: OwnedEntryKind::Coin(coin_keep.clone()) },
+        OwnedEntry { outpoint: op_spend, kind: OwnedEntryKind::Coin(coin_spend.clone()) },
+    ];
+    let base_rec = write_disk_run(base_paths.clone(), id_base, limits, base_entries.as_slice());
+    let base_run = DiskRun::open_checked(
+        &base_paths,
+        base_rec.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+
+    let mut overlay = UtxoOverlay::new(&base_run, OverlayLimits::default_bounds()).unwrap();
+    assert_eq!(overlay.get(&base_run, &op_spend), Ok(Some(coin_spend.clone())));
+    assert_eq!(overlay.has_unspent_txid(&base_run, &txid(0x41)), Ok(true));
+    assert_eq!(overlay.has_unspent_txid(&base_run, &txid(0x42)), Ok(false));
+
+    let spent = overlay.spend(&base_run, op_spend).unwrap();
+    assert_eq!(spent, coin_spend);
+    assert_eq!(overlay.spend(&base_run, op_spend), Err(Error::Invalid));
+    assert_eq!(overlay.has_unspent_txid(&base_run, &txid(0x41)), Ok(true));
+
+    let cp = overlay.checkpoint();
+    overlay.create(&base_run, op_new, coin_new.clone()).unwrap();
+    assert_eq!(overlay.has_unspent_txid(&base_run, &txid(0x42)), Ok(true));
+    overlay.rollback_to(cp).unwrap();
+    assert_eq!(overlay.has_unspent_txid(&base_run, &txid(0x42)), Ok(false));
+
+    overlay.create(&base_run, op_new, coin_new.clone()).unwrap();
+    let delta = overlay.into_delta().unwrap();
+
+    let id_delta = RunIdentity::mainnet(101, 2);
+    let delta_paths = RunPaths::for_run(dir.as_path(), id_delta.run_id).unwrap();
+    let mut writer = DiskRunWriter::create(delta_paths.clone(), id_delta, limits).unwrap();
+    // Unfolded no-op delta must fail Malformed without latching the writer.
+    let noop = DeltaEntry {
+        outpoint: op_keep,
+        before: Some(coin_keep.clone()),
+        after: Some(coin_keep.clone()),
+    };
+    assert_eq!(writer.push_delta_entry(&noop), Err(Error::Malformed));
+    assert!(!writer.is_failed());
+    for item in delta.entries.iter() {
+        let _ = writer.push_delta_entry(item).unwrap();
+    }
+    let delta_rec = writer.finish().unwrap();
+
+    let delta_run = DiskRun::open_checked(
+        &delta_paths,
+        delta_rec.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    // Newer run has tombstone for op_spend (shadows base), live coin for op_new, and absent for op_keep.
+    assert_eq!(delta_run.get(&id_delta, &op_spend), Ok(DiskLookup::Tombstone));
+    assert_eq!(delta_run.get(&id_delta, &op_new), Ok(DiskLookup::Coin(coin_new)));
+    assert_eq!(
+        delta_run.get(&id_delta, &op_keep),
+        Ok(DiskLookup::Absent(AbsenceReason::BeforeFirstPage))
+    );
+}
+
+#[test]
+#[unconfined]
+fn io_errors_symlinks_hardlinks_and_writer_durability_latch() {
+    let dir = scratch_dir("coinfile-io");
+    let limits = tight_limits();
+    let id = RunIdentity::mainnet(77, 1);
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+
+    // Missing parent directory on writer create -> distinct Temporary IO error.
+    let missing_dir = dir.as_path().join("does-not-exist");
+    let missing_paths = RunPaths::for_run(missing_dir.as_path(), id.run_id).unwrap();
+    assert!(matches!(
+        DiskRunWriter::create(missing_paths, id, limits),
+        Err(Error::Temporary)
+    ));
+
+    // Write valid run, then verify overwrite protection (Stale) without touching existing files.
+    let entries = vec![
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x55), 0),
+            kind: OwnedEntryKind::Coin(make_coin(123, 1, 5, false)),
+        },
+        OwnedEntry {
+            outpoint: OutPoint::new(txid(0x55), 1),
+            kind: OwnedEntryKind::Coin(make_coin(456, 2, 5, false)),
+        },
+    ];
+    let receipt = write_disk_run(paths.clone(), id, limits, entries.as_slice());
+    assert!(matches!(
+        DiskRunWriter::create(paths.clone(), id, limits),
+        Err(Error::Stale)
+    ));
+
+    // Existing temporary staging file prevents creating a new run (Stale) and stays untouched.
+    let stale_tmp_paths = RunPaths::for_run(dir.as_path(), 79).unwrap();
+    write_file_bytes(stale_tmp_paths.index_temp_path(), &[0x42]);
+    assert!(matches!(
+        DiskRunWriter::create(stale_tmp_paths.clone(), RunIdentity::mainnet(79, 1), limits),
+        Err(Error::Stale)
+    ));
+    assert_eq!(fs::read(stale_tmp_paths.index_temp_path()).unwrap(), vec![0x42]);
+    fs::remove_file(stale_tmp_paths.index_temp_path()).unwrap();
+
+    // Real Linux EBADF (write on read-only FD) -> Temporary; real UnexpectedEof -> Corrupt.
+    let ro_file = OpenOptions::new().read(true).open(paths.pages_path()).unwrap();
+    assert_eq!(write_all_at_checked(&ro_file, &[1, 2, 3], 0), Err(Error::Temporary));
+    let mut past_eof = [0u8; 4];
+    assert_eq!(
+        read_exact_at_checked(&ro_file, &mut past_eof, receipt.pages_file_bytes),
+        Err(Error::Corrupt)
+    );
+    let _ = ro_file.close();
+
+    // Symlink to directory, pages file, or index file -> Corrupt (O_NOFOLLOW / ELOOP).
+    let dir_link = dir.as_path().join("dir-symlink");
+    symlink(dir.as_path(), dir_link.as_path()).unwrap();
+    let sym_dir_paths = RunPaths::for_run(dir_link.as_path(), id.run_id).unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(&sym_dir_paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+    assert!(matches!(
+        DiskRunWriter::create(sym_dir_paths, RunIdentity::mainnet(78, 1), limits),
+        Err(Error::Corrupt)
+    ));
+
+    let page_link = dir.as_path().join("link.pages.flx");
+    symlink(paths.pages_path(), page_link.as_path()).unwrap();
+    let sym_page_paths = RunPaths::custom(
+        dir.as_path(),
+        "link.pages.flx",
+        format_run_filename(id.run_id, INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(&sym_page_paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    // Hard link (nlink == 2) on pages file -> Corrupt.
+    let hard_copy = dir.as_path().join("hard.pages.flx");
+    fs::hard_link(paths.pages_path(), hard_copy.as_path()).unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(&paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+    fs::remove_file(hard_copy.as_path()).unwrap();
+
+    // Directory placed at pages file path -> Corrupt.
+    let bad_dir_file = dir.as_path().join("subdir-as-pages");
+    DirBuilder::new().mode(0o700).create(bad_dir_file.as_path()).unwrap();
+    let dir_as_file_paths = RunPaths::custom(
+        dir.as_path(),
+        "subdir-as-pages",
+        format_run_filename(id.run_id, INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(&dir_as_file_paths, receipt.expectation(), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    // Open healthy run, then replace index file on disk -> check_paths reports Stale.
+    let open_run = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert_eq!(open_run.check_paths(&paths), Ok(()));
+    let idx_bytes = fs::read(paths.index_path()).unwrap();
+    let idx_replacement = dir.as_path().join("replacement.index.flx");
+    write_file_bytes(idx_replacement.as_path(), idx_bytes.as_slice());
+    fs::rename(idx_replacement.as_path(), paths.index_path()).unwrap();
+    assert_eq!(open_run.check_paths(&paths), Err(Error::Stale));
+
+    // Missing committed pages or index file -> Corrupt.
+    let gone_paths = RunPaths::for_run(dir.as_path(), 9999).unwrap();
+    assert!(matches!(
+        DiskRun::open_checked(&gone_paths, OpenExpectation::for_identity(RunIdentity::mainnet(9999, 1)), limits.max_page_bytes, limits.max_index_bytes),
+        Err(Error::Corrupt)
+    ));
+
+    // Writer input-error resilience (out-of-order, null outpoint, OP_RETURN) + abort cleanup.
+    let id_abort = RunIdentity::mainnet(80, 1);
+    let abort_paths = RunPaths::for_run(dir.as_path(), id_abort.run_id).unwrap();
+    let mut w_abort = DiskRunWriter::create(abort_paths.clone(), id_abort, limits).unwrap();
+    assert_eq!(w_abort.push_tombstone(OutPoint::null()), Err(Error::Malformed));
+    let op_ret_coin = Coin::new(100, vec![OP_RETURN, 0x01], 10, false);
+    assert_eq!(w_abort.push_coin(OutPoint::new(txid(0x80), 0), &op_ret_coin), Err(Error::Malformed));
+    assert!(!w_abort.is_failed());
+    assert_eq!(w_abort.push_tombstone(OutPoint::new(txid(0x80), 2)), Ok(false));
+    assert_eq!(w_abort.push_tombstone(OutPoint::new(txid(0x80), 1)), Err(Error::Malformed));
+    assert!(!w_abort.is_failed());
+    w_abort.abort().unwrap();
+    assert!(!fs::exists(abort_paths.pages_temp_path()).unwrap());
+    assert!(!fs::exists(abort_paths.pages_path()).unwrap());
+    assert!(!fs::exists(abort_paths.index_path()).unwrap());
+
+    // Writer durability latch: if staging file is tampered externally before page flush,
+    // writer latches failed = true, refuses subsequent pushes and finish(), and publishes nothing.
+    let id_latch = RunIdentity::mainnet(81, 1);
+    let latch_paths = RunPaths::for_run(dir.as_path(), id_latch.run_id).unwrap();
+    let mut w_latch = DiskRunWriter::create(latch_paths.clone(), id_latch, limits).unwrap();
+    assert_eq!(w_latch.push_coin(OutPoint::new(txid(0x81), 0), &make_coin(10, 1, 5, false)), Ok(false));
+    assert_eq!(w_latch.push_coin(OutPoint::new(txid(0x81), 1), &make_coin(20, 2, 5, false)), Ok(false));
+    // Tamper with the staging temp file length so the next page flush triggers the durability latch.
+    write_file_bytes(latch_paths.pages_temp_path(), &[0xff, 0xff]);
+    assert_eq!(
+        w_latch.push_coin(OutPoint::new(txid(0x81), 2), &make_coin(30, 3, 5, false)),
+        Err(Error::Stale)
+    );
+    assert!(w_latch.is_failed());
+    assert_eq!(
+        w_latch.push_coin(OutPoint::new(txid(0x81), 3), &make_coin(40, 4, 5, false)),
+        Err(Error::Temporary)
+    );
+    assert_eq!(w_latch.finish(), Err(Error::Temporary));
+    assert!(!fs::exists(latch_paths.pages_path()).unwrap());
+    assert!(!fs::exists(latch_paths.index_path()).unwrap());
+}
+
+#[unconfined]
+fn assert_batch_matches_scalar(
+    disk: &DiskRun,
+    id: &RunIdentity,
+    keys: &[OutPoint],
+    batch: &BatchLookups,
+) {
+    assert_eq!(batch.results.len(), keys.len());
+    let mut touched_pages: Vec<u32> = Vec::new();
+    let mut expected_page_bytes: usize = 0;
+    let mut expected_script_bytes: usize = 0;
+    for i in 0..keys.len() {
+        let key = keys.get(i).unwrap();
+        let scalar = disk.get(id, key).unwrap();
+        let got = batch.results.as_slice().get(i).unwrap();
+        assert_eq!(got, &scalar);
+        if let DiskLookup::Coin(coin) = got {
+            expected_script_bytes = expected_script_bytes
+                .checked_add(coin.script_pubkey.len())
+                .unwrap();
+        }
+        if let IndexLocate::Page(entry) = disk.locate_exact(id, key).unwrap() {
+            let mut seen = false;
+            for j in 0..touched_pages.len() {
+                if *touched_pages.as_slice().get(j).unwrap() == entry.page_no {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                touched_pages.push(entry.page_no);
+                expected_page_bytes = expected_page_bytes
+                    .checked_add(entry.byte_len as usize)
+                    .unwrap();
+            }
+        }
+    }
+    assert_eq!(batch.pages_read, touched_pages.len());
+    assert_eq!(batch.page_bytes, expected_page_bytes);
+    assert_eq!(batch.script_bytes, expected_script_bytes);
+}
+
+#[test]
+fn batch_scalar_rules_and_bounds() {
+    assert_eq!(MAX_BATCH_KEYS, 8_192);
+    assert_eq!(MAX_BATCH_PAGE_BYTES, 8_589_934_592);
+
+    assert_eq!(check_batch_key_count(0), Ok(()));
+    assert_eq!(check_batch_key_count(1), Ok(()));
+    assert_eq!(check_batch_key_count(MAX_BATCH_KEYS), Ok(()));
+    assert_eq!(
+        check_batch_key_count(MAX_BATCH_KEYS.checked_add(1).unwrap()),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(check_batch_script_budget(0, 0, 0), Ok(0));
+    assert_eq!(check_batch_script_budget(0, 1, 0), Err(Error::Limit));
+    assert_eq!(check_batch_script_budget(10, 15, 25), Ok(25));
+    assert_eq!(check_batch_script_budget(10, 16, 25), Err(Error::Limit));
+    assert_eq!(check_batch_script_budget(26, 0, 25), Err(Error::Limit));
+    assert_eq!(check_batch_script_budget(usize::MAX, 0, usize::MAX), Ok(usize::MAX));
+    assert_eq!(
+        check_batch_script_budget(usize::MAX, 1, usize::MAX),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(
+        check_batch_page_account(0, 0, MIN_PAGE_BYTES, 1, MAX_PAGE_BYTES),
+        Ok((1, MIN_PAGE_BYTES))
+    );
+    assert_eq!(
+        check_batch_page_account(1, MIN_PAGE_BYTES, MIN_PAGE_BYTES, 1, MAX_PAGE_BYTES),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_batch_page_account(0, 0, 200, 1, MAX_PAGE_BYTES),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_batch_page_account(0, 0, 300, 1, 250),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_batch_page_account(
+            0,
+            0,
+            MIN_PAGE_BYTES,
+            MAX_BATCH_KEYS.checked_add(1).unwrap(),
+            MAX_PAGE_BYTES
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_batch_page_account(0, MAX_BATCH_PAGE_BYTES, MIN_PAGE_BYTES, 1, MAX_PAGE_BYTES),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+#[unconfined]
+fn batch_empty_singleton_gaps_and_scalar_equivalence() {
+    let dir = scratch_dir("coinfile-batch-basic");
+
+    // 1. Empty run: empty batch, multi-key batch (all EmptyRun, 0 reads), and identity checks.
+    let empty_id = RunIdentity::mainnet(201, 0);
+    let empty_paths = RunPaths::for_run(dir.as_path(), empty_id.run_id).unwrap();
+    let empty_rec = write_disk_run(empty_paths.clone(), empty_id, RunLimits::default_bounds(), &[]);
+    let empty_disk = DiskRun::open_checked(
+        &empty_paths,
+        empty_rec.expectation(),
+        DEFAULT_MAX_PAGE_BYTES,
+        DEFAULT_MAX_INDEX_BYTES,
+    )
+    .unwrap();
+
+    let empty_zero = empty_disk.get_batch(&empty_id, &[], 0).unwrap();
+    assert!(empty_zero.results.is_empty());
+    assert_eq!(empty_zero.pages_read, 0);
+    assert_eq!(empty_zero.page_bytes, 0);
+    assert_eq!(empty_zero.script_bytes, 0);
+
+    let empty_probes = vec![
+        OutPoint::new(txid(0x10), 0),
+        OutPoint::new(txid(0x20), 1),
+        OutPoint::new(txid(0x10), 0),
+    ];
+    let empty_batch = empty_disk
+        .get_batch(&empty_id, empty_probes.as_slice(), 0)
+        .unwrap();
+    assert_eq!(empty_batch.pages_read, 0);
+    assert_eq!(empty_batch.page_bytes, 0);
+    assert_eq!(empty_batch.script_bytes, 0);
+    assert_batch_matches_scalar(&empty_disk, &empty_id, empty_probes.as_slice(), &empty_batch);
+
+    let empty_stale = RunIdentity::mainnet(empty_id.run_id, 1);
+    let empty_wrong_run = RunIdentity::mainnet(202, empty_id.generation);
+    let empty_bad_net = RunIdentity::new([0xaa, 0xbb, 0xcc, 0xdd], empty_id.run_id, 0);
+    assert_eq!(empty_disk.get_batch(&empty_stale, &[], 0), Err(Error::Stale));
+    assert_eq!(empty_disk.get_batch(&empty_wrong_run, &[], 0), Err(Error::Corrupt));
+    assert_eq!(empty_disk.get_batch(&empty_bad_net, &[], 0), Err(Error::Unsupported));
+
+    // 2. Multi-page run: empty batch, singletons of every outcome, and gaps-only batches.
+    let id = RunIdentity::mainnet(205, 7);
+    let limits = tight_limits();
+    let entries = build_rich_multipage_entries();
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+    let receipt = write_disk_run(paths.clone(), id, limits, entries.as_slice());
+    let disk = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(disk.page_count() >= 5);
+
+    let zero_batch = disk.get_batch(&id, &[], 0).unwrap();
+    assert!(zero_batch.results.is_empty());
+    assert_eq!(zero_batch.pages_read, 0);
+    assert_eq!(zero_batch.page_bytes, 0);
+    assert_eq!(zero_batch.script_bytes, 0);
+
+    // Singleton gap probes avoid disk reads and preserve exact AbsenceReason.
+    let gap_before = OutPoint::new(txid(0x01), 0);
+    let gap_between = OutPoint::new(txid(0x40), 0);
+    let gap_after = OutPoint::new(txid(0x70), 0);
+    assert_eq!(
+        disk.locate_exact(&id, &gap_before),
+        Ok(IndexLocate::Absent(AbsenceReason::BeforeFirstPage))
+    );
+    assert_eq!(
+        disk.locate_exact(&id, &gap_between),
+        Ok(IndexLocate::Absent(AbsenceReason::BetweenPages))
+    );
+    assert_eq!(
+        disk.locate_exact(&id, &gap_after),
+        Ok(IndexLocate::Absent(AbsenceReason::AfterLastPage))
+    );
+    for gap_key in [gap_before, gap_between, gap_after] {
+        let one = disk.get_batch(&id, &[gap_key], 0).unwrap();
+        assert_eq!(one.pages_read, 0);
+        assert_eq!(one.page_bytes, 0);
+        assert_eq!(one.script_bytes, 0);
+        assert_batch_matches_scalar(&disk, &id, &[gap_key], &one);
+    }
+
+    // Singleton live coin, empty-script coin, tombstone, and in-page absence.
+    let live_key = OutPoint::new(txid(0x10), 1);
+    let empty_script_key = OutPoint::new(txid(0x10), 256);
+    let tomb_key = OutPoint::new(txid(0x10), 0);
+    let absent_in_page_key = OutPoint::new(txid(0x50), 5);
+    assert!(matches!(disk.locate_exact(&id, &absent_in_page_key), Ok(IndexLocate::Page(_))));
+
+    let live_one = disk.get_batch(&id, &[live_key], 64).unwrap();
+    assert_eq!(live_one.pages_read, 1);
+    assert_eq!(live_one.script_bytes, 6);
+    assert_batch_matches_scalar(&disk, &id, &[live_key], &live_one);
+
+    let zero_script_one = disk.get_batch(&id, &[empty_script_key], 0).unwrap();
+    assert_eq!(zero_script_one.pages_read, 1);
+    assert_eq!(zero_script_one.script_bytes, 0);
+    assert_batch_matches_scalar(&disk, &id, &[empty_script_key], &zero_script_one);
+
+    let tomb_one = disk.get_batch(&id, &[tomb_key], 0).unwrap();
+    assert_eq!(tomb_one.pages_read, 1);
+    assert_eq!(tomb_one.script_bytes, 0);
+    assert_eq!(tomb_one.results.as_slice().get(0), Some(&DiskLookup::Tombstone));
+    assert_batch_matches_scalar(&disk, &id, &[tomb_key], &tomb_one);
+
+    let miss_one = disk.get_batch(&id, &[absent_in_page_key], 0).unwrap();
+    assert_eq!(miss_one.pages_read, 1);
+    assert_eq!(miss_one.script_bytes, 0);
+    assert_eq!(
+        miss_one.results.as_slice().get(0),
+        Some(&DiskLookup::Absent(AbsenceReason::AbsentInPage))
+    );
+    assert_batch_matches_scalar(&disk, &id, &[absent_in_page_key], &miss_one);
+
+    // Multi-key gaps-only batch (scrambled with duplicates) performs zero page reads.
+    let gap_batch_keys = vec![gap_after, gap_before, gap_between, gap_before, gap_after, gap_between];
+    let gap_batch = disk.get_batch(&id, gap_batch_keys.as_slice(), 0).unwrap();
+    assert_eq!(gap_batch.pages_read, 0);
+    assert_eq!(gap_batch.page_bytes, 0);
+    assert_eq!(gap_batch.script_bytes, 0);
+    assert_batch_matches_scalar(&disk, &id, gap_batch_keys.as_slice(), &gap_batch);
+}
+
+#[test]
+#[unconfined]
+fn batch_one_page_many_keys_duplicates_tombstones_and_multipage() {
+    let dir = scratch_dir("coinfile-batch-grouped");
+    let entries = build_rich_multipage_entries();
+
+    // 1. Single-page run: many keys with duplicates, coins, tombstones, in-page misses and gaps.
+    let single_id = RunIdentity::mainnet(210, 4);
+    let single_limits = RunLimits::default_bounds();
+    let single_paths = RunPaths::for_run(dir.as_path(), single_id.run_id).unwrap();
+    let single_rec = write_disk_run(single_paths.clone(), single_id, single_limits, entries.as_slice());
+    let single_disk = DiskRun::open_checked(
+        &single_paths,
+        single_rec.expectation(),
+        single_limits.max_page_bytes,
+        single_limits.max_index_bytes,
+    )
+    .unwrap();
+    assert_eq!(single_disk.page_count(), 1);
+    let p0_len = single_disk.entry_at(0).unwrap().byte_len as usize;
+
+    let single_keys = vec![
+        OutPoint::new(txid(0x60), 0),        // live coin (6B)
+        OutPoint::new(txid(0x01), 0),        // BeforeFirstPage gap
+        OutPoint::new(txid(0x10), 0),        // tombstone
+        OutPoint::new(txid(0x50), 5),        // AbsentInPage
+        OutPoint::new(txid(0x10), 1),        // live coinbase (6B)
+        OutPoint::new(txid(0x60), 0),        // duplicate live coin (6B)
+        OutPoint::new(txid(0x10), 256),      // empty-script coin (0B)
+        OutPoint::new(txid(0x70), 0),        // AfterLastPage gap
+        OutPoint::new(txid(0x20), 4),        // tombstone
+        OutPoint::new(txid(0x10), 1),        // duplicate live coin (6B)
+        OutPoint::new(txid(0x40), 0),        // AbsentInPage inside single page
+        OutPoint::new(txid(0x10), u32::MAX), // numeric max vout coin (6B)
+        OutPoint::new(txid(0x10), 0),        // duplicate tombstone
+        OutPoint::new(txid(0x10), 256),      // duplicate empty-script coin (0B)
+        OutPoint::new(txid(0x50), 5),        // duplicate AbsentInPage
+        OutPoint::new(txid(0x50), 10),       // live coinbase (6B)
+        OutPoint::new(txid(0x60), 1),        // trailing tombstone
+        OutPoint::new(txid(0x10), 1),        // third copy of live coin (6B)
+    ];
+    let single_batch = single_disk
+        .get_batch(&single_id, single_keys.as_slice(), 1024)
+        .unwrap();
+    assert_eq!(single_batch.pages_read, 1);
+    assert_eq!(single_batch.page_bytes, p0_len);
+    assert_eq!(single_batch.script_bytes, 42);
+    assert_batch_matches_scalar(
+        &single_disk,
+        &single_id,
+        single_keys.as_slice(),
+        &single_batch,
+    );
+
+    // 2. Multi-page run: scrambled order across non-contiguous pages, duplicates, tombstones, gaps.
+    let multi_id = RunIdentity::mainnet(211, 9);
+    let multi_limits = tight_limits();
+    let multi_paths = RunPaths::for_run(dir.as_path(), multi_id.run_id).unwrap();
+    let multi_rec = write_disk_run(multi_paths.clone(), multi_id, multi_limits, entries.as_slice());
+    let multi_disk = DiskRun::open_checked(
+        &multi_paths,
+        multi_rec.expectation(),
+        multi_limits.max_page_bytes,
+        multi_limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(multi_disk.page_count() >= 5);
+
+    let p0 = multi_disk.entry_at(0).unwrap();
+    let p1 = multi_disk.entry_at(1).unwrap();
+    let last_idx = multi_disk.page_count().checked_sub(1).unwrap();
+    let plast = multi_disk.entry_at(last_idx).unwrap();
+    let expected_three_bytes = (p0.byte_len as usize)
+        .checked_add(p1.byte_len as usize)
+        .unwrap()
+        .checked_add(plast.byte_len as usize)
+        .unwrap();
+
+    // Queries hit only p0, p1 and plast (leaving interior pages untouched) plus all gap types.
+    let multi_keys = vec![
+        plast.max_key,                  // trailing tombstone on last page
+        OutPoint::new(txid(0x40), 0),   // BetweenPages gap
+        p1.max_key,                     // coin on p1
+        p0.min_key,                     // tombstone on p0
+        plast.min_key,                  // coin on last page
+        OutPoint::new(txid(0x01), 0),   // BeforeFirstPage gap
+        p0.max_key,                     // coin on p0
+        p1.min_key,                     // tombstone on p1
+        plast.min_key,                  // duplicate on last page
+        OutPoint::new(txid(0x70), 0),   // AfterLastPage gap
+        p0.max_key,                     // duplicate coin on p0
+        p0.min_key,                     // duplicate tombstone on p0
+    ];
+    let multi_batch = multi_disk
+        .get_batch(&multi_id, multi_keys.as_slice(), 1024)
+        .unwrap();
+    assert_eq!(multi_batch.pages_read, 3);
+    assert!(multi_batch.pages_read < multi_disk.page_count());
+    assert_eq!(multi_batch.page_bytes, expected_three_bytes);
+    assert_batch_matches_scalar(
+        &multi_disk,
+        &multi_id,
+        multi_keys.as_slice(),
+        &multi_batch,
+    );
+
+    // Full rich probe matrix covering every page, AbsentInPage, tombstones, numeric vout and gaps.
+    let all_probes = vec![
+        OutPoint::new(txid(0x70), 0),
+        OutPoint::new(txid(0x60), 1),
+        OutPoint::new(txid(0x50), 5),
+        OutPoint::new(txid(0x40), 0),
+        OutPoint::new(txid(0x30), 1),
+        OutPoint::new(txid(0x20), 5),
+        OutPoint::new(txid(0x10), u32::MAX),
+        OutPoint::new(txid(0x10), 256),
+        OutPoint::new(txid(0x10), 255),
+        OutPoint::new(txid(0x10), 2),
+        OutPoint::new(txid(0x10), 1),
+        OutPoint::new(txid(0x10), 0),
+        OutPoint::new(txid(0x01), 0),
+        OutPoint::new(txid(0x50), 10),
+        OutPoint::new(txid(0x50), 2),
+        OutPoint::new(txid(0x20), 0),
+        OutPoint::new(txid(0x60), 0),
+        OutPoint::new(txid(0x10), 65_536),
+        OutPoint::new(txid(0x30), 0),
+    ];
+    let full_batch = multi_disk
+        .get_batch(&multi_id, all_probes.as_slice(), 4096)
+        .unwrap();
+    assert_batch_matches_scalar(&multi_disk, &multi_id, all_probes.as_slice(), &full_batch);
+
+    // 3. Tombstone-only multi-page run with max_script_bytes = 0.
+    let tomb_id = RunIdentity::mainnet(212, 2);
+    let tomb_paths = RunPaths::for_run(dir.as_path(), tomb_id.run_id).unwrap();
+    let tomb_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 0), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 2), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 4), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 6), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x31), 8), kind: OwnedEntryKind::Tombstone },
+    ];
+    let tomb_rec = write_disk_run(tomb_paths.clone(), tomb_id, multi_limits, tomb_entries.as_slice());
+    let tomb_disk = DiskRun::open_checked(
+        &tomb_paths,
+        tomb_rec.expectation(),
+        multi_limits.max_page_bytes,
+        multi_limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(tomb_disk.page_count() >= 2);
+
+    let tomb_keys = vec![
+        OutPoint::new(txid(0x31), 8),
+        OutPoint::new(txid(0x31), 1), // AbsentInPage or BetweenPages
+        OutPoint::new(txid(0x31), 0),
+        OutPoint::new(txid(0x31), 8), // duplicate tombstone
+        OutPoint::new(txid(0x01), 0), // BeforeFirstPage
+        OutPoint::new(txid(0x31), 4),
+        OutPoint::new(txid(0x99), 0), // AfterLastPage
+    ];
+    let tomb_batch = tomb_disk.get_batch(&tomb_id, tomb_keys.as_slice(), 0).unwrap();
+    assert_eq!(tomb_batch.script_bytes, 0);
+    assert_batch_matches_scalar(&tomb_disk, &tomb_id, tomb_keys.as_slice(), &tomb_batch);
+}
+
+#[test]
+#[unconfined]
+fn batch_limits_capped_output_stale_and_tampering() {
+    let dir = scratch_dir("coinfile-batch-limits");
+    let limits = tight_limits();
+    let entries = build_rich_multipage_entries();
+
+    let id = RunIdentity::mainnet(220, 11);
+    let paths = RunPaths::for_run(dir.as_path(), id.run_id).unwrap();
+    let receipt = write_disk_run(paths.clone(), id, limits, entries.as_slice());
+    let orig_pages = fs::read(paths.pages_path()).unwrap();
+
+    let disk = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    assert!(disk.page_count() >= 5);
+
+    let p0 = disk.entry_at(0).unwrap();
+    let p1 = disk.entry_at(1).unwrap();
+    let p2 = disk.entry_at(2).unwrap();
+
+    // 1. MAX_BATCH_KEYS boundary including repeated keys (both page-hitting and gap keys).
+    let mut max_tomb_keys: Vec<OutPoint> = Vec::new();
+    for _ in 0..MAX_BATCH_KEYS {
+        max_tomb_keys.push(p0.min_key);
+    }
+    let max_ok = disk.get_batch(&id, max_tomb_keys.as_slice(), 0).unwrap();
+    assert_eq!(max_ok.results.len(), MAX_BATCH_KEYS);
+    assert_eq!(max_ok.pages_read, 1);
+    assert_eq!(max_ok.page_bytes, p0.byte_len as usize);
+    assert_eq!(max_ok.script_bytes, 0);
+    assert_eq!(max_ok.results.as_slice().get(0), Some(&DiskLookup::Tombstone));
+    assert_eq!(
+        max_ok
+            .results
+            .as_slice()
+            .get(MAX_BATCH_KEYS.checked_sub(1).unwrap()),
+        Some(&DiskLookup::Tombstone)
+    );
+
+    max_tomb_keys.push(p0.min_key);
+    assert_eq!(
+        disk.get_batch(&id, max_tomb_keys.as_slice(), 0),
+        Err(Error::Limit)
+    );
+
+    let mut over_gap_keys: Vec<OutPoint> = Vec::new();
+    let over_count = MAX_BATCH_KEYS.checked_add(1).unwrap();
+    for _ in 0..over_count {
+        over_gap_keys.push(OutPoint::new(txid(0x01), 0));
+    }
+    assert_eq!(
+        disk.get_batch(&id, over_gap_keys.as_slice(), 0),
+        Err(Error::Limit)
+    );
+
+    // 2. Capped script output (including repeated coins and zero-byte ceiling).
+    let coin_6b = OutPoint::new(txid(0x10), 1);
+    let coin_0b = OutPoint::new(txid(0x10), 256);
+    let dup_coin_keys = vec![coin_6b, coin_6b, coin_6b];
+    let exact_dup = disk.get_batch(&id, dup_coin_keys.as_slice(), 18).unwrap();
+    assert_eq!(exact_dup.pages_read, 1);
+    assert_eq!(exact_dup.script_bytes, 18);
+    assert_batch_matches_scalar(&disk, &id, dup_coin_keys.as_slice(), &exact_dup);
+    assert_eq!(
+        disk.get_batch(&id, dup_coin_keys.as_slice(), 17),
+        Err(Error::Limit)
+    );
+
+    let zero_cap_ok_keys = vec![
+        p0.min_key,                   // tombstone
+        coin_0b,                      // 0-byte script coin
+        OutPoint::new(txid(0x40), 0), // BetweenPages gap
+        OutPoint::new(txid(0x50), 5), // AbsentInPage
+    ];
+    let zero_cap_ok = disk.get_batch(&id, zero_cap_ok_keys.as_slice(), 0).unwrap();
+    assert_eq!(zero_cap_ok.script_bytes, 0);
+    assert_batch_matches_scalar(&disk, &id, zero_cap_ok_keys.as_slice(), &zero_cap_ok);
+    assert_eq!(disk.get_batch(&id, &[coin_0b, coin_6b], 0), Err(Error::Limit));
+
+    let multi_script_keys = vec![
+        OutPoint::new(txid(0x10), 1),
+        OutPoint::new(txid(0x20), 5),
+        OutPoint::new(txid(0x50), 2),
+        OutPoint::new(txid(0x60), 0),
+    ];
+    let exact_multi = disk.get_batch(&id, multi_script_keys.as_slice(), 24).unwrap();
+    assert_eq!(exact_multi.script_bytes, 24);
+    assert_batch_matches_scalar(&disk, &id, multi_script_keys.as_slice(), &exact_multi);
+    assert_eq!(
+        disk.get_batch(&id, multi_script_keys.as_slice(), 23),
+        Err(Error::Limit)
+    );
+
+    // 3. Stale generation, wrong run ID, and non-mainnet expected identity fail closed.
+    let stale_gen = RunIdentity::mainnet(id.run_id, 10);
+    let wrong_run = RunIdentity::mainnet(221, id.generation);
+    let bad_net = RunIdentity::new([0x11, 0x22, 0x33, 0x44], id.run_id, id.generation);
+    assert_eq!(disk.get_batch(&stale_gen, &[p0.min_key], 64), Err(Error::Stale));
+    assert_eq!(disk.get_batch(&wrong_run, &[p0.min_key], 64), Err(Error::Corrupt));
+    assert_eq!(disk.get_batch(&bad_net, &[p0.min_key], 64), Err(Error::Unsupported));
+
+    // 4. Tampering while open: proves no persistent cache and per-batch page verification.
+    let p2_keys = vec![p2.min_key, p2.max_key];
+    let before_tamper = disk.get_batch(&id, p2_keys.as_slice(), 128).unwrap();
+    assert_eq!(before_tamper.pages_read, 1);
+    assert_batch_matches_scalar(&disk, &id, p2_keys.as_slice(), &before_tamper);
+
+    mutate_file_byte(paths.pages_path(), p2.offset.checked_add(12).unwrap(), 0x01);
+
+    // Exact same batch touching damaged page 2 now fails closed as Corrupt (no cached page).
+    assert_eq!(disk.get_batch(&id, p2_keys.as_slice(), 128), Err(Error::Corrupt));
+    // Mixed batch touching healthy page 0, damaged page 2, and a gap fails closed as Corrupt.
+    assert_eq!(
+        disk.get_batch(&id, &[p0.min_key, OutPoint::new(txid(0x40), 0), p2.min_key], 128),
+        Err(Error::Corrupt)
+    );
+    // Batch touching only healthy pages 0 & 1 and gaps succeeds without reading damaged page 2.
+    let healthy_keys = vec![
+        p1.max_key,
+        OutPoint::new(txid(0x01), 0),
+        p0.max_key,
+        OutPoint::new(txid(0x40), 0),
+        p0.min_key,
+        OutPoint::new(txid(0x70), 0),
+    ];
+    let healthy_batch = disk.get_batch(&id, healthy_keys.as_slice(), 128).unwrap();
+    assert_eq!(healthy_batch.pages_read, 2);
+    assert_batch_matches_scalar(&disk, &id, healthy_keys.as_slice(), &healthy_batch);
+
+    // Gaps-only batch still succeeds with zero disk reads while page 2 is damaged.
+    let gaps_only = disk
+        .get_batch(
+            &id,
+            &[
+                OutPoint::new(txid(0x01), 0),
+                OutPoint::new(txid(0x40), 0),
+                OutPoint::new(txid(0x70), 0),
+            ],
+            0,
+        )
+        .unwrap();
+    assert_eq!(gaps_only.pages_read, 0);
+    assert_eq!(gaps_only.page_bytes, 0);
+
+    // Restore pages file, then check truncation and trailing extension fail closed on page reads.
+    write_file_bytes(paths.pages_path(), orig_pages.as_slice());
+    assert!(disk.get_batch(&id, p2_keys.as_slice(), 128).is_ok());
+
+    let short_len = receipt.pages_file_bytes.checked_sub(1).unwrap();
+    truncate_file(paths.pages_path(), short_len);
+    assert_eq!(disk.get_batch(&id, &[p0.min_key], 64), Err(Error::Corrupt));
+
+    let mut extended = orig_pages.clone();
+    extended.push(0x99);
+    write_file_bytes(paths.pages_path(), extended.as_slice());
+    assert_eq!(disk.get_batch(&id, &[p0.min_key], 64), Err(Error::Corrupt));
+    write_file_bytes(paths.pages_path(), orig_pages.as_slice());
+
+    // 5. Swapped pages and cross-generation pages file detected on batch read.
+    let id_a = RunIdentity::mainnet(230, 5);
+    let id_b = RunIdentity::mainnet(231, 6);
+    let entries_a = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x11), 0), kind: OwnedEntryKind::Coin(make_coin(100, 1, 10, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x11), 1), kind: OwnedEntryKind::Coin(make_coin(110, 2, 10, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x12), 0), kind: OwnedEntryKind::Coin(make_coin(120, 3, 10, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x12), 1), kind: OwnedEntryKind::Coin(make_coin(130, 4, 10, false)) },
+    ];
+    let entries_b = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x11), 0), kind: OwnedEntryKind::Coin(make_coin(101, 5, 11, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x11), 1), kind: OwnedEntryKind::Coin(make_coin(111, 6, 11, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x12), 0), kind: OwnedEntryKind::Coin(make_coin(121, 7, 11, false)) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x12), 1), kind: OwnedEntryKind::Coin(make_coin(131, 8, 11, false)) },
+    ];
+    let paths_a = RunPaths::for_run(dir.as_path(), id_a.run_id).unwrap();
+    let paths_b = RunPaths::for_run(dir.as_path(), id_b.run_id).unwrap();
+    let rec_a = write_disk_run(paths_a.clone(), id_a, limits, entries_a.as_slice());
+    let rec_b = write_disk_run(paths_b.clone(), id_b, limits, entries_b.as_slice());
+    assert_eq!(rec_a.pages_file_bytes, rec_b.pages_file_bytes);
+    assert_eq!(rec_a.summary.page_count, 2);
+
+    let cross_paths = RunPaths::custom(
+        dir.as_path(),
+        format_run_filename(id_b.run_id, PAGES_FILE_SUFFIX).unwrap().as_str(),
+        format_run_filename(id_a.run_id, INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    let cross_run = DiskRun::open_checked(
+        &cross_paths,
+        rec_a.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    let probe_ab = vec![OutPoint::new(txid(0x11), 0), OutPoint::new(txid(0x12), 0)];
+    assert_eq!(cross_run.get_batch(&id_a, probe_ab.as_slice(), 128), Err(Error::Stale));
+
+    let run_a = DiskRun::open_checked(
+        &paths_a,
+        rec_a.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    let split = run_a.entry_at(0).unwrap().byte_len as usize;
+    let raw_a = fs::read(paths_a.pages_path()).unwrap();
+    let mut swapped = Vec::new();
+    swapped.extend_from_copies(raw_a.get(split..).unwrap());
+    swapped.extend_from_copies(raw_a.get(0..split).unwrap());
+    write_file_bytes(paths_a.pages_path(), swapped.as_slice());
+    assert_eq!(run_a.get_batch(&id_a, probe_ab.as_slice(), 128), Err(Error::Corrupt));
+}

@@ -1,0 +1,339 @@
+//! Bounded, opaque, immutable single-block bridge from fallible `#[unconfined]`
+//! `//coinlayers::DiskSnapshot` to pure `utxo::UtxoView`.
+//!
+//! Reads only the exact pre-block UTXO facts needed for one decoded block:
+//! - All pre-block live outpoint keys for every block transaction ID required by
+//!   pre-block BIP30 (ordered seek, zero script copying, supporting queries at
+//!   arbitrary `vout` start indexes).
+//! - Exact referenced spent outpoints across non-coinbase transparent inputs and
+//!   FluxNode transaction collaterals (`StartV5`, `StartV6`, `ConfirmV5`,
+//!   `ConfirmV6`), eliding same-block inputs already proved absent by BIP30.
+//!
+//! Caches exact absence only for covered queries; every unknown query and every
+//! unreferenced live BIP30 key fails closed with `outcome::Error::Incomplete`
+//! and is never answered as missing. Rechecks snapshot identity, paths, and
+//! backing files before and after probing. Never certifies scripts, spend
+//! status, BIP30 validity, blocks, or chain state, and never emits consensus
+//! `outcome::Error::Invalid`.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+mod engine;
+pub mod rules;
+
+use block::Block;
+use coinlayers::{DiskSnapshot, SnapshotIdentity, check_manifest_binding};
+use outcome::Error;
+use utxo::{Coin, OutPoint, UtxoTotals, UtxoView};
+
+use crate::engine::{
+    PositiveCoin, PreparedData, clone_coin, contains_outpoint, contains_txid,
+    find_next_live_for_txid, find_positive_coin, run_prepare,
+};
+pub use crate::rules::{
+    DEFAULT_MAX_ABSENT_OUTPOINTS, DEFAULT_MAX_BIP30_LIVE_KEYS, DEFAULT_MAX_BIP30_TXIDS,
+    DEFAULT_MAX_KEY_BYTES, DEFAULT_MAX_POSITIVE_COINS, DEFAULT_MAX_SCAN_STEPS,
+    DEFAULT_MAX_SCRIPT_BYTES, LOOKUP_ABSENT, LOOKUP_INCOMPLETE, LOOKUP_POSITIVE, Limits,
+    MAX_ABSENT_OUTPOINTS, MAX_BIP30_LIVE_KEYS, MAX_BIP30_TXIDS, MAX_KEY_BYTES, MAX_POSITIVE_COINS,
+    MAX_RAW_REFS, MAX_SCAN_STEPS, MAX_SCRIPT_BYTES, MAX_SCRIPT_SIZE, OUTPOINT_BYTES, Stats,
+    TXID_BYTES, check_block_binding, check_byte_budget, check_limits, check_positive_admission,
+    check_slot_budget, check_snapshot_totals, check_txid_batch_budget, classify_point_query,
+    classify_txid_query, effective_scan_cap,
+};
+
+/// Opaque, immutable, strictly bounded, generation- and branch-pinned UTXO
+/// projection prepared from `//coinlayers::DiskSnapshot` for one decoded block.
+///
+/// Implements pure `utxo::UtxoView` with zero filesystem I/O. Unknown queries
+/// always return `Err(Error::Incomplete)`.
+#[derive(Drop)]
+pub struct Probes {
+    identity: SnapshotIdentity,
+    block_id: [u8; 32],
+    totals: UtxoTotals,
+    bip30_txids: Vec<[u8; 32]>,
+    bip30_live_keys: Vec<OutPoint>,
+    positive_coins: Vec<PositiveCoin>,
+    absent_outpoints: Vec<OutPoint>,
+    stats: Stats,
+}
+
+impl Probes {
+    /// Pinned mainnet network, branch, and generation observed when prepared.
+    #[total]
+    pub fn identity(&self) -> SnapshotIdentity {
+        self.identity
+    }
+
+    /// Pinned non-zero branch identifier.
+    #[total]
+    pub fn branch(&self) -> [u8; 32] {
+        self.identity.branch
+    }
+
+    /// Pinned snapshot generation matching `utxo::UtxoView::generation`.
+    #[total]
+    pub fn generation(&self) -> u64 {
+        self.identity.generation
+    }
+
+    /// Header identifier of the exact decoded block this projection covers.
+    #[total]
+    pub fn block_id(&self) -> [u8; 32] {
+        self.block_id
+    }
+
+    /// Aggregate pre-block UTXO totals captured from the pinned snapshot.
+    #[total]
+    pub fn totals(&self) -> UtxoTotals {
+        self.totals
+    }
+
+    /// Observable diagnostic counters recorded during `prepare`.
+    #[total]
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Re-verify explicit mainnet network, non-zero branch, and generation pin.
+    #[total]
+    pub fn verify_identity(&self, expected: &SnapshotIdentity) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_manifest_binding(
+            self.identity.is_mainnet(),
+            expected.is_mainnet(),
+            self.identity.is_branch_nonzero(),
+            expected.is_branch_nonzero(),
+            self.identity.branch == expected.branch,
+            self.identity.generation,
+            expected.generation,
+        )
+    }
+
+    /// Re-verify that this projection was prepared for `block_id`.
+    #[total]
+    pub fn verify_block_id(&self, block_id: &[u8; 32]) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_block_binding(self.block_id == *block_id)
+    }
+
+    /// Re-verify that this projection was prepared for `view`.
+    pub fn verify_block(&self, view: &Block<'_>) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_block_id(&view.header().id)
+    }
+
+    /// True iff `txid` is covered for pre-block BIP30 prefix queries.
+    #[total]
+    pub fn covers_txid(&self, txid: &[u8; 32]) -> bool {
+        match contains_txid(self.bip30_txids.as_slice(), txid) {
+            Ok(v) => v,
+            Err(_) => false,
+        }
+    }
+
+    /// True iff `get_coin(outpoint)` can answer without returning `Error::Incomplete`.
+    #[total]
+    pub fn covers_outpoint(&self, outpoint: &OutPoint) -> bool {
+        let in_positive = match find_positive_coin(self.positive_coins.as_slice(), outpoint) {
+            Ok(opt) => opt.is_some(),
+            Err(_) => return false,
+        };
+        if in_positive {
+            return true;
+        }
+        let in_absent = match contains_outpoint(self.absent_outpoints.as_slice(), outpoint) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if in_absent {
+            return true;
+        }
+        let txid_covered = match contains_txid(self.bip30_txids.as_slice(), &outpoint.txid) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if !txid_covered {
+            return false;
+        }
+        let in_bip30_live = match contains_outpoint(self.bip30_live_keys.as_slice(), outpoint) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        classify_point_query(false, false, true, in_bip30_live) != LOOKUP_INCOMPLETE
+    }
+
+    /// Branch- and generation-checked point lookup over this projection.
+    #[total]
+    pub fn get_coin_checked(
+        &self,
+        expected: &SnapshotIdentity,
+        outpoint: &OutPoint,
+    ) -> Result<Option<Coin>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        self.lookup_coin(outpoint)
+    }
+
+    /// Branch- and generation-checked pre-block BIP30 lower-bound lookup at `start_index`.
+    #[total]
+    pub fn next_outpoint_for_txid_checked(
+        &self,
+        expected: &SnapshotIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        self.lookup_next_outpoint(txid, start_index)
+    }
+
+    #[total]
+    fn lookup_coin(&self, outpoint: &OutPoint) -> Result<Option<Coin>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let pos_opt = find_positive_coin(self.positive_coins.as_slice(), outpoint)?;
+        let in_positive = pos_opt.is_some();
+        let in_absent = if in_positive {
+            false
+        } else {
+            contains_outpoint(self.absent_outpoints.as_slice(), outpoint)?
+        };
+        let txid_covered = if in_positive || in_absent {
+            false
+        } else {
+            contains_txid(self.bip30_txids.as_slice(), &outpoint.txid)?
+        };
+        let in_bip30_live = if txid_covered {
+            contains_outpoint(self.bip30_live_keys.as_slice(), outpoint)?
+        } else {
+            false
+        };
+        let class = classify_point_query(in_positive, in_absent, txid_covered, in_bip30_live);
+        if class == LOOKUP_POSITIVE {
+            let Some(coin) = pos_opt else {
+                return Err(Error::Corrupt);
+            };
+            Ok(Some(clone_coin(coin)?))
+        } else if class == LOOKUP_ABSENT {
+            Ok(None)
+        } else {
+            Err(Error::Incomplete)
+        }
+    }
+
+    #[total]
+    fn lookup_next_outpoint(
+        &self,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let txid_covered = contains_txid(self.bip30_txids.as_slice(), txid)?;
+        let next_opt = if txid_covered {
+            find_next_live_for_txid(self.bip30_live_keys.as_slice(), txid, start_index)?
+        } else {
+            None
+        };
+        let class = classify_txid_query(txid_covered, next_opt.is_some());
+        if class == LOOKUP_INCOMPLETE {
+            Err(Error::Incomplete)
+        } else if class == LOOKUP_POSITIVE {
+            match next_opt {
+                Some(op) => Ok(Some(op)),
+                None => Err(Error::Corrupt),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl UtxoView for Probes {
+    #[total]
+    fn generation(&self) -> u64 {
+        self.identity.generation
+    }
+
+    #[total]
+    fn totals(&self) -> UtxoTotals {
+        self.totals
+    }
+
+    #[total]
+    fn get_coin(&self, outpoint: &OutPoint) -> Result<Option<Coin>, Error> {
+        self.lookup_coin(outpoint)
+    }
+
+    #[total]
+    fn next_outpoint_for_txid(
+        &self,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error> {
+        self.lookup_next_outpoint(txid, start_index)
+    }
+}
+
+/// Prepare a strictly bounded, opaque, immutable single-block `Probes` projection
+/// from `snapshot` pinned to `expected` and `view`.
+///
+/// Re-checks snapshot identity, paths, and backing files before and after disk
+/// reads. Reads only exact referenced spent outpoints (transparent inputs and
+/// FluxNode transaction collaterals) and all pre-block live keys for every
+/// block transaction ID required by pre-block BIP30 using ordered seeks.
+/// Does not certify scripts, spend status, block validity, or chain state, and
+/// never returns consensus `outcome::Error::Invalid`.
+#[unconfined]
+pub fn prepare(
+    snapshot: &DiskSnapshot,
+    expected: SnapshotIdentity,
+    view: &Block<'_>,
+    limits: Limits,
+) -> Result<Probes, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    snapshot.verify_identity(&expected)?;
+    let totals = snapshot.totals();
+    check_snapshot_totals(totals)?;
+    snapshot.check_paths()?;
+    snapshot.check_backing_files()?;
+
+    let PreparedData {
+        bip30_txids,
+        bip30_live_keys,
+        positive_coins,
+        absent_outpoints,
+        stats,
+    } = run_prepare(snapshot, view, limits)?;
+
+    snapshot.verify_identity(&expected)?;
+    if snapshot.totals() != totals {
+        return Err(Error::Stale);
+    }
+    snapshot.check_paths()?;
+    snapshot.check_backing_files()?;
+
+    Ok(Probes {
+        identity: expected,
+        block_id: view.header().id,
+        totals,
+        bip30_txids,
+        bip30_live_keys,
+        positive_coins,
+        absent_outpoints,
+        stats,
+    })
+}
+
+#[cfg(test)]
+mod tests;
