@@ -51,9 +51,21 @@ bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
 
 The run through 5,500 found 2,760 transactions with historical proofs in 1,811 blocks. All 2,903 original proofs passed and all 2,903 altered anchors failed. See the [feature map](FEATURES.md) for the stricter historical verification rule.
 
+## Authorization windows
+
+```sh
+bazel test //authbench:authbench_test
+bazel build //authbench:authbench_runner
+bazel-bin/authbench/authbench_runner 1 5500 2 < "$corpus/blocks.dat"
+```
+
+The [window comparison](../authbench/src/lib.rt) groups consecutive bodies under 32-block and 32 MiB limits, reuses the same prepared verifying keys and alternates serial and parallel order. Both paths matched on 172 groups covering 11,140 non-genesis transactions and 2,903 JoinSplits. The check includes decoding, transaction context and shielded authorization. It excludes header work, transparent input checks, state transitions and storage. Use the [benchmark protocol](BENCHMARKS.md) for controlled timing comparisons.
+
 ## Observed result at height 5,500
 
 The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts. The history check includes the Sprout root and each shielded balance at the sampled height. A separate [loopback sync](../README.md#run-a-loopback-sync) using three peers in `reversed-ping`, `default` and `ping` modes reached the same state. The client grouped the 5,500 blocks after genesis into 172 durable publications, with at most 32 blocks per group.
+
+A second three-peer run used `sync-compact` with `compact`, `compact-fallback` and `minimal`. Of 3,160 compact requests, 856 completed from prefilled transactions, 857 needed a missing-transaction response and 1,447 fell back to a full block. The complete records, receipts and `CURRENT` files matched the ordinary three-peer run byte for byte. Request counts can vary with scheduling.
 
 | Field | Value |
 | --- | --- |

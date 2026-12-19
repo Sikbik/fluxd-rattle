@@ -1,0 +1,453 @@
+//! Pure-Rattle bounded IPv4 loopback TCP HTTP/1.1 client and short-lived
+//! `//rpcserve::serve_one` server loop with synthetic in-memory Basic auth,
+//! hard monotonic deadlines, strict byte ceilings, and zero credential logging.
+
+use crate::{
+    MAX_WIRE_RESPONSE_BYTES, ServerSummary, copy_bytes, find_subslice, is_ipv4_loopback_peer,
+    is_loopback_ipv4_socket, is_valid_phase_timeout, is_valid_wire_budget, push_bytes,
+    push_u64_decimal, sanitize_harness_outcome,
+};
+use archive::Archive;
+use http::{ContentType, ExpectedAuth, Status};
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const ACCEPT_POLL_MS: u64 = 2;
+const CLIENT_READ_CHUNK_BYTES: usize = 8_192;
+
+// Synthetic test-only credentials generated for loopback compatibility checks.
+// Never production or live node secrets, and never printed or echoed.
+pub(crate) const SYNTHETIC_AUTH: &str =
+    "Basic aW5kZXhlcmNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMQ==";
+pub(crate) const SYNTHETIC_SECRET_B64: &str =
+    "aW5kZXhlcmNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMQ==";
+pub(crate) const SYNTHETIC_WRONG_AUTH: &str =
+    "Basic aW5kZXhlcmNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMg==";
+pub(crate) const SYNTHETIC_WRONG_SECRET_B64: &str =
+    "aW5kZXhlcmNhc2VzLXN5bnRoZXRpYy1sb29wYmFjay0wMg==";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientTimeouts {
+    pub connect_ms: u64,
+    pub read_ms: u64,
+    pub write_ms: u64,
+    pub max_wire_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct WireReply {
+    pub wire_bytes: usize,
+    pub head_len: usize,
+    pub body: Vec<u8>,
+}
+
+pub(crate) fn synthetic_expected_auth() -> Result<ExpectedAuth<'static>, Error> {
+    ExpectedAuth::new(SYNTHETIC_AUTH.as_bytes()).map_err(sanitize_harness_outcome)
+}
+
+#[unconfined]
+pub(crate) fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+pub(crate) fn earlier(a: Instant, b: Instant) -> Instant {
+    if a < b { a } else { b }
+}
+
+pub(crate) fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a < b { a } else { b }
+}
+
+/// Binds one short-lived IPv4 `127.0.0.1:0` loopback listener via `rpcserve::bind_loopback`.
+#[unconfined]
+pub(crate) fn bind_ephemeral_ipv4_loopback() -> Result<(TcpListener, SocketAddr, u16), Error> {
+    let req_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let listener = rpcserve::bind_loopback(req_addr).map_err(sanitize_harness_outcome)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_loopback_ipv4_socket(bound) {
+        return Err(Error::Limit);
+    }
+    let port = bound.port();
+    if port == 0 {
+        return Err(Error::Temporary);
+    }
+    Ok((listener, bound, port))
+}
+
+/// Builds a strictly framed HTTP/1.1 `POST /` request for `127.0.0.1:<port>`.
+pub(crate) fn build_post_request(
+    port: u16,
+    auth: Option<&[u8]>,
+    content_type: Option<&[u8]>,
+    body: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut host = Vec::new();
+    push_bytes(&mut host, b"127.0.0.1:".as_slice())?;
+    push_u64_decimal(&mut host, port as u64)?;
+    build_custom_request(
+        b"POST".as_slice(),
+        b"/".as_slice(),
+        host.as_slice(),
+        auth,
+        content_type,
+        &[],
+        None,
+        body,
+    )
+}
+
+/// Builds a custom HTTP/1.1 request for loopback negative policy/framing tests.
+/// When `content_length_override` is `Some(raw)` and `body` is empty, sends only
+/// the HTTP head so server-side head rejections occur before body allocation.
+pub(crate) fn build_custom_request(
+    method: &[u8],
+    target: &[u8],
+    host: &[u8],
+    auth: Option<&[u8]>,
+    content_type: Option<&[u8]>,
+    extra_headers: &[(&[u8], &[u8])],
+    content_length_override: Option<&[u8]>,
+    body: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    push_bytes(&mut out, method)?;
+    push_bytes(&mut out, b" ".as_slice())?;
+    push_bytes(&mut out, target)?;
+    push_bytes(&mut out, b" HTTP/1.1\r\nHost: ".as_slice())?;
+    push_bytes(&mut out, host)?;
+    push_bytes(&mut out, b"\r\n".as_slice())?;
+    if let Some(ct) = content_type {
+        push_bytes(&mut out, b"Content-Type: ".as_slice())?;
+        push_bytes(&mut out, ct)?;
+        push_bytes(&mut out, b"\r\n".as_slice())?;
+    }
+    if let Some(a) = auth {
+        push_bytes(&mut out, b"Authorization: ".as_slice())?;
+        push_bytes(&mut out, a)?;
+        push_bytes(&mut out, b"\r\n".as_slice())?;
+    }
+    for &(name, value) in extra_headers {
+        push_bytes(&mut out, name)?;
+        push_bytes(&mut out, b": ".as_slice())?;
+        push_bytes(&mut out, value)?;
+        push_bytes(&mut out, b"\r\n".as_slice())?;
+    }
+    match content_length_override {
+        Some(raw_cl) => {
+            if !raw_cl.is_empty() {
+                push_bytes(&mut out, b"Content-Length: ".as_slice())?;
+                push_bytes(&mut out, raw_cl)?;
+                push_bytes(&mut out, b"\r\n".as_slice())?;
+            }
+        }
+        None => {
+            push_bytes(&mut out, b"Content-Length: ".as_slice())?;
+            push_u64_decimal(&mut out, body.len() as u64)?;
+            push_bytes(&mut out, b"\r\n".as_slice())?;
+        }
+    }
+    push_bytes(&mut out, b"Connection: close\r\n\r\n".as_slice())?;
+    if !body.is_empty() {
+        push_bytes(&mut out, body)?;
+    }
+    Ok(out)
+}
+
+/// Validates HTTP/1.1 response status line, `Content-Type`, exact `Content-Length`,
+/// `Connection: close`, status-specific required headers, and zero credential leakage.
+pub(crate) fn split_and_verify_http_response<'a>(
+    wire: &'a [u8],
+    expected_status: Status,
+    expected_content_type: ContentType,
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    if wire.is_empty() || wire.len() > MAX_WIRE_RESPONSE_BYTES {
+        return Err(Error::Corrupt);
+    }
+    // Never allow synthetic auth secrets to leak into any HTTP response head or body.
+    if find_subslice(wire, SYNTHETIC_SECRET_B64.as_bytes(), 0).is_some()
+        || find_subslice(wire, SYNTHETIC_WRONG_SECRET_B64.as_bytes(), 0).is_some()
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let Some(sep) = find_subslice(wire, b"\r\n\r\n".as_slice(), 0) else {
+        return Err(Error::Malformed);
+    };
+    let head_end = sep.checked_add(4).ok_or(Error::Limit)?;
+    let Some(head) = wire.get(..head_end) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(body) = wire.get(head_end..) else {
+        return Err(Error::Corrupt);
+    };
+
+    let mut status_prefix = Vec::new();
+    push_bytes(&mut status_prefix, b"HTTP/1.1 ".as_slice())?;
+    push_bytes(&mut status_prefix, expected_status.status_line().as_bytes())?;
+    push_bytes(&mut status_prefix, b"\r\n".as_slice())?;
+    if !head.starts_with(status_prefix.as_slice()) {
+        return Err(Error::Corrupt);
+    }
+
+    let mut ct_needle = Vec::new();
+    push_bytes(&mut ct_needle, b"\r\nContent-Type: ".as_slice())?;
+    push_bytes(&mut ct_needle, expected_content_type.as_str().as_bytes())?;
+    push_bytes(&mut ct_needle, b"\r\n".as_slice())?;
+    if find_subslice(head, ct_needle.as_slice(), 0).is_none() {
+        return Err(Error::Corrupt);
+    }
+
+    let mut cl_needle = Vec::new();
+    push_bytes(&mut cl_needle, b"\r\nContent-Length: ".as_slice())?;
+    push_u64_decimal(&mut cl_needle, body.len() as u64)?;
+    push_bytes(&mut cl_needle, b"\r\n".as_slice())?;
+    if find_subslice(head, cl_needle.as_slice(), 0).is_none() {
+        return Err(Error::Corrupt);
+    }
+
+    if !head.ends_with(b"Connection: close\r\n\r\n".as_slice()) {
+        return Err(Error::Corrupt);
+    }
+
+    if expected_status == Status::Unauthorized {
+        let mut www = Vec::new();
+        push_bytes(&mut www, b"\r\nWWW-Authenticate: ".as_slice())?;
+        push_bytes(&mut www, http::WWW_AUTHENTICATE_JSONRPC.as_bytes())?;
+        push_bytes(&mut www, b"\r\n".as_slice())?;
+        if find_subslice(head, www.as_slice(), 0).is_none() {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    if expected_status == Status::MethodNotAllowed {
+        if find_subslice(head, b"\r\nAllow: POST\r\n".as_slice(), 0).is_none() {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    Ok((head, body))
+}
+
+#[unconfined]
+fn write_all_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let left = remaining(end)?;
+        socket
+            .set_write_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Temporary)?;
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn read_to_eof_bounded_deadline(
+    socket: &mut TcpStream,
+    max_wire_bytes: usize,
+    end: Instant,
+) -> Result<Vec<u8>, Error> {
+    if !is_valid_wire_budget(max_wire_bytes) {
+        return Err(Error::Limit);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; CLIENT_READ_CHUNK_BYTES];
+    loop {
+        let left = remaining(end)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.read(chunk.as_mut_slice()) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(got) = chunk.as_slice().get(..n) else {
+                    return Err(Error::Temporary);
+                };
+                let Some(next_len) = out.len().checked_add(got.len()) else {
+                    return Err(Error::Limit);
+                };
+                if next_len > max_wire_bytes {
+                    return Err(Error::Limit);
+                }
+                if out.try_extend_from_copies(got).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Performs one complete bounded HTTP/1.1 `Connection: close` exchange over a real
+/// IPv4 loopback TCP socket under hard connect, write, read, and session deadlines.
+#[unconfined]
+pub(crate) fn exchange_http(
+    addr: SocketAddr,
+    wire_req: &[u8],
+    expected_status: Status,
+    expected_content_type: ContentType,
+    timeouts: ClientTimeouts,
+    session_end: Instant,
+) -> Result<WireReply, Error> {
+    if !is_loopback_ipv4_socket(addr) {
+        return Err(Error::Limit);
+    }
+    if !is_valid_phase_timeout(timeouts.connect_ms)
+        || !is_valid_phase_timeout(timeouts.read_ms)
+        || !is_valid_phase_timeout(timeouts.write_ms)
+        || !is_valid_wire_budget(timeouts.max_wire_bytes)
+    {
+        return Err(Error::Limit);
+    }
+
+    let connect_left = min_duration(
+        Duration::from_millis(timeouts.connect_ms),
+        remaining(session_end)?,
+    );
+    let mut socket =
+        TcpStream::connect_timeout(&addr, connect_left).map_err(|_| Error::Temporary)?;
+
+    let local = socket.local_addr().map_err(|_| Error::Temporary)?;
+    let peer = socket.peer_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_loopback_peer(local) || !is_loopback_ipv4_socket(peer) {
+        let _ = socket.shutdown(Shutdown::Both);
+        return Err(Error::Limit);
+    }
+    let _ = socket.set_nodelay(true);
+
+    let write_end = earlier(
+        rpcserve::deadline(Duration::from_millis(timeouts.write_ms))?,
+        session_end,
+    );
+    write_all_deadline(&mut socket, wire_req, write_end)?;
+
+    let read_end = earlier(
+        rpcserve::deadline(Duration::from_millis(timeouts.read_ms))?,
+        session_end,
+    );
+    let wire_resp = read_to_eof_bounded_deadline(&mut socket, timeouts.max_wire_bytes, read_end)?;
+    let (head, body_slice) =
+        split_and_verify_http_response(wire_resp.as_slice(), expected_status, expected_content_type)?;
+
+    let body = copy_bytes(body_slice)?;
+    Ok(WireReply {
+        wire_bytes: wire_resp.len(),
+        head_len: head.len(),
+        body,
+    })
+}
+
+/// Serves accepted IPv4 loopback connections against one pinned `&Archive` using
+/// `//rpcserve::serve_one` until `max_connections` are served, all concurrent
+/// client threads signal completion (`clients_done`), or `session_end` expires.
+#[unconfined]
+pub(crate) fn run_server_loop(
+    store: &Archive,
+    listener: &TcpListener,
+    auth: &ExpectedAuth<'_>,
+    base_cfg: rpcserve::Config,
+    max_connections: usize,
+    clients_done: &AtomicBool,
+    session_end: Instant,
+) -> Result<ServerSummary, Error> {
+    if !rpcserve::config_valid(&base_cfg) || max_connections == 0 {
+        return Err(Error::Limit);
+    }
+    let local = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_loopback_ipv4_socket(local) {
+        return Err(Error::Limit);
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::Temporary)?;
+
+    let poll = Duration::from_millis(ACCEPT_POLL_MS);
+    let mut accepted_connections: usize = 0;
+    let mut served_ok: usize = 0;
+    let mut http_rejections: usize = 0;
+    let mut request_bytes: usize = 0;
+    let mut response_bytes: usize = 0;
+
+    while accepted_connections < max_connections {
+        match listener.accept() {
+            Ok((socket, peer_addr)) => {
+                if !is_ipv4_loopback_peer(peer_addr) {
+                    let _ = socket.shutdown(Shutdown::Both);
+                    return Err(Error::Limit);
+                }
+                if socket.set_nonblocking(false).is_err() {
+                    let _ = socket.shutdown(Shutdown::Both);
+                    return Err(Error::Temporary);
+                }
+                let left = remaining(session_end)?;
+                let mut step_cfg = base_cfg;
+                step_cfg.read_timeout = min_duration(base_cfg.read_timeout, left);
+                step_cfg.write_timeout = min_duration(base_cfg.write_timeout, left);
+
+                let served = rpcserve::serve_one(store, socket, auth, step_cfg)
+                    .map_err(sanitize_harness_outcome)?;
+                accepted_connections = accepted_connections.checked_add(1).ok_or(Error::Limit)?;
+                if served.rejected.is_some() {
+                    http_rejections = http_rejections.checked_add(1).ok_or(Error::Limit)?;
+                } else {
+                    served_ok = served_ok.checked_add(1).ok_or(Error::Limit)?;
+                }
+                request_bytes = request_bytes
+                    .checked_add(served.request_bytes)
+                    .ok_or(Error::Limit)?;
+                response_bytes = response_bytes
+                    .checked_add(served.response_bytes)
+                    .ok_or(Error::Limit)?;
+            }
+            Err(err) => match err.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => {
+                    if clients_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let left = remaining(session_end)?;
+                    let wait = min_duration(left, poll);
+                    std::thread::try_sleep(wait).map_err(|_| Error::Temporary)?;
+                }
+                _ => return Err(Error::Temporary),
+            },
+        }
+    }
+
+    store.check_snapshot().map_err(sanitize_harness_outcome)?;
+
+    Ok(ServerSummary {
+        bound_port: local.port(),
+        accepted_connections,
+        served_ok,
+        http_rejections,
+        request_bytes,
+        response_bytes,
+    })
+}

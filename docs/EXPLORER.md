@@ -36,3 +36,13 @@ bazel-bin/explorerbench/explorerbench_runner "$archive" 5301 5500 100 1 6 1
 ```
 
 The runner accepts a range of 1 to 200 blocks and separates archive open time from query time. The 5,301 through 5,500 run compared single replies with batches of 100 hashes, headers and decoded blocks, groups of 15 raw blocks and mixed metadata calls. It also checked smaller retries under a tight byte budget. The HTTP tests use disposable two-block archives, real loopback sockets and synthetic authorization. Neither check establishes compatibility with a deployed indexer.
+
+## Concurrent HTTP replay
+
+```sh
+bazel test //indexercases:indexercases_test
+bazel build //indexercases:indexercases_runner
+bazel-bin/indexercases/indexercases_runner "$archive" 0 5500
+```
+
+The [loopback client](../indexercases/src/streams.rt) opens three streams against a verified read-only archive. It exercises batches of up to 100 mixed calls, 15 raw blocks per batch, retries and error responses. The service uses a fresh loopback port and synthetic authorization kept in memory. The replay through height 5,500 matched all three streams on 631 connections, including 17 expected HTTP rejections. The archive stayed unchanged. This check uses the built-in workload with a fixed tip.
