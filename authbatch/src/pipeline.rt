@@ -1,0 +1,407 @@
+//! Ordered consumption of independent immutable bodies. Every slot holds
+//! the result of the very same authorize_one call as the serial path.
+//! The writer can help the verification workers or run every check itself.
+//! It can never observe a partial result or wait for an unclaimed slot.
+//! No worker has any reference to parent state or a publication handle.
+use super::{Authorized, Bodies, Verifier, authorize_one, check_small_group};
+use block::{Block, BoundTx, OwnedBlock};
+use outcome::Error;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// The writer also has ordered state work and can spend much of a window
+/// waiting for one earlier block. With multiple CPUs, allow one helper
+/// per processor, capped at seven and at the number of other slots.
+#[total]
+fn helper_count(processors: usize, count: usize) -> usize
+    ensures exact { result ≡ specs.pipeline_helpers processors count }
+    ensures cap { result ≤ 7 }
+    ensures budget { result ≤ processors }
+    ensures slots { 0 < count → result < count }
+{
+    if processors < 2 { return 0; }
+    let other = count.saturating_sub(1);
+    let available = if processors < other { processors } else { other };
+    if available > 7 { 7 } else { available }
+}
+
+#[total]
+fn slot_height(first: u32, index: usize, count: usize) -> Result<u32, Error>
+    ensures exact { result ≡ specs.slot_height first index count }
+    ensures bounds {
+        (h : _) → result ≡ Ok h →
+        (index < count) × (count ≤ 160) × (0 < first) × (h ≡ first + index)
+    }
+{
+    if index >= count || count > super::MAX_SMALL_BLOCKS { return Err(Error::Limit); }
+    if first == 0 || index > (super::MAX_U32 - first) as usize { return Err(Error::Unsupported); }
+    Ok(first + index as u32)
+}
+
+#[total]
+fn may_help(index: usize, next: usize, count: usize) -> bool
+    ensures { result ≡ specs.may_help index next count }
+    ensures { result ≡ true → next < count }
+{
+    index < next && next < count && next.saturating_sub(index) <= 4
+}
+
+/// Target PHGR proofs per helper batch (matches 4-way AVX2 pairing width).
+const HELPER_TARGET_PROOFS: usize = 4;
+
+/// Maximum buffered shielded blocks per helper batch before flushing.
+const HELPER_MAX_BUFFERED_BLOCKS: usize = 8;
+
+#[derive(Drop)]
+struct PendingSlot<'a> {
+    index: usize,
+    height: u32,
+    view: Block<'a>,
+}
+
+/// All inputs, keys and results live for this batch only. The immutable
+/// index determines both the exact bytes and height of each verification.
+#[derive(Drop)]
+pub struct Pipeline<'s, 'a> {
+    verifier: &'s Verifier,
+    bodies: Bodies<'s, 'a>,
+    first: u32,
+    slots: Vec<OnceLock<Result<Authorized<'a>, Error>>>,
+    next: AtomicUsize,
+    stop: AtomicBool,
+    active_helpers: AtomicUsize,
+}
+
+impl<'s, 'a> Pipeline<'s, 'a> {
+    fn new(verifier: &'s Verifier, first: u32, bodies: Bodies<'s, 'a>) -> Result<Self, Error> {
+        let _ = check_small_group(first, bodies)?;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(bodies.count()).map_err(|_| Error::Temporary)?;
+        for _ in 0..bodies.count() {
+            slots.try_push(OnceLock::new()).map_err(|_| Error::Temporary)?;
+        }
+        Ok(Self {
+            verifier, bodies, first, slots,
+            next: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            active_helpers: AtomicUsize::new(0),
+        })
+    }
+
+    /// Replay checks the isolated Equihash solution as well.
+    pub fn replay(verifier: &'s Verifier, first: u32, bodies: &'s [&'a [u8]]) -> Result<Self, Error> {
+        Self::new(verifier, first, Bodies::Replay(bodies))
+    }
+
+    /// Downloaded bodies still require the graph witness or a fresh
+    /// solution check during ordered connection.
+    pub fn download(
+        verifier: &'s Verifier, first: u32, bodies: &'s [&'a OwnedBlock],
+    ) -> Result<Self, Error> {
+        Self::new(verifier, first, Bodies::Owned(bodies))
+    }
+
+    // If the next required slot is already claimed by a live helper, help on a
+    // nearby unclaimed slot or yield until that helper publishes it, avoiding
+    // duplicate proof verification. If no helper is active or `index` is still
+    // unclaimed, `read(index)` computes it directly.
+    pub fn get(&self, index: usize) -> Result<&Authorized<'a>, Error> {
+        if let Some(slot) = self.slots.get(index) {
+            if slot.get().is_none() && !self.stop.load(Ordering::Relaxed) {
+                let next = self.next.load(Ordering::Acquire);
+                if may_help(index, next, self.slots.len())
+                    && self
+                        .next
+                        .compare_exchange(next, next + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let _ = self.finish_one(next);
+                }
+            }
+            while slot.get().is_none()
+                && index < self.next.load(Ordering::Acquire)
+                && self.active_helpers.load(Ordering::Acquire) > 0
+            {
+                std::thread::yield_now();
+            }
+        }
+        self.read(index)
+    }
+
+    fn read(&self, index: usize) -> Result<&Authorized<'a>, Error> {
+        let height = slot_height(self.first, index, self.slots.len())?;
+        let slot = self.slots.get(index).ok_or(Error::Corrupt)?;
+        match slot.get_or_init(|| authorize_one(self.verifier, self.bodies, index, height)) {
+            Ok(item) if item.height() == height => Ok(item),
+            Ok(_) => Err(Error::Corrupt),
+            Err(err) => Err(*err),
+        }
+    }
+
+    fn publish_slot(&self, index: usize, res: Result<Authorized<'a>, Error>) -> bool {
+        let is_ok = res.is_ok();
+        if let Some(slot) = self.slots.get(index) {
+            let _ = slot.get_or_init(|| res);
+        }
+        if !is_ok {
+            self.stop.store(true, Ordering::Release);
+        }
+        is_ok
+    }
+
+    fn flush_pending(&self, pending: &mut Vec<PendingSlot<'a>>) -> bool {
+        if pending.is_empty() {
+            return true;
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut outcomes: Vec<Result<(), Error>> = Vec::new();
+        let batch_err: Option<Error> = {
+            let mut bounds: Vec<(BoundTx<'_>, u32)> = Vec::new();
+            let mut prep_err: Option<Error> = None;
+            if ranges.try_reserve_exact(pending.len()).is_err() {
+                prep_err = Some(Error::Temporary);
+            }
+            if prep_err.is_none() {
+                for item in pending.iter() {
+                    let tx_start = bounds.len();
+                    for (tx_idx, tx) in item.view.transactions().iter().enumerate() {
+                        if tx.has_shielded() {
+                            let Some(bound) = item.view.bound_transaction(tx_idx) else {
+                                prep_err = Some(Error::Corrupt);
+                                break;
+                            };
+                            if bounds.try_push((bound, item.height)).is_err() {
+                                prep_err = Some(Error::Temporary);
+                                break;
+                            }
+                        }
+                    }
+                    if prep_err.is_some() {
+                        break;
+                    }
+                    let tx_end = bounds.len();
+                    if ranges.try_push((tx_start, tx_end)).is_err() {
+                        prep_err = Some(Error::Temporary);
+                        break;
+                    }
+                }
+            }
+            if prep_err.is_none() {
+                if outcomes.try_reserve_exact(bounds.len()).is_err() {
+                    prep_err = Some(Error::Temporary);
+                } else {
+                    for _ in 0..bounds.len() {
+                        if outcomes.try_push(Ok(())).is_err() {
+                            prep_err = Some(Error::Temporary);
+                            break;
+                        }
+                    }
+                }
+            }
+            if prep_err.is_none() {
+                if let Err(err) = self
+                    .verifier
+                    .verify_bounds_each_serial(bounds.as_slice(), outcomes.as_mut_slice())
+                {
+                    prep_err = Some(err);
+                }
+            }
+            prep_err
+        };
+
+        let mut drained: Vec<PendingSlot<'a>> = Vec::new();
+        std::mem::swap(pending, &mut drained);
+
+        if let Some(err) = batch_err {
+            for item in drained {
+                let _ = self.publish_slot(item.index, Err(err));
+            }
+            return false;
+        }
+
+        let mut all_ok = true;
+        for (pos, item) in drained.into_iter().enumerate() {
+            let PendingSlot { index, height, view } = item;
+            let Some(range) = ranges.get(pos) else {
+                let _ = self.publish_slot(index, Err(Error::Corrupt));
+                all_ok = false;
+                continue;
+            };
+            let (tx_start, tx_end) = *range;
+            let mut first_err: Option<Error> = None;
+            for k in tx_start..tx_end {
+                match outcomes.get(k) {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        first_err = Some(*err);
+                        break;
+                    }
+                    None => {
+                        first_err = Some(Error::Corrupt);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                let _ = self.publish_slot(index, Err(err));
+                all_ok = false;
+            } else if height == 0 {
+                let _ = self.publish_slot(index, Err(Error::Corrupt));
+                all_ok = false;
+            } else {
+                let _ = self.publish_slot(index, Ok(Authorized { view, height }));
+            }
+        }
+        all_ok
+    }
+
+    fn finish_one(&self, i: usize) -> bool {
+        if self.read(i).is_err() {
+            self.stop.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    /// Helper worker loop: claims one block at a time, immediately publishes
+    /// transparent blocks and the first 4 slots, and batches shielded blocks
+    /// until `HELPER_TARGET_PROOFS` (4) proofs are collected so 4-way AVX2
+    /// PHGR pairing batches run at full lane occupancy with zero duplication.
+    fn work(&self) {
+        let total = self.slots.len();
+        let mut pending: Vec<PendingSlot<'a>> = Vec::new();
+        let mut pending_proofs: usize = 0;
+
+        for _ in 0..total {
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let idx = self.next.fetch_add(1, Ordering::AcqRel);
+            if idx >= total {
+                break;
+            }
+            if idx < 4 {
+                if !self.finish_one(idx) {
+                    break;
+                }
+                continue;
+            }
+            let Some(slot) = self.slots.get(idx) else {
+                self.stop.store(true, Ordering::Release);
+                break;
+            };
+            if slot.get().is_some() {
+                continue;
+            }
+            let height = match slot_height(self.first, idx, total) {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = self.publish_slot(idx, Err(err));
+                    break;
+                }
+            };
+            let view = match self.bodies.stage(idx, height) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = self.publish_slot(idx, Err(err));
+                    break;
+                }
+            };
+
+            let mut has_shielded = false;
+            let mut block_proofs: usize = 0;
+            for tx in view.transactions().iter() {
+                if tx.has_shielded() {
+                    has_shielded = true;
+                    if !tx.shielded.joinsplit_groth && tx.shielded.joinsplits.count > 0 {
+                        block_proofs = block_proofs.saturating_add(tx.shielded.joinsplits.count);
+                    } else {
+                        block_proofs = block_proofs.saturating_add(1);
+                    }
+                }
+            }
+            if !has_shielded {
+                let _ = self.publish_slot(idx, Ok(Authorized { view, height }));
+                continue;
+            }
+            if pending.try_push(PendingSlot { index: idx, height, view }).is_err() {
+                let _ = self.publish_slot(idx, Err(Error::Temporary));
+                break;
+            }
+            pending_proofs = pending_proofs.saturating_add(block_proofs);
+
+            if pending_proofs >= HELPER_TARGET_PROOFS
+                || pending.len() >= HELPER_MAX_BUFFERED_BLOCKS
+            {
+                let ok = self.flush_pending(&mut pending);
+                pending_proofs = 0;
+                if !ok {
+                    break;
+                }
+            }
+        }
+        let _ = self.flush_pending(&mut pending);
+        self.active_helpers.fetch_sub(1, Ordering::Release);
+    }
+
+    /// The caller owns the commit order. Even on early return, all
+    /// workers have stopped before any borrowed body can be released.
+    #[unconfined]
+    pub fn run<T, F>(&self, consume: F) -> T
+    where
+        F: FnOnce() -> T,
+        requires { F-FnOnce.pre consume tt }
+    {
+        let processors = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(_) => 1,
+        };
+        self.run_on(processors, consume)
+    }
+
+    #[unconfined]
+    pub(super) fn run_on<T, F>(&self, processors: usize, consume: F) -> T
+    where
+        F: FnOnce() -> T,
+        requires { F-FnOnce.pre consume tt }
+    {
+        let helpers = helper_count(processors, self.slots.len());
+        std::thread::scope(|scope| {
+            for _ in 0..helpers {
+                // Increment before spawn so `get()` observes every live helper;
+                // roll back immediately if the OS refuses thread creation.
+                self.active_helpers.fetch_add(1, Ordering::AcqRel);
+                if std::thread::Builder::new().spawn_scoped(scope, || self.work()).is_err() {
+                    self.active_helpers.fetch_sub(1, Ordering::Release);
+                    break;
+                }
+            }
+            let out = consume();
+            self.stop.store(true, Ordering::Release);
+            out
+        })
+    }
+}
+
+#[test]
+fn helpers_respect_affinity_and_both_bounds() {
+    for p in [0usize, 1, 2, 3, 4, 7, 8, 9, 24, usize::MAX] {
+        for n in 0usize..=160 {
+            let want = if p < 2 { 0 } else { p.min(n.saturating_sub(1)).min(7) };
+            assert_eq!(helper_count(p, n), want);
+        }
+    }
+}
+
+#[test]
+fn ordered_help_never_leaves_the_small_prefix() {
+    for i in 0..160usize {
+        assert!(!may_help(i, i, 160));
+        assert!(!may_help(i, 160, 160));
+        for n in 1..=5usize {
+            let next = i.saturating_add(n);
+            assert_eq!(may_help(i, next, 160), n <= 4 && next < 160);
+        }
+    }
+    assert!(!may_help(usize::MAX, 0, 160));
+}

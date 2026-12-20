@@ -54,6 +54,19 @@ The runner refuses an existing output directory. Use a target between 1 and 5,50
 
 These trials compare Rattle revisions or settings under a fixed workload. The pinned Rust mainnet daemon filters loopback peers, attempts seed discovery and initializes a wallet in its RPC build. Its shielded verifier also skips historical PHGR proof checks. These differences prevent a matched end-to-end Rust comparison with this fixture and these operating constraints. The Rust state rows remain useful for checking the result.
 
+## Isolate proof verification
+
+Build both proved runners for each revision before timing. Set `rust` to the pinned Rust source tree. This example uses one physical core for Sprout and four distinct physical cores for the two Groth16 schedules. Check the core topology on the measurement host before choosing CPU numbers.
+
+```sh
+bazel build //phgrbench:phgrbench_runner //proofbench:proofbench_runner
+taskset -c 4 bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
+taskset -c 4,6,8,10 bazel-bin/proofbench/proofbench_runner 12 2 \
+  < "$rust/crates/node/tests/vectors/historical_blocks.txt"
+```
+
+Alternate the two binaries across at least five fresh process pairs. Require the same corpus, result digests and counts on both revisions. For Sprout the gate must accept 2,903 originals and reject the same 2,903 proofs with one bit changed in each public anchor. Time only the following pass over the originals. For Groth16, compare serial with serial and parallel with parallel, averaging the two orderings within each process. Each timed side covers 84 proof checks and the accompanying signature checks. Report verifying key setup separately. These rates exclude chain state, peer traffic and storage.
+
 ## Isolate request scheduling
 
 Run the same client in `full` mode with one fixture peer. First use `default`, then repeat with `delay:25`. The delay is 25 ms before each header or body request group is served on loopback. This models peer processing time. Public network latency and bandwidth can differ substantially.

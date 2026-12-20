@@ -3,7 +3,7 @@
 //! via `//sighash` and `//secp` (public verification only; no signing or keys).
 
 use outcome::Error;
-use sighash::Precomputed;
+use sighash::{InputCache, Precomputed};
 use transaction::Transaction;
 
 use crate::opcodes::{
@@ -270,11 +270,105 @@ fn split_sig_for_check<'s>(
     Some((hash_type, der))
 }
 
+// A transaction may spend many outputs with the same compressed key.
+// A repeated suffix is only a hint. Script execution still supplies the
+// actual key and a fresh signature digest on every CHECKSIG.
+#[derive(Clone, Copy)]
+struct ParsedKey<'a> {
+    wire: &'a [u8],
+    checked: secp::PublicKey,
+}
+
+#[total]
+fn identical_key(wire: &[u8], actual: &[u8]) -> bool
+    ensures { result ≡ specs.identical_key wire.now actual.now }
+    ensures { result ≡ true → wire.now ≡ actual.now }
+{
+    wire == actual
+}
+
+fn suffix(script: &[u8]) -> Option<&[u8]> {
+    let start = script.len().checked_sub(34)?;
+    let (&push, key) = script.get(start..)?.split_first()?;
+    if push != 33 { return None; }
+    Some(key)
+}
+
+fn repeated_key<'a>(raw: &'a [u8], tx: &Transaction) -> Option<ParsedKey<'a>> {
+    if tx.inputs.len() < 2 { return None; }
+    let first = suffix(tx.inputs[0].script_sig.slice(raw)?)?;
+    let second = suffix(tx.inputs[1].script_sig.slice(raw)?)?;
+    if !identical_key(first, second) { return None; }
+    let checked = secp::parse_pubkey(first).ok()?;
+    Some(ParsedKey { wire: first, checked })
+}
+
+// A direct push in each scriptSig is a scheduling hint only. Every
+// executed CHECKSIG verifies the actual DER, public key and fresh digest.
+// The verifier validates the inverse against the actual S. A different
+// stack order, key or signature needs no special script semantics.
+fn signature_hints(raw: &[u8], tx: &Transaction) -> Option<Vec<secp::VerificationHint>> {
+    if !secp::hint_count_allowed(tx.inputs.len()) { return None; }
+    let mut signatures = Vec::new();
+    signatures.try_reserve_exact(tx.inputs.len()).ok()?;
+    for input in tx.inputs.as_slice() {
+        let script = input.script_sig.slice(raw)?;
+        let (&n, rest) = script.split_first()?;
+        if n < 9 || n > 73 { return None; }
+        let (_, der) = rest.get(..n as usize)?.split_last()?;
+        signatures.try_push(secp::parse_der(der).ok()?).ok()?;
+    }
+    secp::prepare_verification(signatures.as_slice())
+}
+
+#[derive(Drop)]
+pub(crate) struct ScriptCache<'p, 'a> {
+    hashes: InputCache<'p, 'a>,
+    key: Option<ParsedKey<'a>>,
+    hints: Vec<secp::VerificationHint>,
+    table: Option<secp::VerificationTable>,
+}
+
+impl<'p, 'a> ScriptCache<'p, 'a> {
+    pub(crate) fn direct(pre: &'p Precomputed<'a>) -> Self {
+        Self { hashes: InputCache::direct(pre), key: None, hints: Vec::new(), table: None }
+    }
+
+    pub(crate) fn new(pre: &'p Precomputed<'a>, raw: &'a [u8], tx: &Transaction) -> Self {
+        let key = repeated_key(raw, tx);
+        let hints = if key.is_some() {
+            signature_hints(raw, tx).unwrap_or_else(|| Vec::new())
+        } else {
+            Vec::new()
+        };
+        let table = key.and_then(|k| {
+            // Avoid building a 128-point table on the strength of two
+            // matching suffixes in an otherwise mixed transaction.
+            if hints.is_empty() { return None; }
+            for input in tx.inputs.as_slice().get(..8)? {
+                if !identical_key(k.wire, suffix(input.script_sig.slice(raw)?)?) { return None; }
+            }
+            secp::VerificationTable::new(&k.checked, hints.len())
+        });
+        Self { hashes: InputCache::new(pre), key, hints, table }
+    }
+}
+
 fn finish_sig_verify(
+    cache: Option<&ScriptCache<'_, '_>>,
+    index: usize,
     pubkey: &[u8],
     digest: &[u8; 32],
     der: &[u8],
 ) -> Result<bool, Error> {
+    if let Some(key) = cache.and_then(|c| c.key) {
+        if identical_key(key.wire, pubkey) {
+            let Ok(sig) = secp::parse_der(der) else { return Ok(false); };
+            let hint = cache.and_then(|c| c.hints.get(index));
+            let table = cache.and_then(|c| c.table.as_ref());
+            return Ok(secp::verify_prepared(&key.checked, digest, &sig, hint, table));
+        }
+    }
     match secp::verify_der(pubkey, digest, der) {
         Ok(valid) => Ok(valid),
         Err(Error::Malformed) | Err(Error::NonCanonical) | Err(Error::Invalid) => Ok(false),
@@ -309,13 +403,13 @@ impl<'a> SigContext<'a> {
         self.check_sig_with(None, sig, pubkey, script_code)
     }
 
-    /// Crate-internal `check_sig` reusing a bound `sighash::Precomputed` cache when provided.
+    /// Crate-internal `check_sig` reusing the bound transaction cache when provided.
     ///
-    /// Kept `pub(crate)` so callers outside `script` cannot pass a `Precomputed`
+    /// Kept `pub(crate)` so callers outside `script` cannot pass a `ScriptCache`
     /// built for a different transaction or byte slice alongside `SigContext`.
     pub(crate) fn check_sig_with(
         &self,
-        precomputed: Option<&Precomputed<'a>>,
+        precomputed: Option<&ScriptCache<'_, 'a>>,
         sig: &[u8],
         pubkey: &[u8],
         script_code: &[u8],
@@ -325,7 +419,7 @@ impl<'a> SigContext<'a> {
             return Ok(false);
         };
         let digest = match precomputed {
-            Some(pre) => pre.signature_hash(
+            Some(pre) => pre.hashes.signature_hash(
                 Some(self.input_index),
                 script_code,
                 self.amount,
@@ -342,7 +436,7 @@ impl<'a> SigContext<'a> {
                 self.branch_id,
             )?,
         };
-        finish_sig_verify(pubkey, &digest, der)
+        finish_sig_verify(precomputed, self.input_index, pubkey, &digest, der)
     }
 
     /// Evaluate BIP 65 `CHECKLOCKTIMEVERIFY` against the transaction and current input.
@@ -353,4 +447,15 @@ impl<'a> SigContext<'a> {
         };
         locktime_satisfied(self.tx.lock_time, script_lock_time, txin.sequence)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn prepared_hint_count(raw: &[u8], tx: &Transaction) -> Option<usize> {
+    Some(signature_hints(raw, tx)?.len())
+}
+
+#[cfg(test)]
+pub(crate) fn scheduled_table(raw: &[u8], tx: &Transaction) -> bool {
+    let pre = Precomputed::new(raw, tx).unwrap();
+    ScriptCache::new(&pre, raw, tx).table.is_some()
 }

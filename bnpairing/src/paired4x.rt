@@ -1,0 +1,809 @@
+//! 4-way vertical AVX2 optimal Ate pairing product verification over `alt_bn128`.
+//!
+//! Evaluates four completely independent pairing products in lockstep AVX2 instructions
+//! using `bnext::{Fq2x4, Fq6x4, Fq12x4, Scratch4x}` and `bnfield::Fq29x4`. Every lane
+//! runs its own independent Miller loop, easy/hard final exponentiation, and
+//! `== Fq12::one()` check, with zero cross-lane mixing or random linear combination.
+
+ghost { from native.List use get_or };
+ghost { from Rattle.outcome.types use Invalid };
+
+use bnext::{Fq12, Fq12x4, Fq2, Fq2Scratch4x, Fq2x4, Fq6x4, Scratch4x};
+use bnfield::{Fq, Fq29x4};
+use bnpoint::CheckedG1;
+use outcome::Error;
+
+use crate::miller::NormCoeffs;
+use crate::prepared::{NormTerm, PreparedG2};
+use crate::{
+    ATE_LOOP_STEPS, ATE_NAF_NEG_MASK, ATE_NAF_POS_MASK, LINE_COUNT, MAX_PAIRS, PairingContext,
+    Z_MAGNITUDES, Z_NEGATIVE, Z_SQUARES, g1_affine_on_curve,
+};
+
+#[derive(Clone, Copy)]
+struct NormLineEval4x {
+    ell_vw: Fq2x4,
+    ell_vv: Fq2x4,
+}
+
+#[derive(Clone, Copy)]
+struct SlotTerm4x<'a> {
+    px4: Fq29x4,
+    py4: Fq29x4,
+    shared: Option<&'a [NormCoeffs; LINE_COUNT]>,
+    lines: [Option<&'a [NormCoeffs; LINE_COUNT]>; 4],
+}
+
+/// Zero-copy `dst = x * (b0 + b1*v)` in `Fq6x4` (5 `Fq2x4` muls).
+#[inline]
+#[total]
+fn fp6x4_mul_by_01_into(
+    dst: &mut Fq6x4,
+    x: &Fq6x4,
+    b0: &Fq2x4,
+    b1: &Fq2x4,
+    sc: &mut Fq2Scratch4x,
+) {
+    sc.t0.mul_into(&x.c0, b0);
+    sc.t1.mul_into(&x.c1, b1);
+    sc.t2.mul_into(&x.c2, b1);
+    dst.c0.mul_xi_add_into(&sc.t2, &sc.t0);
+    sc.t2.add_into(&x.c0, &x.c1);
+    sc.t3.add_into(b0, b1);
+    sc.t4.mul_into(&sc.t2, &sc.t3);
+    dst.c1.sub_pair_into(&sc.t4, &sc.t0, &sc.t1);
+    sc.t2.mul_into(&x.c2, b0);
+    dst.c2.add_into(&sc.t2, &sc.t1);
+}
+
+/// Zero-copy `dst = x * (b1*v)` in `Fq6x4` (3 `Fq2x4` muls).
+#[inline]
+#[total]
+fn fp6x4_mul_by_1_into(dst: &mut Fq6x4, x: &Fq6x4, b1: &Fq2x4, sc: &mut Fq2Scratch4x) {
+    sc.t0.mul_into(&x.c2, b1);
+    dst.c0.mul_xi_into(&sc.t0);
+    dst.c1.mul_into(&x.c0, b1);
+    dst.c2.mul_into(&x.c1, b1);
+}
+
+/// Zero-copy sparse multiplication `dst = f * ((1 + vv*v^2) + (vw*v)*w)` (11 `Fq2x4` muls).
+#[total]
+fn mul_by_024_norm_4x_into(
+    dst: &mut Fq12x4,
+    f: &Fq12x4,
+    line: &NormLineEval4x,
+    sc: &mut Scratch4x,
+) {
+    let vw = &line.ell_vw;
+    let vv = &line.ell_vv;
+
+    sc.fq2.t0.mul_into(&f.c0.c1, vv);
+    sc.s0.c0.mul_xi_into(&sc.fq2.t0);
+    sc.fq2.t0.mul_into(&f.c0.c2, vv);
+    sc.s0.c1.mul_xi_into(&sc.fq2.t0);
+    sc.s0.c2.mul_into(&f.c0.c0, vv);
+
+    fp6x4_mul_by_1_into(&mut sc.s1, &f.c1, vw, &mut sc.fq2);
+    sc.s2.mul_nr_add_into(&sc.s1, &sc.s0, &mut sc.fq2);
+    dst.c0.add_into(&sc.s2, &f.c0);
+
+    sc.s2.add_into(&f.c0, &f.c1);
+    sc.fq2.t0.mul_into(&sc.s2.c1, vw);
+    sc.fq2.t1.mul_into(&sc.s2.c2, vv);
+    sc.fq2.t2.add_into(&sc.s2.c1, &sc.s2.c2);
+    sc.fq2.t3.add_into(vw, vv);
+    sc.fq2.t4.mul_into(&sc.fq2.t2, &sc.fq2.t3);
+    sc.fq2.t5.sub_pair_into(&sc.fq2.t4, &sc.fq2.t0, &sc.fq2.t1);
+    sc.s3.c0.mul_xi_into(&sc.fq2.t5);
+
+    sc.fq2.t2.mul_into(&sc.s2.c0, vw);
+    sc.s3.c1.mul_xi_add_into(&sc.fq2.t1, &sc.fq2.t2);
+
+    sc.fq2.t2.mul_into(&sc.s2.c0, vv);
+    sc.s3.c2.add_into(&sc.fq2.t2, &sc.fq2.t0);
+
+    sc.s4.sub_pair_into(&sc.s3, &sc.s0, &sc.s1);
+    dst.c1.add_into(&sc.s4, &f.c1);
+}
+
+/// Zero-copy product of two normalized 4-way lines `L1 * L2 = g0 + (g10 + g11*v)*w` (3 `Fq2x4` muls).
+#[inline]
+#[total]
+fn pair_norm_lines_4x_into(
+    g0: &mut Fq6x4,
+    g10: &mut Fq2x4,
+    g11: &mut Fq2x4,
+    l1: &NormLineEval4x,
+    l2: &NormLineEval4x,
+    one2: &Fq2x4,
+    sc: &mut Fq2Scratch4x,
+) {
+    sc.t0.mul_into(&l1.ell_vw, &l2.ell_vw);
+    sc.t1.mul_into(&l1.ell_vv, &l2.ell_vv);
+    sc.t2.add_into(&l1.ell_vw, &l1.ell_vv);
+    sc.t3.add_into(&l2.ell_vw, &l2.ell_vv);
+    sc.t4.mul_into(&sc.t2, &sc.t3);
+    sc.t5.sub_pair_into(&sc.t4, &sc.t0, &sc.t1);
+    g0.c0.mul_xi_add_into(&sc.t0, one2);
+    g0.c1.mul_xi_into(&sc.t1);
+    g0.c2.add_into(&l1.ell_vv, &l2.ell_vv);
+    g10.mul_xi_into(&sc.t5);
+    g11.add_into(&l1.ell_vw, &l2.ell_vw);
+}
+
+/// Zero-copy `dst = f * (l1 * l2)` in one pass (20 `Fq2x4` muls).
+#[total]
+fn mul_by_paired_norm_4x_into(
+    dst: &mut Fq12x4,
+    f: &Fq12x4,
+    l1: &NormLineEval4x,
+    l2: &NormLineEval4x,
+    one2: &Fq2x4,
+    sc: &mut Scratch4x,
+) {
+    pair_norm_lines_4x_into(&mut sc.s3, &mut sc.s2.c0, &mut sc.s2.c1, l1, l2, one2, &mut sc.fq2);
+    sc.s0.mul_into(&f.c0, &sc.s3, &mut sc.fq2);
+    fp6x4_mul_by_01_into(&mut sc.s1, &f.c1, &sc.s2.c0, &sc.s2.c1, &mut sc.fq2);
+    dst.c0.mul_nr_add_into(&sc.s1, &sc.s0, &mut sc.fq2);
+    sc.s4.c0.add_into(&sc.s3.c0, &sc.s2.c0);
+    sc.s4.c1.add_into(&sc.s3.c1, &sc.s2.c1);
+    sc.s4.c2 = sc.s3.c2;
+    sc.s2.add_into(&f.c0, &f.c1);
+    sc.s3.mul_into(&sc.s2, &sc.s4, &mut sc.fq2);
+    dst.c1.sub_pair_into(&sc.s3, &sc.s0, &sc.s1);
+}
+
+/// Applies `batch[0..count]` to the ping-pong accumulator `(f_a, f_b, use_a)` with zero
+/// `Fq12x4` copies; returns the updated `use_a` selector (`true` => active value is in `f_a`).
+#[total]
+fn apply_norm_batch_4x_pp(
+    f_a: &mut Fq12x4,
+    f_b: &mut Fq12x4,
+    mut use_a: bool,
+    is_one: bool,
+    batch: &[NormLineEval4x; 8],
+    count: usize,
+    one2: &Fq2x4,
+    zero2: &Fq2x4,
+    sc: &mut Scratch4x,
+) -> bool
+    requires { count ≤ 8 }
+{
+    let mut acc_is_one = is_one;
+    for k in 0usize..4 {
+        let i = 2 * k;
+        if i + 1 < count {
+            if acc_is_one {
+                if use_a {
+                    pair_norm_lines_4x_into(
+                        &mut f_a.c0,
+                        &mut f_a.c1.c0,
+                        &mut f_a.c1.c1,
+                        &batch[i],
+                        &batch[i + 1],
+                        one2,
+                        &mut sc.fq2,
+                    );
+                    f_a.c1.c2 = *zero2;
+                } else {
+                    pair_norm_lines_4x_into(
+                        &mut f_b.c0,
+                        &mut f_b.c1.c0,
+                        &mut f_b.c1.c1,
+                        &batch[i],
+                        &batch[i + 1],
+                        one2,
+                        &mut sc.fq2,
+                    );
+                    f_b.c1.c2 = *zero2;
+                }
+                acc_is_one = false;
+            } else {
+                if use_a {
+                    mul_by_paired_norm_4x_into(f_b, f_a, &batch[i], &batch[i + 1], one2, sc);
+                } else {
+                    mul_by_paired_norm_4x_into(f_a, f_b, &batch[i], &batch[i + 1], one2, sc);
+                }
+                use_a = !use_a;
+            }
+        }
+    }
+    if count % 2 == 1 {
+        let last = count - 1;
+        if acc_is_one {
+            let l = &batch[last];
+            if use_a {
+                f_a.c0.c0 = *one2;
+                f_a.c0.c1 = *zero2;
+                f_a.c0.c2 = l.ell_vv;
+                f_a.c1.c0 = *zero2;
+                f_a.c1.c1 = l.ell_vw;
+                f_a.c1.c2 = *zero2;
+            } else {
+                f_b.c0.c0 = *one2;
+                f_b.c0.c1 = *zero2;
+                f_b.c0.c2 = l.ell_vv;
+                f_b.c1.c0 = *zero2;
+                f_b.c1.c1 = l.ell_vw;
+                f_b.c1.c2 = *zero2;
+            }
+        } else {
+            if use_a {
+                mul_by_024_norm_4x_into(f_b, f_a, &batch[last], sc);
+            } else {
+                mul_by_024_norm_4x_into(f_a, f_b, &batch[last], sc);
+            }
+            use_a = !use_a;
+        }
+    }
+    use_a
+}
+
+#[total]
+fn same_norm_lines(a: &[NormCoeffs; LINE_COUNT], b: &[NormCoeffs; LINE_COUNT]) -> bool {
+    for i in 0usize..LINE_COUNT {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn build_slot<'a>(
+    t0: Option<NormTerm<'a>>,
+    t1: Option<NormTerm<'a>>,
+    t2: Option<NormTerm<'a>>,
+    t3: Option<NormTerm<'a>>,
+) -> Option<SlotTerm4x<'a>> {
+    let ts = [t0, t1, t2, t3];
+    let mut pxs = [Fq::zero(); 4];
+    let mut pys = [Fq::zero(); 4];
+    let mut lines: [Option<&'a [NormCoeffs; LINE_COUNT]>; 4] = [None; 4];
+    let mut first: Option<&'a [NormCoeffs; LINE_COUNT]> = None;
+    let mut all_same = true;
+    for l in 0usize..4 {
+        if let Some(t) = ts[l] {
+            pxs[l] = t.px;
+            pys[l] = t.py;
+            lines[l] = Some(t.lines);
+            match first {
+                None => {
+                    first = Some(t.lines);
+                }
+                Some(f) => {
+                    if all_same && !same_norm_lines(f, t.lines) {
+                        all_same = false;
+                    }
+                }
+            }
+        }
+    }
+    let first_lines = first?;
+    let shared = if all_same { Some(first_lines) } else { None };
+    Some(SlotTerm4x {
+        px4: Fq29x4::pack_x32(pxs),
+        py4: Fq29x4::pack_x32(pys),
+        shared,
+        lines,
+    })
+}
+
+#[inline]
+#[total]
+fn eval_slot_line_4x_into(
+    dst: &mut NormLineEval4x,
+    slot: &SlotTerm4x<'_>,
+    index: usize,
+    sc: &mut Scratch4x,
+)
+    requires { index < types.LINE_COUNT }
+{
+    match slot.shared {
+        Some(lines) => {
+            let c = lines[index];
+            sc.fq2.t0 = Fq2x4::broadcast_raw(c.ell_vw);
+            dst.ell_vw.mul_by_fp_into(&sc.fq2.t0, &slot.py4);
+            sc.fq2.t1 = Fq2x4::broadcast_raw(c.ell_vv);
+            dst.ell_vv.mul_by_fp_into(&sc.fq2.t1, &slot.px4);
+        }
+        None => {
+            let z = Fq2::zero();
+            let blank = NormCoeffs { ell_vw: z, ell_vv: z };
+            let c0 = match slot.lines[0] { Some(ls) => ls[index], None => blank };
+            let c1 = match slot.lines[1] { Some(ls) => ls[index], None => blank };
+            let c2 = match slot.lines[2] { Some(ls) => ls[index], None => blank };
+            let c3 = match slot.lines[3] { Some(ls) => ls[index], None => blank };
+
+            sc.fq2.t0 = Fq2x4::pack_raw([c0.ell_vw, c1.ell_vw, c2.ell_vw, c3.ell_vw]);
+            dst.ell_vw.mul_by_fp_into(&sc.fq2.t0, &slot.py4);
+            sc.fq2.t1 = Fq2x4::pack_raw([c0.ell_vv, c1.ell_vv, c2.ell_vv, c3.ell_vv]);
+            dst.ell_vv.mul_by_fp_into(&sc.fq2.t1, &slot.px4);
+        }
+    }
+}
+
+#[total]
+fn miller_prepared_norm_4x(
+    slots: &[Option<SlotTerm4x<'_>>; MAX_PAIRS],
+    sc: &mut Scratch4x,
+) -> Option<Fq12x4> {
+    let one2 = Fq2x4::one();
+    let zero2 = Fq2x4::zero();
+    let blank = NormLineEval4x { ell_vw: zero2, ell_vv: zero2 };
+    let mut batch = [blank; 8];
+    let mut f_a = Fq12x4::one();
+    let mut f_b = Fq12x4::one();
+    let mut use_a = true;
+    let mut pos_word = ATE_NAF_POS_MASK;
+    let mut neg_word = ATE_NAF_NEG_MASK;
+    let mut index = 0usize;
+
+    for step in 0usize..ATE_LOOP_STEPS {
+        if step > 0 {
+            if use_a {
+                f_b.square_into(&f_a, sc);
+            } else {
+                f_a.square_into(&f_b, sc);
+            }
+            use_a = !use_a;
+        }
+        if index >= LINE_COUNT {
+            return None;
+        }
+        let mut bcount = 0usize;
+        for j in 0usize..MAX_PAIRS {
+            if let Some(slot) = &slots[j] {
+                if bcount < 8 {
+                    eval_slot_line_4x_into(&mut batch[bcount], slot, index, sc);
+                    bcount = bcount + 1;
+                }
+            }
+        }
+        index = index + 1;
+
+        let has_add = ((pos_word & 0x8000_0000_0000_0000) != 0)
+            || ((neg_word & 0x8000_0000_0000_0000) != 0);
+        if has_add {
+            if index >= LINE_COUNT {
+                return None;
+            }
+            for j in 0usize..MAX_PAIRS {
+                if let Some(slot) = &slots[j] {
+                    if bcount < 8 {
+                        eval_slot_line_4x_into(&mut batch[bcount], slot, index, sc);
+                        bcount = bcount + 1;
+                    }
+                }
+            }
+            index = index + 1;
+        }
+        if bcount > 8 {
+            return None;
+        }
+        use_a = apply_norm_batch_4x_pp(
+            &mut f_a,
+            &mut f_b,
+            use_a,
+            step == 0,
+            &batch,
+            bcount,
+            &one2,
+            &zero2,
+            sc,
+        );
+        pos_word = pos_word.wrapping_shl(1);
+        neg_word = neg_word.wrapping_shl(1);
+    }
+
+    if index != LINE_COUNT - 2 {
+        return None;
+    }
+    let mut bcount = 0usize;
+    for j in 0usize..MAX_PAIRS {
+        if let Some(slot) = &slots[j] {
+            if bcount < 7 {
+                eval_slot_line_4x_into(&mut batch[bcount], slot, index, sc);
+                eval_slot_line_4x_into(&mut batch[bcount + 1], slot, index + 1, sc);
+                bcount = bcount + 2;
+            }
+        }
+    }
+    if bcount > 8 {
+        return None;
+    }
+    use_a = apply_norm_batch_4x_pp(
+        &mut f_a,
+        &mut f_b,
+        use_a,
+        false,
+        &batch,
+        bcount,
+        &one2,
+        &zero2,
+        sc,
+    );
+    if use_a {
+        Some(f_a)
+    } else {
+        Some(f_b)
+    }
+}
+
+/// Zero-copy 4-way `dst = elt^(-z)` using ping-pong `Fq12x4` accumulators.
+#[total]
+fn exp_by_neg_z_4x_into(dst: &mut Fq12x4, elt: &Fq12x4, sc: &mut Scratch4x) {
+    let mut two = Fq12x4::zero();
+    let mut three = Fq12x4::zero();
+    let mut five = Fq12x4::zero();
+    let mut seven = Fq12x4::zero();
+    two.cyclotomic_square_into(elt, &mut sc.fq2);
+    three.mul_into(&two, elt, sc);
+    five.mul_into(&two, &three, sc);
+    seven.mul_into(&two, &five, sc);
+
+    let mut acc_a = *elt;
+    let mut acc_b = Fq12x4::zero();
+    let mut conj = Fq12x4::zero();
+    let mut use_a = true;
+
+    for i in 0usize..Z_SQUARES.len() {
+        for _ in 0usize..Z_SQUARES[i] {
+            if use_a {
+                acc_b.cyclotomic_square_into(&acc_a, &mut sc.fq2);
+            } else {
+                acc_a.cyclotomic_square_into(&acc_b, &mut sc.fq2);
+            }
+            use_a = !use_a;
+        }
+        if Z_NEGATIVE[i] {
+            match Z_MAGNITUDES[i] {
+                1 => conj.conjugate_into(elt),
+                3 => conj.conjugate_into(&three),
+                5 => conj.conjugate_into(&five),
+                _ => conj.conjugate_into(&seven),
+            }
+            if use_a {
+                acc_b.mul_into(&acc_a, &conj, sc);
+            } else {
+                acc_a.mul_into(&acc_b, &conj, sc);
+            }
+        } else {
+            if use_a {
+                match Z_MAGNITUDES[i] {
+                    1 => acc_b.mul_into(&acc_a, elt, sc),
+                    3 => acc_b.mul_into(&acc_a, &three, sc),
+                    5 => acc_b.mul_into(&acc_a, &five, sc),
+                    _ => acc_b.mul_into(&acc_a, &seven, sc),
+                }
+            } else {
+                match Z_MAGNITUDES[i] {
+                    1 => acc_a.mul_into(&acc_b, elt, sc),
+                    3 => acc_a.mul_into(&acc_b, &three, sc),
+                    5 => acc_a.mul_into(&acc_b, &five, sc),
+                    _ => acc_a.mul_into(&acc_b, &seven, sc),
+                }
+            }
+        }
+        use_a = !use_a;
+    }
+    if use_a {
+        dst.conjugate_into(&acc_a);
+    } else {
+        dst.conjugate_into(&acc_b);
+    }
+}
+
+/// 4-way Fuentes-Castaneda hard part of final exponentiation matching `final_exp::final_exp_hard`.
+#[total]
+pub(crate) fn final_exp_hard_4x_with_scratch(elt: &Fq12x4, sc: &mut Scratch4x) -> Fq12x4 {
+    let mut a = Fq12x4::zero();
+    let mut b = Fq12x4::zero();
+    let mut c = Fq12x4::zero();
+    let mut d = Fq12x4::zero();
+    let mut e = Fq12x4::zero();
+    let mut f = Fq12x4::zero();
+    let mut g = Fq12x4::zero();
+    let mut tmp = Fq12x4::zero();
+    let mut k = Fq12x4::zero();
+    let mut l = Fq12x4::zero();
+
+    exp_by_neg_z_4x_into(&mut a, elt, sc);
+    b.cyclotomic_square_into(&a, &mut sc.fq2);
+    c.cyclotomic_square_into(&b, &mut sc.fq2);
+    d.mul_into(&c, &b, sc);
+    exp_by_neg_z_4x_into(&mut e, &d, sc);
+    f.cyclotomic_square_into(&e, &mut sc.fq2);
+    exp_by_neg_z_4x_into(&mut g, &f, sc);
+
+    // h = d.conjugate() in c, i = g.conjugate() in f, j = i*e in a, k = j*h in k
+    c.conjugate_into(&d);
+    f.conjugate_into(&g);
+    a.mul_into(&f, &e, sc);
+    k.mul_into(&a, &c, sc);
+
+    // l = k*b, m = k*e in a, n = m*elt in c
+    l.mul_into(&k, &b, sc);
+    a.mul_into(&k, &e, sc);
+    c.mul_into(&a, elt, sc);
+
+    // o = l.frob(1), p = o*n in a
+    let o = l.frobenius_map_n(1);
+    a.mul_into(&o, &c, sc);
+
+    // q = k.frob(2), r = q*p in c
+    let q = k.frobenius_map_n(2);
+    c.mul_into(&q, &a, sc);
+
+    // s = elt.conj() in tmp, t = s*l in a, u = t.frob(3), out = u*r in d
+    tmp.conjugate_into(elt);
+    a.mul_into(&tmp, &l, sc);
+    let u = a.frobenius_map_n(3);
+    d.mul_into(&u, &c, sc);
+    d
+}
+
+#[cfg(test)]
+#[total]
+pub(crate) fn final_exp_hard_4x(elt: &Fq12x4) -> Fq12x4 {
+    let mut sc = Scratch4x::zero();
+    final_exp_hard_4x_with_scratch(elt, &mut sc)
+}
+
+/// Validates and classifies one lane for 4-way normalized AVX2 evaluation.
+/// Returns `Ok(terms)` when the lane enters the 4-way loop (1..=MAX_PAIRS pairs,
+/// at least one active normalized pair), or `Err(outcome)` when already resolved.
+#[total]
+fn prep_lane<'a>(
+    ctx: &PairingContext,
+    pairs: &[(CheckedG1, &'a PreparedG2)],
+) -> Result<[Option<NormTerm<'a>>; MAX_PAIRS], Result<bool, Error>>
+    ensures {
+        elim result [
+            | Ok _ ↦ (0 < length pairs.now) × (length pairs.now ≤ types.MAX_PAIRS)
+            | Err res ↦ specs.ProductOutcome (length pairs.now) res
+        ]
+    }
+{
+    if pairs.len() > MAX_PAIRS {
+        return Err(Err(Error::Limit));
+    }
+    if pairs.is_empty() {
+        return Err(Ok(true));
+    }
+    let mut terms: [Option<NormTerm<'a>>; MAX_PAIRS] = [None; MAX_PAIRS];
+    let mut any = false;
+    for i in 0usize..pairs.len() {
+        let (checked, q) = pairs[i];
+        let p = checked.point();
+        if !p.is_identity() {
+            let Some((px, py)) = p.coordinates() else {
+                return Err(Err(Error::Invalid));
+            };
+            if py.is_zero() || !g1_affine_on_curve(px, py) {
+                return Err(Err(Error::Invalid));
+            }
+            match q.norm_lines() {
+                Some(lines) => {
+                    terms[i] = Some(NormTerm { px, py, lines });
+                    any = true;
+                }
+                None => {
+                    return Err(ctx.product_is_one(pairs));
+                }
+            }
+        }
+    }
+    if !any {
+        return Err(Ok(true));
+    }
+    Ok(terms)
+}
+
+#[inline]
+#[total]
+fn lane_term<'a>(
+    prep: Result<[Option<NormTerm<'a>>; MAX_PAIRS], Result<bool, Error>>,
+    j: usize,
+) -> Option<NormTerm<'a>>
+    requires { j < types.MAX_PAIRS }
+{
+    match prep {
+        Ok(terms) => terms[j],
+        Err(_) => None,
+    }
+}
+
+#[inline]
+#[total]
+fn finish_lane<'a>(
+    prep: Result<[Option<NormTerm<'a>>; MAX_PAIRS], Result<bool, Error>>,
+    active_res: Result<bool, Error>,
+) -> Result<bool, Error>
+    requires {
+        elim active_res [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ Invalid
+        ]
+    }
+    ensures {
+        elim prep [
+            | Err res ↦ result ≡ res
+            | Ok _ ↦ elim result [
+                | Ok _ ↦ ⊤
+                | Err err ↦ err ≡ Invalid
+            ]
+        ]
+    }
+{
+    match prep {
+        Err(res) => res,
+        Ok(_) => active_res,
+    }
+}
+
+/// 4-way AVX2 easy part of the alt_bn128 final exponentiation:
+/// `f -> f^((q^6 - 1)(q^2 + 1))` using `f^(q^6 - 1) = ((c0^2 + v*c1^2) - 2*c0*c1*w) / (c0^2 - v*c1^2)`
+/// and 4-lane Montgomery batch inversion of the `Fq` norm.
+/// Fails closed independently per lane (`ok[l] == false` whenever `!active[l]` or `f[l] == 0`).
+#[total]
+pub(crate) fn final_exp_easy_4x_into(
+    dst: &mut Fq12x4,
+    f: &Fq12x4,
+    active: [bool; 4],
+    sc: &mut Scratch4x,
+) -> [bool; 4] {
+    // s0 = f.c0^2, s1_sq = f.c1^2, s1 = s1_sq * v
+    sc.s0.square_into(&f.c0, &mut sc.fq2);
+    sc.s2.square_into(&f.c1, &mut sc.fq2);
+    sc.s1.c0.mul_xi_into(&sc.s2.c2);
+    sc.s1.c1 = sc.s2.c0;
+    sc.s1.c2 = sc.s2.c1;
+
+    // norm = s0 - s1, inv_norm = norm^-1 (per-lane fail-closed batch invert)
+    sc.s2.sub_into(&sc.s0, &sc.s1);
+    let ok = sc.s3.invert_4x_batch_into(&sc.s2, active, &mut sc.fq2);
+    if !ok[0] && !ok[1] && !ok[2] && !ok[3] {
+        return ok;
+    }
+
+    // c = ((s0 + s1) - 2*c0*c1*w) * inv_norm
+    let mut c = Fq12x4::zero();
+    sc.s2.add_into(&sc.s0, &sc.s1);
+    c.c0.mul_into(&sc.s2, &sc.s3, &mut sc.fq2);
+    sc.s2.mul_into(&f.c1, &sc.s3, &mut sc.fq2);
+    sc.s4.double_into(&f.c0);
+    sc.s0.neg_into(&sc.s4);
+    c.c1.mul_into(&sc.s0, &sc.s2, &mut sc.fq2);
+
+    // dst = c^(q^2) * c
+    let mut d = Fq12x4::zero();
+    d.frobenius_map_2_into(&c);
+    dst.mul_into(&d, &c, sc);
+    ok
+}
+
+#[inline]
+#[total]
+fn easy_lane_status<'a>(
+    prep: Result<[Option<NormTerm<'a>>; MAX_PAIRS], Result<bool, Error>>,
+    ok: bool,
+) -> (bool, Result<bool, Error>)
+    ensures {
+        elim result.1 [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ Invalid
+        ]
+    }
+{
+    match prep {
+        Err(_) => (false, Ok(true)),
+        Ok(_) => if ok {
+            (true, Ok(true))
+        } else {
+            (false, Err(Error::Invalid))
+        },
+    }
+}
+
+#[inline]
+#[total]
+fn select_gt_lane(need_hard: bool, pre: Result<bool, Error>, gt: Fq12) -> Result<bool, Error>
+    requires {
+        elim pre [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ Invalid
+        ]
+    }
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ Invalid
+        ]
+    }
+{
+    if need_hard {
+        Ok(gt == Fq12::one())
+    } else {
+        pre
+    }
+}
+
+impl PairingContext {
+    /// Evaluates four independent pairing products in 4-way AVX2 lockstep.
+    /// Every lane produces the exact same `Result<bool, Error>` as calling
+    /// `self.product_is_one` on that lane alone, with independent Miller loops,
+    /// independent final exponentiations, and independent fail-closed checks.
+    #[total]
+    pub fn products_are_one_4x<'a>(
+        &self,
+        c0: &[(CheckedG1, &'a PreparedG2)],
+        c1: &[(CheckedG1, &'a PreparedG2)],
+        c2: &[(CheckedG1, &'a PreparedG2)],
+        c3: &[(CheckedG1, &'a PreparedG2)],
+    ) -> [Result<bool, Error>; 4]
+        ensures {
+            specs.ProductOutcome (length c0.now) (get_or result 0 (Err Invalid))
+            × specs.ProductOutcome (length c1.now) (get_or result 1 (Err Invalid))
+            × specs.ProductOutcome (length c2.now) (get_or result 2 (Err Invalid))
+            × specs.ProductOutcome (length c3.now) (get_or result 3 (Err Invalid))
+        }
+    {
+        let p0 = prep_lane(self, c0);
+        let p1 = prep_lane(self, c1);
+        let p2 = prep_lane(self, c2);
+        let p3 = prep_lane(self, c3);
+
+        if p0.is_err() && p1.is_err() && p2.is_err() && p3.is_err() {
+            return [
+                finish_lane(p0, Err(Error::Invalid)),
+                finish_lane(p1, Err(Error::Invalid)),
+                finish_lane(p2, Err(Error::Invalid)),
+                finish_lane(p3, Err(Error::Invalid)),
+            ];
+        }
+
+        let slots = [
+            build_slot(lane_term(p0, 0), lane_term(p1, 0), lane_term(p2, 0), lane_term(p3, 0)),
+            build_slot(lane_term(p0, 1), lane_term(p1, 1), lane_term(p2, 1), lane_term(p3, 1)),
+            build_slot(lane_term(p0, 2), lane_term(p1, 2), lane_term(p2, 2), lane_term(p3, 2)),
+            build_slot(lane_term(p0, 3), lane_term(p1, 3), lane_term(p2, 3), lane_term(p3, 3)),
+        ];
+
+        let mut sc = Scratch4x::zero();
+        let Some(f4) = miller_prepared_norm_4x(&slots, &mut sc) else {
+            return [
+                finish_lane(p0, Err(Error::Invalid)),
+                finish_lane(p1, Err(Error::Invalid)),
+                finish_lane(p2, Err(Error::Invalid)),
+                finish_lane(p3, Err(Error::Invalid)),
+            ];
+        };
+
+        let active = [p0.is_ok(), p1.is_ok(), p2.is_ok(), p3.is_ok()];
+        let mut y4 = Fq12x4::zero();
+        let easy_ok = final_exp_easy_4x_into(&mut y4, &f4, active, &mut sc);
+        let (h0, a0) = easy_lane_status(p0, easy_ok[0]);
+        let (h1, a1) = easy_lane_status(p1, easy_ok[1]);
+        let (h2, a2) = easy_lane_status(p2, easy_ok[2]);
+        let (h3, a3) = easy_lane_status(p3, easy_ok[3]);
+
+        if !h0 && !h1 && !h2 && !h3 {
+            return [
+                finish_lane(p0, a0),
+                finish_lane(p1, a1),
+                finish_lane(p2, a2),
+                finish_lane(p3, a3),
+            ];
+        }
+
+        let gt_lanes = final_exp_hard_4x_with_scratch(&y4, &mut sc).unpack();
+
+        [
+            finish_lane(p0, select_gt_lane(h0, a0, gt_lanes[0])),
+            finish_lane(p1, select_gt_lane(h1, a1, gt_lanes[1])),
+            finish_lane(p2, select_gt_lane(h2, a2, gt_lanes[2])),
+            finish_lane(p3, select_gt_lane(h3, a3, gt_lanes[3])),
+        ]
+    }
+}

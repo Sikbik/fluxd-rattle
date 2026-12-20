@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_LINKS: usize = 16;
 const PUBLICATION_BLOCKS: usize = 32;
-const PUBLICATION_BYTES: usize = 16_777_216;
+const PUBLICATION_BYTES: usize = archive::DOWNLOAD_BYTES;
 const POLL_MS: u32 = 25;
 const READ_SLICE_MS: u64 = 40;
 const HEADER_WAIT_MS: u64 = 5_000;
@@ -64,6 +64,26 @@ fn group_full(blocks: usize, bytes: usize) -> bool
     blocks >= PUBLICATION_BLOCKS || bytes >= PUBLICATION_BYTES
 }
 
+#[total]
+fn wide_pow_window(replace: bool, routing: bool, next: u32) -> bool
+    ensures { result ≡ specs.wide_pow_window replace routing next }
+    ensures { result ≡ true → next + 159 < 2020000 }
+{
+    !replace && !routing && next < params::PON_HEIGHT - (archive::DOWNLOAD_BLOCKS - 1) as u32
+}
+
+/// At most one full PoW header reply per publication. Stop waiting
+/// for a larger prefix after 250 ms of peer time. In particular, a
+/// branch replacement always keeps the short staging window.
+#[total]
+fn collect_more(
+    replace: bool, ready: usize, bytes: usize, age: u64,
+) -> bool
+    ensures { result ≡ specs.collect_more replace ready bytes age }
+{
+    !replace && ready < archive::DOWNLOAD_BLOCKS && bytes < PUBLICATION_BYTES && age < 250
+}
+
 /// On a single PoW branch the number of complete header candidates
 /// matches both the pending height span and the number of queued bodies.
 #[total]
@@ -82,7 +102,7 @@ fn straight_window(
 fn complete_window(ready: usize, queued: usize, bytes: usize, best: u32, target: u32) -> bool
     ensures { result ≡ specs.complete_window ready queued bytes best target }
 {
-    ready > 0 && ready == queued && ready <= PUBLICATION_BLOCKS
+    ready > 0 && ready == queued && ready <= archive::DOWNLOAD_BLOCKS
         && bytes <= PUBLICATION_BYTES && best < target
 }
 
@@ -91,6 +111,23 @@ fn refill_window(outstanding: usize, window: usize, idle: bool) -> bool
     ensures { result ≡ specs.refill_window outstanding window idle }
 {
     idle || outstanding <= window / 2
+}
+
+/// With one responsive supplier and small, ordered bodies, let most of
+/// the outstanding group arrive before requesting more. Leave some work
+/// in flight. A delayed first missing body restores normal refill on the
+/// next poll. This only defers a request the scheduler already permits.
+#[total]
+fn wait_for_burst(
+    outstanding: usize, window: usize, age: u64, span: usize, buffered: usize, bytes: usize,
+) -> bool
+    ensures { result ≡ specs.wait_for_burst outstanding window age span buffered bytes }
+    ensures { result ≡ true → age < 100 }
+    ensures { result ≡ true → outstanding > 0 }
+    ensures { result ≡ true → span ≡ buffered }
+{
+    window >= 8 && outstanding > window / 8 && age < 100
+        && span == buffered && bytes / 65_536 < buffered
 }
 
 /// Wait for a useful request instead of sending a single hash each time
@@ -276,7 +313,7 @@ impl Pool {
     /// Request useful chunks instead of topping up a nearly full window on
     /// every reply. When the tail stalls an idle peer can take a timed hedge.
     #[unconfined]
-    fn schedule(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+    fn schedule(&mut self, download: &mut Download, now: u64, collect: bool) -> Result<(), Error> {
         let count = self.peers.len();
         for offset in 0..count {
             if self.peers.is_empty() { break; }
@@ -295,6 +332,26 @@ impl Pool {
             let frontier = matches!(download.queue.block_snapshot(stats.next_connect_height),
                 Some(ticket) if ticket.state == scheduler::BlockState::Pending);
             if !hedge && !chunk_ready(slots, stats.pending_blocks, idle, frontier) { continue; }
+            if collect && count == 1 && !idle && !hedge && !frontier
+                && peer.timeouts == 0 && peer.notfound_count == 0 && !link.compact_ready()
+                && !stats.writer_saturated && stats.pending_blocks > 0
+                && wide_pow_window(
+                    replacement_required(stats.next_connect_height, self.report.tip.height,
+                        download.queue.staged_blocks()),
+                    download.routing.is_some(), stats.next_connect_height,
+                ) {
+                if let Some(first) = download.queue.earliest_missing_height() {
+                    let entry = download.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
+                    if entry.state == scheduler::BlockState::InFlight
+                        && entry.assigned_peer == Some(link.id()) && entry.reassignments == 0
+                        && wait_for_burst(peer.in_flight_blocks, window,
+                            now.saturating_sub(entry.assigned_at),
+                            first.saturating_sub(stats.next_connect_height) as usize,
+                            stats.buffered_blocks, stats.buffered_bytes) {
+                        continue;
+                    }
+                }
+            }
             if hedge {
                 let first = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
                 let entry = download.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
@@ -456,7 +513,7 @@ impl Pool {
         if self.pressure(download, now) { return Ok(()); }
         if stats.pending_blocks != 0 {
             // The same half-window, byte and gap rules as a normal refill.
-            return self.schedule(download, now);
+            return self.schedule(download, now, false);
         }
         if !complete_window(ready, stats.tracked_blocks, stats.buffered_bytes,
                 best.height, download.target) {
@@ -489,12 +546,20 @@ impl Pool {
         }
         let next = stats.next_connect_height;
         let replace = replacement_required(next, self.report.tip.height, download.queue.staged_blocks());
+        // Never defer PoN admission or the activation boundary. The
+        // caller may have queued a speculative route beyond the best PoW.
+        let wide = wide_pow_window(replace, download.routing.is_some(), next);
+        if !force && collect_more(!wide, ready, stats.buffered_bytes,
+                self.ticks()?.saturating_sub(self.last_progress)) {
+            return Ok(false);
+        }
         if !replace { self.send_ahead(download, store, ready)?; }
         let start = Instant::try_now().map_err(|_| Error::Temporary)?;
         let result = if replace {
             self.replace(download, store)
         } else {
-            download.commit_step(store, PUBLICATION_BLOCKS, PUBLICATION_BYTES)
+            let count = if wide { archive::DOWNLOAD_BLOCKS } else { PUBLICATION_BLOCKS };
+            download.commit_step(store, count, PUBLICATION_BYTES)
         };
         self.account_local(start)?;
         match result {
@@ -599,7 +664,7 @@ impl Pool {
                 let _ = self.refresh(&mut download)?;
                 self.ask_headers(&mut download, store, self.ticks()?)?;
             } else {
-                self.schedule(&mut download, now)?;
+                self.schedule(&mut download, now, !pressure)?;
                 if download.stats().in_flight_blocks == 0 {
                     if self.flush(&mut download, store, true)? {
                         frames = 0;
@@ -879,6 +944,20 @@ fn prepare(
 }
 
 #[test]
+fn single_source_refill_never_waits_on_a_gap_large_body_or_late_reply() {
+    for n in 0usize..=16 {
+        assert_eq!(wait_for_burst(n, 16, 99, 8, 8, 524_287), n > 2);
+        assert!(!wait_for_burst(n, 16, 100, 8, 8, 12_000));
+        assert!(!wait_for_burst(n, 16, 0, 8, 8, 524_288));
+        assert!(!wait_for_burst(n, 16, 0, 7, 8, 12_000));
+        assert!(!wait_for_burst(n, 16, 0, 0, 0, 0));
+        assert!(!wait_for_burst(n, 7, 0, 8, 8, 12_000));
+    }
+    assert!(!wait_for_burst(0, 8, 0, 8, 8, 12_000));
+    assert!(wait_for_burst(4, 8, 25, 4, 4, 8_192));
+}
+
+#[test]
 fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert!(straight_window(0, 2, 2, 2, 2));
     assert!(!straight_window(1, 2, 1, 1, 1));
@@ -890,7 +969,18 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert!(complete_window(1, 1, 1424, 1, 2));
     assert!(!complete_window(1, 2, 1424, 1, 2));
     assert!(!complete_window(32, 32, 16_777_217, 32, 34));
-    assert!(!complete_window(33, 33, 1024, 33, 65));
+    assert!(complete_window(33, 33, 1024, 33, 65));
+    assert!(!complete_window(161, 161, 1024, 161, 200));
+    assert!(wide_pow_window(false, false, 2_019_840));
+    assert!(!wide_pow_window(false, false, 2_019_841));
+    assert!(!wide_pow_window(false, true, 1));
+    assert!(!wide_pow_window(true, false, 1));
+    assert!(!wide_pow_window(false, false, u32::MAX));
+    assert!(collect_more(false, 159, 16_777_215, 249));
+    assert!(!collect_more(true, 32, 1, 0));
+    assert!(!collect_more(false, 160, 0, 0));
+    assert!(!collect_more(false, 32, 16_777_216, 0));
+    assert!(!collect_more(false, 32, 0, 250));
     assert!(!complete_window(1, 1, 1424, 2, 2));
     assert!(!complete_window(0, 0, 0, 1, 2));
     assert!(!chunk_ready(7, 32, false, false));
@@ -930,6 +1020,49 @@ fn linear_session(name: &str, both: bool) -> (SyncSession, Download, transport::
     assert_eq!(d.deliver(811, first, 1), Ok(Progress::Buffered(1)));
     let session = prepare(path.as_path(), None, 2, Some(store), vec![link], None).unwrap();
     (session, d, server)
+}
+
+#[test]
+#[unconfined]
+fn a_single_prompt_supplier_coalesces_without_extending_the_oldest_deadline() {
+    for before_commit in [false, true] {
+        let name = if before_commit { "direct-refill" } else { "deferred-refill" };
+        let (mut session, mut d, mut server) = linear_session(name, true);
+        d.target = 12;
+        let mut prev = d.best_header().header.id;
+        for i in 3u8..=12 {
+            let id = [i; 32];
+            assert_eq!(d.enqueue(i as u32, prev, id), Ok(true));
+            prev = id;
+        }
+        let sent = d.queue.plan_for_peer(811, 10, 4).unwrap();
+        assert_eq!(sent.len(), 4);
+        let gap = d.queue.block_snapshot(2).unwrap();
+        let first = d.stats();
+        assert_eq!(first.in_flight_blocks, 4);
+        assert_eq!(first.buffered_blocks, 1);
+        // A normal poll can wait. The last chance to send before the
+        // writer starts, or a late frame, must use the original refill.
+        session.pool.schedule(&mut d, 35, true).unwrap();
+        assert_eq!(session.pool.report.block_requests, 0);
+        assert_eq!(d.stats().total_reserved_bytes, first.total_reserved_bytes);
+        if before_commit {
+            session.pool.schedule(&mut d, 36, false).unwrap();
+        } else {
+            session.pool.schedule(&mut d, 110, true).unwrap();
+        }
+        assert_eq!(session.pool.report.block_requests, 1);
+        let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+        let pkt = server.receive(1_024, end).unwrap();
+        assert_eq!(pkt.command(), framing::Command::GetData);
+        let ids = peer::decode_getdata_blocks(pkt.payload()).unwrap();
+        assert_eq!(ids, vec![[6; 32], [7; 32], [8; 32], [9; 32], [10; 32]]);
+        assert_eq!(d.queue.block_snapshot(2).unwrap(), gap);
+        assert_eq!(d.stats().in_flight_blocks, 9);
+        assert!(d.stats().total_reserved_bytes <= d.queue.config().max_total_bytes);
+        assert!(d.queue.verify_accounting());
+        assert_eq!(session.store.head().unwrap().height, 0);
+    }
 }
 
 #[test]
