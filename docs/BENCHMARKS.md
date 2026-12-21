@@ -54,6 +54,28 @@ The runner refuses an existing output directory. Use a target between 1 and 5,50
 
 These trials compare Rattle revisions or settings under a fixed workload. The pinned Rust mainnet daemon filters loopback peers, attempts seed discovery and initializes a wallet in its RPC build. Its shielded verifier also skips historical PHGR proof checks. These differences prevent a matched end-to-end Rust comparison with this fixture and these operating constraints. The Rust state rows remain useful for checking the result.
 
+## Repeat any range of a synced archive
+
+[The archival peer](../archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads committed receipts and block records. It never opens derived state, writes or dials.
+
+```sh
+bazel build //:fluxd_rattle //archivepeer:archivepeer_runner
+bazel-bin/archivepeer/archivepeer_runner "$synced/archive" 0 12000 12
+```
+
+The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Two more arguments simulate a round trip in milliseconds and a bandwidth in KiB per second on every link. A last one names a height that every link but the last serves with a wrong signature.
+
+```sh
+trial="$(mktemp -d)"
+bazel-bin/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
+```
+
+To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
+
+After each trial compare `records.flx` and `receipts.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
+
+A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
+
 ## Isolate proof verification
 
 Build both proved runners for each revision before timing. Set `rust` to the pinned Rust source tree. This example uses one physical core for Sprout and four distinct physical cores for the two Groth16 schedules. Check the core topology on the measurement host before choosing CPU numbers.

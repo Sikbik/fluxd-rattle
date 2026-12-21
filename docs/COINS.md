@@ -4,7 +4,7 @@ The archive offers an in-memory coin table by default and a disk-backed writer w
 
 ## In-memory table
 
-After validating a block, [the table](../utxo/src/table.rt) applies sorted changes under an exclusive borrow. For 64 or more distinct keys, it applies the first nine positions in each group of sixteen, then the remaining positions. This fills space left by B-tree leaf splits. Each key changes exactly once and the table advances its generation once. Preimage checks, monetary accounting and rollback retain their original order.
+After validating a block, [the table](../utxo/src/table.rt) applies sorted changes under an exclusive borrow. It holds the coins in short sorted buckets that the first four bytes of the transaction ID select, so the buckets follow `OutPoint` order and a lookup reads one bucket. Every bucket splits in two when they hold more than four coins on average, up to 16,777,216 buckets. All changes to one transaction go to its bucket together, and a bucket of 256 or more coins takes several changes in one pass. Each key changes exactly once and the table advances its generation once. Preimage checks, monetary accounting and rollback retain their original order.
 
 ## Disk-backed validation
 
