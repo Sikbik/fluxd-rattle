@@ -321,6 +321,251 @@ fn signature_hints(raw: &[u8], tx: &Transaction) -> Option<Vec<secp::Verificatio
     secp::prepare_verification_batch(signatures.as_slice())
 }
 
+// Bounded read-only cross-transaction cache of secp256k1 public-key precomputation
+// tables (`secp::VerificationTable`, 8 KiB each, 16 doublings). Never caches any
+// signature verdict or script result; every verification checks exact 33-byte key
+// equality, `table.bound == key.point`, and a fresh signature digest independently.
+const MAX_CACHED_TABLES: usize = 128;
+const MAX_SEEN_KEYS: usize = 512;
+const KEY_PROMOTE_THRESHOLD: u16 = 4;
+
+#[total]
+fn cmp_bytes33(a: &[u8; 33], b: &[u8; 33]) -> i8 {
+    for i in 0usize..33 {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+    }
+    0
+}
+
+#[derive(Drop)]
+struct CachedKeyEntry {
+    wire: [u8; 33],
+    checked: secp::PublicKey,
+    table: secp::VerificationTable,
+    last_use: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SeenKey {
+    wire: [u8; 33],
+    count: u16,
+    last_use: u64,
+}
+
+#[total]
+fn find_entry_slot(entries: &[CachedKeyEntry], key: &[u8; 33]) -> (usize, bool) {
+    let mut lo = 0usize;
+    let mut hi = entries.len();
+    for _ in 0usize..12 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if mid >= entries.len() {
+            break;
+        }
+        let ord = cmp_bytes33(&entries[mid].wire, key);
+        if ord == 0 {
+            return (mid, true);
+        } else if ord < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, false)
+}
+
+#[total]
+fn find_seen_slot(seen: &[SeenKey], key: &[u8; 33]) -> (usize, bool) {
+    let mut lo = 0usize;
+    let mut hi = seen.len();
+    for _ in 0usize..12 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if mid >= seen.len() {
+            break;
+        }
+        let ord = cmp_bytes33(&seen[mid].wire, key);
+        if ord == 0 {
+            return (mid, true);
+        } else if ord < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo, false)
+}
+
+#[total]
+fn evict_oldest_entry(entries: &mut Vec<CachedKeyEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut best_idx = 0usize;
+    let mut best_use = entries[0].last_use;
+    for i in 1usize..entries.len() {
+        if entries[i].last_use < best_use {
+            best_use = entries[i].last_use;
+            best_idx = i;
+        }
+    }
+    if best_idx < entries.len() {
+        let _ = entries.remove(best_idx);
+    }
+}
+
+#[total]
+fn evict_oldest_seen(seen: &mut Vec<SeenKey>) {
+    if seen.is_empty() {
+        return;
+    }
+    let mut best_idx = 0usize;
+    let mut best_use = seen[0].last_use;
+    for i in 1usize..seen.len() {
+        if seen[i].last_use < best_use {
+            best_use = seen[i].last_use;
+            best_idx = i;
+        }
+    }
+    if best_idx < seen.len() {
+        let _ = seen.remove(best_idx);
+    }
+}
+
+/// Bounded LRU cache of `secp::VerificationTable` precomputations for frequently
+/// repeated 33-byte compressed public keys across transactions (`<= 128` tables,
+/// ~1.0 MiB max). Carries zero consensus authority and never caches signature validity.
+#[derive(Drop)]
+pub struct KeyTableCache {
+    entries: Vec<CachedKeyEntry>,
+    seen: Vec<SeenKey>,
+    clock: u64,
+}
+
+impl KeyTableCache {
+    #[total]
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            seen: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    #[total]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[total]
+    fn note_key(&mut self, key: &[u8; 33]) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        let (slot, found) = find_entry_slot(self.entries.as_slice(), key);
+        if found {
+            if let Some(entry) = self.entries.get_mut(slot) {
+                entry.last_use = now;
+            }
+            return;
+        }
+        let (seen_slot, seen_found) = find_seen_slot(self.seen.as_slice(), key);
+        if seen_found {
+            let mut promote = false;
+            if let Some(rec) = self.seen.get_mut(seen_slot) {
+                rec.count = rec.count.saturating_add(1);
+                rec.last_use = now;
+                promote = rec.count >= KEY_PROMOTE_THRESHOLD;
+            }
+            if promote {
+                if seen_slot < self.seen.len() {
+                    let _ = self.seen.remove(seen_slot);
+                }
+                let Ok(checked) = secp::parse_pubkey(key.as_slice()) else {
+                    return;
+                };
+                let Some(table) = secp::VerificationTable::new_cached(&checked) else {
+                    return;
+                };
+                if self.entries.len() >= MAX_CACHED_TABLES {
+                    evict_oldest_entry(&mut self.entries);
+                }
+                let (ins_slot, dup) = find_entry_slot(self.entries.as_slice(), key);
+                if !dup && ins_slot <= self.entries.len() {
+                    let _ = self.entries.try_insert(
+                        ins_slot,
+                        CachedKeyEntry {
+                            wire: *key,
+                            checked,
+                            table,
+                            last_use: now,
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        if self.seen.len() >= MAX_SEEN_KEYS {
+            evict_oldest_seen(&mut self.seen);
+        }
+        let (ins_seen, dup) = find_seen_slot(self.seen.as_slice(), key);
+        if !dup && ins_seen <= self.seen.len() {
+            let _ = self.seen.try_insert(
+                ins_seen,
+                SeenKey {
+                    wire: *key,
+                    count: 1,
+                    last_use: now,
+                },
+            );
+        }
+    }
+
+    /// Observe compressed public-key push hints in `tx` inputs and promote keys
+    /// seen at least 4 times into the bounded LRU table cache. Reservation or
+    /// parsing failures are silently ignored; consensus verification is unaffected.
+    pub fn prepare_tx(&mut self, raw: &[u8], tx: &Transaction) {
+        let limit = tx.inputs.len().min(1_024);
+        for i in 0usize..limit {
+            let Some(input) = tx.inputs.as_slice().get(i) else {
+                break;
+            };
+            let Some(script) = input.script_sig.slice(raw) else {
+                continue;
+            };
+            let Some(key_bytes) = suffix(script) else {
+                continue;
+            };
+            let Some(arr) = key_bytes.as_array::<33>() else {
+                continue;
+            };
+            self.note_key(arr);
+        }
+    }
+
+    #[total]
+    pub(crate) fn lookup(&self, pubkey: &[u8]) -> Option<(&secp::PublicKey, &secp::VerificationTable)> {
+        let arr = pubkey.as_array::<33>()?;
+        let (slot, found) = find_entry_slot(self.entries.as_slice(), arr);
+        if !found {
+            return None;
+        }
+        let entry = self.entries.as_slice().get(slot)?;
+        if !identical_key(entry.wire.as_slice(), pubkey) {
+            return None;
+        }
+        Some((&entry.checked, &entry.table))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DigestHint<'s> {
     pub(crate) input_index: usize,
@@ -340,11 +585,18 @@ pub(crate) struct ScriptCache<'p, 'a> {
     key: Option<ParsedKey<'a>>,
     hints: Vec<secp::VerificationHint>,
     table: Option<secp::VerificationTable>,
+    shared_keys: Option<&'p KeyTableCache>,
 }
 
 impl<'p, 'a> ScriptCache<'p, 'a> {
     pub(crate) fn direct(pre: &'p Precomputed<'a>) -> Self {
-        Self { hashes: InputCache::direct(pre), key: None, hints: Vec::new(), table: None }
+        Self {
+            hashes: InputCache::direct(pre),
+            key: None,
+            hints: Vec::new(),
+            table: None,
+            shared_keys: None,
+        }
     }
 
     pub(crate) fn new(pre: &'p Precomputed<'a>, raw: &'a [u8], tx: &Transaction) -> Self {
@@ -360,7 +612,24 @@ impl<'p, 'a> ScriptCache<'p, 'a> {
             }
             secp::VerificationTable::new_for_batch(&k.checked, hints.len())
         });
-        Self { hashes: InputCache::new(pre), key, hints, table }
+        Self { hashes: InputCache::new(pre), key, hints, table, shared_keys: None }
+    }
+
+    pub(crate) fn new_with_shared(
+        pre: &'p Precomputed<'a>,
+        raw: &'a [u8],
+        tx: &Transaction,
+        shared_keys: &'p KeyTableCache,
+    ) -> Self {
+        let key = repeated_key(raw, tx);
+        let hints = signature_hints(raw, tx).unwrap_or_else(|| Vec::new());
+        Self {
+            hashes: InputCache::new(pre),
+            key,
+            hints,
+            table: None,
+            shared_keys: Some(shared_keys),
+        }
     }
 }
 
@@ -371,6 +640,14 @@ fn finish_sig_verify(
     digest: &[u8; 32],
     der: &[u8],
 ) -> Result<bool, Error> {
+    if let Some((checked, table)) = cache
+        .and_then(|c| c.shared_keys)
+        .and_then(|kc| kc.lookup(pubkey))
+    {
+        let Ok(sig) = secp::parse_der(der) else { return Ok(false); };
+        let hint = cache.and_then(|c| c.hints.get(index));
+        return Ok(secp::verify_prepared(checked, digest, &sig, hint, Some(table)));
+    }
     if let Some(key) = cache.and_then(|c| c.key) {
         if identical_key(key.wire, pubkey) {
             let Ok(sig) = secp::parse_der(der) else { return Ok(false); };
