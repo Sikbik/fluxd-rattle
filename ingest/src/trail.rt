@@ -1,68 +1,130 @@
-//! One link walks the chain ahead of the download and never waits for it.
+//! Some links walk the chain ahead of the download and never wait for it.
 //!
-//! Beyond its last checkpoint a peer answers each request with at most 160
-//! headers, and only the last of them locates the next ones. A downloader
-//! that asks between publications gets one such reply for each of them. The
-//! scout asks again as soon as a reply arrives. It keeps identifiers only.
+//! A peer names at most 500 blocks per request, and only the last of them
+//! locates the next ones, so one link finds one such portion per round trip.
+//! That is why the walks start at several known blocks at once, and each one
+//! ends where the next one began. The scouts keep identifiers only.
 //!
 //! A hint selects a body to request and nothing else. The archive checks each
 //! body against its real parent, so a wrong trail can only cost time.
 use crate::{Download, Link};
-use crate::pool::Pool;
+use crate::anchors::{self, Anchor};
+use crate::pool::{MAX_LINKS, Pool};
 use crate::runner::epoch;
 use outcome::Error;
 use peer::SessionEvent;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Hints that fit in 64 MiB, enough for the whole chain after the checkpoint.
-pub(super) const MAX_HINTS: usize = 2_097_152;
+/// Hints that fit in 128 MiB, enough for the whole chain.
+pub(super) const MAX_HINTS: usize = 4_194_304;
+/// Links that walk at the same time.
+pub(super) const MAX_SCOUTS: usize = 4;
 const REPLY_MS: u64 = 5_000;
+/// Some peers ignore a request for names. They get one for headers instead.
+const NAMES_MS: u64 = 3_000;
 const POLL_MS: u32 = 50;
 const READ_BUDGET: usize = framing::PROVISIONAL_MAX_MESSAGE_BYTES + framing::FRAME_HEADER_BYTES;
 
-/// The largest reply must fit before the scout asks for it.
+/// The largest reply must fit before a scout asks for it.
 #[total]
 fn has_room(hints: usize) -> bool
     ensures { result ≡ specs.trail_room hints }
-    ensures { result ≡ true → hints + 2000 ≤ 2097152 }
+    ensures { result ≡ true → hints + 2000 ≤ 4194304 }
 {
     hints <= MAX_HINTS - peer::MAX_CMPHEADERS_ITEMS
 }
 
 /// A peer with more blocks fills every reply.
 #[total]
-fn at_peer_tip(count: usize) -> bool
-    ensures { result ≡ specs.trail_ends count }
+fn at_peer_tip(count: usize, most: usize) -> bool
+    ensures { result ≡ specs.trail_ends count most }
 {
-    count < peer::MAX_HEADERS_ITEMS
+    count < most
+}
+
+/// Identifiers of consecutive blocks after a known one.
+#[derive(Drop)]
+struct Leg {
+    /// The known block. `ids[i]` names the block `i + 1` after it.
+    from: [u8; 32],
+    ids: Vec<[u8; 32]>,
+    /// The known block that ends the leg. The newest part of the chain has none.
+    end: Option<Anchor>,
+    /// The walk that extends the leg now.
+    walk: Option<u64>,
+    done: bool,
+}
+
+impl Leg {
+    fn new(from: [u8; 32], end: Option<Anchor>) -> Leg {
+        Leg { from, ids: Vec::new(), end, walk: None, done: false }
+    }
+
+    fn last(&self) -> [u8; 32] { self.ids.last().copied().unwrap_or(self.from) }
+
+    /// The height of the last identifier.
+    fn reach(&self, start: u32) -> u32 {
+        start.saturating_add(u32::try_from(self.ids.len()).unwrap_or(u32::MAX))
+    }
+
+    fn is_open(&self) -> bool { self.walk.is_none() && !self.done }
+}
+
+/// One walk along the leg that starts at this height.
+#[derive(Clone, Copy)]
+struct Walk {
+    start: u32,
+    number: u64,
+}
+
+/// Where a walk goes on.
+#[derive(Clone, Copy)]
+struct Spot {
+    height: u32,
+    last: [u8; 32],
+    from: [u8; 32],
+}
+
+/// The next identifiers, and whether the peer can have more.
+#[derive(Drop)]
+struct Found {
+    ids: Vec<[u8; 32]>,
+    more: bool,
+}
+
+/// What a scout has asked for.
+#[derive(Clone, Copy)]
+enum Request {
+    /// So many names at least, unless it is a single one.
+    Names(usize),
+    /// Headers that continue this block.
+    Headers([u8; 32]),
 }
 
 #[derive(Drop)]
 #[partial]
 #[never_panics]
 struct State {
-    /// `hints[i]` names the block at `height + 1 + i`.
-    height: u32,
-    id: [u8; 32],
-    hints: VecDeque<[u8; 32]>,
-    /// A walk stops when this no longer matches the one it started with.
-    walk: u64,
-    errand: Option<Link>,
-    home: Option<(Link, Result<(), Error>)>,
-    away: bool,
-    /// The last walk reached the end of the chain of its peer.
-    done: bool,
+    /// By the height of the known block. Each leg starts at the end of the
+    /// one before it.
+    legs: BTreeMap<u32, Leg>,
+    hints: usize,
+    walks: u64,
+    errands: VecDeque<Link>,
+    home: Vec<(Link, Result<(), Error>)>,
+    /// Links with an errand, whether a scout has taken it up or not.
+    away: usize,
     closed: bool,
 }
 
 impl State {
     fn at(&self, height: u32) -> Option<&[u8; 32]> {
-        let past = height.checked_sub(self.height)?;
-        match past.checked_sub(1) {
-            None => Some(&self.id),
-            Some(index) => self.hints.get(index as usize),
+        let (start, leg) = self.legs.range(..=height).next_back()?;
+        match height.checked_sub(*start)?.checked_sub(1) {
+            None => Some(&leg.from),
+            Some(index) => leg.ids.get(index as usize),
         }
     }
 
@@ -70,9 +132,23 @@ impl State {
         matches!(self.at(height), Some(found) if found == id)
     }
 
-    fn last(&self) -> [u8; 32] { self.hints.back().copied().unwrap_or(self.id) }
+    /// Where the lowest leg that nobody walks goes on.
+    fn opening(&self) -> Option<u32> {
+        if self.closed || !has_room(self.hints) { return None; }
+        self.legs.iter().find(|(_, leg)| leg.is_open()).map(|(start, leg)| leg.reach(*start))
+    }
 
-    fn wants_link(&self) -> bool { !self.closed && !self.away && !self.done && self.home.is_none() }
+    /// Remove the legs that start below `height`.
+    fn drop_below(&mut self, height: u32) {
+        while matches!(self.legs.first_key_value(), Some((start, _)) if *start < height) {
+            let Some((_, leg)) = self.legs.pop_first() else { return; };
+            self.hints = self.hints.saturating_sub(leg.ids.len());
+        }
+    }
+
+    fn walked(&mut self, walk: Walk) -> Option<&mut Leg> {
+        self.legs.get_mut(&walk.start).filter(|leg| leg.walk == Some(walk.number))
+    }
 }
 
 #[derive(Drop)]
@@ -98,58 +174,69 @@ impl Trail {
     pub(super) fn new() -> Trail {
         Trail {
             state: Mutex::new(State {
-                height: 0, id: [0; 32], hints: VecDeque::new(), walk: 0,
-                errand: None, home: None, away: false, done: false, closed: false,
+                legs: BTreeMap::new(), hints: 0, walks: 0,
+                errands: VecDeque::new(), home: Vec::new(), away: 0, closed: false,
             }),
             changed: Condvar::new(),
         }
     }
 
-    /// Hand a link to the scout. It continues the last hint. Returns the link
-    /// when another one is still away or not yet collected.
+    /// Hand a link to the scouts. Returns it when they need no more.
     #[unconfined]
     pub(super) fn send(&self, link: Link) -> Result<(), Link> {
         let mut state = self.state.lock();
-        if !state.wants_link() { return Err(link); }
-        state.errand = Some(link);
-        state.away = true;
+        if state.closed || state.away >= MAX_SCOUTS { return Err(link); }
+        state.errands.push_back(link);
+        state.away = state.away.saturating_add(1);
         drop(state);
         self.changed.notify_all();
         Ok(())
     }
 
-    /// The link that came back, with the reason why its walk ended.
-    pub(super) fn collect(&self) -> Option<(Link, Result<(), Error>)> { self.state.lock().home.take() }
+    /// A link that came back, with the reason why its walk ended.
+    pub(super) fn collect(&self) -> Option<(Link, Result<(), Error>)> { self.state.lock().home.pop() }
 
-    /// Move the start to a connected block. False when the trail does not
-    /// pass through it.
+    /// Links that are with the scouts or wait to be collected.
+    pub(super) fn away(&self) -> usize {
+        let state = self.state.lock();
+        state.away.saturating_add(state.home.len())
+    }
+
+    pub(super) fn opening(&self) -> Option<u32> { self.state.lock().opening() }
+
+    /// Forget what lies before a connected block. False when the trail does
+    /// not pass through it.
     pub(super) fn pass(&self, height: u32, id: &[u8; 32]) -> bool {
         let mut state = self.state.lock();
         if !state.holds(height, id) { return false; }
-        for _ in state.height..height { let _ = state.hints.pop_front(); }
-        state.height = height;
-        state.id = *id;
-        drop(state);
-        self.changed.notify_all();
+        let start = state.legs.range(..=height).next_back().map_or(height, |(start, _)| *start);
+        state.drop_below(start);
         true
     }
 
-    /// Forget every hint and start again from a connected block.
-    pub(super) fn restart(&self, height: u32, id: &[u8; 32]) {
+    /// Start again from a connected block. Forget every leg that starts at
+    /// `doubt` or below it, and prepare new ones up to `target`.
+    pub(super) fn restart(&self, height: u32, id: &[u8; 32], doubt: u32, target: u32) {
         let mut state = self.state.lock();
-        state.height = height;
-        state.id = *id;
-        state.hints.clear();
-        state.done = false;
-        state.walk = state.walk.wrapping_add(1);
-        drop(state);
-        self.changed.notify_all();
+        state.drop_below(doubt.max(height).saturating_add(1));
+        let mut start = Anchor { height, id: *id };
+        loop {
+            let end = anchors::after(start.height).filter(|anchor| anchor.height < target);
+            if !state.legs.contains_key(&start.height) {
+                let _ = state.legs.insert(start.height, Leg::new(start.id, end));
+            }
+            let Some(next) = end else { return; };
+            start = next;
+        }
     }
 
     /// True while hints beyond this block exist or are on their way.
     pub(super) fn leads(&self, height: u32, id: &[u8; 32]) -> bool {
         let state = self.state.lock();
-        state.holds(height, id) && (state.away || state.last() != *id)
+        if !state.holds(height, id) { return false; }
+        if matches!(height.checked_add(1), Some(next) if state.at(next).is_some()) { return true; }
+        !state.errands.is_empty()
+            || matches!(state.legs.range(..=height).next_back(), Some((_, leg)) if leg.walk.is_some())
     }
 
     /// Up to `max` hints that continue this block.
@@ -166,8 +253,6 @@ impl Trail {
         Ok(found)
     }
 
-    fn wants_link(&self) -> bool { self.state.lock().wants_link() }
-
     pub(super) fn close(&self) {
         self.state.lock().closed = true;
         self.changed.notify_all();
@@ -176,59 +261,126 @@ impl Trail {
     /// Serve errands on this thread until `close`.
     #[unconfined]
     pub(super) fn scout(&self) {
-        while let Some((mut link, walk)) = self.next_errand() {
-            let end = self.walk(&mut link, walk);
+        while let Some(mut link) = self.next_errand() {
+            let end = self.walk(&mut link);
             let mut state = self.state.lock();
-            state.home = Some((link, end));
-            state.away = false;
+            state.away = state.away.saturating_sub(1);
+            let _ = state.home.try_push((link, end));
         }
     }
 
-    fn next_errand(&self) -> Option<(Link, u64)> {
-        let mut state = self.changed.wait_while(self.state.lock(), |s| !s.closed && s.errand.is_none());
+    fn next_errand(&self) -> Option<Link> {
+        let mut state = self.changed.wait_while(self.state.lock(), |s| !s.closed && s.errands.is_empty());
         if state.closed { return None; }
-        let link = state.errand.take()?;
-        Some((link, state.walk))
+        state.errands.pop_front()
     }
 
-    /// The last hint, once the next reply has room. None ends the walk.
-    fn tip(&self, walk: u64) -> Option<[u8; 32]> {
-        let state = self.changed.wait_while(self.state.lock(), |s| {
-            !s.closed && s.walk == walk && !has_room(s.hints.len())
-        });
-        if state.closed || state.walk != walk { return None; }
-        Some(state.last())
+    /// Take over the lowest leg that nobody walks, if a peer with `best`
+    /// blocks can extend it.
+    fn claim(&self, best: u32) -> Option<Walk> {
+        let mut state = self.state.lock();
+        if state.opening()? >= best { return None; }
+        let number = state.walks.wrapping_add(1);
+        state.walks = number;
+        let (start, leg) = state.legs.iter_mut().find(|(_, leg)| leg.is_open())?;
+        leg.walk = Some(number);
+        Some(Walk { start: *start, number })
     }
 
-    fn stopped(&self, walk: u64) -> bool {
-        let state = self.state.lock();
-        state.closed || state.walk != walk
+    /// None ends the walk.
+    fn spot(&self, walk: Walk) -> Option<Spot> {
+        let mut state = self.state.lock();
+        if state.closed || !has_room(state.hints) { return None; }
+        let leg = state.walked(walk)?;
+        if leg.done { return None; }
+        Some(Spot { height: leg.reach(walk.start), last: leg.last(), from: leg.from })
+    }
+
+    fn stopped(&self, walk: Walk) -> bool {
+        let mut state = self.state.lock();
+        state.closed || state.walked(walk).is_none()
     }
 
     /// Append one reply. False ends the walk.
-    fn extend(&self, walk: u64, ids: &[[u8; 32]]) -> Result<bool, Error> {
+    fn extend(&self, walk: Walk, found: &Found) -> Result<bool, Error> {
         let mut state = self.state.lock();
-        if state.closed || state.walk != walk { return Ok(false); }
-        state.hints.try_reserve(ids.len()).map_err(|_| Error::Temporary)?;
-        for id in ids { state.hints.push_back(*id); }
-        state.done = at_peer_tip(ids.len());
-        Ok(!state.done)
+        let Some(leg) = state.walked(walk) else { return Ok(false); };
+        // A peer that does not know the last block starts again at the first.
+        if !leg.ids.is_empty() && leg.ids.first() == found.ids.first() { return Err(Error::Stale); }
+        let mut ids = found.ids.as_slice();
+        if let Some(end) = leg.end {
+            let left = end.height.saturating_sub(leg.reach(walk.start)) as usize;
+            if let Some(rest) = ids.get(..left) {
+                if rest.last() != Some(&end.id) { return Err(Error::Stale); }
+                ids = rest;
+                leg.done = true;
+            } else if !found.more {
+                return Err(Error::Incomplete);
+            }
+        } else {
+            leg.done = !found.more;
+        }
+        leg.ids.try_extend_from_copies(ids).map_err(|_| Error::Temporary)?;
+        let go_on = !leg.done;
+        let count = ids.len();
+        state.hints = state.hints.saturating_add(count);
+        Ok(go_on)
+    }
+
+    /// Leave the leg to others. Identifiers that do not fit are worthless.
+    fn release(&self, walk: Walk, end: Result<(), Error>) {
+        let mut state = self.state.lock();
+        let Some(leg) = state.walked(walk) else { return; };
+        leg.walk = None;
+        if end == Err(Error::Stale) {
+            let count = leg.ids.len();
+            leg.ids = Vec::new();
+            state.hints = state.hints.saturating_sub(count);
+        }
     }
 
     #[unconfined]
-    fn walk(&self, link: &mut Link, walk: u64) -> Result<(), Error> {
-        while let Some(tip) = self.tip(walk) {
-            let end = transport::deadline(Duration::from_millis(REPLY_MS))?;
-            link.headers(&[tip], end)?;
-            let Some(ids) = self.reply(link, walk, &tip, end)? else { break; };
-            if !self.extend(walk, &ids)? { break; }
+    fn walk(&self, link: &mut Link) -> Result<(), Error> {
+        let best = link.best_height()?;
+        while let Some(walk) = self.claim(best) {
+            let end = self.walk_leg(link, walk, best);
+            self.release(walk, end);
+            end?;
         }
         Ok(())
     }
 
     #[unconfined]
-    fn reply(&self, link: &mut Link, walk: u64, tip: &[u8; 32], end: Instant)
-        -> Result<Option<Vec<[u8; 32]>>, Error>
+    fn walk_leg(&self, link: &mut Link, walk: Walk, best: u32) -> Result<(), Error> {
+        while let Some(spot) = self.spot(walk) {
+            let Some(found) = self.ask(link, walk, &spot, best)? else { break; };
+            if !self.extend(walk, &found)? { break; }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn ask(&self, link: &mut Link, walk: Walk, spot: &Spot, best: u32) -> Result<Option<Found>, Error> {
+        if link.gives_names {
+            let end = transport::deadline(Duration::from_millis(NAMES_MS))?;
+            let locator = [spot.last, spot.from];
+            let known = if spot.last == spot.from { 1 } else { 2 };
+            link.names(locator.get(..known).ok_or(Error::Corrupt)?, end)?;
+            let left = best.saturating_sub(spot.height) as usize;
+            let request = Request::Names(left.min(peer::MAX_GETBLOCKS_ITEMS));
+            match self.reply(link, walk, request, end) {
+                Err(Error::Temporary) if !link.failed() && link.retained_bytes() == 0 => link.gives_names = false,
+                other => return other,
+            }
+        }
+        let end = transport::deadline(Duration::from_millis(REPLY_MS))?;
+        link.headers(&[spot.last], end)?;
+        self.reply(link, walk, Request::Headers(spot.last), end)
+    }
+
+    #[unconfined]
+    fn reply(&self, link: &mut Link, walk: Walk, request: Request, end: Instant)
+        -> Result<Option<Found>, Error>
     {
         loop {
             if self.stopped(walk) { return Ok(None); }
@@ -239,6 +391,14 @@ impl Trail {
             let (event, _packet) = link.next(READ_BUDGET, end)?;
             let mut links = Vec::new();
             match event {
+                SessionEvent::InvBlocks(ids) => {
+                    // A peer may announce its newest block at any time.
+                    if matches!(request, Request::Names(count) if ids.len() > 1 || ids.len() >= count) {
+                        let more = !at_peer_tip(ids.len(), peer::MAX_GETBLOCKS_ITEMS);
+                        return Ok(Some(Found { ids, more }));
+                    }
+                    continue;
+                }
                 SessionEvent::Headers(batch) => {
                     for h in batch.headers.iter() {
                         links.try_push((h.prev, h.id)).map_err(|_| Error::Temporary)?;
@@ -255,9 +415,12 @@ impl Trail {
                 }
                 _ => continue,
             }
-            match follow(tip, links.as_slice()) {
-                Some(ids) => return Ok(Some(ids)),
-                // A peer may announce its newest block at any time.
+            let Request::Headers(tip) = request else { continue; };
+            match follow(&tip, links.as_slice()) {
+                Some(ids) => {
+                    let more = !at_peer_tip(ids.len(), peer::MAX_HEADERS_ITEMS);
+                    return Ok(Some(Found { ids, more }));
+                }
                 None if links.len() == 1 => {}
                 None => return Err(Error::Stale),
             }
@@ -275,12 +438,15 @@ const OPEN_TAIL: u32 = 128;
 /// Blocks after which an old fault no longer counts.
 const FORGIVEN_AFTER: u32 = 10_000;
 
+/// How many links may walk. Most of them must keep fetching bodies.
 #[total]
-fn scout_pays(peers: usize, height: u32, target: u32, faults: u32) -> bool
-    ensures { result ≡ specs.scout_pays peers height target faults }
-    ensures { result ≡ true → 4 ≤ peers }
+fn scout_limit(links: usize, height: u32, target: u32, faults: u32) -> usize
+    ensures { result ≡ specs.scout_limit links height target faults }
+    ensures { result ≤ 4 }
 {
-    peers >= 4 && faults < 4 && target.saturating_sub(height) >= 2_000
+    if faults >= 8 || target.saturating_sub(height) < 2_000 { return 0; }
+    let share = links / 4;
+    if share > MAX_SCOUTS { MAX_SCOUTS } else { share }
 }
 
 /// The driver's side of the trail.
@@ -294,13 +460,15 @@ pub(super) struct Guide {
     restarts: u32,
     faults: u32,
     fault_height: u32,
-    scout: Option<discovery::Endpoint>,
 }
 
 impl Guide {
     pub(super) fn new(trail: Arc<Trail>) -> Guide {
-        Guide { trail, fed: 0, restarts: 0, faults: 0, fault_height: 0, scout: None }
+        Guide { trail, fed: 0, restarts: 0, faults: 0, fault_height: 0 }
     }
+
+    /// Links that the scouts hold.
+    pub(super) fn away(&self) -> usize { self.trail.away() }
 }
 
 /// How many blocks to keep queued, from the size of those that wait now.
@@ -316,7 +484,10 @@ fn high_water(blocks: usize, bytes: usize) -> usize
 }
 
 impl Pool {
-    /// Keep one link on the walk and queue the bodies that its hints name.
+    /// Links with the scouts count like any other.
+    pub(super) fn away(&self) -> usize { self.guide.as_ref().map_or(0, |guide| guide.away()) }
+
+    /// Keep some links on the walk and queue the bodies that their hints name.
     #[unconfined]
     pub(super) fn tend_trail(&mut self, download: &mut Download) -> Result<(), Error> {
         let Some(mut guide) = self.guide.take() else { return Ok(()); };
@@ -327,11 +498,15 @@ impl Pool {
 
     #[unconfined]
     fn tend(&mut self, guide: &mut Guide, download: &mut Download) -> Result<(), Error> {
-        let mut fault = false;
-        if let Some((link, end)) = guide.trail.collect() {
-            fault = end.is_err();
+        let tip = download.connected().header;
+        while let Some((mut link, end)) = guide.trail.collect() {
+            if end.is_err() {
+                guide.faults = guide.faults.saturating_add(1);
+                guide.fault_height = tip.height;
+                link.walk_faults = link.walk_faults.saturating_add(1);
+            }
             let usable = !link.failed() && link.retained_bytes() == 0 && end != Err(Error::Temporary);
-            if usable {
+            if usable && self.peers.len() < MAX_LINKS {
                 download.attach(&link)?;
                 self.peers.try_push(link).map_err(|_| Error::Temporary)?;
             } else {
@@ -339,53 +514,64 @@ impl Pool {
                 self.report.disconnected = self.report.disconnected.saturating_add(1);
             }
         }
-        let tip = download.connected().header;
         // Work given up while hints were queued may be the fault of a hint.
         let broken = download.restarts != guide.restarts;
         guide.restarts = download.restarts;
         if broken || !guide.trail.pass(tip.height, &tip.id) {
-            fault = fault || (broken && guide.fed > tip.height);
+            if broken && guide.fed > tip.height {
+                guide.faults = guide.faults.saturating_add(1);
+                guide.fault_height = tip.height;
+            }
+            guide.trail.restart(tip.height, &tip.id, guide.fed, download.target);
             guide.fed = 0;
-            guide.trail.restart(tip.height, &tip.id);
         }
-        if fault {
-            guide.faults = guide.faults.saturating_add(1);
-            guide.fault_height = tip.height;
-        } else if tip.height.saturating_sub(guide.fault_height) >= FORGIVEN_AFTER {
-            guide.faults = 0;
-        }
-        if guide.trail.wants_link() && self.waiting.is_none()
-            && scout_pays(self.peers.len(), tip.height, download.target, guide.faults) {
-            self.send_scout(guide, download)?;
-        }
+        if tip.height.saturating_sub(guide.fault_height) >= FORGIVEN_AFTER { guide.faults = 0; }
+        self.send_scouts(guide, download)?;
         self.feed(guide, download)
     }
 
-    /// The nearest link walks, because each step costs one round trip.
+    /// Send as many scouts as the trail has use for. A link rests first, until
+    /// the bodies that it owes have arrived.
     #[unconfined]
-    fn send_scout(&mut self, guide: &mut Guide, download: &mut Download) -> Result<(), Error> {
-        let mut nearest: Option<(u64, usize)> = None;
-        for (index, link) in self.peers.iter().enumerate() {
-            if link.compact_ready() || link.retained_bytes() != 0 { continue; }
-            // A link that failed the last walk goes to the back.
-            let distance = if guide.scout.is_some() && guide.scout == link.endpoint && guide.faults > 0 {
-                u64::MAX
-            } else {
-                link.distance_ms
-            };
-            if !matches!(nearest, Some((best, _)) if best <= distance) { nearest = Some((distance, index)); }
+    fn send_scouts(&mut self, guide: &Guide, download: &mut Download) -> Result<(), Error> {
+        let away = guide.trail.away();
+        let links = self.peers.len().saturating_add(away);
+        let limit = scout_limit(links, download.connected().header.height, download.target, guide.faults);
+        for _ in away..limit {
+            let Some(reach) = guide.trail.opening() else { break; };
+            let Some(index) = self.next_scout(reach) else { break; };
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            link.resting = true;
+            let idle = matches!(download.queue.peer_snapshot(link.id()), Some(peer) if peer.in_flight_blocks == 0);
+            if !idle || link.retained_bytes() != 0 { return Ok(()); }
+            let mut link = self.peers.swap_remove(index);
+            link.resting = false;
+            let _ = download.detach(&link);
+            if let Err(link) = guide.trail.send(link) {
+                download.attach(&link)?;
+                self.peers.try_push(link).map_err(|_| Error::Temporary)?;
+                break;
+            }
         }
-        let Some((_, index)) = nearest else { return Ok(()); };
-        let before = download.stats().pending_blocks;
-        let link = self.peers.swap_remove(index);
-        guide.scout = link.endpoint;
-        let _ = download.detach(&link);
-        self.count_returns(download, before);
-        if let Err(link) = guide.trail.send(link) {
-            download.attach(&link)?;
-            self.peers.try_push(link).map_err(|_| Error::Temporary)?;
+        if guide.trail.away() >= limit {
+            for link in self.peers.iter_mut() { link.resting = false; }
         }
         Ok(())
+    }
+
+    /// The nearest link walks, because each step costs one round trip. A link
+    /// that rests already goes first, and one that failed a walk goes last.
+    fn next_scout(&self, reach: u32) -> Option<usize> {
+        let mut best: Option<((bool, u8, u64), usize)> = None;
+        for (index, link) in self.peers.iter().enumerate() {
+            if link.compact_ready() || !matches!(link.best_height(), Ok(height) if height > reach)
+                || matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
+                continue;
+            }
+            let rank = (!link.resting, link.walk_faults, link.distance_ms);
+            if !matches!(best, Some((other, _)) if other <= rank) { best = Some((rank, index)); }
+        }
+        best.map(|(_, index)| index)
     }
 
     fn feed(&self, guide: &mut Guide, download: &mut Download) -> Result<(), Error> {
@@ -407,7 +593,7 @@ impl Pool {
         Ok(())
     }
 
-    /// True while the scout supplies what an ordinary header request would.
+    /// True while the scouts supply what an ordinary header request would.
     pub(super) fn trail_leads(&self, download: &Download) -> bool {
         let Some(guide) = &self.guide else { return false; };
         let Some((height, id)) = download.queue_tip() else { return false; };
@@ -445,22 +631,35 @@ mod tests {
         (headers, ids)
     }
 
+    /// Names without headers behind them.
+    fn names(first: u32, count: u32) -> Vec<[u8; 32]> {
+        let mut ids = Vec::new();
+        for n in first..first.saturating_add(count) { ids.push(digest::sha256d(&n.to_le_bytes())); }
+        ids
+    }
+
     #[unconfined]
     fn end() -> Instant { transport::deadline(Duration::from_millis(5_000)).unwrap() }
 
     fn nth(ids: &[[u8; 32]], index: usize) -> [u8; 32] { *ids.get(index).unwrap() }
 
-    /// The block that the next request of the scout asks to continue.
+    /// The blocks that the next request of a scout asks to continue.
     #[unconfined]
-    fn asked(server: &mut Stream) -> [u8; 32] {
+    fn asked(server: &mut Stream, command: Command) -> Vec<[u8; 32]> {
         let packet = server.receive(READ_BUDGET, end()).unwrap();
-        assert_eq!(packet.command(), Command::GetHeaders);
-        *peer::decode_getheaders_payload(packet.payload()).unwrap().locator.first().unwrap()
+        assert_eq!(packet.command(), command);
+        peer::decode_getheaders_payload(packet.payload()).unwrap().locator
     }
 
     #[unconfined]
     fn answer(server: &mut Stream, headers: &[Vec<u8>]) {
         let msg = peer::headers_message(headers).unwrap();
+        server.send(msg.command, &msg.payload, end()).unwrap();
+    }
+
+    #[unconfined]
+    fn tell(server: &mut Stream, ids: &[[u8; 32]]) {
+        let msg = peer::inv_blocks_message(ids).unwrap();
         server.send(msg.command, &msg.payload, end()).unwrap();
     }
 
@@ -476,62 +675,163 @@ mod tests {
     #[test]
     #[unconfined]
     fn a_scout_walks_to_the_tip_of_its_peer_and_can_start_again() {
+        // The peer of the test link has 5,500 blocks.
         let start = [7u8; 32];
-        let (headers, ids) = chain(start, 323);
+        let ids = names(0, 4_500);
         let trail = Trail::new();
-        trail.restart(1_000, &start);
-        let (link, mut server) = crate::tests::pair(501);
+        trail.restart(1_000, &start, 0, 9_000);
+        assert_eq!(trail.opening(), Some(1_000));
+        assert!(!trail.leads(1_000, &start));
+        let (link, mut server) = crate::tests::pair_at_height(501, false, 5_500);
         std::thread::scope(|scope| {
             std::thread::Builder::new().spawn_scoped(scope, || trail.scout()).unwrap();
             assert!(trail.send(link).is_ok());
-            // Nobody else can take over while this link is away.
-            let (spare, _far) = crate::tests::pair(502);
-            assert!(trail.send(spare).is_err());
+            assert_eq!(trail.away(), 1);
             assert!(trail.leads(1_000, &start));
-            assert_eq!(asked(&mut server), start);
-            answer(&mut server, headers.get(..160).unwrap());
-            assert_eq!(asked(&mut server), nth(&ids, 159));
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![start]);
+            tell(&mut server, ids.get(..500).unwrap());
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 499), start]);
             // A peer can announce a new block that nobody asked for.
-            answer(&mut server, &chain([9; 32], 1).0);
-            answer(&mut server, headers.get(160..320).unwrap());
-            assert_eq!(asked(&mut server), nth(&ids, 319));
-            answer(&mut server, headers.get(320..).unwrap());
+            tell(&mut server, &[[9; 32]]);
+            tell(&mut server, ids.get(500..1_000).unwrap());
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 999), start]);
+            tell(&mut server, ids.get(1_000..1_323).unwrap());
             let (link, end) = returned(&trail);
             assert_eq!(end, Ok(()));
             // The peer has no more, so another walk would find nothing.
-            assert!(!trail.wants_link());
-            assert_eq!(trail.after(1_000, &start, 1_000).unwrap(), ids);
+            assert_eq!(trail.opening(), None);
+            assert_eq!(trail.away(), 0);
+            let found = ids.get(..1_323).unwrap();
+            assert_eq!(trail.after(1_000, &start, 5_000).unwrap().as_slice(), found);
             assert_eq!(trail.after(1_000, &start, 5).unwrap().as_slice(), ids.get(..5).unwrap());
             assert!(trail.after(1_000, &nth(&ids, 0), 5).unwrap().is_empty());
             assert!(!trail.pass(1_160, &nth(&ids, 0)));
             assert!(trail.pass(1_160, &nth(&ids, 159)));
-            assert!(!trail.pass(1_159, &nth(&ids, 158)));
-            assert_eq!(trail.after(1_160, &nth(&ids, 159), 1_000).unwrap().as_slice(), ids.get(160..).unwrap());
-            assert!(trail.leads(1_322, &nth(&ids, 321)));
-            assert!(!trail.leads(1_323, &nth(&ids, 322)));
+            assert_eq!(trail.after(1_160, &nth(&ids, 159), 5_000).unwrap().as_slice(), found.get(160..).unwrap());
+            assert!(trail.leads(2_322, &nth(&ids, 1_321)));
+            assert!(!trail.leads(2_323, &nth(&ids, 1_322)));
 
             // A fork above the hints needs a new walk from a connected block.
-            trail.restart(1_100, &nth(&ids, 99));
+            trail.restart(1_100, &nth(&ids, 99), 0, 9_000);
             assert!(trail.after(1_100, &nth(&ids, 99), 9).unwrap().is_empty());
             assert!(trail.send(link).is_ok());
-            assert_eq!(asked(&mut server), nth(&ids, 99));
-            // Two or more headers that do not continue the tip are a refusal.
-            answer(&mut server, headers.get(..2).unwrap());
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 99)]);
+            tell(&mut server, ids.get(100..600).unwrap());
+            // A peer that lost the last block continues the first one instead.
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 599), nth(&ids, 99)]);
+            tell(&mut server, ids.get(100..600).unwrap());
             let (link, end) = returned(&trail);
             assert_eq!(end, Err(Error::Stale));
             assert!(trail.after(1_100, &nth(&ids, 99), 9).unwrap().is_empty());
+            assert_eq!(trail.opening(), Some(1_100));
 
             // A restart ends a walk that is under way, without its hints.
             assert!(trail.send(link).is_ok());
-            assert_eq!(asked(&mut server), nth(&ids, 99));
-            trail.restart(1_200, &nth(&ids, 199));
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 99)]);
+            trail.restart(1_200, &nth(&ids, 199), 0, 9_000);
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&ids, 199)]);
+            trail.close();
+            assert_eq!(trail.opening(), None);
             let (_link, end) = returned(&trail);
             assert_eq!(end, Ok(()));
-            assert!(trail.after(1_200, &nth(&ids, 199), 9).unwrap().is_empty());
-            assert!(trail.wants_link());
-            trail.close();
-            assert!(!trail.wants_link());
         });
+    }
+
+    #[test]
+    #[unconfined]
+    fn a_peer_that_gives_no_names_is_asked_for_headers() {
+        let start = [7u8; 32];
+        let (headers, ids) = chain(start, 163);
+        let trail = Trail::new();
+        trail.restart(1_000, &start, 0, 9_000);
+        let (link, mut server) = crate::tests::pair_at_height(503, false, 5_500);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new().spawn_scoped(scope, || trail.scout()).unwrap();
+            assert!(trail.send(link).is_ok());
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![start]);
+            assert_eq!(asked(&mut server, Command::GetHeaders), vec![start]);
+            answer(&mut server, headers.get(..160).unwrap());
+            assert_eq!(asked(&mut server, Command::GetHeaders), vec![nth(&ids, 159)]);
+            answer(&mut server, &chain([9; 32], 1).0);
+            answer(&mut server, headers.get(160..).unwrap());
+            let (link, end) = returned(&trail);
+            assert_eq!(end, Ok(()));
+            assert!(!link.gives_names);
+            assert_eq!(trail.after(1_000, &start, 1_000).unwrap(), ids);
+
+            // Two or more headers that do not continue the tip are a refusal.
+            trail.restart(1_000, &start, 0, 9_000);
+            assert!(trail.send(link).is_ok());
+            assert_eq!(asked(&mut server, Command::GetHeaders), vec![start]);
+            answer(&mut server, headers.get(1..3).unwrap());
+            assert_eq!(returned(&trail).1, Err(Error::Stale));
+            trail.close();
+        });
+    }
+
+    #[test]
+    #[unconfined]
+    fn legs_between_known_blocks_are_walked_apart_and_read_as_one() {
+        let first = anchors::after(0).unwrap();
+        let second = anchors::after(first.height).unwrap();
+        let start = [7u8; 32];
+        let trail = Trail::new();
+        trail.restart(19_990, &start, 0, 40_010);
+        let low = trail.claim(100_000).unwrap();
+        let middle = trail.claim(100_000).unwrap();
+        let high = trail.claim(100_000).unwrap();
+        assert_eq!((low.start, middle.start, high.start), (19_990, first.height, second.height));
+        assert!(trail.claim(100_000).is_none());
+
+        // The middle leg is complete, but nothing leads to it yet.
+        let mut ids = names(0, 20_000);
+        *ids.last_mut().unwrap() = second.id;
+        for portion in ids.chunks(500) {
+            let more = trail.extend(middle, &Found { ids: portion.to_vec(), more: true }).unwrap();
+            assert_eq!(more, portion.last() != Some(&second.id));
+        }
+        assert!(trail.spot(middle).is_none());
+        trail.release(middle, Ok(()));
+        assert!(trail.after(19_990, &start, 100).unwrap().is_empty());
+        assert!(trail.leads(19_990, &start));
+
+        // A leg that misses its end is worthless as a whole.
+        let near = names(30_000, 9);
+        assert_eq!(trail.extend(low, &Found { ids: near.clone(), more: true }), Ok(true));
+        assert_eq!(trail.extend(low, &Found { ids: names(40_000, 500), more: true }), Err(Error::Stale));
+        trail.release(low, Err(Error::Stale));
+        assert!(trail.after(19_990, &start, 100).unwrap().is_empty());
+        assert!(trail.claim(19_990).is_none());
+
+        // The rest of a reply belongs to the next leg.
+        let low = trail.claim(20_000).unwrap();
+        let mut portion = near.clone();
+        portion.push(first.id);
+        portion.extend_from_copies(ids.get(..40).unwrap());
+        assert_eq!(trail.extend(low, &Found { ids: portion, more: true }), Ok(false));
+        trail.release(low, Ok(()));
+        let read = trail.after(19_990, &start, 100_000).unwrap();
+        assert_eq!(read.len(), 20_010);
+        assert_eq!((read.get(9), read.get(10), read.last()), (Some(&first.id), ids.first(), Some(&second.id)));
+
+        // A peer without the next known block ends its walk and nothing else.
+        let tail = names(50_000, 7);
+        assert_eq!(trail.extend(high, &Found { ids: tail.clone(), more: false }), Ok(false));
+        trail.release(high, Ok(()));
+        assert_eq!(trail.after(second.height, &second.id, 100).unwrap(), tail);
+        assert_eq!(trail.opening(), None);
+
+        // Passing a known block forgets the legs before it.
+        assert!(trail.pass(first.height, &first.id));
+        assert_eq!(trail.after(19_990, &start, 9).unwrap().len(), 0);
+        assert_eq!(trail.after(first.height, &first.id, 100_000).unwrap().len(), 20_007);
+
+        // Doubt about a fed hint covers its leg. Later legs stay.
+        trail.restart(20_100, &nth(&ids, 99), 20_300, 40_010);
+        assert_eq!(trail.opening(), Some(20_100));
+        assert_eq!(trail.after(second.height, &second.id, 100).unwrap(), tail);
+        trail.restart(20_100, &nth(&ids, 99), 40_000, 40_010);
+        assert!(trail.after(second.height, &second.id, 100).unwrap().is_empty());
     }
 
     #[test]
