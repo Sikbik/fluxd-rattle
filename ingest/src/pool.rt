@@ -18,6 +18,10 @@ const PUBLICATION_BYTES: usize = archive::DOWNLOAD_BYTES;
 const POLL_MS: u32 = 25;
 const READ_SLICE_MS: u64 = 40;
 const HEADER_WAIT_MS: u64 = 5_000;
+const HEADER_PIPELINE_TARGET: usize = 2_048;
+const MAX_FRAMES_PER_PEER_ROUND: usize = 16;
+const CHECKPOINT_INTERVAL_BLOCKS: u32 = 32_768;
+const CHECKPOINT_INTERVAL_MS: u64 = 90_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncReport {
@@ -67,9 +71,23 @@ fn group_full(blocks: usize, bytes: usize) -> bool
 #[total]
 fn wide_pow_window(replace: bool, routing: bool, next: u32) -> bool
     ensures { result ≡ specs.wide_pow_window replace routing next }
-    ensures { result ≡ true → next + 159 < 2020000 }
+    ensures { result ≡ true → next + 511 < 2020000 }
 {
     !replace && !routing && next < params::PON_HEIGHT - (archive::DOWNLOAD_BLOCKS - 1) as u32
+}
+
+/// Keep up to 2,048 verified headers queued ahead on a straight IBD path so
+/// multi-peer block downloads never stall at 160-header boundaries.
+#[total]
+fn pipeline_headers(
+    tracked: usize, stored: usize, ahead: u32, target: u32, waiting: bool, replace: bool,
+) -> bool
+    ensures { result ≡ specs.pipeline_headers tracked stored ahead target waiting replace }
+    ensures { result ≡ true → ahead < target }
+    ensures { result ≡ true → stored + 160 ≤ 8192 }
+{
+    !waiting && !replace && ahead < target && tracked < HEADER_PIPELINE_TARGET
+        && stored <= fork::MAX_CANDIDATES - peer::MAX_HEADERS_ITEMS
 }
 
 /// Straight PoN extensions strictly past `PON_HEIGHT` can batch up to one
@@ -224,16 +242,20 @@ impl Pool {
         Ok(())
     }
 
-    /// Connect in pairs between requests. No peer clock can expire while
-    /// a block or header request is outstanding due to a new handshake.
+    /// Connect in pairs when idle or when the peer pool drops below 4 links.
+    /// Dial time is excluded from local peer timeout accounting.
     #[unconfined]
     fn refresh(&mut self, download: &mut Download) -> Result<bool, Error> {
-        if self.waiting.is_some() || download.stats().in_flight_blocks != 0 {
+        let low_peers = self.peers.len() < 4;
+        if self.waiting.is_some() || (!low_peers && download.stats().in_flight_blocks != 0) {
             return Ok(false);
         }
         let Some(dialer) = self.dialer.as_mut() else { return Ok(false); };
         let before = self.peers.len();
-        if !dialer.dial_pair(&mut self.peers, self.report.tip.height)? { return Ok(false); }
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let dialed = dialer.dial_pair(&mut self.peers, self.report.tip.height);
+        self.account_local(start)?;
+        if !dialed? { return Ok(false); }
         let added = self.peers.len().saturating_sub(before);
         self.report.peers = self.report.peers.saturating_add(added);
         self.attach_from(download, before)?;
@@ -261,13 +283,40 @@ impl Pool {
         }
         if self.peers.is_empty() { return Ok(()); }
         let mut selected = None;
-        for _ in 0..self.peers.len() {
-            let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
-            if self.peers.get(index).ok_or(Error::Corrupt)?.header_after <= now {
-                selected = Some(index);
-                break;
+        if download.stats().tracked_blocks > 0 {
+            let frontier = match &download.routing {
+                Some(path) if path.still_current(&download.graph)
+                    && path.parent().header.id == download.connected().header.id => path.tip().id,
+                _ => download.best_header().header.id,
+            };
+            let mut best_rtt = u64::MAX;
+            for i in 0..self.peers.len() {
+                let link = self.peers.get(i).ok_or(Error::Corrupt)?;
+                if link.header_after > now || link.header_misses != 0 { continue; }
+                let at_frontier = match link.header_cursor {
+                    None => true,
+                    Some(id) => id == frontier || download.graph.is_committed(&id),
+                };
+                if !at_frontier { continue; }
+                let rtt = match download.queue.peer_snapshot(link.id()) {
+                    Some(snap) if snap.ewma_rtt_ticks > 0 => snap.ewma_rtt_ticks,
+                    _ => u64::MAX - 1,
+                };
+                if rtt < best_rtt {
+                    best_rtt = rtt;
+                    selected = Some(i);
+                }
             }
-            self.cursor = self.cursor.wrapping_add(1);
+        }
+        if selected.is_none() {
+            for _ in 0..self.peers.len() {
+                let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
+                if self.peers.get(index).ok_or(Error::Corrupt)?.header_after <= now {
+                    selected = Some(index);
+                    break;
+                }
+                self.cursor = self.cursor.wrapping_add(1);
+            }
         }
         let Some(index) = selected else { return Ok(()); };
         let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
@@ -427,62 +476,82 @@ impl Pool {
         let mut frames = 0usize;
         for index in (0..self.peers.len()).rev() {
             if ready & transport::poll_slot_bit(index) == 0 { continue; }
-            let now = self.ticks()?;
-            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
-            let id = link.id();
-            let start = Instant::try_now().map_err(|_| Error::Temporary)?;
-            let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
-            let pending = download.stats().pending_blocks;
-            let sink = self.dialer.as_mut().and_then(|d| d.registry());
-            let before = link.header_cursor;
-            let event = download.receive_at(link, now, epoch()?, end, Some(start), sink);
-            match event {
-                Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
-                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                        self.waiting = None;
-                        if n == 0 && download.stats().tracked_blocks == 0
-                            && link.header_cursor == before {
-                            // Tolerate one delayed overlap. Old replies cannot
-                            // alternate cursors indefinitely or monopolize requests.
-                            link.header_misses = link.header_misses.saturating_add(1);
-                            self.cursor = self.cursor.wrapping_add(1);
-                            if link.header_misses >= 2 {
-                                self.remove(download, index, Error::Incomplete)?;
+            let slice_start = Instant::try_now().map_err(|_| Error::Temporary)?;
+            for step in 0..MAX_FRAMES_PER_PEER_ROUND {
+                if index >= self.peers.len() { break; }
+                if step > 0 {
+                    if elapsed_ms(slice_start)? >= READ_SLICE_MS { break; }
+                    let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+                    if !download.frame_fits(link) || !link.readable(0).unwrap_or(false) { break; }
+                }
+                let now = self.ticks()?;
+                let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+                let id = link.id();
+                let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+                let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
+                let pending = download.stats().pending_blocks;
+                let sink = self.dialer.as_mut().and_then(|d| d.registry());
+                let before = link.header_cursor;
+                let event = download.receive_at(link, now, epoch()?, end, Some(start), sink);
+                let mut stop_peer = false;
+                match event {
+                    Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
+                        stop_peer = true;
+                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                            self.waiting = None;
+                            if n == 0 && download.stats().tracked_blocks == 0
+                                && link.header_cursor == before {
+                                // Tolerate one delayed overlap. Old replies cannot
+                                // alternate cursors indefinitely or monopolize requests.
+                                link.header_misses = link.header_misses.saturating_add(1);
+                                self.cursor = self.cursor.wrapping_add(1);
+                                if link.header_misses >= 2 {
+                                    self.remove(download, index, Error::Incomplete)?;
+                                }
+                            } else if n == 0 {
+                                // Peer had no new headers while blocks are already queued;
+                                // cool it down briefly so another peer advances headers.
+                                link.header_after = now.saturating_add(2_000);
+                                link.header_misses = link.header_misses.saturating_add(1);
+                                self.cursor = self.cursor.wrapping_add(1);
+                            } else {
+                                link.header_misses = 0;
                             }
-                        } else {
-                            link.header_misses = 0;
                         }
                     }
-                }
-                Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
-                    // An unsolicited header can arrive ahead of its parent.
-                    // Ask again from a checked locator, keeping the link.
-                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                        self.waiting = None;
-                        link.header_after = now.saturating_add(250);
-                        self.cursor = self.cursor.wrapping_add(1);
+                    Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
+                        stop_peer = true;
+                        // An unsolicited header can arrive ahead of its parent.
+                        // Ask again from a checked locator, keeping the link.
+                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                            self.waiting = None;
+                            link.header_after = now.saturating_add(250);
+                            self.cursor = self.cursor.wrapping_add(1);
+                        }
+                    }
+                    Ok(Progress::Requeued(n)) => {
+                        self.report.requeued = self.report.requeued.saturating_add(n as u64);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        stop_peer = true;
+                        let gone = link.failed() || download.queue.peer_snapshot(id).is_none();
+                        if !gone && matches!(err, Error::Stale | Error::Temporary) {
+                            break;
+                        }
+                        if err == Error::Limit && !gone && !download.frame_fits(link) {
+                            break;
+                        }
+                        if err == Error::Corrupt || (err == Error::Limit && !gone) {
+                            return Err(err);
+                        }
+                        self.count_returns(download, pending);
+                        self.remove(download, index, err)?;
                     }
                 }
-                Ok(Progress::Requeued(n)) => {
-                    self.report.requeued = self.report.requeued.saturating_add(n as u64);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    let gone = link.failed() || download.queue.peer_snapshot(id).is_none();
-                    if !gone && matches!(err, Error::Stale | Error::Temporary) {
-                        continue;
-                    }
-                    if err == Error::Limit && !gone && !download.frame_fits(link) {
-                        continue;
-                    }
-                    if err == Error::Corrupt || (err == Error::Limit && !gone) {
-                        return Err(err);
-                    }
-                    self.count_returns(download, pending);
-                    self.remove(download, index, err)?;
-                }
+                frames = frames.saturating_add(1);
+                if stop_peer { break; }
             }
-            frames = frames.saturating_add(1);
         }
         Ok(frames)
     }
@@ -656,8 +725,8 @@ impl Pool {
             }
             if self.report.tip.height > last_checkpoint_height {
                 let tick = self.ticks()?;
-                if self.report.tip.height.saturating_sub(last_checkpoint_height) >= 4_096
-                    || tick.saturating_sub(last_checkpoint_ms) >= 30_000
+                if self.report.tip.height.saturating_sub(last_checkpoint_height) >= CHECKPOINT_INTERVAL_BLOCKS
+                    || tick.saturating_sub(last_checkpoint_ms) >= CHECKPOINT_INTERVAL_MS
                 {
                     let start = Instant::try_now().map_err(|_| Error::Temporary)?;
                     store.checkpoint()?;
@@ -705,6 +774,26 @@ impl Pool {
                 let _ = self.refresh(&mut download)?;
                 self.ask_headers(&mut download, store, self.ticks()?)?;
             } else {
+                if self.peers.len() < 4 {
+                    let _ = self.refresh(&mut download)?;
+                }
+                let (ahead_height, ahead_stored, linear_ahead) = match &download.routing {
+                    None => (download.best_header().header.height, download.graph.candidates(), true),
+                    Some(path) if path.still_current(&download.graph)
+                        && path.parent().header.id == download.connected().header.id =>
+                    {
+                        (path.tip().height, path.path().len(), true)
+                    }
+                    Some(_) => (target, fork::MAX_CANDIDATES, false),
+                };
+                if linear_ahead && !download.refill
+                    && pipeline_headers(
+                        download.stats().tracked_blocks, ahead_stored, ahead_height,
+                        target, self.waiting.is_some(), self.replacement.is_some(),
+                    )
+                {
+                    self.ask_headers(&mut download, store, self.ticks()?)?;
+                }
                 self.schedule(&mut download, now, !pressure)?;
                 if download.stats().in_flight_blocks == 0 {
                     if self.flush(&mut download, store, true)? {
@@ -1080,17 +1169,18 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert!(!complete_window(1, 2, 1424, 1, 2));
     assert!(!complete_window(32, 32, 16_777_217, 32, 34));
     assert!(complete_window(33, 33, 1024, 33, 65));
-    assert!(!complete_window(161, 161, 1024, 161, 200));
-    assert!(wide_pow_window(false, false, 2_019_840));
-    assert!(!wide_pow_window(false, false, 2_019_841));
+    assert!(complete_window(512, 512, 1024, 512, 600));
+    assert!(!complete_window(513, 513, 1024, 513, 600));
+    assert!(wide_pow_window(false, false, 2_019_488));
+    assert!(!wide_pow_window(false, false, 2_019_489));
     assert!(!wide_pow_window(false, true, 1));
     assert!(!wide_pow_window(true, false, 1));
     assert!(!wide_pow_window(false, false, u32::MAX));
-    // Straight PoN extensions past activation share the wide 160-block window,
-    // while the activation seam (2,019,841..=2,020,000), replacements, and
+    // Straight PoN extensions past activation share the wide 512-block window,
+    // while the activation seam (2,019,489..=2,020,000), replacements, and
     // non-tip speculative forks remain narrow.
-    assert!(wide_publish_window(false, false, false, 2_019_840));
-    assert!(!wide_publish_window(false, false, false, 2_019_841));
+    assert!(wide_publish_window(false, false, false, 2_019_488));
+    assert!(!wide_publish_window(false, false, false, 2_019_489));
     assert!(!wide_publish_window(false, false, false, 2_020_000));
     assert!(!wide_publish_window(false, true, true, 2_020_000));
     assert!(wide_publish_window(false, false, false, 2_020_001));
@@ -1099,9 +1189,16 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert!(!wide_publish_window(true, false, false, 2_020_001));
     assert!(!wide_publish_window(true, true, true, 2_020_001));
     assert!(wide_publish_window(false, true, true, u32::MAX));
-    assert!(collect_more(false, 159, 16_777_215, 249));
+    assert!(pipeline_headers(160, 160, 160, 1_000, false, false));
+    assert!(!pipeline_headers(2_048, 2_048, 2_048, 5_000, false, false));
+    assert!(!pipeline_headers(160, 8_033, 160, 1_000, false, false));
+    assert!(pipeline_headers(160, 8_032, 160, 1_000, false, false));
+    assert!(!pipeline_headers(160, 160, 1_000, 1_000, false, false));
+    assert!(!pipeline_headers(160, 160, 160, 1_000, true, false));
+    assert!(!pipeline_headers(160, 160, 160, 1_000, false, true));
+    assert!(collect_more(false, 511, 16_777_215, 249));
     assert!(!collect_more(true, 32, 1, 0));
-    assert!(!collect_more(false, 160, 0, 0));
+    assert!(!collect_more(false, 512, 0, 0));
     assert!(!collect_more(false, 32, 16_777_216, 0));
     assert!(!collect_more(false, 32, 0, 250));
     assert!(!complete_window(1, 1, 1424, 2, 2));
