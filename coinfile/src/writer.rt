@@ -20,7 +20,7 @@ use std::path::RefPath;
 
 use coinpage::{
     CoinView, EncodedPage, EntryKind, EntryView, RunIdentity, RunLimits, RunStreamBuilder,
-    check_committed_extent,
+    UnsealedPage, check_committed_extent, seal_unsealed_pages_into,
 };
 use outcome::Error;
 use utxo::{Coin, DeltaEntry, OutPoint};
@@ -436,14 +436,21 @@ pub struct DiskRunWriter {
     pages_dev: u64,
     pages_ino: u64,
     builder: Option<RunStreamBuilder>,
+    batched: bool,
+    pending_offsets: Vec<u64>,
+    pending_pages: Vec<UnsealedPage>,
+    write_buf: Vec<u8>,
     written_pages: usize,
     written_page_bytes: u64,
+    flushed_pages: usize,
+    flushed_page_bytes: u64,
     failed: bool,
     finished: bool,
 }
 
 impl DiskRunWriter {
-    /// Start a new streaming immutable run inside `paths.dir()`.
+    /// Start a new streaming immutable run inside `paths.dir()`, flushing each
+    /// completed page immediately as it rolls.
     ///
     /// Requires mainnet `identity`, valid `limits`, an existing non-symlink directory,
     /// and absent destination/temporary files. Never overwrites existing files.
@@ -452,6 +459,33 @@ impl DiskRunWriter {
         paths: RunPaths,
         identity: RunIdentity,
         limits: RunLimits,
+    ) -> Result<DiskRunWriter, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        DiskRunWriter::create_with_mode(paths, identity, limits, false)
+    }
+
+    /// Start a new streaming immutable run inside `paths.dir()`, buffering up to 8
+    /// completed unsealed pages so checksum sealing uses proved 8-way AVX2 `SHA-256d`
+    /// and writes emit one contiguous `pwrite64` with one pre/post file identity check
+    /// per batch. Produces byte-identical files and identical fail-closed guarantees.
+    #[unconfined]
+    pub fn create_batched(
+        paths: RunPaths,
+        identity: RunIdentity,
+        limits: RunLimits,
+    ) -> Result<DiskRunWriter, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        DiskRunWriter::create_with_mode(paths, identity, limits, true)
+    }
+
+    #[unconfined]
+    fn create_with_mode(
+        paths: RunPaths,
+        identity: RunIdentity,
+        limits: RunLimits,
+        batched: bool,
     ) -> Result<DiskRunWriter, Error>
         ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
     {
@@ -498,8 +532,14 @@ impl DiskRunWriter {
             pages_dev,
             pages_ino,
             builder: Some(builder),
+            batched,
+            pending_offsets: Vec::new(),
+            pending_pages: Vec::new(),
+            write_buf: Vec::new(),
             written_pages: 0,
             written_page_bytes: 0,
+            flushed_pages: 0,
+            flushed_page_bytes: 0,
             failed: false,
             finished: false,
         })
@@ -612,6 +652,58 @@ impl DiskRunWriter {
         if self.finished {
             return Err(Error::Stale);
         }
+        if self.batched {
+            let emitted = match self.builder.as_mut() {
+                Some(builder) => builder.push_entry_unsealed(entry)?,
+                None => return Err(Error::Stale),
+            };
+            let Some((offset, page)) = emitted else {
+                return Ok(false);
+            };
+            if self.pending_pages.len() >= 8 {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            let page_len = page.byte_len_u32()?;
+            let next_offset = check_committed_extent(
+                self.written_page_bytes,
+                page_len,
+                self.written_page_bytes,
+                self.limits.max_page_bytes,
+            )?;
+            if offset != self.written_page_bytes || next_offset > self.limits.max_run_bytes {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            if self.pending_offsets.try_push(offset).is_err() {
+                self.failed = true;
+                return Err(Error::Temporary);
+            }
+            if self.pending_pages.try_push(page).is_err() {
+                let _ = self.pending_offsets.pop();
+                self.failed = true;
+                return Err(Error::Temporary);
+            }
+            self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+            self.written_page_bytes = next_offset;
+            if self.pending_pages.len() == 8 {
+                self.flush_pending_batch()?;
+            }
+            let expected_pages = match self.builder.as_ref() {
+                Some(builder) => builder.emitted_pages(),
+                None => return Err(Error::Corrupt),
+            };
+            let expected_bytes = match self.builder.as_ref() {
+                Some(builder) => builder.emitted_page_bytes(),
+                None => return Err(Error::Corrupt),
+            };
+            if self.written_pages != expected_pages || self.written_page_bytes != expected_bytes {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            return Ok(true);
+        }
+
         let emitted = match self.builder.as_mut() {
             Some(builder) => builder.push_entry(entry)?,
             None => return Err(Error::Stale),
@@ -726,6 +818,87 @@ impl DiskRunWriter {
         )?;
         self.written_page_bytes = next_offset;
         self.written_pages = next_pages;
+        self.flushed_page_bytes = next_offset;
+        self.flushed_pages = next_pages;
+        self.failed = false;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn flush_pending_batch(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.pending_pages.len();
+        if count == 0 {
+            return Ok(());
+        }
+        self.failed = true;
+        if count > 8 || self.pending_offsets.len() != count {
+            return Err(Error::Corrupt);
+        }
+        let start_offset = self.flushed_page_bytes;
+        let mut cursor_offset = start_offset;
+        let mut cursor_page = self.flushed_pages;
+        for l in 0usize..count {
+            let page = &self.pending_pages[l];
+            if (page.header.identity.page_no as usize) != cursor_page {
+                return Err(Error::Corrupt);
+            }
+            if self.pending_offsets[l] != cursor_offset {
+                return Err(Error::Corrupt);
+            }
+            let page_len = page.byte_len_u32()?;
+            cursor_offset = check_committed_extent(
+                cursor_offset,
+                page_len,
+                cursor_offset,
+                self.limits.max_page_bytes,
+            )?;
+            if cursor_offset > self.limits.max_run_bytes {
+                return Err(Error::Limit);
+            }
+            cursor_page = checked_add_usize(cursor_page, 1, Error::Limit)?;
+        }
+
+        let checksums = seal_unsealed_pages_into(self.pending_pages.as_slice(), &mut self.write_buf)?;
+        if checksums.len() != count {
+            return Err(Error::Corrupt);
+        }
+        {
+            let Some(builder) = self.builder.as_mut() else {
+                return Err(Error::Corrupt);
+            };
+            for l in 0usize..count {
+                builder.push_sealed_index_entry(
+                    self.pending_offsets[l],
+                    &self.pending_pages[l],
+                    checksums[l],
+                )?;
+            }
+        }
+        let Some(pages_file) = self.pages_file.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            start_offset,
+            Error::Stale,
+        )?;
+        write_all_at_checked(pages_file, self.write_buf.as_slice(), start_offset)?;
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            cursor_offset,
+            Error::Corrupt,
+        )?;
+        self.flushed_page_bytes = cursor_offset;
+        self.flushed_pages = cursor_page;
+        self.pending_pages.clear();
+        self.pending_offsets.clear();
+        self.write_buf.clear();
         self.failed = false;
         Ok(())
     }
@@ -745,6 +918,9 @@ impl DiskRunWriter {
         self.failed = true;
         self.finished = true;
         self.builder = None;
+        self.pending_pages.clear();
+        self.pending_offsets.clear();
+        self.write_buf.clear();
 
         verify_dir_fd(&self.dir_file, self.dir_dev, self.dir_ino)?;
         if let Some(pages_file) = self.pages_file.take() {
@@ -832,39 +1008,87 @@ impl DiskRunWriter {
         }
         self.failed = true;
 
-        let Some(builder) = self.builder.take() else {
-            return Err(Error::Corrupt);
-        };
-        let Some(pages_file) = self.pages_file.take() else {
-            return Err(Error::Corrupt);
-        };
-        let finished = builder.finish()?;
-
-        if let Some(last_page) = finished.last_page.as_ref() {
-            if (last_page.header.identity.page_no as usize) != self.written_pages {
+        let (pages_file, finished) = if self.batched {
+            let final_opt = match self.builder.as_mut() {
+                Some(builder) => builder.take_final_unsealed()?,
+                None => return Err(Error::Corrupt),
+            };
+            if let Some((offset, page)) = final_opt {
+                if self.pending_pages.len() >= 8 {
+                    return Err(Error::Corrupt);
+                }
+                let page_len = page.byte_len_u32()?;
+                let next_offset = check_committed_extent(
+                    self.written_page_bytes,
+                    page_len,
+                    self.written_page_bytes,
+                    self.limits.max_page_bytes,
+                )?;
+                if offset != self.written_page_bytes || next_offset > self.limits.max_run_bytes {
+                    return Err(Error::Corrupt);
+                }
+                if self.pending_offsets.try_push(offset).is_err() {
+                    return Err(Error::Temporary);
+                }
+                if self.pending_pages.try_push(page).is_err() {
+                    return Err(Error::Temporary);
+                }
+                self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+                self.written_page_bytes = next_offset;
+            }
+            if !self.pending_pages.is_empty() {
+                self.flush_pending_batch()?;
+                self.failed = true;
+            }
+            let Some(builder) = self.builder.take() else {
+                return Err(Error::Corrupt);
+            };
+            let Some(pages_file) = self.pages_file.take() else {
+                return Err(Error::Corrupt);
+            };
+            let finished = builder.finish_sealed_index()?;
+            if self.flushed_pages != self.written_pages
+                || self.flushed_page_bytes != self.written_page_bytes
+            {
                 return Err(Error::Corrupt);
             }
-            let last_len = last_page.byte_len_u32()?;
-            let final_offset = check_committed_extent(
-                self.written_page_bytes,
-                last_len,
-                self.written_page_bytes,
-                self.limits.max_page_bytes,
-            )?;
-            if final_offset > self.limits.max_run_bytes {
-                return Err(Error::Limit);
+            (pages_file, finished)
+        } else {
+            let Some(builder) = self.builder.take() else {
+                return Err(Error::Corrupt);
+            };
+            let Some(pages_file) = self.pages_file.take() else {
+                return Err(Error::Corrupt);
+            };
+            let finished = builder.finish()?;
+
+            if let Some(last_page) = finished.last_page.as_ref() {
+                if (last_page.header.identity.page_no as usize) != self.written_pages {
+                    return Err(Error::Corrupt);
+                }
+                let last_len = last_page.byte_len_u32()?;
+                let final_offset = check_committed_extent(
+                    self.written_page_bytes,
+                    last_len,
+                    self.written_page_bytes,
+                    self.limits.max_page_bytes,
+                )?;
+                if final_offset > self.limits.max_run_bytes {
+                    return Err(Error::Limit);
+                }
+                check_open_file_identity_and_len(
+                    &pages_file,
+                    self.pages_dev,
+                    self.pages_ino,
+                    self.written_page_bytes,
+                    Error::Stale,
+                )?;
+                write_all_at_checked(&pages_file, last_page.bytes.as_slice(), self.written_page_bytes)?;
+                self.written_page_bytes = final_offset;
+                self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
             }
-            check_open_file_identity_and_len(
-                &pages_file,
-                self.pages_dev,
-                self.pages_ino,
-                self.written_page_bytes,
-                Error::Stale,
-            )?;
-            write_all_at_checked(&pages_file, last_page.bytes.as_slice(), self.written_page_bytes)?;
-            self.written_page_bytes = final_offset;
-            self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
-        }
+            (pages_file, finished)
+        };
 
         if self.written_pages != (finished.summary.page_count as usize)
             || self.written_page_bytes != finished.summary.total_page_bytes
