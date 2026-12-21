@@ -1,0 +1,784 @@
+//! Overlapped P2P receive, block decoding, and getdata refilling while the
+//! single archive writer validates, writes, and fsyncs the ready prefix.
+//!
+//! Safety invariants:
+//! - The network worker has NO access to `Archive` and NO mutable access to
+//!   `fork::Graph` or `Download::requests`.
+//! - Bodies in the committing prefix stay charged against `queue.buffered_bytes`
+//!   and `metadata_bytes` until `activate_owned` succeeds, so total memory and
+//!   receive budgets remain strictly enforced at every instant.
+//! - Non-block control replies (`Headers`, `CmpHeaders`, `NotFoundBlocks`) are
+//!   deferred per peer (pausing further reads from that peer to preserve FIFO
+//!   ordering) and replayed only after the commit advances `Graph` and `routing`.
+use crate::{Download, Link, Progress, Request, metadata_charge, reject_response, stream_budget};
+use crate::batch::group_limits;
+use crate::outbound::Dialer;
+use crate::pool::{
+    MAX_FRAMES_PER_PEER_ROUND, MAX_LINKS, Pool, READ_SLICE_MS, SyncReport,
+    chunk_ready, refill_window,
+};
+use crate::replacement::Step;
+use crate::runner::{elapsed_ms, epoch};
+use archive::Archive;
+use outcome::Error;
+use peer::SessionEvent;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const OVERLAP_POLL_MS: u32 = 2;
+
+#[derive(Drop)]
+struct DeferredPacket {
+    peer_id: u64,
+    event: SessionEvent,
+    packet: transport::Packet,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct OverlapNet<'a> {
+    peers: &'a mut Vec<Link>,
+    dialer: &'a mut Option<Dialer>,
+    waiting: &'a mut Option<(u64, u64)>,
+    cursor: &'a mut usize,
+    report: &'a mut SyncReport,
+    last_error: &'a mut Error,
+    queue: &'a mut scheduler::Scheduler,
+    compact: &'a mut compactfetch::CompactFetch,
+    bodies: &'a mut BTreeMap<u32, block::OwnedBlock>,
+    partial_frames: &'a mut BTreeMap<u64, usize>,
+    metadata_bytes: &'a mut usize,
+    metadata_limit: usize,
+    receive_budget: usize,
+    requests: &'a BTreeMap<[u8; 32], Request>,
+    graph: &'a fork::Graph,
+    commit_last_height: u32,
+    tip_height: u32,
+    now: u64,
+    adjusted_time: u64,
+    deferred: &'a mut Vec<DeferredPacket>,
+    paused: [u64; MAX_LINKS],
+    paused_len: usize,
+    done: &'a AtomicBool,
+    fatal: &'a mut Option<Error>,
+}
+
+impl<'a> OverlapNet<'a> {
+    fn is_paused(&self, peer_id: u64) -> bool {
+        for i in 0..self.paused_len {
+            if let Some(&id) = self.paused.get(i) {
+                if id == peer_id {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn pause_peer(&mut self, peer_id: u64) {
+        if self.is_paused(peer_id) || self.paused_len >= MAX_LINKS {
+            return;
+        }
+        if let Some(slot) = self.paused.get_mut(self.paused_len) {
+            *slot = peer_id;
+            self.paused_len = self.paused_len.saturating_add(1);
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let mut held = 0usize;
+        for &bytes in self.partial_frames.values() {
+            held = held.saturating_add(bytes);
+        }
+        held
+    }
+
+    fn frame_fits(&self, link: &Link) -> bool {
+        let budget = stream_budget(
+            self.receive_budget,
+            self.queue.stats().buffered_bytes,
+            self.retained_bytes(),
+            link.retained_bytes(),
+        );
+        link.stream().frame_fits(budget)
+    }
+
+    fn pressure(&self) -> bool {
+        let stats = self.queue.stats();
+        let free = self.queue.config().max_total_bytes.saturating_sub(stats.total_reserved_bytes);
+        if free < params::MAX_BLOCK_BYTES && self.queue.frontier_hedge_due(self.now) {
+            return true;
+        }
+        for link in self.peers.as_slice() {
+            if link.retained_bytes() != 0 && !self.frame_fits(link) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn detach_id(&mut self, peer_id: u64) -> usize {
+        let _ = self.partial_frames.remove(&peer_id);
+        let _ = self.compact.discard_peer(peer_id);
+        self.queue.remove_peer(peer_id)
+    }
+
+    #[unconfined]
+    fn remove_peer(&mut self, index: usize, error: Error) -> Result<(), Error> {
+        let peer_id = self.peers.get(index).ok_or(Error::Corrupt)?.id();
+        if matches!(*self.waiting, Some((sender, _)) if sender == peer_id) {
+            *self.waiting = None;
+        }
+        let before = self.queue.stats().pending_blocks;
+        let _ = self.detach_id(peer_id);
+        if let Some(dialer) = self.dialer.as_mut() {
+            let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+            dialer.disconnected(link, self.adjusted_time)?;
+        }
+        let returned = self.queue.stats().pending_blocks.saturating_sub(before);
+        self.report.requeued = self.report.requeued.saturating_add(returned as u64);
+        let _ = self.peers.swap_remove(index);
+        self.report.disconnected = self.report.disconnected.saturating_add(1);
+        *self.last_error = error;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn schedule(&mut self) -> Result<(), Error> {
+        if self.peers.is_empty() || self.pressure() {
+            return Ok(());
+        }
+        let count = self.peers.len();
+        for offset in 0..count {
+            if self.peers.is_empty() || self.done.load(Ordering::Acquire) {
+                break;
+            }
+            let stats = self.queue.stats();
+            if stats.pending_blocks == 0 || stats.writer_saturated {
+                break;
+            }
+            let index = (*self.cursor).wrapping_add(offset)
+                .checked_rem(self.peers.len())
+                .ok_or(Error::Corrupt)?;
+            let id = self.peers.get(index).ok_or(Error::Corrupt)?.id();
+            let peer = self.queue.peer_snapshot(id).ok_or(Error::Stale)?;
+            let idle = stats.in_flight_blocks == 0;
+            let cfg = self.queue.config();
+            let window = peer.window_blocks.min(cfg.max_in_flight_per_peer_bytes / params::MAX_BLOCK_BYTES);
+            let hedge = self.queue.frontier_hedge_due(self.now);
+            if !hedge && !refill_window(peer.in_flight_blocks, window, idle) {
+                continue;
+            }
+            let slots = cfg.max_total_bytes.saturating_sub(stats.total_reserved_bytes)
+                / params::MAX_BLOCK_BYTES;
+            let frontier = matches!(
+                self.queue.block_snapshot(stats.next_connect_height),
+                Some(ticket) if ticket.state == scheduler::BlockState::Pending
+            );
+            if !hedge && !chunk_ready(slots, stats.pending_blocks, idle, frontier) {
+                continue;
+            }
+            if hedge {
+                let first = self.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
+                let entry = self.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
+                if entry.assigned_peer == Some(id) {
+                    continue;
+                }
+            }
+            let cap = peer.window_blocks
+                .min(peer::MAX_INV_ITEMS)
+                .min(cfg.max_in_flight_per_peer_blocks);
+            let mut hashes = Vec::new();
+            hashes.try_reserve_exact(cap).map_err(|_| Error::Temporary)?;
+            let plan = self.queue.plan_download(id, self.now, cap)?;
+            if plan.is_empty() {
+                continue;
+            }
+            for a in plan.as_slice() {
+                hashes.push(a.hash);
+            }
+            let end = transport::deadline(Duration::from_millis(1_000))?;
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            if let Err(err) = link.update_tip(self.tip_height) {
+                let _ = self.remove_peer(index, err)?;
+                continue;
+            }
+            match link.blocks(&hashes, end) {
+                Ok(()) => {
+                    self.report.block_requests = self.report.block_requests.saturating_add(1);
+                    self.report.requested_blocks = self.report.requested_blocks
+                        .saturating_add(hashes.len() as u64);
+                }
+                Err(err) => {
+                    let _ = self.remove_peer(index, err)?;
+                }
+            }
+        }
+        *self.cursor = (*self.cursor).wrapping_add(1);
+        let stats = self.queue.stats();
+        self.report.peak_reserved_bytes = self.report.peak_reserved_bytes.max(stats.total_reserved_bytes);
+        Ok(())
+    }
+
+    fn deliver(&mut self, id: u64, bytes: Vec<u8>) -> Result<(), Error> {
+        let mut cursor = 0;
+        let h = match header::decode(&bytes, &mut cursor) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = self.partial_frames.remove(&id);
+                let _ = self.compact.discard_peer(id);
+                let _ = self.queue.remove_peer(id);
+                return Err(err);
+            }
+        };
+        let Some(req) = self.requests.get(&h.id).copied() else {
+            if self.graph.is_committed(&h.id) {
+                return Ok(());
+            }
+            return Err(Error::Stale);
+        };
+        if req.height <= self.commit_last_height || self.bodies.contains_key(&req.height) {
+            return Ok(());
+        }
+        let ticket = self.queue.block_snapshot(req.height).ok_or(Error::Corrupt)?;
+        let backup = self.queue.hedge_snapshot(req.height);
+        if ticket.hash != h.id
+            || (ticket.assigned_peer != Some(id)
+                && !matches!(backup, Some(hedge) if hedge.peer == id))
+        {
+            return Err(Error::Stale);
+        }
+        if h.prev != req.prev {
+            // Do not reset requests while a commit is active; let the main loop
+            // handle any stale compact hint mismatch once the batch finishes.
+            return Err(Error::Stale);
+        }
+        let generation = self.queue.generation();
+        let free = self.metadata_limit.checked_sub(*self.metadata_bytes).ok_or(Error::Corrupt)?;
+        let body = match block::OwnedBlock::decode(bytes, free) {
+            Ok(body) => body,
+            Err(err) => {
+                if reject_response(err) || err == Error::Incomplete {
+                    self.queue.record_notfound(id, generation, req.height, h.id)?;
+                }
+                return Err(err);
+            }
+        };
+        let len = body.raw().len();
+        let extra = body.retained_metadata_bytes();
+        if body.id() != h.id || !metadata_charge(self.metadata_limit, *self.metadata_bytes, extra) {
+            return Err(Error::Corrupt);
+        }
+        let used = (*self.metadata_bytes).checked_add(extra).ok_or(Error::Corrupt)?;
+        self.bodies.try_put(req.height, body).map_err(|_| Error::Temporary)?;
+        *self.metadata_bytes = used;
+        if let Err(err) = self.queue.record_delivery(id, generation, req.height, h.id, len, self.now) {
+            let removed = self.bodies.remove(&req.height).ok_or(Error::Corrupt)?;
+            *self.metadata_bytes = (*self.metadata_bytes)
+                .checked_sub(removed.retained_metadata_bytes())
+                .ok_or(Error::Corrupt)?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn poll_once(&mut self) -> Result<bool, Error> {
+        if self.peers.is_empty() {
+            return Ok(false);
+        }
+        let ready = {
+            let first = self.peers.first().ok_or(Error::Corrupt)?;
+            let mut streams = [first.stream(); MAX_LINKS];
+            let mut indices = [0usize; MAX_LINKS];
+            let mut n = 0usize;
+            for (i, link) in self.peers.iter().enumerate() {
+                if self.is_paused(link.id()) || !self.frame_fits(link) {
+                    continue;
+                }
+                *streams.get_mut(n).ok_or(Error::Corrupt)? = link.stream();
+                *indices.get_mut(n).ok_or(Error::Corrupt)? = i;
+                n = n.checked_add(1).ok_or(Error::Corrupt)?;
+            }
+            if n == 0 {
+                return Ok(false);
+            }
+            let active = streams.get(..n).ok_or(Error::Corrupt)?;
+            let mask = transport::readable_mask(active, OVERLAP_POLL_MS)?;
+            let mut ready = 0u32;
+            for slot in 0..n {
+                if mask & transport::poll_slot_bit(slot) != 0 {
+                    ready |= transport::poll_slot_bit(*indices.get(slot).ok_or(Error::Corrupt)?);
+                }
+            }
+            ready
+        };
+        if ready == 0 {
+            return Ok(false);
+        }
+        for index in (0..self.peers.len()).rev() {
+            if self.done.load(Ordering::Acquire) {
+                break;
+            }
+            if ready & transport::poll_slot_bit(index) == 0 {
+                continue;
+            }
+            let slice_start = Instant::try_now().map_err(|_| Error::Temporary)?;
+            for step in 0..MAX_FRAMES_PER_PEER_ROUND {
+                if index >= self.peers.len() || self.done.load(Ordering::Acquire) {
+                    break;
+                }
+                let id = self.peers.get(index).ok_or(Error::Corrupt)?.id();
+                if self.is_paused(id) {
+                    break;
+                }
+                if step > 0 {
+                    if elapsed_ms(slice_start)? >= READ_SLICE_MS {
+                        break;
+                    }
+                    let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+                    if !self.frame_fits(link) || !link.readable(0).unwrap_or(false) {
+                        break;
+                    }
+                }
+                let current = self.partial_frames.get(&id).copied().ok_or(Error::Stale)?;
+                let retained = self.retained_bytes();
+                let budget = stream_budget(
+                    self.receive_budget,
+                    self.queue.stats().buffered_bytes,
+                    retained,
+                    current,
+                );
+                let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
+                let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+                if current != link.retained_bytes() {
+                    return Err(Error::Stale);
+                }
+                if let Err(err) = link.update_tip(self.tip_height) {
+                    self.remove_peer(index, err)?;
+                    break;
+                }
+                let packet_res = link.next_ready(budget, end);
+                if link.failed() {
+                    let err = match packet_res {
+                        Err(e) => e,
+                        Ok(_) => Error::Incomplete,
+                    };
+                    self.remove_peer(index, err)?;
+                    break;
+                }
+                *self.partial_frames.get_mut(&id).ok_or(Error::Stale)? = link.retained_bytes();
+                let (event, packet) = match packet_res {
+                    Ok(pair) => pair,
+                    Err(Error::Temporary) => break,
+                    Err(Error::Limit) if !self.frame_fits(self.peers.get(index).ok_or(Error::Corrupt)?) => break,
+                    Err(err) => {
+                        if err == Error::Corrupt || err == Error::Limit {
+                            return Err(err);
+                        }
+                        self.remove_peer(index, err)?;
+                        break;
+                    }
+                };
+                match event {
+                    SessionEvent::BlockPayload => {
+                        if let Err(err) = self.deliver(id, packet.into_payload()) {
+                            let gone = self.peers.get(index).ok_or(Error::Corrupt)?.failed()
+                                || self.queue.peer_snapshot(id).is_none();
+                            if !gone && matches!(err, Error::Stale | Error::Temporary) {
+                                break;
+                            }
+                            if err == Error::Corrupt {
+                                return Err(err);
+                            }
+                            self.remove_peer(index, err)?;
+                            break;
+                        }
+                    }
+                    SessionEvent::Notice(command) => {
+                        if matches!(command, framing::Command::CmpctBlock | framing::Command::BlockTxn) {
+                            // Never occurs when compact_ready is false, ignore defensively.
+                            continue;
+                        }
+                        if let Some(sink) = self.dialer.as_mut().and_then(|d| d.registry()) {
+                            let source = discovery::SourceId::peer(id);
+                            if command == framing::Command::AddrV2 {
+                                let _ = sink.ingest_addrv2_payload(packet.payload(), source, self.adjusted_time);
+                            } else if command == framing::Command::Addr {
+                                let _ = sink.ingest_addr_payload(packet.payload(), source, self.adjusted_time);
+                            }
+                        }
+                    }
+                    SessionEvent::InvBlocks(_) => {}
+                    SessionEvent::GetDataBlocks(hashes) => {
+                        if !hashes.is_empty() {
+                            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+                            if let Err(err) = link.not_found(&hashes, end) {
+                                self.remove_peer(index, err)?;
+                                break;
+                            }
+                        }
+                    }
+                    SessionEvent::Headers(_)
+                    | SessionEvent::CmpHeaders(_)
+                    | SessionEvent::NotFoundBlocks(_) => {
+                        self.deferred
+                            .try_push(DeferredPacket { peer_id: id, event, packet })
+                            .map_err(|_| Error::Temporary)?;
+                        self.pause_peer(id);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[unconfined]
+    fn run(&mut self) {
+        while !self.done.load(Ordering::Acquire) {
+            if self.peers.is_empty() {
+                break;
+            }
+            if let Err(err) = self.schedule() {
+                *self.fatal = Some(err);
+                break;
+            }
+            if self.done.load(Ordering::Acquire) {
+                break;
+            }
+            match self.poll_once() {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // No readable unpaused stream with room; sleep briefly or exit if writer finished.
+                    std::thread::sleep(Duration::from_millis(OVERLAP_POLL_MS as u64));
+                }
+                Err(err) => {
+                    *self.fatal = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Pool {
+    fn find_peer_index(&self, peer_id: u64) -> Option<usize> {
+        for (i, link) in self.peers.iter().enumerate() {
+            if link.id() == peer_id {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[unconfined]
+    fn replay_deferred(
+        &mut self,
+        download: &mut Download,
+        deferred: Vec<DeferredPacket>,
+    ) -> Result<(), Error> {
+        for item in deferred {
+            let Some(index) = self.find_peer_index(item.peer_id) else {
+                continue;
+            };
+            let now = self.ticks()?;
+            let adj = epoch()?;
+            let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
+            let pending = download.stats().pending_blocks;
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            let id = link.id();
+            let before = link.header_cursor;
+            let event = match item.event {
+                SessionEvent::Headers(batch) => {
+                    let _ = download.graph.expire_abandoned(now);
+                    let progress = download.headers(item.packet.payload(), &batch, adj);
+                    let mut last = None;
+                    for h in batch.headers.as_slice().iter().rev() {
+                        if download.observed_height(&h.id).is_some() {
+                            last = Some(h.id);
+                            break;
+                        }
+                    }
+                    download.observe_headers(link, progress, last, true)
+                }
+                SessionEvent::CmpHeaders(batch) => {
+                    let _ = download.graph.expire_abandoned(now);
+                    let progress = download.compact_headers(item.packet.payload(), &batch, adj);
+                    let mut last = None;
+                    for h in batch.hints.as_slice().iter().rev() {
+                        let hid = h.hint_id();
+                        if download.observed_height(&hid).is_some() {
+                            last = Some(hid);
+                            break;
+                        }
+                    }
+                    download.observe_headers(link, progress, last, batch.pow_hint_count == 0)
+                }
+                SessionEvent::NotFoundBlocks(hashes) => download.declined(link, &hashes, end),
+                _ => Ok(Progress::Notice),
+            };
+            match event {
+                Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
+                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                        self.waiting = None;
+                        if n == 0 && download.stats().tracked_blocks == 0
+                            && link.header_cursor == before
+                        {
+                            link.header_misses = link.header_misses.saturating_add(1);
+                            self.cursor = self.cursor.wrapping_add(1);
+                            if link.header_misses >= 2 {
+                                self.remove(download, index, Error::Incomplete)?;
+                            }
+                        } else if n == 0 {
+                            link.header_after = now.saturating_add(2_000);
+                            link.header_misses = link.header_misses.saturating_add(1);
+                            self.cursor = self.cursor.wrapping_add(1);
+                        } else {
+                            link.header_misses = 0;
+                        }
+                    }
+                }
+                Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
+                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                        self.waiting = None;
+                        link.header_after = now.saturating_add(250);
+                        self.cursor = self.cursor.wrapping_add(1);
+                    }
+                }
+                Ok(Progress::Requeued(n)) => {
+                    self.report.requeued = self.report.requeued.saturating_add(n as u64);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let gone = link.failed() || download.queue.peer_snapshot(id).is_none();
+                    if !gone && matches!(err, Error::Stale | Error::Temporary) {
+                        continue;
+                    }
+                    if err == Error::Corrupt || (err == Error::Limit && !gone) {
+                        return Err(err);
+                    }
+                    self.count_returns(download, pending);
+                    self.remove(download, index, err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Overlap network socket reading, `OwnedBlock::decode`, and `getdata`
+    /// refills with `Archive::activate_owned` on straight tip extensions.
+    #[unconfined]
+    pub(super) fn commit_overlapped(
+        &mut self,
+        download: &mut Download,
+        store: &mut Archive,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> Result<Step, Error> {
+        if !group_limits(max_blocks, max_bytes) {
+            return Err(Error::Limit);
+        }
+        download.require_anchor(store)?;
+        let entries = download.queue.ready_prefix(max_blocks, max_bytes)?;
+        let Some(first) = entries.first() else {
+            return Ok(Step::Idle);
+        };
+        let last = *entries.last().ok_or(Error::Corrupt)?;
+        let base = first.height.checked_sub(1).ok_or(Error::Corrupt)?;
+        let parent = store.at_height(base)?;
+        if !download.group_ready(&parent, &entries)? {
+            return Ok(Step::Idle);
+        }
+        let compact_any = self.peers.iter().any(|p| p.compact_ready());
+        if parent.tip != download.connected().header.id
+            || self.peers.is_empty()
+            || entries.len() < 2
+            || compact_any
+        {
+            return download.commit_step(store, max_blocks, max_bytes);
+        }
+
+        let mut commit_bodies = Vec::new();
+        commit_bodies.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
+        for entry in entries.as_slice() {
+            let body = download.bodies.remove(&entry.height).ok_or(Error::Corrupt)?;
+            commit_bodies.push(body);
+        }
+        let mut slices = Vec::new();
+        slices.try_reserve_exact(commit_bodies.len()).map_err(|_| Error::Temporary)?;
+        for body in commit_bodies.as_slice() {
+            slices.push(body);
+        }
+        let mut pow = Vec::new();
+        pow.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
+        for entry in entries.as_slice() {
+            pow.push(download.graph.checked_pow(entry.height, &entry.hash));
+        }
+
+        let commit_now = self.ticks()?;
+        let commit_adj = epoch()?;
+        let tip_height = self.report.tip.height;
+        let done = AtomicBool::new(false);
+        let mut deferred: Vec<DeferredPacket> = Vec::new();
+        let mut net_fatal: Option<Error> = None;
+        let mut supplied = 0usize;
+
+        let result = {
+            let mut net = OverlapNet {
+                peers: &mut self.peers,
+                dialer: &mut self.dialer,
+                waiting: &mut self.waiting,
+                cursor: &mut self.cursor,
+                report: &mut self.report,
+                last_error: &mut self.last_error,
+                queue: &mut download.queue,
+                compact: &mut download.compact,
+                bodies: &mut download.bodies,
+                partial_frames: &mut download.partial_frames,
+                metadata_bytes: &mut download.metadata_bytes,
+                metadata_limit: download.metadata_limit,
+                receive_budget: download.receive_budget,
+                requests: &download.requests,
+                graph: &download.graph,
+                commit_last_height: last.height,
+                tip_height,
+                now: commit_now,
+                adjusted_time: commit_adj,
+                deferred: &mut deferred,
+                paused: [0u64; MAX_LINKS],
+                paused_len: 0,
+                done: &done,
+                fatal: &mut net_fatal,
+            };
+            std::thread::scope(|scope| {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || net.run());
+                let res = store.activate_owned(
+                    base, slices.as_slice(), pow.as_slice(), &mut supplied,
+                );
+                done.store(true, Ordering::Release);
+                res
+            })
+        };
+        drop(pow);
+        drop(slices);
+
+        let row = match result {
+            Ok(row) => row,
+            Err(err) => {
+                // Restore every removed body before running exact rollback/rejection.
+                for (entry, body) in entries.as_slice().iter().zip(commit_bodies.into_iter()) {
+                    download.bodies.try_put(entry.height, body).map_err(|_| Error::Temporary)?;
+                }
+                for item in deferred {
+                    if matches!(self.waiting, Some((sender, _)) if sender == item.peer_id) {
+                        self.waiting = None;
+                    }
+                }
+                download.require_anchor(store)?;
+                if reject_response(err) {
+                    let i = supplied.checked_sub(1).ok_or(Error::Corrupt)?;
+                    let slot = *entries.get(i).ok_or(Error::Corrupt)?;
+                    let sender = download.reject_at(slot)?;
+                    if err == Error::Invalid {
+                        download.discard_invalid(&slot.hash)?;
+                    }
+                    return Ok(Step::Rejected { sender, hash: slot.hash, reason: err });
+                }
+                return Err(err);
+            }
+        };
+
+        if row.tip != last.hash || row.height != last.height || supplied != entries.len() {
+            return Err(Error::Corrupt);
+        }
+        download.queue.mark_connected_batch(entries.as_slice())?;
+        for (entry, body) in entries.as_slice().iter().zip(commit_bodies.into_iter()) {
+            let _ = download.requests.remove(&entry.hash);
+            download.metadata_bytes = download.metadata_bytes
+                .checked_sub(body.retained_metadata_bytes())
+                .ok_or(Error::Corrupt)?;
+        }
+        download.graph.advance_archive(store)?;
+        download.advance_routing(entries.len());
+        download.restore_context(store)?;
+        if download.refill {
+            download.route_pon()?;
+        }
+        if let Some(fatal) = net_fatal {
+            return Err(fatal);
+        }
+        self.replay_deferred(download, deferred)?;
+        Ok(Step::Published(row, entries.len()))
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[unconfined]
+fn overlapped_commit_publishes_replays_deferred_headers_and_rolls_back_bad_batches() {
+    use crate::pool::prepare_test_session;
+    use std::path::PathBuf;
+
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let first = samples::first_block().unwrap();
+    let second = samples::second_block().unwrap();
+    let second_id = hexcodec::from_display(samples::SECOND_ID).unwrap();
+
+    // 1. Happy path: 2 ready blocks commit via commit_overlapped while a peer
+    //    has an incoming Headers message waiting on the socket (deferred + replayed).
+    let path_ok = tmp.as_path().join("overlap-ok");
+    let raw_gen = genesis::block().unwrap();
+    let origin = connect::origin(&raw_gen).unwrap();
+    let store = Archive::create(path_ok.as_path(), &origin).unwrap();
+    let mut d = Download::resume(&store, crate::archive_config()).unwrap();
+    d.target = 2;
+    assert_eq!(d.graph.admit_pow(first.get(..1_487).unwrap(), 2_000_000_000), Ok(true));
+    assert_eq!(d.graph.admit_pow(second.get(..1_487).unwrap(), 2_000_000_000), Ok(true));
+    d.follow_best().unwrap();
+    let (link, mut server) = crate::tests::pair(901);
+    d.attach(&link).unwrap();
+    assert_eq!(d.queue.plan_for_peer(901, 0, 2).unwrap().len(), 2);
+    assert_eq!(d.deliver(901, first.clone(), 1), Ok(Progress::Buffered(1)));
+    assert_eq!(d.deliver(901, second.clone(), 1), Ok(Progress::Buffered(2)));
+    let hdr_msg = peer::headers_message(&[first.get(..1_487).unwrap().to_vec()]).unwrap();
+    let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+    server.send(hdr_msg.command, &hdr_msg.payload, end).unwrap();
+    let mut session = prepare_test_session(path_ok.as_path(), 2, store, vec![link]);
+    session.pool.waiting = Some((901, 0));
+    let step = session.pool.commit_overlapped(&mut d, &mut session.store, 32, 16_777_216).unwrap();
+    assert!(matches!(step, Step::Published(row, 2) if row.height == 2 && row.tip == second_id));
+    assert_eq!(session.store.head().unwrap().height, 2);
+    assert_eq!(d.stats().tracked_blocks, 0);
+    assert_eq!(d.retained_metadata_bytes(), 0);
+    assert!(d.queue.verify_accounting());
+
+    // 2. Negative path: tampered block #2 in a 2-block overlapped batch rolls
+    //    back cleanly, restores bodies/accounting, and identifies the bad supplier.
+    let path_bad = tmp.as_path().join("overlap-bad");
+    let store_bad = Archive::create(path_bad.as_path(), &origin).unwrap();
+    let mut d_bad = Download::resume(&store_bad, crate::archive_config()).unwrap();
+    d_bad.target = 2;
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+    let mut bad_second = second;
+    *bad_second.get_mut(1_486).unwrap() ^= 1;
+    let bad_id = block::decode(&bad_second).unwrap().header().id;
+    assert_eq!(d_bad.enqueue(1, origin.ancestor().id, first_id), Ok(true));
+    assert_eq!(d_bad.enqueue(2, first_id, bad_id), Ok(true));
+    let (bad_link, _bad_server) = crate::tests::pair(902);
+    d_bad.attach(&bad_link).unwrap();
+    assert_eq!(d_bad.queue.plan_for_peer(902, 0, 2).unwrap().len(), 2);
+    assert_eq!(d_bad.deliver(902, first, 1), Ok(Progress::Buffered(1)));
+    assert_eq!(d_bad.deliver(902, bad_second, 1), Ok(Progress::Buffered(2)));
+    let mut sess_bad = prepare_test_session(path_bad.as_path(), 2, store_bad, vec![bad_link]);
+    let res_bad = sess_bad.pool.commit_overlapped(&mut d_bad, &mut sess_bad.store, 32, 16_777_216).unwrap();
+    assert!(matches!(res_bad, Step::Rejected { sender: 902, hash, reason: Error::Invalid } if hash == bad_id));
+    assert_eq!(sess_bad.store.head().unwrap().height, 0);
+    assert!(d_bad.queue.verify_accounting());
+}
