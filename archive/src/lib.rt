@@ -6,6 +6,7 @@ mod branch;
 mod catalog;
 mod replay;
 mod scratch;
+mod undostore;
 pub use connect::ActiveChain;
 pub use branch::{BlockSource, DOWNLOAD_BLOCKS, DOWNLOAD_BYTES, MAX_BATCH_BLOCKS};
 
@@ -47,6 +48,7 @@ pub struct Archive {
     chain: ActiveChain,
     catalog: Catalog,
     workspace: Option<scratch::Workspace>,
+    undo: undostore::UndoWriter,
     failed: bool,
     // A confirmed failure of the committed data also invalidates readers
     // without a shared catalog, even if the file is later restored in place.
@@ -142,33 +144,32 @@ fn read_row_checked(file: &File, offset: u64) -> Result<(Receipt, [u8; 32]), Err
 }
 
 #[unconfined]
-fn read_pair(file: &File, receipt: &Receipt) -> Result<Vec<u8>, Error> {
-    if !manifest::extent_ok(receipt.start, receipt.split, receipt.end) {
+fn read_record_span(file: &File, receipt: &Receipt) -> Result<Vec<u8>, Error> {
+    if !manifest::receipt_extent_ok(receipt.start, receipt.split, receipt.end) {
         return Err(Error::Corrupt);
     }
     let size = receipt.end.checked_sub(receipt.start).ok_or(Error::Corrupt)?;
     let len = usize::try_from(size).map_err(|_| Error::Corrupt)?;
-    let mut pair = Vec::new();
-    pair.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
-    file.read_exact_at(&mut pair, receipt.start).map_err(stored_error)?;
-    Ok(pair)
+    let mut bytes = Vec::new();
+    bytes.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
+    file.read_exact_at(&mut bytes, receipt.start).map_err(stored_error)?;
+    Ok(bytes)
 }
 
 fn origin_pair(ready: &Transition<'_>) -> Result<(Receipt, Vec<u8>, [u8; 32]), Error> {
     let h = ready.ancestor();
     if h.height != 0 || h.prev != [0; 32] { return Err(Error::Stale); }
-    let mut pair = Vec::new();
-    let block_checksum = segment::append_block_indexed(&mut pair, 0, &h.id, ready.raw())?;
-    let split = pair.len() as u64;
-    segment::append_undo(&mut pair, 0, &h.id, ready.undo())?;
+    let mut record = Vec::new();
+    let block_checksum = segment::append_block_indexed(&mut record, 0, &h.id, ready.raw())?;
+    let end = record.len() as u64;
     let head = Receipt {
         sequence: 1, parent: 0, height: 0,
-        start: 0, split, end: pair.len() as u64,
+        start: 0, split: end, end,
         tip: h.id, work: ready.work(), state: ready.state(),
-        records: digest::sha256d(&pair), previous: [0u8; 32],
+        records: block_checksum, previous: [0u8; 32],
     };
     head.follows(None)?;
-    Ok((head, pair, block_checksum))
+    Ok((head, record, block_checksum))
 }
 
 #[unconfined]
@@ -331,6 +332,9 @@ impl Archive {
         let dir = lock(path)?;
         let records = new_file(path, RECORDS)?;
         let index = new_file(path, INDEX)?;
+        let mut undo = undostore::UndoWriter::new();
+        undo.append_record(path, &head, ready.undo())?;
+        undo.sync_active()?;
         install(path, &dir, &records, &index, &head, &pair)?;
         sync(&parent)?;
         if let Some(ws) = workspace.as_mut() {
@@ -338,7 +342,7 @@ impl Archive {
         }
         Ok(Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, failed: false, corrupt: AtomicBool::new(false), writable: true,
+            chain, catalog, workspace, undo, failed: false, corrupt: AtomicBool::new(false), writable: true,
         })
     }
 
@@ -449,12 +453,12 @@ impl Archive {
             return Err(Error::Corrupt);
         }
 
-        let (mut chain, mut catalog, mut workspace, needs_save) = match ws_req {
+        let (mut chain, mut catalog, mut workspace, needs_save, undo_ring) = match ws_req {
             None => {
                 if rebuild { return Err(Error::Malformed); }
-                let (c, cat) = replay::rebuild(&index, &records, &head, now_secs()?, None)
+                let (c, cat, ring) = replay::rebuild(path, &index, &records, &head, now_secs()?, None)
                     .map_err(replay::replay_error)?;
-                (c, cat, None, false)
+                (c, cat, None, false, Some(ring))
             }
             Some((ws_dir, kind)) => {
                 match scratch::prepare_workspace_for_open(
@@ -467,9 +471,9 @@ impl Archive {
                             }
                             scratch::WorkspaceKind::Ram => None,
                         };
-                        let (c, cat) = replay::rebuild(&index, &records, &head, now_secs()?, disk_arg)
+                        let (c, cat, ring) = replay::rebuild(path, &index, &records, &head, now_secs()?, disk_arg)
                             .map_err(replay::replay_error)?;
-                        (c, cat, Some(ws), true)
+                        (c, cat, Some(ws), true, Some(ring))
                     }
                     scratch::PreparedOpen::Reopened {
                         mut workspace,
@@ -478,34 +482,36 @@ impl Archive {
                         cp_receipt,
                         relation,
                     } => {
-                        let need_save = match relation {
-                            statecheckpoint::CheckpointRelation::Exact => false,
+                        let (need_save, ring) = match relation {
+                            statecheckpoint::CheckpointRelation::Exact => (false, None),
                             statecheckpoint::CheckpointRelation::Behind => {
-                                let saw_reorg = replay::replay_tail(
-                                    &index, &records, &head, cp_receipt,
-                                    &mut chain, &mut catalog, now_secs()?,
+                                let (saw_reorg, ring) = replay::replay_tail(
+                                    path, &index, &records, &head, cp_receipt,
+                                    &mut chain, &mut catalog, now_secs()?, true,
                                 ).map_err(replay::replay_error)?;
                                 if saw_reorg {
                                     workspace.mark_diverged();
                                 }
-                                writable
+                                (writable, Some(ring))
                             }
                         };
-                        (chain, catalog, Some(workspace), need_save)
+                        (chain, catalog, Some(workspace), need_save, ring)
                     }
                 }
             }
         };
 
+        undostore::verify_retained_window(path, &index, &head, &catalog, undo_ring.as_ref())?;
         chain.check_storage()?;
         if needs_save {
             if let Some(ws) = workspace.as_mut() {
                 ws.save_checkpoint(&index, &head, &mut chain, &catalog)?;
             }
         }
-        let opened = Archive {
+        let mut opened = Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, failed: false, corrupt: AtomicBool::new(false), writable,
+            chain, catalog, workspace, undo: undostore::UndoWriter::new(),
+            failed: false, corrupt: AtomicBool::new(false), writable,
         };
         opened.check_snapshot()?;
         if writable {
@@ -520,6 +526,9 @@ impl Archive {
                 opened.records.set_len(head.end).map_err(write_error)?;
                 sync(&opened.records)?;
             }
+            undostore::cleanup_uncommitted(path, &opened.directory, &head)?;
+            let keep_epoch = undostore::retention_keep_epoch(&head, &opened.catalog)?;
+            opened.undo.prune_before(path, &opened.directory, keep_epoch)?;
             sync(&opened.directory)?;
         }
         Ok(opened)
@@ -615,8 +624,14 @@ impl Archive {
     #[unconfined]
     pub fn read_block(&self, height: u32) -> Result<Vec<u8>, Error> {
         let row = self.at_height(height)?;
-        let pair = self.committed_read(read_pair(&self.records, &row))?;
-        let (raw, _) = self.committed_read(row.unpack(&pair))?;
+        let bytes = self.committed_read(read_record_span(&self.records, &row))?;
+        let raw = if row.is_block_only() {
+            let (raw, _) = self.committed_read(row.unpack_block_only(&bytes))?;
+            raw
+        } else {
+            let (raw, _) = self.committed_read(row.unpack(&bytes))?;
+            raw
+        };
         let mut copy = Vec::new();
         copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
         Ok(copy)
@@ -672,17 +687,21 @@ impl Archive {
     fn append_inner(&mut self, view: &block::Block<'_>) -> Result<Receipt, Error> {
         self.writer()?;
         let ready = self.chain.stage(view, now_secs()?)?;
-        let (row, pair, block_checksum) = replay::following(&self.head, &ready)?;
+        let (row, block_rec, block_checksum) = replay::following(&self.head, &ready)?;
         self.check_snapshot()?;
         self.require_end(&self.head)?;
         self.failed = true;
+        self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
+        self.undo.sync_active()?;
         self.chain.apply(ready)?;
         self.catalog.add(&row, &self.chain, block_checksum)?;
         self.prepare_publication(&row, &[])?;
-        write_tail(&self.records, &self.index, &row, &pair)?;
+        write_tail(&self.records, &self.index, &row, &block_rec)?;
         publish(self.path.as_path(), &self.directory, &self.records, &self.index, &row,
                 self.catalog.reader.as_ref())?;
         let published = self.finish_publication(row, &[])?;
+        let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
+        self.undo.prune_before(self.path.as_path(), &self.directory, keep_epoch)?;
         self.checkpoint()?;
         Ok(published)
     }

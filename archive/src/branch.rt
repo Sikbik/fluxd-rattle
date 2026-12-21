@@ -1,8 +1,13 @@
 //! All-or-nothing extension or replacement of an active suffix. Old data is
 //! kept in physical append order. Only CURRENT selects the published head.
-use crate::{Archive, file_len, now_secs, publish, read_pair, replay, sync, write_error, write_tail};
+use crate::{
+    Archive, file_len, now_secs, publish, read_record_span, replay, sync, undostore, write_error,
+};
 use manifest::Receipt;
 use outcome::Error;
+use std::os::unix::fs::FileExt;
+
+const BATCH_WRITE_FLUSH_BYTES: usize = 4_194_304;
 
 pub const MAX_BATCH_BLOCKS: usize = 8_192;
 
@@ -213,18 +218,27 @@ impl Archive {
         }
 
         self.failed = true;
+        self.undo.flush_buffered()?;
         let floor = replay::rewind_to(
-            &self.index, &self.records, &mut self.chain, &mut self.catalog,
-            &self.head, parent_height,
+            self.path.as_path(), &self.index, &self.records, &mut self.chain, &mut self.catalog,
+            &self.head, parent_height, None, false,
         )?;
         let mut logical = floor;
         let mut physical = self.head;
+        let mut records_buf: Vec<u8> = Vec::new();
+        let mut index_buf: Vec<u8> = Vec::new();
+        let mut records_buf_start = physical.end;
+        let mut index_buf_start = physical.index_end()?;
         for i in 0..count {
             *attempted = i.saturating_add(1);
             let raw = if matches!(&checked, Checks::Serial) {
                 match source.block(i) {
                     Ok(bytes) => bytes,
                     Err(err) => {
+                        self.flush_branch_buffers(
+                            &mut records_buf, &mut records_buf_start,
+                            &mut index_buf, &mut index_buf_start,
+                        )?;
                         self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
                         return Err(err);
                     }
@@ -261,28 +275,74 @@ impl Archive {
             let ready = match staged {
                 Ok(next) => next,
                 Err(err) => {
+                    self.flush_branch_buffers(
+                        &mut records_buf, &mut records_buf_start,
+                        &mut index_buf, &mut index_buf_start,
+                    )?;
                     self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
                     return Err(err);
                 }
             };
-            let (row, pair, block_checksum) = replay::on_parent(&physical, &logical, &ready)?;
-            write_tail(&self.records, &self.index, &row, &pair)?;
+            let (row, block_rec, block_checksum) = replay::on_parent(&physical, &logical, &ready)?;
+            let row_bytes = row.encode()?;
+            self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
+            records_buf.try_extend_from_copies(block_rec.as_slice()).map_err(|_| Error::Temporary)?;
+            index_buf.try_extend_from_copies(row_bytes.as_slice()).map_err(|_| Error::Temporary)?;
+            if records_buf.len() >= BATCH_WRITE_FLUSH_BYTES {
+                self.flush_branch_buffers(
+                    &mut records_buf, &mut records_buf_start,
+                    &mut index_buf, &mut index_buf_start,
+                )?;
+            }
             self.chain.apply(ready)?;
             self.catalog.add(&row, &self.chain, block_checksum)?;
             logical = row;
             physical = row;
         }
 
+        self.flush_branch_buffers(
+            &mut records_buf, &mut records_buf_start,
+            &mut index_buf, &mut index_buf_start,
+        )?;
         if !chainwork::cmp_lt(&self.head.work, &logical.work) {
             self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
             return Err(Error::Stale);
         }
+        self.undo.sync_active()?;
         self.check_paths()?;
         self.require_end(&physical)?;
         self.prepare_publication(&physical, &displaced)?;
         publish(self.path.as_path(), &self.directory, &self.records, &self.index, &physical,
                 self.catalog.reader.as_ref())?;
-        self.finish_publication(physical, &displaced)
+        let published = self.finish_publication(physical, &displaced)?;
+        let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
+        self.undo.prune_before(self.path.as_path(), &self.directory, keep_epoch)?;
+        Ok(published)
+    }
+
+    #[unconfined]
+    fn flush_branch_buffers(
+        &mut self,
+        records_buf: &mut Vec<u8>,
+        records_start: &mut u64,
+        index_buf: &mut Vec<u8>,
+        index_start: &mut u64,
+    ) -> Result<(), Error> {
+        if !records_buf.is_empty() {
+            self.records.write_all_at(records_buf.as_slice(), *records_start).map_err(write_error)?;
+            *records_start = records_start
+                .checked_add(records_buf.len() as u64)
+                .ok_or(Error::Limit)?;
+            records_buf.clear();
+        }
+        if !index_buf.is_empty() {
+            self.index.write_all_at(index_buf.as_slice(), *index_start).map_err(write_error)?;
+            *index_start = index_start
+                .checked_add(index_buf.len() as u64)
+                .ok_or(Error::Limit)?;
+            index_buf.clear();
+        }
+        Ok(())
     }
 
     #[unconfined]
@@ -308,15 +368,16 @@ impl Archive {
         &mut self, logical: &Receipt, physical: &Receipt, floor: &Receipt,
         displaced: &[Receipt], now: u64,
     ) -> Result<(), Error> {
+        self.undo.flush_buffered()?;
         let mut row = replay::rewind_to(
-            &self.index, &self.records, &mut self.chain, &mut self.catalog,
-            logical, floor.height,
+            self.path.as_path(), &self.index, &self.records, &mut self.chain, &mut self.catalog,
+            logical, floor.height, None, false,
         )?;
         if row != *floor { return Err(Error::Corrupt); }
         for old in displaced {
             if old.parent != row.sequence { return Err(Error::Corrupt); }
-            let pair = read_pair(&self.records, old)?;
-            let checksum = replay::replay_next(&mut self.chain, old, &pair, now, row.height)
+            let bytes = read_record_span(&self.records, old)?;
+            let checksum = replay::replay_next(&mut self.chain, old, &bytes, now, row.height, None)
                 .map_err(replay::replay_error)?;
             self.catalog.add(old, &self.chain, checksum)?;
             row = *old;
@@ -324,12 +385,14 @@ impl Archive {
         if row != self.head { return Err(Error::Corrupt); }
         self.check_files()?;
         self.require_end(physical)?;
+        self.undo.reset();
         if *physical != self.head {
             self.index.set_len(self.head.index_end()?).map_err(write_error)?;
             sync(&self.index)?;
             self.records.set_len(self.head.end).map_err(write_error)?;
             sync(&self.records)?;
         }
+        undostore::cleanup_uncommitted(self.path.as_path(), &self.directory, &self.head)?;
         self.restore_publication()
     }
 }

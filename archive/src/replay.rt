@@ -21,13 +21,14 @@
 //! - Historical Sprout PHGR parity: Flux `d49ad6279f`
 //!   (`src/zelcash/JoinSplit.cpp:104-140`), strictly enforced by `authbatch`
 //!   and `connect` where modern references skip checkpointed PHGR proofs.
-use crate::{Catalog, read_pair, read_row};
+use crate::{Catalog, read_record_span, read_row, undostore};
 use crate::ActiveChain as Chain;
 use connect::Extension;
 use std::path::RefPath;
 use manifest::Receipt;
 use outcome::Error;
 use std::fs::File;
+use undostore::UndoRing;
 
 /// Maximum contiguous extension blocks retained in one replay pre-authorization
 /// group. Uses the small-body cap under the tighter pair byte budget.
@@ -107,6 +108,7 @@ pub(crate) fn following(
 }
 
 /// Keep the physical append chain and the logical parent chain distinct.
+/// Emits v2 block-only `records.flx` receipts (`split == end`, `records = block_checksum`).
 pub(crate) fn on_parent(
     prev: &Receipt, parent: &Receipt, next: &Extension<'_>,
 ) -> Result<(Receipt, Vec<u8>, [u8; 32]), Error> {
@@ -117,19 +119,17 @@ pub(crate) fn on_parent(
     }
     let sequence = prev.sequence.checked_add(1).ok_or(Error::Limit)?;
     if !manifest::sequence_ok(sequence) { return Err(Error::Limit); }
-    let mut pair = Vec::new();
-    let block_checksum = segment::append_block_indexed(&mut pair, h.height, &h.id, next.raw())?;
-    let split = prev.end.checked_add(pair.len() as u64).ok_or(Error::Limit)?;
-    segment::append_undo(&mut pair, h.height, &h.id, next.undo())?;
-    let end = prev.end.checked_add(pair.len() as u64).ok_or(Error::Limit)?;
+    let mut record = Vec::new();
+    let block_checksum = segment::append_block_indexed(&mut record, h.height, &h.id, next.raw())?;
+    let end = prev.end.checked_add(record.len() as u64).ok_or(Error::Limit)?;
     if end > manifest::FILE_LIMIT { return Err(Error::Limit); }
     let row = Receipt {
-        sequence, parent: parent.sequence, height: h.height, start: prev.end, split, end,
+        sequence, parent: parent.sequence, height: h.height, start: prev.end, split: end, end,
         tip: h.id, work: next.work(), state: next.state(),
-        records: digest::sha256d(&pair), previous: prev.checksum()?,
+        records: block_checksum, previous: prev.checksum()?,
     };
     row.follows(Some(prev))?;
-    Ok((row, pair, block_checksum))
+    Ok((row, record, block_checksum))
 }
 
 /// A wire limit on a committed body means that the body is malformed.
@@ -161,44 +161,89 @@ pub(super) fn replay_error(err: Error) -> Error
 }
 
 #[unconfined]
-fn replay_origin(row: &Receipt, pair: &[u8], scratch: Option<RefPath<'_>>) -> Result<(Chain, [u8; 32]), Error> {
+fn replay_origin(
+    row: &Receipt,
+    bytes: &[u8],
+    scratch: Option<RefPath<'_>>,
+    ring: &mut UndoRing,
+) -> Result<(Chain, [u8; 32]), Error> {
     row.follows(None)?;
-    let (raw, undo, checksum) = row.unpack_indexed(pair)?;
+    let (raw, inline_undo, checksum) = if row.is_block_only() {
+        let (r, cs) = row.unpack_block_only(bytes)?;
+        (r, None, cs)
+    } else {
+        let (r, u, cs) = row.unpack_indexed(bytes)?;
+        (r, Some(u), cs)
+    };
     let ready = connect::origin(raw)?;
-    if ready.ancestor().id != row.tip || ready.work() != row.work
-        || ready.state() != row.state || ready.undo() != undo {
+    if ready.ancestor().id != row.tip || ready.work() != row.work || ready.state() != row.state {
         return Err(Error::Corrupt);
+    }
+    if let Some(undo) = inline_undo {
+        if ready.undo() != undo {
+            return Err(Error::Corrupt);
+        }
+    } else {
+        ring.push(0, row.sequence, ready.undo())?;
     }
     Ok((crate::scratch::start(&ready, scratch)?, checksum))
 }
 
 #[unconfined]
 fn verify_and_apply(
-    chain: &mut Chain, row: &Receipt, ready: Extension<'_>, undo: &[u8],
+    chain: &mut Chain,
+    row: &Receipt,
+    ready: Extension<'_>,
+    inline_undo: Option<&[u8]>,
+    ring: Option<&mut UndoRing>,
 ) -> Result<(), Error> {
     if ready.ancestor().id != row.tip || ready.ancestor().height != row.height
-        || ready.work() != row.work || ready.state() != row.state || ready.undo() != undo {
+        || ready.work() != row.work || ready.state() != row.state {
         return Err(Error::Corrupt);
+    }
+    if let Some(undo) = inline_undo {
+        if ready.undo() != undo {
+            return Err(Error::Corrupt);
+        }
+    } else if let Some(r) = ring {
+        r.push(row.height, row.sequence, ready.undo())?;
     }
     chain.apply(ready)
 }
 
 #[unconfined]
 fn replay_unpacked_serial(
-    chain: &mut Chain, row: &Receipt, raw: &[u8], undo: &[u8], now: u64, active: u32,
+    chain: &mut Chain,
+    row: &Receipt,
+    raw: &[u8],
+    inline_undo: Option<&[u8]>,
+    now: u64,
+    active: u32,
+    ring: Option<&mut UndoRing>,
 ) -> Result<(), Error> {
     let view = block::decode(raw).map_err(decoded_error)?;
     let ready = chain.stage_on_branch(&view, now, active)?;
-    verify_and_apply(chain, row, ready, undo)
+    verify_and_apply(chain, row, ready, inline_undo, ring)
 }
 
 #[unconfined]
 pub(crate) fn replay_next(
-    chain: &mut Chain, row: &Receipt, pair: &[u8], now: u64, active: u32,
+    chain: &mut Chain,
+    row: &Receipt,
+    bytes: &[u8],
+    now: u64,
+    active: u32,
+    ring: Option<&mut UndoRing>,
 ) -> Result<[u8; 32], Error> {
-    let (raw, undo, checksum) = row.unpack_indexed(pair)?;
-    replay_unpacked_serial(chain, row, raw, undo, now, active)?;
-    Ok(checksum)
+    if row.is_block_only() {
+        let (raw, checksum) = row.unpack_block_only(bytes)?;
+        replay_unpacked_serial(chain, row, raw, None, now, active, ring)?;
+        Ok(checksum)
+    } else {
+        let (raw, undo, checksum) = row.unpack_indexed(bytes)?;
+        replay_unpacked_serial(chain, row, raw, Some(undo), now, active, ring)?;
+        Ok(checksum)
+    }
 }
 
 #[unconfined]
@@ -207,15 +252,16 @@ fn replay_authorized_one(
     row: &Receipt,
     checked: &authbatch::Authorized<'_>,
     raw: &[u8],
-    undo: &[u8],
+    inline_undo: Option<&[u8]>,
     now: u64,
     active: u32,
+    ring: Option<&mut UndoRing>,
 ) -> Result<(), Error> {
     if checked.height() != row.height || checked.view().raw() != raw {
         return Err(Error::Corrupt);
     }
     let ready = chain.stage_authorized(checked, now, active)?;
-    verify_and_apply(chain, row, ready, undo)
+    verify_and_apply(chain, row, ready, inline_undo, ring)
 }
 
 #[derive(Drop)]
@@ -224,6 +270,7 @@ struct StagedRow {
     pair: Vec<u8>,
     raw_start: usize,
     raw_end: usize,
+    has_undo: bool,
     undo_start: usize,
     undo_end: usize,
     checksum: [u8; 32],
@@ -234,8 +281,12 @@ impl StagedRow {
         self.pair.as_slice().get(self.raw_start..self.raw_end).ok_or(Error::Corrupt)
     }
 
-    fn undo(&self) -> Result<&[u8], Error> {
-        self.pair.as_slice().get(self.undo_start..self.undo_end).ok_or(Error::Corrupt)
+    fn undo(&self) -> Result<Option<&[u8]>, Error> {
+        if !self.has_undo {
+            return Ok(None);
+        }
+        let slice = self.pair.as_slice().get(self.undo_start..self.undo_end).ok_or(Error::Corrupt)?;
+        Ok(Some(slice))
     }
 }
 
@@ -247,11 +298,33 @@ struct GatheredGroup {
 }
 
 fn receipt_pair_bytes(row: &Receipt) -> Result<usize, Error> {
-    if !manifest::extent_ok(row.start, row.split, row.end) {
+    if !manifest::receipt_extent_ok(row.start, row.split, row.end) {
         return Err(Error::Corrupt);
     }
     let size = row.end.checked_sub(row.start).ok_or(Error::Corrupt)?;
     usize::try_from(size).map_err(|_| Error::Corrupt)
+}
+
+fn build_staged_block_only_from_slice(
+    row: &Receipt,
+    record: &[u8],
+    raw: &[u8],
+    checksum: [u8; 32],
+) -> Result<(usize, usize, bool, usize, usize, [u8; 32]), Error> {
+    let block_span = row.split.checked_sub(row.start).ok_or(Error::Corrupt)?;
+    let block_len = usize::try_from(block_span).map_err(|_| Error::Corrupt)?;
+    if !row.is_block_only() || record.len() != block_len {
+        return Err(Error::Corrupt);
+    }
+    let raw_end = block_len.checked_sub(segment::CHECKSUM_BYTES).ok_or(Error::Corrupt)?;
+    let raw_start = raw_end.checked_sub(raw.len()).ok_or(Error::Corrupt)?;
+    let Some(checked_raw) = record.get(raw_start..raw_end) else {
+        return Err(Error::Corrupt);
+    };
+    if raw_start < segment::HEADER_FIXED_BYTES || checked_raw != raw {
+        return Err(Error::Corrupt);
+    }
+    Ok((raw_start, raw_end, false, 0, 0, checksum))
 }
 
 fn build_staged_from_slices(
@@ -260,7 +333,7 @@ fn build_staged_from_slices(
     raw: &[u8],
     undo: &[u8],
     checksum: [u8; 32],
-) -> Result<(usize, usize, usize, usize, [u8; 32]), Error> {
+) -> Result<(usize, usize, bool, usize, usize, [u8; 32]), Error> {
     let block_span = row.split.checked_sub(row.start).ok_or(Error::Corrupt)?;
     let block_len = usize::try_from(block_span).map_err(|_| Error::Corrupt)?;
     let raw_end = block_len.checked_sub(segment::CHECKSUM_BYTES).ok_or(Error::Corrupt)?;
@@ -283,15 +356,18 @@ fn build_staged_from_slices(
     {
         return Err(Error::Corrupt);
     }
-    Ok((raw_start, raw_end, undo_start, undo_end, checksum))
+    Ok((raw_start, raw_end, true, undo_start, undo_end, checksum))
 }
 
 fn unpack_staged(row: Receipt, pair: Vec<u8>) -> Result<StagedRow, Error> {
-    let (raw_start, raw_end, undo_start, undo_end, checksum) = {
+    let (raw_start, raw_end, has_undo, undo_start, undo_end, checksum) = if row.is_block_only() {
+        let (raw, checksum) = row.unpack_block_only(pair.as_slice())?;
+        build_staged_block_only_from_slice(&row, pair.as_slice(), raw, checksum)?
+    } else {
         let (raw, undo, checksum) = row.unpack_indexed(pair.as_slice())?;
         build_staged_from_slices(&row, pair.as_slice(), raw, undo, checksum)?
     };
-    Ok(StagedRow { row, pair, raw_start, raw_end, undo_start, undo_end, checksum })
+    Ok(StagedRow { row, pair, raw_start, raw_end, has_undo, undo_start, undo_end, checksum })
 }
 
 /// A reversal can resolve only the specific active prefix below the tip.
@@ -311,8 +387,14 @@ impl<'a> undoref::CoinSource for Parents<'a> {
     fn ancestor_block(&self, height: u32) -> Result<undoref::AncestorBlock, Error> {
         if height > self.height { return Err(Error::Incomplete); }
         let row = self.catalog.lookup(self.index, height)?;
-        let pair = read_pair(self.records, &row)?;
-        let (raw, _) = row.unpack(&pair)?;
+        let span = read_record_span(self.records, &row)?;
+        let raw = if row.is_block_only() {
+            let (raw, _) = row.unpack_block_only(&span)?;
+            raw
+        } else {
+            let (raw, _) = row.unpack(&span)?;
+            raw
+        };
         let mut bytes = Vec::new();
         bytes.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
         Ok(undoref::AncestorBlock { height, block_id: row.tip, raw: bytes })
@@ -328,8 +410,15 @@ pub(super) fn bound(chain: &Chain, row: &Receipt) -> bool {
 /// after the first disconnect requires replay before further use.
 #[unconfined]
 pub(crate) fn rewind_to(
-    index: &File, records: &File, chain: &mut Chain, catalog: &mut Catalog,
-    current: &Receipt, height: u32,
+    dir: RefPath<'_>,
+    index: &File,
+    records: &File,
+    chain: &mut Chain,
+    catalog: &mut Catalog,
+    current: &Receipt,
+    height: u32,
+    mut ring: Option<&mut UndoRing>,
+    allow_pruned_stale: bool,
 ) -> Result<Receipt, Error> {
     // The caller checks reorg depth before leaving a published branch.
     // An abandoned, unpublished batch may need to undo its entire suffix.
@@ -342,10 +431,19 @@ pub(crate) fn rewind_to(
         let prior = row.height.checked_sub(1).ok_or(Error::Corrupt)?;
         let parent = catalog.lookup(index, prior)?;
         if row.parent != parent.sequence { return Err(Error::Corrupt); }
-        let pair = read_pair(records, &row)?;
-        let (_, undo) = row.unpack(&pair)?;
+        let undo_owned: Vec<u8> = if row.has_inline_undo() {
+            let pair = read_record_span(records, &row)?;
+            let (_, undo) = row.unpack(&pair)?;
+            let mut copy = Vec::new();
+            copy.try_extend_from_copies(undo).map_err(|_| Error::Temporary)?;
+            copy
+        } else if let Some(from_ring) = ring.as_mut().and_then(|r| r.pop_if_seq(row.sequence)) {
+            from_ring
+        } else {
+            undostore::read_undo_record(dir, &row, allow_pruned_stale)?
+        };
         let source = Parents { index, records, catalog, height: prior };
-        chain.rewind(undo, &parent.state, &parent.work, &source)
+        chain.rewind(undo_owned.as_slice(), &parent.state, &parent.work, &source)
             .map_err(replay_error)?;
         if !bound(chain, &parent) { return Err(Error::Corrupt); }
         catalog.pop_tip(&row)?;
@@ -357,6 +455,7 @@ pub(crate) fn rewind_to(
 
 #[unconfined]
 fn replay_serial_row(
+    dir: RefPath<'_>,
     index: &File,
     records: &File,
     chain: &mut Chain,
@@ -366,6 +465,8 @@ fn replay_serial_row(
     displaced: &mut Option<Receipt>,
     seq: u64,
     now: u64,
+    ring: &mut UndoRing,
+    allow_pruned_stale: bool,
 ) -> Result<(), Error> {
     let next = read_row(index, manifest::row_offset(seq)?)?;
     if next.end > head.end { return Err(Error::Corrupt); }
@@ -376,13 +477,15 @@ fn replay_serial_row(
         if height >= row.height || !params::parent_within_window(row.height, height) {
             return Err(Error::Corrupt);
         }
-        let parent = rewind_to(index, records, chain, catalog, row, height)?;
+        let parent = rewind_to(
+            dir, index, records, chain, catalog, row, height, Some(ring), allow_pruned_stale,
+        )?;
         if parent.sequence != next.parent { return Err(Error::Corrupt); }
         *displaced = Some(*row);
     }
     let active = match *displaced { Some(old) => old.height, None => row.height };
-    let pair = read_pair(records, &next)?;
-    let checksum = replay_next(chain, &next, &pair, now, active)?;
+    let span = read_record_span(records, &next)?;
+    let checksum = replay_next(chain, &next, &span, now, active, Some(ring))?;
     if let Some(old) = *displaced {
         if chainwork::cmp_lt(&old.work, &chain.work()) { *displaced = None; }
     }
@@ -549,7 +652,7 @@ fn read_range(records: &File, pending: &mut [PendingRow], depth: u8) {
         let mut had_read_err = false;
         let mut read_errs: [Option<Error>; 8] = [None; 8];
         for l in 0usize..8 {
-            match read_pair(records, &pending[base + l].row) {
+            match read_record_span(records, &pending[base + l].row) {
                 Ok(pair) => {
                     pairs[l] = Some(pair);
                 }
@@ -573,7 +676,7 @@ fn read_range(records: &File, pending: &mut [PendingRow], depth: u8) {
         else {
             continue;
         };
-        let batch_meta: Option<[(usize, usize, usize, usize, [u8; 32]); 8]> = {
+        let batch_meta: Option<[(usize, usize, bool, usize, usize, [u8; 32]); 8]> = {
             let rows = [
                 &pending[base].row,
                 &pending[base + 1].row,
@@ -594,37 +697,62 @@ fn read_range(records: &File, pending: &mut [PendingRow], depth: u8) {
                 p6.as_slice(),
                 p7.as_slice(),
             ];
-            match Receipt::unpack_indexed_8(rows, slices) {
-                Some(unpacked) => {
-                    let mut meta = [(0usize, 0usize, 0usize, 0usize, [0u8; 32]); 8];
-                    let mut ok = true;
-                    for l in 0usize..8 {
-                        let (raw, undo, checksum) = unpacked[l];
-                        match build_staged_from_slices(rows[l], slices[l], raw, undo, checksum) {
-                            Ok(m) => {
-                                meta[l] = m;
-                            }
-                            Err(_) => {
-                                ok = false;
-                                break;
+            let mut all_v2 = true;
+            let mut all_v1 = true;
+            for l in 0usize..8 {
+                if rows[l].is_block_only() {
+                    all_v1 = false;
+                } else {
+                    all_v2 = false;
+                }
+            }
+            if all_v2 {
+                match Receipt::unpack_block_only_8(rows, slices) {
+                    Some(unpacked) => {
+                        let mut meta = [(0usize, 0usize, false, 0usize, 0usize, [0u8; 32]); 8];
+                        let mut ok = true;
+                        for l in 0usize..8 {
+                            let (raw, checksum) = unpacked[l];
+                            match build_staged_block_only_from_slice(rows[l], slices[l], raw, checksum) {
+                                Ok(m) => { meta[l] = m; }
+                                Err(_) => { ok = false; break; }
                             }
                         }
+                        if ok { Some(meta) } else { None }
                     }
-                    if ok { Some(meta) } else { None }
+                    None => None,
                 }
-                None => None,
+            } else if all_v1 {
+                match Receipt::unpack_indexed_8(rows, slices) {
+                    Some(unpacked) => {
+                        let mut meta = [(0usize, 0usize, false, 0usize, 0usize, [0u8; 32]); 8];
+                        let mut ok = true;
+                        for l in 0usize..8 {
+                            let (raw, undo, checksum) = unpacked[l];
+                            match build_staged_from_slices(rows[l], slices[l], raw, undo, checksum) {
+                                Ok(m) => { meta[l] = m; }
+                                Err(_) => { ok = false; break; }
+                            }
+                        }
+                        if ok { Some(meta) } else { None }
+                    }
+                    None => None,
+                }
+            } else {
+                None
             }
         };
         let mut owned = [Some(p0), Some(p1), Some(p2), Some(p3), Some(p4), Some(p5), Some(p6), Some(p7)];
         if let Some(meta) = batch_meta {
             for l in 0usize..8 {
                 if let Some(pair) = owned[l].take() {
-                    let (raw_start, raw_end, undo_start, undo_end, checksum) = meta[l];
+                    let (raw_start, raw_end, has_undo, undo_start, undo_end, checksum) = meta[l];
                     pending[base + l].checked = Ok(StagedRow {
                         row: pending[base + l].row,
                         pair,
                         raw_start,
                         raw_end,
+                        has_undo,
                         undo_start,
                         undo_end,
                         checksum,
@@ -641,7 +769,7 @@ fn read_range(records: &File, pending: &mut [PendingRow], depth: u8) {
     }
     let tail_start = chunks * 8;
     for idx in tail_start..pending.len() {
-        pending[idx].checked = match read_pair(records, &pending[idx].row) {
+        pending[idx].checked = match read_record_span(records, &pending[idx].row) {
             Ok(pair) => unpack_staged(pending[idx].row, pair),
             Err(err) => Err(err),
         };
@@ -722,6 +850,7 @@ fn replay_staged_serial(
     row: &mut Receipt,
     group: &[StagedRow],
     now: u64,
+    ring: &mut UndoRing,
 ) -> Result<(), Error> {
     for item in group {
         if !adjacent(item.row.parent, item.row.height, row.height, item.row.sequence, row.sequence) {
@@ -729,7 +858,7 @@ fn replay_staged_serial(
         }
         let raw = item.raw()?;
         let undo = item.undo()?;
-        replay_unpacked_serial(chain, &item.row, raw, undo, now, row.height)?;
+        replay_unpacked_serial(chain, &item.row, raw, undo, now, row.height, Some(ring))?;
         catalog.add(&item.row, chain, item.checksum)?;
         *row = item.row;
     }
@@ -744,9 +873,10 @@ fn replay_staged_group(
     group: &[StagedRow],
     retained_bytes: usize,
     now: u64,
+    ring: &mut UndoRing,
 ) -> Result<(), Error> {
     if !replay_group_ready(false, group.len(), retained_bytes) {
-        return replay_staged_serial(chain, catalog, row, group, now);
+        return replay_staged_serial(chain, catalog, row, group, now, ring);
     }
     let first = group.first().ok_or(Error::Corrupt)?;
     if !adjacent(first.row.parent, first.row.height, row.height, first.row.sequence, row.sequence) {
@@ -779,11 +909,11 @@ fn replay_staged_group(
             Ok(work) => work.run(|| {
                 for (i, item) in group.iter().enumerate() {
                     match work.get(i) {
-                        Ok(auth) => apply_checked_row(chain, catalog, row, item, auth, now)?,
+                        Ok(auth) => apply_checked_row(chain, catalog, row, item, auth, now, ring)?,
                         Err(err) => {
                             if !replay_batch_fallback(err) { return Err(err); }
                             let tail = group.get(i..).ok_or(Error::Corrupt)?;
-                            replay_staged_serial(chain, catalog, row, tail, now)?;
+                            replay_staged_serial(chain, catalog, row, tail, now, ring)?;
                             return Err(segment::classify_committed_error(err));
                         }
                     }
@@ -801,14 +931,14 @@ fn replay_staged_group(
         }
         Err(err) => {
             if !replay_batch_fallback(err) { return Err(err); }
-            replay_staged_serial(chain, catalog, row, group, now)?;
+            replay_staged_serial(chain, catalog, row, group, now, ring)?;
             return Err(segment::classify_committed_error(err));
         }
     };
     for i in 0usize..group.len() {
         let item = group.get(i).ok_or(Error::Corrupt)?;
         let auth = checked.as_slice().get(i).ok_or(Error::Corrupt)?;
-        apply_checked_row(chain, catalog, row, item, auth, now)?;
+        apply_checked_row(chain, catalog, row, item, auth, now, ring)?;
     }
     Ok(())
 }
@@ -816,12 +946,12 @@ fn replay_staged_group(
 #[unconfined]
 fn apply_checked_row(
     chain: &mut Chain, catalog: &mut Catalog, row: &mut Receipt,
-    item: &StagedRow, auth: &authbatch::Authorized<'_>, now: u64,
+    item: &StagedRow, auth: &authbatch::Authorized<'_>, now: u64, ring: &mut UndoRing,
 ) -> Result<(), Error> {
     if !adjacent(item.row.parent, item.row.height, row.height, item.row.sequence, row.sequence) {
         return Err(Error::Corrupt);
     }
-    replay_authorized_one(chain, &item.row, auth, item.raw()?, item.undo()?, now, row.height)?;
+    replay_authorized_one(chain, &item.row, auth, item.raw()?, item.undo()?, now, row.height, Some(ring))?;
     catalog.add(&item.row, chain, item.checksum)?;
     *row = item.row;
     Ok(())
@@ -829,6 +959,7 @@ fn apply_checked_row(
 
 #[unconfined]
 pub(crate) fn replay_tail(
+    dir: RefPath<'_>,
     index: &File,
     records: &File,
     head: &Receipt,
@@ -836,7 +967,9 @@ pub(crate) fn replay_tail(
     chain: &mut Chain,
     catalog: &mut Catalog,
     now: u64,
-) -> Result<bool, Error> {
+    allow_pruned_stale: bool,
+) -> Result<(bool, UndoRing), Error> {
+    let mut ring = UndoRing::new();
     let mut row = start_row;
     let mut displaced: Option<Receipt> = None;
     let mut saw_reorg = false;
@@ -846,7 +979,8 @@ pub(crate) fn replay_tail(
         if seq > head.sequence { break; }
         if displaced.is_some() || seq == head.sequence {
             replay_serial_row(
-                index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
+                dir, index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
+                &mut ring, allow_pruned_stale,
             )?;
             if displaced.is_some() { saw_reorg = true; }
             seq = seq.checked_add(1).ok_or(Error::Corrupt)?;
@@ -855,7 +989,8 @@ pub(crate) fn replay_tail(
         let gathered = gather_extension_group(index, records, head, &row, seq)?;
         if gathered.items.is_empty() {
             replay_serial_row(
-                index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
+                dir, index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
+                &mut ring, allow_pruned_stale,
             )?;
             if displaced.is_some() { saw_reorg = true; }
             seq = seq.checked_add(1).ok_or(Error::Corrupt)?;
@@ -865,7 +1000,7 @@ pub(crate) fn replay_tail(
                 .ok_or(Error::Corrupt)?;
             replay_staged_group(
                 chain, catalog, &mut row,
-                gathered.items.as_slice(), gathered.retained_bytes, now,
+                gathered.items.as_slice(), gathered.retained_bytes, now, &mut ring,
             )?;
             if row.sequence != expected_last { return Err(Error::Corrupt); }
             if let Some(err) = gathered.pending_error { return Err(err); }
@@ -873,19 +1008,32 @@ pub(crate) fn replay_tail(
         }
     }
     if displaced.is_some() || row != *head { return Err(Error::Corrupt); }
-    Ok(saw_reorg)
+    Ok((saw_reorg, ring))
 }
 
 #[unconfined]
 pub(crate) fn rebuild(
-    index: &File, records: &File, head: &Receipt, now: u64, scratch: Option<RefPath<'_>>,
-) -> Result<(Chain, Catalog), Error> {
+    dir: RefPath<'_>,
+    index: &File,
+    records: &File,
+    head: &Receipt,
+    now: u64,
+    scratch: Option<RefPath<'_>>,
+) -> Result<(Chain, Catalog, UndoRing), Error> {
     let row = read_row(index, 0)?;
-    let (mut chain, checksum) = replay_origin(&row, &read_pair(records, &row)?, scratch)?;
+    let mut origin_ring = UndoRing::new();
+    let (mut chain, checksum) = replay_origin(
+        &row, &read_record_span(records, &row)?, scratch, &mut origin_ring,
+    )?;
     let mut catalog = Catalog::new();
     catalog.add(&row, &chain, checksum)?;
-    let _ = replay_tail(index, records, head, row, &mut chain, &mut catalog, now)?;
-    Ok((chain, catalog))
+    let (_, mut ring) = replay_tail(
+        dir, index, records, head, row, &mut chain, &mut catalog, now, false,
+    )?;
+    if head.sequence == 1 {
+        ring = origin_ring;
+    }
+    Ok((chain, catalog, ring))
 }
 
 #[cfg(test)]
@@ -1210,7 +1358,9 @@ mod tests {
         assert_eq!(gathered.items.get(0).unwrap().raw().unwrap(), first.as_slice());
         assert_eq!(gathered.items.get(1).unwrap().raw().unwrap(), second.as_slice());
 
-        let (chain, catalog) = rebuild(&store.index, &store.records, &head, now_secs().unwrap(), None).unwrap();
+        let (chain, catalog, _ring) = rebuild(
+            dir.as_path(), &store.index, &store.records, &head, now_secs().unwrap(), None,
+        ).unwrap();
         assert_eq!(chain.tip().height, 2);
         assert_eq!(chain.tip().id, head.tip);
         assert_eq!(chain.work(), head.work);
@@ -1264,9 +1414,14 @@ mod tests {
         let now = now_secs().unwrap();
         // Ending at seq 3 still leaves seq 2 displaced (equal work), so strict
         // terminal work must reject it as Corrupt.
-        assert!(matches!(rebuild(&store.index, &store.records, &reorg_row, now, None), Err(Error::Corrupt)));
+        assert!(matches!(
+            rebuild(dir.as_path(), &store.index, &store.records, &reorg_row, now, None),
+            Err(Error::Corrupt),
+        ));
 
-        let (chain, catalog) = rebuild(&store.index, &store.records, &head, now, None).unwrap();
+        let (chain, catalog, _ring) = rebuild(
+            dir.as_path(), &store.index, &store.records, &head, now, None,
+        ).unwrap();
         assert_eq!(chain.tip().height, 2);
         assert_eq!(chain.work(), head.work);
         assert_eq!(chain.state(), head.state);
@@ -1288,13 +1443,14 @@ mod tests {
         let head = store.append(&block::decode(&second).unwrap()).unwrap();
         let now = now_secs().unwrap();
 
-        let genesis_pair = read_pair(&store.records, &genesis_row).unwrap();
-        let (mut chain, genesis_checksum) = replay_origin(&genesis_row, &genesis_pair, None).unwrap();
+        let genesis_span = read_record_span(&store.records, &genesis_row).unwrap();
+        let mut ring = UndoRing::new();
+        let (mut chain, genesis_checksum) = replay_origin(&genesis_row, &genesis_span, None, &mut ring).unwrap();
         let mut catalog = Catalog::new();
         catalog.add(&genesis_row, &chain, genesis_checksum).unwrap();
         let mut tip = genesis_row;
 
-        // 1. Tampered undo byte on row 1 while raw blocks remain valid:
+        // 1. Tampered inline undo byte on row 1 (v1 inline undo check) while raw blocks remain valid:
         // authorize_replay succeeds, and stage_authorized + verify_and_apply must
         // still catch the exact undo mismatch before advancing the tip.
         let mut bad_undo = gather_extension_group(
@@ -1302,14 +1458,17 @@ mod tests {
         ).unwrap();
         {
             let item = bad_undo.items.get_mut(0).unwrap();
-            assert!(item.undo_start < item.undo_end);
-            let undo_pos = item.undo_start;
-            *item.pair.get_mut(undo_pos).unwrap() ^= 1;
+            let bogus_start = item.pair.len();
+            item.pair.push(0xfe);
+            let bogus_end = item.pair.len();
+            item.has_undo = true;
+            item.undo_start = bogus_start;
+            item.undo_end = bogus_end;
         }
         assert_eq!(
             replay_staged_group(
                 &mut chain, &mut catalog, &mut tip,
-                bad_undo.items.as_slice(), bad_undo.retained_bytes, now,
+                bad_undo.items.as_slice(), bad_undo.retained_bytes, now, &mut ring,
             ),
             Err(Error::Corrupt),
         );
@@ -1334,6 +1493,7 @@ mod tests {
                 row1_seal_and_row2_trunc.items.as_slice(),
                 row1_seal_and_row2_trunc.retained_bytes,
                 now,
+                &mut ring,
             ),
             Err(Error::Corrupt),
         );
@@ -1353,14 +1513,14 @@ mod tests {
         assert_eq!(
             replay_staged_group(
                 &mut chain, &mut catalog, &mut tip,
-                row2_trunc.items.as_slice(), row2_trunc.retained_bytes, now,
+                row2_trunc.items.as_slice(), row2_trunc.retained_bytes, now, &mut ring,
             ),
             Err(Error::Incomplete),
         );
         assert_eq!(chain.tip().height, 1);
         assert_eq!(tip, row1);
 
-        // 4. Damaged on-disk pair on row 2 stops gathering after row 1 and fails
+        // 4. Damaged on-disk record on row 2 stops gathering after row 1 and fails
         // rebuild with Corrupt.
         let mut byte = [0u8; 1];
         store.records.read_exact_at(&mut byte, head.start).unwrap();
@@ -1371,6 +1531,9 @@ mod tests {
         ).unwrap();
         assert_eq!(partial.items.len(), 1);
         assert_eq!(partial.pending_error, Some(Error::Corrupt));
-        assert!(matches!(rebuild(&store.index, &store.records, &head, now, None), Err(Error::Corrupt)));
+        assert!(matches!(
+            rebuild(dir.as_path(), &store.index, &store.records, &head, now, None),
+            Err(Error::Corrupt),
+        ));
     }
 }
