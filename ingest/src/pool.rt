@@ -5,19 +5,25 @@ use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elap
                     epoch, local_link, progress_deadline};
 use crate::outbound::{Dialer, PeerSource};
 use crate::replacement::{Replacement, Step, replacement_required};
+use crate::trail::{Guide, Trail};
 use archive::Archive;
+use authbatch::Lanes;
 use manifest::Receipt;
 use outcome::Error;
 use std::path::{PathBuf, RefPath};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_LINKS: usize = 16;
+const MAX_HELPERS: usize = 30;
 const PUBLICATION_BLOCKS: usize = 32;
 pub(super) const PUBLICATION_BYTES: usize = archive::DOWNLOAD_BYTES;
 const POLL_MS: u32 = 5;
 pub(super) const READ_SLICE_MS: u64 = 40;
 const HEADER_WAIT_MS: u64 = 5_000;
+/// Hints without a publication for this long are given up.
+const HINT_WAIT_MS: u64 = 12_000;
 const HEADER_PIPELINE_TARGET: usize = 1_536;
 pub(super) const MAX_FRAMES_PER_PEER_ROUND: usize = 64;
 const CHECKPOINT_INTERVAL_BLOCKS: u32 = 65_536;
@@ -52,6 +58,16 @@ impl SyncReport {
             compact_requested: 0, compact_prefilled: 0, compact_followups: 0, compact_fallbacks: 0,
         }
     }
+}
+
+/// Leave one processor to the writer and one to the network thread.
+#[total]
+fn helper_count(cpus: usize) -> usize
+    ensures { result ≡ specs.helper_count cpus }
+    ensures { result ≤ 30 }
+{
+    let spare = cpus.saturating_sub(2);
+    if spare > MAX_HELPERS { MAX_HELPERS } else { spare }
 }
 
 #[total]
@@ -107,6 +123,20 @@ fn wide_publish_window(replace: bool, routing: bool, extends_tip: bool, next: u3
     ensures { result ≡ specs.wide_publish_window replace routing extends_tip next }
 {
     wide_pow_window(replace, routing, next) || wide_pon_window(replace, routing, extends_tip, next)
+}
+
+/// How many blocks one publication may cover once their bodies are here. A
+/// long group never crosses the activation of PoN, like a wide one.
+#[total]
+fn publication_blocks(wide: bool, next: u32) -> usize
+    ensures { result ≡ specs.publication_blocks wide next }
+    ensures { 32 < result → wide ≡ true }
+    ensures { 512 < result → (next + 2047 < 2020000) ⊎ (2020000 < next) }
+{
+    if !wide { return PUBLICATION_BLOCKS; }
+    let clear = next < params::PON_HEIGHT - (archive::AHEAD_BLOCKS - 1) as u32
+        || next > params::PON_HEIGHT;
+    if clear { archive::AHEAD_BLOCKS } else { archive::DOWNLOAD_BLOCKS }
 }
 
 /// At most one full PoW header reply per publication. Stop waiting
@@ -194,7 +224,7 @@ pub(super) fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bo
 #[never_panics]
 pub(super) struct Pool {
     path: PathBuf,
-    replacement: Option<Replacement>,
+    pub(super) replacement: Option<Replacement>,
     saved_through: Option<u32>,
     pub(super) peers: Vec<Link>,
     pub(super) dialer: Option<Dialer>,
@@ -202,9 +232,12 @@ pub(super) struct Pool {
     pub(super) cursor: usize,
     started: Instant,
     local_ms: u64,
+    /// The part of the current local work during which peers were served.
+    pub(super) served_ms: u64,
     last_progress: u64,
     pub(super) report: SyncReport,
     pub(super) last_error: Error,
+    pub(super) guide: Option<Guide>,
 }
 
 impl Pool {
@@ -215,7 +248,9 @@ impl Pool {
 
     #[unconfined]
     fn account_local(&mut self, start: Instant) -> Result<(), Error> {
-        self.local_ms = self.local_ms.saturating_add(elapsed_ms(start)?);
+        let served = std::mem::replace(&mut self.served_ms, 0);
+        let unserved = elapsed_ms(start)?.saturating_sub(served);
+        self.local_ms = self.local_ms.saturating_add(unserved);
         Ok(())
     }
 
@@ -294,7 +329,7 @@ impl Pool {
                 }
             }
         }
-        if self.peers.is_empty() { return Ok(()); }
+        if self.peers.is_empty() || self.trail_leads(download) { return Ok(()); }
         let mut selected = None;
         if download.stats().tracked_blocks > 0 {
             let frontier = match &download.routing {
@@ -766,8 +801,9 @@ impl Pool {
         let result = if replace {
             self.replace(download, store)
         } else {
-            let count = if wide { archive::DOWNLOAD_BLOCKS } else { PUBLICATION_BLOCKS };
-            self.commit_overlapped(download, store, count, PUBLICATION_BYTES)
+            let count = publication_blocks(wide, next);
+            let bytes = if count > archive::DOWNLOAD_BLOCKS { archive::AHEAD_BYTES } else { PUBLICATION_BYTES };
+            self.commit_overlapped(download, store, count, bytes)
         };
         self.account_local(start)?;
         match result {
@@ -812,10 +848,12 @@ impl Pool {
 
     #[unconfined]
     fn drive<O: Observer>(
-        &mut self, store: &mut Archive, target: u32, observer: &O, cancelled: &AtomicBool,
+        &mut self, store: &mut Archive, lanes: &Arc<Lanes>, target: u32, observer: &O,
+        cancelled: &AtomicBool,
     ) -> Result<SyncReport, Error> {
         let mut download = Download::resume(store, archive_config())?;
         download.target = target;
+        download.lanes = lanes.clone();
         self.attach_from(&mut download, 0)?;
         let mut frames = 0usize;
         let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
@@ -868,6 +906,7 @@ impl Pool {
             let now = self.ticks()?;
             let expired = download.expire(now);
             self.report.requeued = self.report.requeued.saturating_add(expired as u64);
+            self.tend_trail(&mut download)?;
             let stats = download.stats();
             let idle = stats.in_flight_blocks == 0 && stats.pending_blocks == 0;
             let pressure = self.pressure(&download, now);
@@ -878,7 +917,9 @@ impl Pool {
                 self.maybe_pipeline_headers(&mut download, store, target)?;
                 continue;
             }
-            if now.saturating_sub(self.last_progress) >= PROGRESS_MS { return Err(Error::Temporary); }
+            let quiet = now.saturating_sub(self.last_progress);
+            if quiet >= PROGRESS_MS { return Err(Error::Temporary); }
+            if quiet >= HINT_WAIT_MS && self.leave_trail(&mut download)? { continue; }
             if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
             if pressure { self.relieve(&mut download, now)?; }
             if self.peers.is_empty() {
@@ -904,7 +945,9 @@ impl Pool {
                     // cool down, continue polling and enforce progress time.
                     if download.queue.frontier_retry_at(now).is_none() {
                         if self.refresh(&mut download)? { continue; }
-                        if self.try_alternate(&mut download, now)? { continue; }
+                        if self.leave_trail(&mut download)? || self.try_alternate(&mut download, now)? {
+                            continue;
+                        }
                         return Err(self.last_error);
                     }
                 }
@@ -974,6 +1017,31 @@ impl SyncSession {
         self.run_controlled(observer, &AtomicBool::new(false))
     }
 
+    /// Helpers check bodies as they arrive and stop when the driver returns.
+    /// The writer checks every body that no helper has started, so a thread
+    /// that cannot start costs time and nothing else.
+    #[unconfined]
+    fn drive_with_helpers<O: Observer>(
+        &mut self, observer: &O, cancelled: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        let helpers = helper_count(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let lanes = Arc::new(Lanes::new(helpers));
+        let checker = self.store.active()?.checker()?;
+        let trail = Arc::new(Trail::new());
+        std::thread::scope(|scope| {
+            for _ in 0..helpers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || lanes.work(&checker));
+            }
+            let scouting = std::thread::Builder::new().spawn_scoped(scope, || trail.scout()).is_ok();
+            self.pool.guide = if scouting { Some(Guide::new(trail.clone())) } else { None };
+            let result = self.pool.drive(&mut self.store, &lanes, self.target, observer, cancelled);
+            self.pool.guide = None;
+            trail.close();
+            lanes.close();
+            result
+        })
+    }
+
     /// Cancellation is observed between publication attempts only. Retain
     /// the archive for the caller's final integrity check after readers exit.
     #[unconfined]
@@ -987,7 +1055,7 @@ impl SyncSession {
             self.store.checkpoint()?;
             Ok(self.pool.report)
         } else {
-            match self.pool.drive(&mut self.store, self.target, observer, cancelled) {
+            match self.drive_with_helpers(observer, cancelled) {
                 Ok(report) => {
                     self.store.checkpoint()?;
                     Ok(report)
@@ -1244,7 +1312,7 @@ fn prepare(
     let pool = Pool {
         path: path.to_path_buf(), replacement: None, saved_through: None,
         peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
-        last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
+        last_progress: 0, local_ms: 0, served_ms: 0, last_error: Error::Incomplete, guide: None,
     };
     Ok(SyncSession { store, pool, target })
 }

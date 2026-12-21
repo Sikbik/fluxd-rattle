@@ -1,13 +1,17 @@
 //! All-or-nothing extension or replacement of an active suffix. Old data is
 //! kept in physical append order. Only CURRENT selects the published head.
+use crate::catalog::Entry;
+use crate::scribe::{Desk, Draft, Scribe, Tail, Written};
 use crate::{
-    Archive, file_len, now_secs, publish, read_record_span, replay, sync, undostore, write_error,
+    ActiveChain, Archive, discard_prepared, file_len, now_secs, publish, read_record_span, replace_head, replay,
+    sync, undostore, write_error,
 };
+use authbatch::{Check, Checker, Debts, Lanes, Settled, Ticket};
+use connect::Owed;
 use manifest::Receipt;
 use outcome::Error;
 use std::os::unix::fs::FileExt;
-
-const BATCH_WRITE_FLUSH_BYTES: usize = 4_194_304;
+use std::sync::Arc;
 
 pub const MAX_BATCH_BLOCKS: usize = 8_192;
 
@@ -15,6 +19,11 @@ pub const MAX_BATCH_BLOCKS: usize = 8_192;
 /// The writer consumes body checks in the same order as the headers.
 pub const DOWNLOAD_BLOCKS: usize = authbatch::MAX_SMALL_BLOCKS;
 pub const DOWNLOAD_BYTES: usize = authbatch::MAX_SMALL_BYTES;
+
+/// A long straight extension shares one set of barriers among more blocks.
+/// Records and undo data go to the files while it is still being validated.
+pub const AHEAD_BLOCKS: usize = 2_048;
+pub const AHEAD_BYTES: usize = 33_554_432;
 
 #[total]
 fn coalesce(count: usize, bytes: usize) -> bool
@@ -50,12 +59,99 @@ enum Checks<'w, 'a> {
     Serial,
     Batch(&'w [authbatch::Authorized<'a>]),
     Stream(&'w authbatch::Pipeline<'w, 'a>),
+    Ahead(Ahead<'w>),
+}
+
+/// Bodies that helpers may have checked already. `write_ahead` tries them
+/// first: it leaves every check that no later block can observe to other
+/// threads, and publishes only after all of them succeeded. If that fails in
+/// any way, `write_branch` repeats every block in strict order and alone
+/// decides which block is at fault, and why.
+#[derive(Clone, Copy)]
+pub(super) struct Ahead<'w> {
+    pub(super) lanes: &'w Lanes,
+    pub(super) checker: &'w Arc<Checker>,
+    pub(super) tickets: &'w [Arc<Ticket>],
+    /// The first try rejected a block, so the strict one must do the same.
+    pub(super) rejected: bool,
+    /// What one more open check of each body reports, so it can only refuse
+    /// more. Tests fail bodies with it that every real check accepts.
+    pub(super) audit: &'w [Result<(), Error>],
+}
+
+#[total]
+fn rejects(err: Error) -> bool
+    ensures { result ≡ specs.rejects err }
+{
+    match err {
+        Error::Invalid | Error::Malformed | Error::NonCanonical | Error::Incomplete => true,
+        Error::Temporary | Error::Limit | Error::Corrupt | Error::Stale | Error::Unsupported => false,
+    }
+}
+
+impl<'w> Ahead<'w> {
+    fn ticket(&self, index: usize) -> Result<&'w Arc<Ticket>, Error> {
+        self.tickets.get(index).ok_or(Error::Corrupt)
+    }
+
+    /// Stage and apply every body. `Ok(Some(err))` refuses one, and `chain`
+    /// then holds exactly the bodies before it. After `Err` it is unusable.
+    #[unconfined]
+    fn stage(
+        &self, chain: &mut ActiveChain, desk: &Desk, debts: &mut Debts<'_>, entries: &mut Vec<Entry>,
+        pow: &[Option<&block::CheckedPow>], now: u64, active_tip: u32,
+    ) -> Result<Option<Error>, Error> {
+        for (i, ticket) in self.tickets.iter().enumerate() {
+            let item = match self.lanes.authorized(self.checker, ticket) {
+                Ok(item) => item,
+                Err(err) => return Ok(Some(err)),
+            };
+            let cached = pow.get(i).copied().flatten();
+            let mut next = match chain.stage_owing(&item, now, active_tip, cached) {
+                Ok(next) => next,
+                Err(err) => return Ok(Some(err)),
+            };
+            let height = next.ancestor().height;
+            let own = next.take_owed().map(|owed| settlement(owed, ticket.clone(), self.checker.clone()));
+            let open_checks = match self.audit.get(i) {
+                None => own,
+                Some(verdict) => Some(audited(own, *verdict)),
+            };
+            let lent = match open_checks {
+                Some(check) => debts.owe(height, check),
+                None => debts.clear(height),
+            };
+            if let Err(err) = lent { return Ok(Some(err)); }
+            let open = next.take_unsealed().ok_or(Error::Corrupt)?;
+            chain.apply(next)?;
+            entries.try_push(Entry::of(chain)?).map_err(|_| Error::Temporary)?;
+            desk.put(Draft { open, body: ticket.clone() })?;
+        }
+        Ok(None)
+    }
+}
+
+/// The open checks of one staged body. The task keeps that body alive.
+fn settlement(owed: Owed, ticket: Arc<Ticket>, checker: Arc<Checker>) -> Check {
+    Box::new(move || {
+        let view = ticket.body().view()?;
+        let mut keys = checker.script_keys();
+        owed.settle(&view, keys.as_deref_mut())
+    })
+}
+
+fn audited(own: Option<Check>, verdict: Result<(), Error>) -> Check {
+    Box::new(move || {
+        if let Some(check) = own { check()?; }
+        verdict
+    })
 }
 
 #[derive(Clone, Copy)]
 enum Window<'b, 'a> {
     Raw(&'b [&'a [u8]]),
     Parsed(&'b [&'a block::OwnedBlock]),
+    Tickets(&'a [Arc<Ticket>]),
 }
 
 impl<'b, 'a> Window<'b, 'a> {
@@ -63,6 +159,7 @@ impl<'b, 'a> Window<'b, 'a> {
         match self {
             Window::Raw(raw) => raw.len(),
             Window::Parsed(blocks) => blocks.len(),
+            Window::Tickets(tickets) => tickets.len(),
         }
     }
 
@@ -73,6 +170,7 @@ impl<'b, 'a> Window<'b, 'a> {
                 let body = blocks.get(index).copied().ok_or(Error::Corrupt)?;
                 Ok(body.raw())
             }
+            Window::Tickets(tickets) => Ok(tickets.get(index).ok_or(Error::Corrupt)?.body().raw()),
         }
     }
 }
@@ -131,6 +229,49 @@ impl Archive {
         self.activate_bodies(parent_height, Window::Parsed(bodies), pow, attempted)
     }
 
+    /// Extend the head by bodies whose checks may already be done. Persistent
+    /// helpers work on later bodies during this publication, so none of them
+    /// has to wait for the next one. All parent and ledger checks still run.
+    #[unconfined]
+    pub fn activate_ahead(
+        &mut self, lanes: &Lanes, parent_height: u32, tickets: &[Arc<Ticket>],
+        pow: &[Option<&block::CheckedPow>], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        let count = tickets.len();
+        *attempted = 0;
+        self.writer()?;
+        if !pow.is_empty() && pow.len() != count { return Err(Error::Malformed); }
+        if parent_height != self.head.height { return Err(Error::Stale); }
+        let mut height = parent_height;
+        for ticket in tickets {
+            height = height.checked_add(1).ok_or(Error::Unsupported)?;
+            if ticket.height() != height { return Err(Error::Stale); }
+        }
+        if !batch_size(count) { return Err(Error::Limit); }
+        let checker = self.chain.checker()?;
+        let work = Ahead { lanes, checker: &checker, tickets, rejected: false, audit: &[] };
+        self.try_ahead(work, pow, attempted)
+    }
+
+    /// The fast pass, and after any failure the strict one.
+    #[unconfined]
+    pub(super) fn try_ahead(
+        &mut self, mut work: Ahead<'_>, pow: &[Option<&block::CheckedPow>], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        let count = work.tickets.len();
+        let first = self.write_ahead(&work, pow);
+        let first = self.finish_write(first);
+        let Err(found) = first else {
+            *attempted = count;
+            return first;
+        };
+        // A handle that could not unwind its batch cannot repeat it.
+        if self.failed { return first; }
+        work.rejected = rejects(found);
+        let mut input = Window::Tickets(work.tickets);
+        self.activate_inner(self.head.height, count, &mut input, Checks::Ahead(work), pow, attempted)
+    }
+
     #[unconfined]
     fn activate_bodies(
         &mut self, parent_height: u32, mut input: Window<'_, '_>,
@@ -154,13 +295,13 @@ impl Archive {
         if extra {
             let Window::Parsed(blocks) = input else { return Err(Error::Corrupt); };
             let first = parent_height.checked_add(1).ok_or(Error::Unsupported)?;
-            let verifier = self.chain.take_verifier()?;
+            let checker = self.chain.checker()?;
             let needs_pow = first < params::PON_HEIGHT
                 && (pow.is_empty() || pow.iter().any(|p| p.is_none()));
             let pipe = if needs_pow {
-                authbatch::Pipeline::download_with_pow(&verifier, first, blocks)
+                authbatch::Pipeline::download_with_pow(&checker, first, blocks)
             } else {
-                authbatch::Pipeline::download(&verifier, first, blocks)
+                authbatch::Pipeline::download(&checker, first, blocks)
             };
             let result = match pipe {
                 Err(err) => Err(err),
@@ -168,7 +309,6 @@ impl Archive {
                     parent_height, count, &mut input, Checks::Stream(&work), pow, attempted,
                 )),
             };
-            self.chain.return_verifier(verifier);
             return result;
         }
         if parallel_group(count, bytes) {
@@ -176,6 +316,7 @@ impl Archive {
             let result = match input {
                 Window::Raw(raw) => self.chain.authorize_window(first, raw),
                 Window::Parsed(blocks) => self.chain.authorize_download(first, blocks),
+                Window::Tickets(_) => return Err(Error::Corrupt),
             };
             match result {
                 Ok(checked) => {
@@ -232,20 +373,16 @@ impl Archive {
         )?;
         let mut logical = floor;
         let mut physical = self.head;
-        let mut records_buf: Vec<u8> = Vec::new();
-        let mut index_buf: Vec<u8> = Vec::new();
-        let mut records_buf_start = physical.end;
-        let mut index_buf_start = physical.index_end()?;
+        let mut tail = Tail::after(&physical)?;
+        // Every check runs here, before the next block. Nothing stays open.
+        let mut debts = Debts::new(None, floor.height);
         for i in 0..count {
             *attempted = i.saturating_add(1);
             let raw = if matches!(&checked, Checks::Serial) {
                 match source.block(i) {
                     Ok(bytes) => bytes,
                     Err(err) => {
-                        self.flush_branch_buffers(
-                            &mut records_buf, &mut records_buf_start,
-                            &mut index_buf, &mut index_buf_start,
-                        )?;
+                        tail.flush(&self.records, &self.index)?;
                         self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
                         return Err(err);
                     }
@@ -254,6 +391,7 @@ impl Archive {
                 Vec::new()
             };
             let cached = pow.get(i).copied().flatten();
+            let mut seal = None;
             let staged = match &checked {
                 Checks::Serial => self.check_candidate(&raw, now, cached),
                 Checks::Batch(batch) => {
@@ -262,94 +400,165 @@ impl Archive {
                 }
                 Checks::Stream(work) => match work.get(i) {
                     Ok(item) => self.chain.stage_authorized_with_pow(item, now, self.head.height, cached),
-                    // Parallel checks can discover a transaction error before
-                    // a stale parent or a header error. Reproduce the serial
-                    // classification on this exact slot before assigning blame.
-                    Err(Error::Invalid | Error::Malformed | Error::NonCanonical | Error::Incomplete) => {
-                        let reason = match source.block(i) {
-                            Err(err) => err,
-                            Ok(bytes) => match self.check_candidate(&bytes, now, cached) {
-                                Err(err) => err,
-                                // Two complete checks must agree on rejection.
-                                Ok(_) => Error::Corrupt,
-                            },
-                        };
-                        Err(reason)
-                    }
-                    Err(err) => Err(err),
+                    Err(err) => Err(self.first_failure(source, i, err, now, cached)),
                 },
+                Checks::Ahead(work) => {
+                    let ticket = work.ticket(i)?;
+                    match work.lanes.authorized(work.checker, ticket) {
+                        Ok(item) => {
+                            seal = ticket.record_seal();
+                            self.chain.stage_authorized_with_pow(&item, now, self.head.height, cached)
+                        }
+                        Err(err) => Err(self.first_failure(source, i, err, now, cached)),
+                    }
+                }
             };
             let ready = match staged {
                 Ok(next) => next,
                 Err(err) => {
-                    self.flush_branch_buffers(
-                        &mut records_buf, &mut records_buf_start,
-                        &mut index_buf, &mut index_buf_start,
-                    )?;
+                    tail.flush(&self.records, &self.index)?;
                     self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
                     return Err(err);
                 }
             };
-            let (row, block_rec, block_checksum) = replay::on_parent(&physical, &logical, &ready)?;
-            let row_bytes = row.encode()?;
+            debts.clear(ready.ancestor().height)?;
+            let step = replay::Step::of(&ready)?;
+            let (row, block_checksum) =
+                replay::on_parent(&physical, &logical, &step, seal, &mut tail.records)?;
             self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
-            records_buf.try_extend_from_copies(block_rec.as_slice()).map_err(|_| Error::Temporary)?;
-            index_buf.try_extend_from_copies(row_bytes.as_slice()).map_err(|_| Error::Temporary)?;
-            if records_buf.len() >= BATCH_WRITE_FLUSH_BYTES {
-                self.flush_branch_buffers(
-                    &mut records_buf, &mut records_buf_start,
-                    &mut index_buf, &mut index_buf_start,
-                )?;
-            }
+            tail.add_receipt(&row)?;
+            if tail.is_large() { tail.flush(&self.records, &self.index)?; }
             self.chain.apply(ready)?;
             self.catalog.add(&row, &self.chain, block_checksum)?;
             logical = row;
             physical = row;
         }
 
-        self.flush_branch_buffers(
-            &mut records_buf, &mut records_buf_start,
-            &mut index_buf, &mut index_buf_start,
-        )?;
-        if !chainwork::cmp_lt(&self.head.work, &logical.work) {
-            self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
-            return Err(Error::Stale);
+        tail.flush(&self.records, &self.index)?;
+        let allowed = if !chainwork::cmp_lt(&self.head.work, &logical.work) {
+            Err(Error::Stale)
+        } else if matches!(&checked, Checks::Ahead(work) if work.rejected) {
+            // Two complete checks must agree on rejection.
+            Err(Error::Corrupt)
+        } else {
+            debts.settle()
+        };
+        match allowed {
+            Ok(proof) => self.release(&floor, &physical, &displaced, proof, false),
+            Err(err) => {
+                self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
+                Err(err)
+            }
         }
+    }
+
+    /// Extend the head while a scribe writes behind the writer, and helpers
+    /// finish the checks that no later block can observe. Any failure before
+    /// the publication unwinds the whole batch.
+    #[unconfined]
+    fn write_ahead(
+        &mut self, work: &Ahead<'_>, pow: &[Option<&block::CheckedPow>],
+    ) -> Result<Receipt, Error> {
+        self.writer()?;
+        let now = now_secs()?;
+        self.check_snapshot()?;
+        let floor = self.head;
+        self.require_end(&floor)?;
+        let sealer = self.chain.sealer()?;
+        self.failed = true;
+        self.undo.flush_buffered()?;
+        let desk = Desk::new();
+        let mut entries = Vec::new();
+        // Without another thread nothing happens, and the strict pass runs.
+        let mut written = Ok(None);
+        let mut verdict = Err(Error::Temporary);
+        let mut halted = None;
+        {
+            let chain = &mut self.chain;
+            let scribe = Scribe {
+                path: self.path.as_path(), directory: &self.directory,
+                records: &self.records, index: &self.index,
+                undo: &mut self.undo, last: floor, sealer,
+            };
+            std::thread::scope(|scope| {
+                let started = std::thread::Builder::new()
+                    .spawn_scoped(scope, || { written = scribe.work(&desk).map(Some); });
+                if started.is_err() { return; }
+                let mut debts = Debts::new(Some(work.lanes), floor.height);
+                let staged = work.stage(chain, &desk, &mut debts, &mut entries, pow, now, floor.height);
+                desk.close();
+                match staged {
+                    Ok(None) => verdict = debts.settle(),
+                    Ok(Some(err)) => verdict = Err(err),
+                    Err(err) => halted = Some(err),
+                }
+            });
+        }
+        // The scribe knows best why the writer could not go on.
+        let written = written?;
+        if let Some(err) = halted { return Err(err); }
+        let mut physical = floor;
+        if let Some(Written { rows, sealer }) = written {
+            self.chain.adopt(sealer)?;
+            if rows.len() != entries.len() { return Err(Error::Corrupt); }
+            for ((row, checksum), entry) in rows.iter().zip(entries.iter()) {
+                self.catalog.enter(row, *checksum, entry)?;
+                physical = *row;
+            }
+        }
+        if verdict.is_ok() && !chainwork::cmp_lt(&floor.work, &physical.work) { verdict = Err(Error::Stale); }
+        match verdict {
+            Ok(proof) => self.release(&floor, &physical, &[], proof, true),
+            Err(err) => {
+                self.abort_suffix(&physical, &physical, &floor, &[], now)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Publish a complete suffix. `proof` says that every check of every block
+    /// after `floor` succeeded, wherever it ran. With `prepared`, everything
+    /// is durable already and the next head waits beside the current one.
+    #[unconfined]
+    fn release(
+        &mut self, floor: &Receipt, physical: &Receipt, displaced: &[Receipt], proof: Settled,
+        prepared: bool,
+    ) -> Result<Receipt, Error> {
+        if !proof.covers(floor.height, physical.height) { return Err(Error::Corrupt); }
         self.undo.sync_active()?;
         self.check_paths()?;
-        self.require_end(&physical)?;
-        self.prepare_publication(&physical, &displaced)?;
-        publish(self.path.as_path(), &self.directory, &self.records, &self.index, &physical,
-                self.catalog.reader.as_ref())?;
-        let published = self.finish_publication(physical, &displaced)?;
+        self.require_end(physical)?;
+        self.prepare_publication(physical, displaced)?;
+        let reader = self.catalog.reader.as_ref();
+        if prepared {
+            replace_head(self.path.as_path(), &self.directory, reader)?;
+        } else {
+            publish(self.path.as_path(), &self.directory, &self.records, &self.index, physical, reader)?;
+        }
+        let published = self.finish_publication(*physical, displaced)?;
         let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
-        self.undo.prune_before(self.path.as_path(), &self.directory, keep_epoch)?;
+        self.undo.prune_before(self.path.as_path(), keep_epoch)?;
         Ok(published)
     }
 
+    /// Parallel checks can discover a transaction error before a stale parent
+    /// or a header error. Reproduce the serial classification on this exact
+    /// slot before assigning blame.
     #[unconfined]
-    fn flush_branch_buffers(
-        &mut self,
-        records_buf: &mut Vec<u8>,
-        records_start: &mut u64,
-        index_buf: &mut Vec<u8>,
-        index_start: &mut u64,
-    ) -> Result<(), Error> {
-        if !records_buf.is_empty() {
-            self.records.write_all_at(records_buf.as_slice(), *records_start).map_err(write_error)?;
-            *records_start = records_start
-                .checked_add(records_buf.len() as u64)
-                .ok_or(Error::Limit)?;
-            records_buf.clear();
+    fn first_failure<S: BlockSource>(
+        &self, source: &mut S, index: usize, found: Error, now: u64, pow: Option<&block::CheckedPow>,
+    ) -> Error {
+        if !matches!(found, Error::Invalid | Error::Malformed | Error::NonCanonical | Error::Incomplete) {
+            return found;
         }
-        if !index_buf.is_empty() {
-            self.index.write_all_at(index_buf.as_slice(), *index_start).map_err(write_error)?;
-            *index_start = index_start
-                .checked_add(index_buf.len() as u64)
-                .ok_or(Error::Limit)?;
-            index_buf.clear();
+        match source.block(index) {
+            Err(err) => err,
+            Ok(bytes) => match self.check_candidate(&bytes, now, pow) {
+                Err(err) => err,
+                // Two complete checks must agree on rejection.
+                Ok(_) => Error::Corrupt,
+            },
         }
-        Ok(())
     }
 
     #[unconfined]
@@ -376,6 +585,8 @@ impl Archive {
         displaced: &[Receipt], now: u64,
     ) -> Result<(), Error> {
         self.undo.flush_buffered()?;
+        // A refused batch may have left its head beside CURRENT.
+        discard_prepared(self.path.as_path())?;
         let mut row = replay::rewind_to(
             self.path.as_path(), &self.index, &self.records, &mut self.chain, &mut self.catalog,
             logical, floor.height, None, false,

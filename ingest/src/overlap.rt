@@ -10,7 +10,10 @@
 //! - Non-block control replies (`Headers`, `CmpHeaders`, `NotFoundBlocks`) are
 //!   deferred per peer (pausing further reads from that peer to preserve FIFO
 //!   ordering) and replayed only after the commit advances `Graph` and `routing`.
-use crate::{Download, Link, Progress, Request, metadata_charge, reject_response, stream_budget};
+use crate::{
+    Download, Link, Progress, Request, activate_tickets, body_ticket, metadata_charge,
+    reject_response, stream_budget,
+};
 use crate::batch::group_limits;
 use crate::outbound::Dialer;
 use crate::pool::{
@@ -20,9 +23,11 @@ use crate::pool::{
 use crate::replacement::Step;
 use crate::runner::{elapsed_ms, epoch};
 use archive::Archive;
+use authbatch::{Lanes, Ticket};
 use outcome::Error;
 use peer::SessionEvent;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -47,7 +52,8 @@ struct OverlapNet<'a> {
     last_error: &'a mut Error,
     queue: &'a mut scheduler::Scheduler,
     compact: &'a mut compactfetch::CompactFetch,
-    bodies: &'a mut BTreeMap<u32, block::OwnedBlock>,
+    bodies: &'a mut BTreeMap<u32, Arc<Ticket>>,
+    lanes: &'a Lanes,
     partial_frames: &'a mut BTreeMap<u64, usize>,
     metadata_bytes: &'a mut usize,
     metadata_limit: usize,
@@ -56,7 +62,10 @@ struct OverlapNet<'a> {
     graph: &'a fork::Graph,
     commit_last_height: u32,
     tip_height: u32,
+    /// Peer time when the commit began, and the instant that belongs to it.
+    since: (u64, Instant),
     now: u64,
+    served_ms: &'a mut u64,
     adjusted_time: u64,
     deferred: &'a mut Vec<DeferredPacket>,
     paused: [u64; MAX_LINKS],
@@ -282,10 +291,10 @@ impl<'a> OverlapNet<'a> {
         if req.height <= self.commit_last_height || self.bodies.contains_key(&req.height) {
             return Ok(());
         }
-        let ticket = self.queue.block_snapshot(req.height).ok_or(Error::Corrupt)?;
+        let slot = self.queue.block_snapshot(req.height).ok_or(Error::Corrupt)?;
         let backup = self.queue.hedge_snapshot(req.height);
-        if ticket.hash != h.id
-            || (ticket.assigned_peer != Some(id)
+        if slot.hash != h.id
+            || (slot.assigned_peer != Some(id)
                 && !matches!(backup, Some(hedge) if hedge.peer == id))
         {
             return Err(Error::Stale);
@@ -312,15 +321,17 @@ impl<'a> OverlapNet<'a> {
             return Err(Error::Corrupt);
         }
         let used = (*self.metadata_bytes).checked_add(extra).ok_or(Error::Corrupt)?;
-        self.bodies.try_put(req.height, body).map_err(|_| Error::Temporary)?;
+        let ticket = body_ticket(self.graph, req.height, body)?;
+        self.bodies.try_put(req.height, ticket.clone()).map_err(|_| Error::Temporary)?;
         *self.metadata_bytes = used;
         if let Err(err) = self.queue.record_delivery(id, generation, req.height, h.id, len, self.now) {
             let removed = self.bodies.remove(&req.height).ok_or(Error::Corrupt)?;
             *self.metadata_bytes = (*self.metadata_bytes)
-                .checked_sub(removed.retained_metadata_bytes())
+                .checked_sub(removed.body().retained_metadata_bytes())
                 .ok_or(Error::Corrupt)?;
             return Err(err);
         }
+        self.lanes.offer(&ticket);
         Ok(())
     }
 
@@ -482,6 +493,17 @@ impl<'a> OverlapNet<'a> {
         while !self.done.load(Ordering::Acquire) {
             if self.peers.is_empty() {
                 break;
+            }
+            let (before, start) = self.since;
+            match elapsed_ms(start) {
+                Ok(ms) => {
+                    *self.served_ms = ms;
+                    self.now = before.saturating_add(ms);
+                }
+                Err(err) => {
+                    *self.fatal = Some(err);
+                    break;
+                }
             }
             if let Err(err) = self.schedule() {
                 *self.fatal = Some(err);
@@ -645,24 +667,17 @@ impl Pool {
             return download.commit_step(store, max_blocks, max_bytes);
         }
 
-        let mut commit_bodies = Vec::new();
-        commit_bodies.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
-        for entry in entries.as_slice() {
-            let body = download.bodies.remove(&entry.height).ok_or(Error::Corrupt)?;
-            commit_bodies.push(body);
-        }
-        let mut slices = Vec::new();
-        slices.try_reserve_exact(commit_bodies.len()).map_err(|_| Error::Temporary)?;
-        for body in commit_bodies.as_slice() {
-            slices.push(body);
-        }
+        let mut tickets = Vec::new();
+        tickets.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
         let mut pow = Vec::new();
         pow.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
         for entry in entries.as_slice() {
+            tickets.push(download.bodies.get(&entry.height).ok_or(Error::Corrupt)?.clone());
             pow.push(download.graph.checked_pow(entry.height, &entry.hash));
         }
 
         let commit_now = self.ticks()?;
+        let since = (commit_now, Instant::try_now().map_err(|_| Error::Temporary)?);
         let commit_adj = epoch()?;
         let tip_height = self.report.tip.height;
         let done = AtomicBool::new(false);
@@ -681,6 +696,7 @@ impl Pool {
                 queue: &mut download.queue,
                 compact: &mut download.compact,
                 bodies: &mut download.bodies,
+                lanes: &download.lanes,
                 partial_frames: &mut download.partial_frames,
                 metadata_bytes: &mut download.metadata_bytes,
                 metadata_limit: download.metadata_limit,
@@ -689,7 +705,9 @@ impl Pool {
                 graph: &download.graph,
                 commit_last_height: last.height,
                 tip_height,
+                since,
                 now: commit_now,
+                served_ms: &mut self.served_ms,
                 adjusted_time: commit_adj,
                 deferred: &mut deferred,
                 paused: [0u64; MAX_LINKS],
@@ -699,23 +717,19 @@ impl Pool {
             };
             std::thread::scope(|scope| {
                 let _ = std::thread::Builder::new().spawn_scoped(scope, || net.run());
-                let res = store.activate_owned(
-                    base, slices.as_slice(), pow.as_slice(), &mut supplied,
+                let res = activate_tickets(
+                    store, &download.lanes, base, tickets.as_slice(), pow.as_slice(), &mut supplied,
                 );
                 done.store(true, Ordering::Release);
                 res
             })
         };
         drop(pow);
-        drop(slices);
+        drop(tickets);
 
         let row = match result {
             Ok(row) => row,
             Err(err) => {
-                // Restore every removed body before running exact rollback/rejection.
-                for (entry, body) in entries.as_slice().iter().zip(commit_bodies.into_iter()) {
-                    download.bodies.try_put(entry.height, body).map_err(|_| Error::Temporary)?;
-                }
                 for item in deferred {
                     if matches!(self.waiting, Some((sender, _)) if sender == item.peer_id) {
                         self.waiting = None;
@@ -739,11 +753,9 @@ impl Pool {
             return Err(Error::Corrupt);
         }
         download.queue.mark_connected_batch(entries.as_slice())?;
-        for (entry, body) in entries.as_slice().iter().zip(commit_bodies.into_iter()) {
+        for entry in entries.as_slice() {
             let _ = download.requests.remove(&entry.hash);
-            download.metadata_bytes = download.metadata_bytes
-                .checked_sub(body.retained_metadata_bytes())
-                .ok_or(Error::Corrupt)?;
+            let _ = download.release_body(entry.height)?;
         }
         download.graph.advance_archive(store)?;
         download.advance_routing(entries.len());
