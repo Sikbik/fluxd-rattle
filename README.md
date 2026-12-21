@@ -2,9 +2,9 @@
 
 A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
 
-**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It supports both an in-memory coin table and [disk-backed UTXOs](docs/COINS.md). It replays the committed chain on restart and serves [read-only explorer queries](docs/EXPLORER.md). Direct replay and a three-peer loopback sync through mainnet height 5,500 produced the same tip, UTXO commitment and shielded roots. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including historical Sprout proofs from height 110.
+**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It supports ephemeral in-memory replay (default), durable reopenable [disk-backed UTXO workspaces](docs/COINS.md) (`--disk ABS_DIR`), and durable persisted-state workspaces reloaded into RAM (`--ram-state ABS_DIR`), with explicit `--rebuild` for clean from-genesis workspace rebuilds. Durable workspaces bind derived state (`STATE` and chained `marks-*.flx`) cryptographically by SHA256d checksum, generation, height, tip hash and genesis hash to committed archive `CURRENT`, recovering in milliseconds and catching up only any uncommitted tail while failing closed on corruption. Direct replay and a three-peer loopback sync through mainnet height 5,500 produced byte-identical archive files, UTXO commitments, shielded roots and explorer RPC outputs. The [replay checks](docs/REPLAY.md) cover 5,501 blocks and 11,141 transactions, including all 2,903 historical Sprout PHGR proofs from height 110.
 
-The loopback server accepts up to three workers with `--rpc-workers 3` and uses one by default. In an earlier three-peer disk-backed run with 32-block windows, three simultaneous clients checked 3,663 authenticated batches across 172 publications. The records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, but the continuous fixture ends before those activations. Live public sync, end-to-end validation of later eras and performance parity remain unverified.
+The loopback server accepts up to three workers with `--rpc-workers 3` and uses one by default. In an earlier three-peer disk-backed run with 32-block windows, three simultaneous clients checked 3,663 authenticated batches across 172 publications. The records, receipts and final head matched the archive produced without concurrent RPC reads, byte for byte. The connector implements Sapling, FluxNode and PoN checks, and isolated BLS12-381 Groth16 benchmarks verify historical post-Acadia proofs, but the continuous fixture ends at height 5,500 before those activations. Live public sync through mainnet tip (~3.2M) and end-to-end multi-era validation remain unverified.
 
 The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
 
@@ -75,7 +75,7 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
   bazel-bin/chainreplay/chainreplay_runner --check-readonly "$scratch/archive" 114
 ```
 
-The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. For small consecutive PoW blocks, the peer pool can publish up to 160 bodies together under a 16 MiB cap. Up to three helpers check immutable bodies while the writer consumes the results in order. Replacement branches and windows near the PoN transition keep the 32-body scheduling limit. The writer checks all blocks against the correct parent and exposes a new tip only after durable publication. For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.
+The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. For straight PoW downloads and straight PoN extensions strictly past activation height 2,020,000, the peer pool can publish up to 160 bodies together under a 16 MiB and 250 ms cap. Up to 15 helpers check immutable bodies concurrently while the writer consumes the results in order. Replacement branches, speculative non-tip forks and windows across the PoN activation seam keep the 32-body scheduling limit. The writer checks all blocks against the correct parent and exposes a new tip only after durable publication. For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.
 
 On a linear PoW download, the pool can request more bodies just before the writer starts checking the current group. When the entire remaining queue fits that group, the pool can instead request the next headers using the last checked header. The peer can prepare its response during verification and disk sync. Buffered blocks stay charged to the same memory budget and the pool processes replies only after the writer returns.
 
@@ -96,19 +96,27 @@ Two commands opt into public networking. Both take an absolute archive path and 
 
 The seed pool admits up to eight active peers. Both modes make at most 32 connection attempts per invocation, with at most two parallel handshakes. Protocol v1 is unencrypted. Neither mode runs an inbound peer server. Tests use isolated loopback sockets and offline address fixtures. Public peer availability and successful live sync have yet to be established.
 
-## Choose the UTXO backend
+## Choose the UTXO backend and durable restart mode
 
-The default writer keeps active coins in memory. For disk-backed coins, prefix an archive command with `--disk FRESH_ABS_DIR`. Each invocation needs its own nonexistent directory outside the archive. Give the process exclusive use of that workspace. A read-only command also writes to its own scratch directory. All opens replay the archive from genesis, so later commands can switch backends.
+Without a workspace flag, archive commands run ephemeral RAM replay from genesis on every open. For durable fast restart across daemon restarts or machine reboots, prefix an archive command with one of:
+
+* `--disk ABS_DIR`: durable, reopenable Disk UTXO workspace (`STATE`, chained `marks-*.flx`, and immutable `utxo-run-*.{pages,index}.flx` files).
+* `--ram-state ABS_DIR`: durable persisted state reloaded and verified into the in-memory `UtxoTable` on reopen (interoperable with `--disk` workspaces).
+* `--rebuild`: optional flag on writable commands (`recover`, `append`, `sync*`) to discard recognized workspace artifacts and replay cleanly from genesis (refuses to delete foreign user files).
+
+Give the workspace an absolute path disjoint from the archive directory. On restart, the daemon verifies `STATE`, `marks-*.flx`, `coinmanifest`, shielded state, FluxNode state and run files against committed archive `CURRENT`, catches up only any uncommitted delta when `STATE` trails `CURRENT`, trims uncommitted archive tails on writable open, and fails closed on any corruption.
 
 ```sh
 work="$(mktemp -d)"
-bazel-bin/fluxd_rattle --disk "$work/create" init "$work/archive"
-bazel-bin/fluxd_rattle --disk "$work/replay" recover "$work/archive"
+bazel-bin/fluxd_rattle --disk "$work/ws" init "$work/archive"
+bazel-bin/fluxd_rattle --disk "$work/ws" recover "$work/archive"
 printf '%s' '{"id":1,"method":"getblockcount"}' |
-  bazel-bin/fluxd_rattle --disk "$work/read" query "$work/archive"
+  bazel-bin/fluxd_rattle --disk "$work/ws" query "$work/archive"
+printf '%s' '{"id":1,"method":"getblockcount"}' |
+  bazel-bin/fluxd_rattle --ram-state "$work/ws" query "$work/archive"
 ```
 
-[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. It and the shielded and FluxNode tables still use memory. The process reclaims superseded scratch runs after successful merges. Its last active files remain in the workspace after exit and are disposable once the process has stopped. Keep the archive.
+[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`.
 
 ## Compare coin lookups and grouped writes
 
@@ -194,4 +202,4 @@ The runner compares fixed and adaptive requests with and without speculative ret
 
 ## Trust and readiness
 
-[Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. No end-to-end speedup over the Rust daemon has been established.
+[Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. Offline height-5,500 recovery and fast-reopen benchmarks have been measured against the pinned Rust daemon, while full live mainnet sync through later Sapling, FluxNode and PoN eras (~3.2M blocks) remains to be measured.
