@@ -1,0 +1,1082 @@
+//! Bounded HTTP/1.1 loopback explorer RPC byte codec.
+//!
+//! Parses strictly framed HTTP/1.1 `POST /` requests with a single canonical
+//! `Content-Length`, rejects `Transfer-Encoding` and ambiguous framing,
+//! enforces header byte, header count, and body bounds prior to allocation,
+//! enforces loopback-only `Host` and fail-closed browser-origin (`Origin`,
+//! `Sec-Fetch-Site`, and `Sec-Fetch-*`) rejection before authentication,
+//! preserves incomplete buffered bytes, and requires an explicitly supplied
+//! expected `Authorization` header value compared by a bounded fixed-work fold.
+//! Every comparison visits exactly `MAX_AUTH_HEADER_BYTES` byte positions and
+//! folds both lengths into the result, with no early return on a length or byte
+//! mismatch. That is a bound on the work written in this source, and it makes no
+//! claim about machine-level timing.
+//!
+//! Encodes bounded HTTP/1.1 responses (including `200 OK` JSON and error
+//! replies) with `Content-Length` and `Connection: close`, without duplicating
+//! `//rpc` JSON parsing/encoding or performing any network, socket, credential
+//! derivation, or logging operations. Never emits consensus `Error::Invalid`.
+#![targets("x86_64-linux")]
+
+use outcome::Error;
+
+mod request;
+mod response;
+
+/// Minimum valid request header byte budget (fits `\r\n\r\n` for tight tests).
+pub const MIN_HEADER_BYTES: usize = 4;
+/// Default request header byte cap matching pinned `fluxd-rust` (`MAX_HTTP_HEADER_BYTES = 16 KiB`).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 16_384;
+/// Default request header count cap matching pinned `fluxd-rust` (`MAX_HTTP_HEADERS = 64`).
+pub const DEFAULT_MAX_HEADERS: usize = 64;
+/// Default request body byte cap matching `//rpc` (`DEFAULT_MAX_REQUEST_BYTES = 256 KiB`).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 262_144;
+/// Default response header byte cap (status line + all headers + terminator).
+pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 4_096;
+/// Default cap on caller-supplied extra response headers.
+pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 16;
+/// Default response body byte cap matching `//rpc` (`DEFAULT_MAX_RESPONSE_BYTES = 64 MiB`).
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 67_108_864;
+/// Maximum byte length allowed for a configured expected `Authorization` header value.
+/// Also the fixed number of byte positions `ExpectedAuth::matches` folds for every candidate.
+pub const MAX_AUTH_HEADER_BYTES: usize = 1_024;
+
+/// Standard `WWW-Authenticate` challenge matching Flux v9.1.0 `src/httprpc.cpp:19`.
+pub const WWW_AUTHENTICATE_JSONRPC: &str = "Basic realm=\"jsonrpc\"";
+
+/// JSON-RPC error codes mapped to non-500 HTTP statuses by Flux v9.1.0 `src/httprpc.cpp:66-72`.
+pub const RPC_INVALID_REQUEST: i32 = -32_600;
+pub const RPC_METHOD_NOT_FOUND: i32 = -32_601;
+
+/// Supported HTTP/1.1 response status codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    HttpOk,
+    BadRequest,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    LengthRequired,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    ExpectationFailed,
+    TooManyRequests,
+    RequestHeaderFieldsTooLarge,
+    InternalServerError,
+    NotImplemented,
+    ServiceUnavailable,
+    HttpVersionNotSupported,
+}
+
+/// Supported response media types for loopback explorer RPC replies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentType {
+    ApplicationJson,
+    TextPlain,
+}
+
+/// Single caller-supplied extra HTTP response header (`name: value`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// Explicit HTTP request decoding failure classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Buffered bytes are incomplete; caller must preserve them and read more.
+    IncompleteInput,
+    /// Caller supplied invalid request decoding limits.
+    InvalidConfig,
+    /// Request head exceeded `Limits::max_header_bytes` before allocation.
+    HeaderTooLarge,
+    /// Request header count exceeded `Limits::max_headers`.
+    TooManyHeaders,
+    /// Declared `Content-Length` exceeded `Limits::max_body_bytes` before body allocation.
+    BodyTooLarge,
+    /// Malformed HTTP/1.1 syntax, bare CR/LF, obs-fold, or invalid header token/value.
+    MalformedSyntax,
+    /// Ambiguous framing (duplicate `Content-Length`, duplicate framing/auth header,
+    /// comma-delimited `Content-Length`, or `Transfer-Encoding` combined with `Content-Length`).
+    AmbiguousFraming,
+    /// POST request omitted the required `Content-Length` header.
+    MissingContentLength,
+    /// Non-canonical decimal encoding (such as leading zeros in `Content-Length` or port).
+    NonCanonicalNumber,
+    /// Syntactically valid HTTP version other than `HTTP/1.1`.
+    UnsupportedVersion,
+    /// Syntactically valid HTTP method other than `POST`.
+    UnsupportedMethod,
+    /// Syntactically valid origin-form target other than exact `/`.
+    UnsupportedTarget,
+    /// `Transfer-Encoding` framing is not supported.
+    UnsupportedTransferEncoding,
+    /// Unsupported `Content-Type` or `Content-Encoding` header.
+    UnsupportedContentType,
+    /// `Expect` header is not supported.
+    UnsupportedExpect,
+    /// `Upgrade` or `Connection: upgrade` is not supported.
+    UnsupportedUpgrade,
+    /// `Host` header is not a loopback authority (`127.0.0.1`, `localhost`, or `[::1]`).
+    ForbiddenHost,
+    /// Browser-originated request (`Origin`, `Sec-Fetch-Site`, or other `Sec-Fetch-*`
+    /// header) rejected fail-closed on the loopback JSON-RPC endpoint.
+    ForbiddenOrigin,
+    /// Missing or mismatched `Authorization` header.
+    AuthRejected,
+}
+
+/// Structured HTTP request decoding failure with static diagnostics only
+/// (never echoes credentials or untrusted bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpError {
+    pub kind: ErrorKind,
+    pub outcome: Error,
+    pub status: Option<Status>,
+    pub message: &'static str,
+}
+
+/// Explicit request head and body size bounds enforced prior to allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
+}
+
+/// Explicit response head, extra-header count, and body bounds enforced prior to allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseLimits {
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
+}
+
+/// Explicitly supplied expected `Authorization` header value for a configured local
+/// client (for example `Basic <synthetic-token>`).
+///
+/// Private storage and omitted `Debug`/`PartialEq` prevent accidental credential
+/// logging or equality checks that return early. The value is only borrowed, so this
+/// type keeps no second copy of it. No credential derivation or bypass path exists.
+#[derive(Clone, Copy)]
+pub struct ExpectedAuth<'a> {
+    header_value: &'a [u8],
+}
+
+/// Validated and authenticated HTTP/1.1 `POST /` request head metadata.
+/// Does not retain or expose the `Authorization` header value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestHead<'a> {
+    pub head_len: usize,
+    pub header_count: usize,
+    pub content_length: usize,
+    pub total_len: usize,
+    pub host: &'a [u8],
+    pub content_type: Option<&'a [u8]>,
+    pub client_close: bool,
+}
+
+/// Complete decoded HTTP/1.1 `POST /` request borrowing its exact body slice from
+/// the caller's buffer without copying or allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub head: RequestHead<'a>,
+    pub payload: &'a [u8],
+    pub consumed: usize,
+}
+
+// ---- Proved core HTTP/1.1 rules
+
+/// ASCII decimal digit `'0'..='9'`.
+#[total]
+pub fn is_ascii_digit(byte: u8) -> bool
+    ensures { result ≡ specs.ascii_digit byte }
+{
+    byte >= b'0' && byte <= b'9'
+}
+
+/// RFC 9110 section 5.6.3 HTTP optional whitespace (`SP` or `HTAB`).
+#[total]
+pub fn is_ows(byte: u8) -> bool
+    ensures { result ≡ specs.http_ows byte }
+{
+    byte == 0x20 || byte == 0x09
+}
+
+/// RFC 5234 visible ASCII (`0x21..=0x7E`).
+#[total]
+pub fn is_vchar(byte: u8) -> bool
+    ensures { result ≡ specs.http_vchar byte }
+{
+    byte >= 0x21 && byte <= 0x7e
+}
+
+/// Strict ASCII HTTP header field-value byte (`VCHAR` or `OWS`).
+/// Excludes NUL, CR, LF, all control bytes, DEL, and non-ASCII bytes.
+#[total]
+pub fn is_header_value_byte(byte: u8) -> bool
+    ensures { result ≡ specs.header_value_byte byte }
+{
+    is_vchar(byte) || is_ows(byte)
+}
+
+/// RFC 9110 section 5.6.2 HTTP token byte (`tchar`).
+#[total]
+pub fn is_tchar(byte: u8) -> bool
+    ensures { result ≡ specs.http_tchar byte }
+{
+    byte == b'!'
+        || (byte >= b'#' && byte <= b'\'')
+        || (byte >= b'*' && byte <= b'+')
+        || (byte >= b'-' && byte <= b'.')
+        || (byte >= b'0' && byte <= b'9')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'^' && byte <= b'`')
+        || (byte >= b'a' && byte <= b'z')
+        || byte == b'|'
+        || byte == b'~'
+}
+
+/// HTTP transport and auth errors are strictly separated from consensus `Error::Invalid`.
+#[total]
+pub fn is_http_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_http_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+fn sanitize_http_outcome(err: Error) -> Error
+    ensures { specs.is_http_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+impl Status {
+    #[total]
+    pub fn code(self) -> u16
+        ensures { result ≡ specs.status_code self }
+    {
+        match self {
+            Status::HttpOk => 200,
+            Status::BadRequest => 400,
+            Status::Unauthorized => 401,
+            Status::Forbidden => 403,
+            Status::NotFound => 404,
+            Status::MethodNotAllowed => 405,
+            Status::LengthRequired => 411,
+            Status::PayloadTooLarge => 413,
+            Status::UnsupportedMediaType => 415,
+            Status::ExpectationFailed => 417,
+            Status::TooManyRequests => 429,
+            Status::RequestHeaderFieldsTooLarge => 431,
+            Status::InternalServerError => 500,
+            Status::NotImplemented => 501,
+            Status::ServiceUnavailable => 503,
+            Status::HttpVersionNotSupported => 505,
+        }
+    }
+
+    #[total]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Status::HttpOk => "OK",
+            Status::BadRequest => "Bad Request",
+            Status::Unauthorized => "Unauthorized",
+            Status::Forbidden => "Forbidden",
+            Status::NotFound => "Not Found",
+            Status::MethodNotAllowed => "Method Not Allowed",
+            Status::LengthRequired => "Length Required",
+            Status::PayloadTooLarge => "Payload Too Large",
+            Status::UnsupportedMediaType => "Unsupported Media Type",
+            Status::ExpectationFailed => "Expectation Failed",
+            Status::TooManyRequests => "Too Many Requests",
+            Status::RequestHeaderFieldsTooLarge => "Request Header Fields Too Large",
+            Status::InternalServerError => "Internal Server Error",
+            Status::NotImplemented => "Not Implemented",
+            Status::ServiceUnavailable => "Service Unavailable",
+            Status::HttpVersionNotSupported => "HTTP Version Not Supported",
+        }
+    }
+
+    #[total]
+    pub fn status_line(self) -> &'static str {
+        match self {
+            Status::HttpOk => "200 OK",
+            Status::BadRequest => "400 Bad Request",
+            Status::Unauthorized => "401 Unauthorized",
+            Status::Forbidden => "403 Forbidden",
+            Status::NotFound => "404 Not Found",
+            Status::MethodNotAllowed => "405 Method Not Allowed",
+            Status::LengthRequired => "411 Length Required",
+            Status::PayloadTooLarge => "413 Payload Too Large",
+            Status::UnsupportedMediaType => "415 Unsupported Media Type",
+            Status::ExpectationFailed => "417 Expectation Failed",
+            Status::TooManyRequests => "429 Too Many Requests",
+            Status::RequestHeaderFieldsTooLarge => "431 Request Header Fields Too Large",
+            Status::InternalServerError => "500 Internal Server Error",
+            Status::NotImplemented => "501 Not Implemented",
+            Status::ServiceUnavailable => "503 Service Unavailable",
+            Status::HttpVersionNotSupported => "505 HTTP Version Not Supported",
+        }
+    }
+}
+
+impl ContentType {
+    #[total]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContentType::ApplicationJson => "application/json",
+            ContentType::TextPlain => "text/plain",
+        }
+    }
+}
+
+impl ErrorKind {
+    #[total]
+    pub fn outcome(self) -> Error
+        ensures {
+            (result ≡ specs.error_kind_outcome self)
+            × (specs.is_http_outcome result ≡ true)
+        }
+    {
+        match self {
+            ErrorKind::IncompleteInput => Error::Incomplete,
+            ErrorKind::InvalidConfig => Error::Limit,
+            ErrorKind::HeaderTooLarge => Error::Limit,
+            ErrorKind::TooManyHeaders => Error::Limit,
+            ErrorKind::BodyTooLarge => Error::Limit,
+            ErrorKind::MalformedSyntax => Error::Malformed,
+            ErrorKind::AmbiguousFraming => Error::Malformed,
+            ErrorKind::MissingContentLength => Error::Malformed,
+            ErrorKind::NonCanonicalNumber => Error::NonCanonical,
+            ErrorKind::UnsupportedVersion => Error::Unsupported,
+            ErrorKind::UnsupportedMethod => Error::Unsupported,
+            ErrorKind::UnsupportedTarget => Error::Unsupported,
+            ErrorKind::UnsupportedTransferEncoding => Error::Unsupported,
+            ErrorKind::UnsupportedContentType => Error::Unsupported,
+            ErrorKind::UnsupportedExpect => Error::Unsupported,
+            ErrorKind::UnsupportedUpgrade => Error::Unsupported,
+            ErrorKind::ForbiddenHost => Error::Limit,
+            ErrorKind::ForbiddenOrigin => Error::Limit,
+            ErrorKind::AuthRejected => Error::Limit,
+        }
+    }
+
+    #[total]
+    pub fn status(self) -> Option<Status>
+        ensures { result ≡ specs.error_kind_status self }
+    {
+        match self {
+            ErrorKind::IncompleteInput => None,
+            ErrorKind::InvalidConfig => Some(Status::InternalServerError),
+            ErrorKind::HeaderTooLarge => Some(Status::RequestHeaderFieldsTooLarge),
+            ErrorKind::TooManyHeaders => Some(Status::RequestHeaderFieldsTooLarge),
+            ErrorKind::BodyTooLarge => Some(Status::PayloadTooLarge),
+            ErrorKind::MalformedSyntax => Some(Status::BadRequest),
+            ErrorKind::AmbiguousFraming => Some(Status::BadRequest),
+            ErrorKind::MissingContentLength => Some(Status::LengthRequired),
+            ErrorKind::NonCanonicalNumber => Some(Status::BadRequest),
+            ErrorKind::UnsupportedVersion => Some(Status::HttpVersionNotSupported),
+            ErrorKind::UnsupportedMethod => Some(Status::MethodNotAllowed),
+            ErrorKind::UnsupportedTarget => Some(Status::NotFound),
+            ErrorKind::UnsupportedTransferEncoding => Some(Status::NotImplemented),
+            ErrorKind::UnsupportedContentType => Some(Status::UnsupportedMediaType),
+            ErrorKind::UnsupportedExpect => Some(Status::ExpectationFailed),
+            ErrorKind::UnsupportedUpgrade => Some(Status::NotImplemented),
+            ErrorKind::ForbiddenHost => Some(Status::Forbidden),
+            ErrorKind::ForbiddenOrigin => Some(Status::Forbidden),
+            ErrorKind::AuthRejected => Some(Status::Unauthorized),
+        }
+    }
+
+    #[total]
+    pub fn is_incomplete(self) -> bool
+        ensures { result ≡ specs.is_incomplete_kind self }
+    {
+        matches!(self, ErrorKind::IncompleteInput)
+    }
+
+    #[total]
+    pub fn is_unsupported(self) -> bool
+        ensures { result ≡ specs.is_unsupported_kind self }
+    {
+        matches!(
+            self,
+            ErrorKind::UnsupportedVersion
+                | ErrorKind::UnsupportedMethod
+                | ErrorKind::UnsupportedTarget
+                | ErrorKind::UnsupportedTransferEncoding
+                | ErrorKind::UnsupportedContentType
+                | ErrorKind::UnsupportedExpect
+                | ErrorKind::UnsupportedUpgrade
+        )
+    }
+}
+
+impl HttpError {
+    #[total]
+    pub fn new(kind: ErrorKind, message: &'static str) -> HttpError
+        ensures {
+            (result.kind ≡ kind)
+            × (result.outcome ≡ specs.error_kind_outcome kind)
+            × (result.status ≡ specs.error_kind_status kind)
+            × (specs.is_http_outcome result.outcome ≡ true)
+        }
+    {
+        HttpError {
+            kind,
+            outcome: kind.outcome(),
+            status: kind.status(),
+            message,
+        }
+    }
+
+    #[total]
+    pub fn is_incomplete(&self) -> bool
+        ensures { result ≡ specs.is_incomplete_kind self.now.kind }
+    {
+        self.kind.is_incomplete()
+    }
+
+    #[total]
+    pub fn is_unsupported(&self) -> bool
+        ensures { result ≡ specs.is_unsupported_kind self.now.kind }
+    {
+        self.kind.is_unsupported()
+    }
+}
+
+impl Limits {
+    #[total]
+    pub fn default_explorer() -> Limits {
+        Limits {
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_headers: DEFAULT_MAX_HEADERS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        }
+    }
+}
+
+impl ResponseLimits {
+    #[total]
+    pub fn default_explorer() -> ResponseLimits {
+        ResponseLimits {
+            max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES,
+            max_headers: DEFAULT_MAX_RESPONSE_HEADERS,
+            max_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
+        }
+    }
+}
+
+impl<'a> RequestHead<'a> {
+    /// Remaining body bytes needed beyond `buffered_len` before the full request is present.
+    #[total]
+    pub fn body_remaining(&self, buffered_len: usize) -> usize
+        ensures { result ≡ self.now.total_len - buffered_len }
+    {
+        self.total_len.saturating_sub(buffered_len)
+    }
+}
+
+/// Maps a JSON-RPC error code to the matching Flux HTTP status (`fluxd/src/httprpc.cpp:66-72`).
+#[total]
+pub fn status_for_rpc_error_code(code: i32) -> Status
+    ensures { result ≡ specs.rpc_code_status code }
+{
+    if code == RPC_INVALID_REQUEST {
+        return Status::BadRequest;
+    }
+    if code == RPC_METHOD_NOT_FOUND {
+        return Status::NotFound;
+    }
+    Status::InternalServerError
+}
+
+/// Core HTTP/1.1 framing rule: rejects any `Transfer-Encoding` and requires
+/// exactly one `Content-Length` header.
+#[total]
+pub fn framing_decision(
+    has_transfer_encoding: bool,
+    content_length_count: usize,
+) -> Result<(), ErrorKind>
+    ensures { result ≡ specs.framing_rule has_transfer_encoding content_length_count }
+{
+    if has_transfer_encoding {
+        if content_length_count > 0 {
+            return Err(ErrorKind::AmbiguousFraming);
+        }
+        return Err(ErrorKind::UnsupportedTransferEncoding);
+    }
+    if content_length_count == 1 {
+        return Ok(());
+    }
+    if content_length_count == 0 {
+        return Err(ErrorKind::MissingContentLength);
+    }
+    Err(ErrorKind::AmbiguousFraming)
+}
+
+/// Core loopback client request policy: requires a validated loopback `Host`
+/// authority and fails closed on browser-originated requests carrying `Origin`,
+/// `Sec-Fetch-Site`, or any other `Sec-Fetch-*` header.
+///
+/// Intentional differences from pinned `fluxd-rust` `d8c2e40`
+/// (`crates/node/src/rpc.rs:42047-42130`, `crates/node/src/dashboard.rs:271-313`):
+/// - `fluxd-rust` also serves browser dashboard flows, so it blocklists only
+///   `Sec-Fetch-Site: cross-site`, permits same-origin loopback `Origin`
+///   matching `Host`, and accepts `Sec-Fetch-*` when `Content-Type` is
+///   `application/json`. Because `fluxd-rattle` serves only read-only loopback
+///   JSON-RPC (`POST /`, no HTML or CORS), any `Origin`, `Sec-Fetch-Site`
+///   (including `same-origin`, `same-site`, `none`, empty, or unknown values),
+///   or other `Sec-Fetch-*` header is rejected fail-closed with `403 Forbidden`
+///   (`ErrorKind::ForbiddenOrigin`) before authentication and body reads.
+/// - Loopback-only binding omits `fluxd-rust`'s `0.0.0.0`/`::` and non-loopback
+///   bound-IP `Host` fallbacks; only canonical `127.0.0.1`, case-insensitive
+///   `localhost`, and bracketed `[::1]` (with optional canonical port
+///   `1..=65535`) are accepted, and duplicate `Host` headers fail closed as
+///   `ErrorKind::AmbiguousFraming`.
+#[total]
+pub fn client_policy_decision(
+    host_allowed: bool,
+    has_sec_fetch_site: bool,
+    has_origin: bool,
+    has_other_sec_fetch: bool,
+) -> Result<(), ErrorKind>
+    ensures {
+        result ≡ specs.client_policy_rule
+            host_allowed
+            has_sec_fetch_site
+            has_origin
+            has_other_sec_fetch
+    }
+{
+    if !host_allowed {
+        return Err(ErrorKind::ForbiddenHost);
+    }
+    if has_sec_fetch_site {
+        return Err(ErrorKind::ForbiddenOrigin);
+    }
+    if has_origin {
+        return Err(ErrorKind::ForbiddenOrigin);
+    }
+    if has_other_sec_fetch {
+        return Err(ErrorKind::ForbiddenOrigin);
+    }
+    Ok(())
+}
+
+/// Checks `used + add <= limit` without integer overflow.
+#[total]
+pub fn fits_budget(used: usize, add: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits_budget used add limit }
+{
+    if used > limit {
+        return false;
+    }
+    add <= limit - used
+}
+
+/// Validates that request framing limits are positive and cannot overflow `usize`.
+#[total]
+pub fn limits_valid(limits: &Limits) -> bool
+    ensures {
+        result ≡ specs.request_limits_valid
+            limits.now.max_header_bytes
+            limits.now.max_headers
+            limits.now.max_body_bytes
+    }
+{
+    limits.max_header_bytes >= MIN_HEADER_BYTES
+        && limits.max_headers > 0
+        && fits_budget(limits.max_header_bytes, limits.max_body_bytes, usize::MAX)
+}
+
+/// Validates that response framing limits are positive and cannot overflow `usize`.
+#[total]
+pub fn response_limits_valid(limits: &ResponseLimits) -> bool
+    ensures {
+        result ≡ specs.response_limits_valid
+            limits.now.max_header_bytes
+            limits.now.max_body_bytes
+    }
+{
+    limits.max_header_bytes > 0
+        && fits_budget(limits.max_header_bytes, limits.max_body_bytes, usize::MAX)
+}
+
+/// In-range `Authorization` header value length (`len <= MAX_AUTH_HEADER_BYTES`).
+#[total]
+pub(crate) fn auth_len_in_range(len: usize) -> bool
+    ensures { result ≡ specs.auth_len_in_range len }
+{
+    len <= MAX_AUTH_HEADER_BYTES
+}
+
+/// Length difference word that seeds the `ExpectedAuth::matches` fold.
+///
+/// Joins the XOR of both lengths with the candidate's excess over
+/// `MAX_AUTH_HEADER_BYTES`. The word is zero exactly when the lengths are equal and
+/// the candidate is in range (`auth_length_diff_zero_sound` and
+/// `auth_length_diff_zero_complete` in `specs/Lib.antt`). It is plain arithmetic on
+/// the two lengths, with no early return on either of them.
+#[total]
+pub(crate) fn auth_length_diff(expected_len: usize, candidate_len: usize) -> usize
+    ensures { result ≡ specs.auth_length_diff expected_len candidate_len }
+{
+    (expected_len ^ candidate_len) | candidate_len.saturating_sub(MAX_AUTH_HEADER_BYTES)
+}
+
+/// One fold step of `ExpectedAuth::matches`.
+///
+/// Keeps every earlier difference bit and joins the XOR of one byte pair. The word
+/// stays zero only while every pair so far is equal, and a nonzero word never returns
+/// to zero (`auth_fold_byte_zero_sound`, `auth_fold_byte_zero_complete` and
+/// `auth_fold_byte_sticky` in `specs/Lib.antt`).
+#[total]
+pub(crate) fn auth_fold_byte(diff: usize, expected: u8, candidate: u8) -> usize
+    ensures { result ≡ specs.auth_fold_byte diff expected candidate }
+{
+    diff | ((expected ^ candidate) as usize)
+}
+
+/// Equal-length byte comparison without an early exit on content.
+///
+/// Returns `false` at once when lengths differ, so its work depends on both lengths.
+/// When lengths match, folds every byte's XOR without early exit and passes the
+/// difference through `std::hint::black_box`. `ExpectedAuth::matches` does not call
+/// it, because that length return would depend on the configured value.
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..left.len() {
+        let a = match left.get(i) {
+            Some(&byte) => byte,
+            None => 0,
+        };
+        let b = match right.get(i) {
+            Some(&byte) => byte,
+            None => 1,
+        };
+        diff = diff | (a ^ b);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Byte at `index`, or the padding byte `0` when `index` is past the end. Makes at
+/// most one bounds-checked read and never reads outside `bytes`.
+#[total]
+fn auth_padded_byte(bytes: &[u8], index: usize) -> u8 {
+    match bytes.get(index) {
+        Some(&byte) => byte,
+        None => 0,
+    }
+}
+
+/// Folds the length difference word and exactly `MAX_AUTH_HEADER_BYTES` padded byte
+/// pairs into one word.
+///
+/// The loop bound is the public constant and the loop has no `break` or early
+/// `return`, so neither length and no byte of either value changes the number of
+/// positions visited. A position past the end of a slice contributes the padding byte
+/// `0` for that slice. Two values that agree on every padded byte can therefore still
+/// differ in length, which is why the fold starts from `auth_length_diff`. Bytes of
+/// `candidate` at or beyond `MAX_AUTH_HEADER_BYTES` are never read. The fold uses
+/// stack scalars only and allocates nothing.
+///
+/// Shape of the pinned references: `fluxd-rust` `d8c2e40`
+/// (`crates/node/src/rpc.rs:42287-42293`) folds a fixed count of byte XORs through
+/// `black_box`, and Flux v9.1.0 (`src/utilstrencodings.h:119-126`) seeds its
+/// accumulator with the XOR of both lengths. Intentional difference: `fluxd-rust`
+/// compares SHA-256d digests of the decoded credential, while this crate has no digest
+/// dependency and folds the header values directly over the fixed bound.
+#[total]
+fn auth_fold(expected: &[u8], candidate: &[u8]) -> usize {
+    let mut diff = auth_length_diff(expected.len(), candidate.len());
+    for index in 0..MAX_AUTH_HEADER_BYTES {
+        diff = auth_fold_byte(
+            diff,
+            auth_padded_byte(expected, index),
+            auth_padded_byte(candidate, index),
+        );
+    }
+    diff
+}
+
+impl<'a> ExpectedAuth<'a> {
+    /// Validates an explicitly configured expected `Authorization` header value
+    /// (`Basic <non-empty visible ASCII token>`). Rejects empty, oversized,
+    /// whitespace-padded, or non-Basic values. Borrows the value without copying it.
+    pub fn new(header_value: &'a [u8]) -> Result<ExpectedAuth<'a>, Error> {
+        if !auth_len_in_range(header_value.len()) {
+            return Err(Error::Limit);
+        }
+        if header_value.len() <= 6 {
+            return Err(Error::Malformed);
+        }
+        if !header_value.starts_with(b"Basic ".as_slice()) {
+            return Err(Error::Malformed);
+        }
+        let Some(token) = header_value.get(6..) else {
+            return Err(Error::Malformed);
+        };
+        if token.is_empty() {
+            return Err(Error::Malformed);
+        }
+        for &byte in token {
+            if !is_vchar(byte) {
+                return Err(Error::Malformed);
+            }
+        }
+        Ok(ExpectedAuth { header_value })
+    }
+
+    /// Compares a candidate `Authorization` header value with bounded fixed work.
+    ///
+    /// Returns `true` only when `candidate` has the configured length and bytes.
+    /// Every call, for a candidate of any length, folds the length difference word
+    /// and exactly `MAX_AUTH_HEADER_BYTES` byte positions before the single final
+    /// test. No return happens early on a length or byte mismatch, and the configured
+    /// value does not change the number of positions visited. A candidate longer than
+    /// `MAX_AUTH_HEADER_BYTES` is rejected through the length word after the same
+    /// work, and its bytes past the bound are never read. Nothing is allocated,
+    /// logged or copied.
+    ///
+    /// This bounds the work written in this source and nothing more. The choice
+    /// between a real byte and padding at each position, and the generated machine
+    /// code, are outside the claim. The two scalar fold rules carry contracts against
+    /// `specs/Lib.antt`, which the proved build checks. That the whole loop accepts
+    /// exactly equal values is covered by the executable tests and not by a contract.
+    #[total]
+    pub fn matches(&self, candidate: &[u8]) -> bool {
+        std::hint::black_box(auth_fold(self.header_value, candidate)) == 0
+    }
+}
+
+// ---- Public request decoding entrypoints
+
+/// Decodes and authenticates a bounded HTTP/1.1 `POST /` request head from
+/// `input` prior to reading or allocating the request body.
+///
+/// Preserves incomplete bytes by returning `ErrorKind::IncompleteInput`
+/// (`outcome = Error::Incomplete`, `status = None`).
+pub fn decode_head<'a>(
+    input: &'a [u8],
+    expected_auth: &ExpectedAuth<'_>,
+    limits: Limits,
+) -> Result<RequestHead<'a>, HttpError>
+    ensures {
+        elim result [
+          | Ok head ↦
+              (4 ≤ head.head_len)
+              × (head.head_len ≤ limits.max_header_bytes)
+              × (head.head_len ≤ length input.now)
+              × (head.header_count ≤ limits.max_headers)
+              × (head.content_length ≤ limits.max_body_bytes)
+              × (head.total_len ≡ head.head_len + head.content_length)
+          | Err err ↦
+              (err.outcome ≡ specs.error_kind_outcome err.kind)
+              × (err.status ≡ specs.error_kind_status err.kind)
+              × (specs.is_http_outcome err.outcome ≡ true)
+        ]
+    }
+{
+    if !limits_valid(&limits) {
+        return Err(HttpError::new(
+            ErrorKind::InvalidConfig,
+            "invalid HTTP request limits",
+        ));
+    }
+    let raw = match request::parse_head_raw(input, expected_auth, limits) {
+        Ok(parsed) => parsed,
+        Err(err) => return Err(HttpError::new(err.kind, err.message)),
+    };
+    if raw.head_len < MIN_HEADER_BYTES
+        || raw.head_len > limits.max_header_bytes
+        || raw.head_len > input.len()
+    {
+        return Err(HttpError::new(
+            ErrorKind::HeaderTooLarge,
+            "HTTP request headers exceed byte limit",
+        ));
+    }
+    if raw.header_count > limits.max_headers {
+        return Err(HttpError::new(
+            ErrorKind::TooManyHeaders,
+            "HTTP request exceeds header count limit",
+        ));
+    }
+    if raw.content_length > limits.max_body_bytes {
+        return Err(HttpError::new(
+            ErrorKind::BodyTooLarge,
+            "HTTP request body exceeds byte limit",
+        ));
+    }
+    let Some(total_len) = raw.head_len.checked_add(raw.content_length) else {
+        return Err(HttpError::new(
+            ErrorKind::BodyTooLarge,
+            "HTTP request total length overflow",
+        ));
+    };
+    Ok(RequestHead {
+        head_len: raw.head_len,
+        header_count: raw.header_count,
+        content_length: raw.content_length,
+        total_len,
+        host: raw.host,
+        content_type: raw.content_type,
+        client_close: raw.client_close,
+    })
+}
+
+/// Decodes and authenticates a complete bounded HTTP/1.1 `POST /` request from
+/// `input`, returning a zero-copy `payload` view (ready for `//rpc`) and exact
+/// `consumed` byte count.
+pub fn decode_request<'a>(
+    input: &'a [u8],
+    expected_auth: &ExpectedAuth<'_>,
+    limits: Limits,
+) -> Result<Request<'a>, HttpError>
+    ensures {
+        elim result [
+          | Ok req ↦
+              (4 ≤ req.head.head_len)
+              × (req.head.head_len ≤ limits.max_header_bytes)
+              × (req.head.header_count ≤ limits.max_headers)
+              × (req.head.content_length ≤ limits.max_body_bytes)
+              × (req.consumed ≡ req.head.head_len + req.head.content_length)
+              × (req.consumed ≤ length input.now)
+              × (length req.payload.now ≡ req.head.content_length)
+          | Err err ↦
+              (err.outcome ≡ specs.error_kind_outcome err.kind)
+              × (err.status ≡ specs.error_kind_status err.kind)
+              × (specs.is_http_outcome err.outcome ≡ true)
+        ]
+    }
+{
+    let head = decode_head(input, expected_auth, limits)?;
+    if input.len() < head.total_len {
+        return Err(HttpError::new(
+            ErrorKind::IncompleteInput,
+            "incomplete HTTP request body",
+        ));
+    }
+    let Some(payload) = input.get(head.head_len..head.total_len) else {
+        return Err(HttpError::new(
+            ErrorKind::IncompleteInput,
+            "incomplete HTTP request body",
+        ));
+    };
+    if payload.len() != head.content_length {
+        return Err(HttpError::new(
+            ErrorKind::MalformedSyntax,
+            "HTTP body slice length mismatch",
+        ));
+    }
+    Ok(Request {
+        head,
+        payload,
+        consumed: head.total_len,
+    })
+}
+
+// ---- Public response encoding entrypoints (integrator glue for //rpc)
+
+/// Encodes only the bounded HTTP/1.1 response head (status line, `Content-Type`,
+/// validated extra headers, `Content-Length`, `Connection: close`, and `\r\n\r\n`)
+/// so the integrator can stream large `//rpc` bodies without copying.
+pub fn encode_response_head(
+    status: Status,
+    content_type: ContentType,
+    extra_headers: &[Header<'_>],
+    body_len: usize,
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    if !response_limits_valid(&limits) {
+        return Err(Error::Limit);
+    }
+    match response::build_response_head_raw(status, content_type, extra_headers, body_len, limits) {
+        Ok(bytes) => {
+            if bytes.len() > limits.max_header_bytes {
+                return Err(Error::Limit);
+            }
+            Ok(bytes)
+        }
+        Err(err) => Err(sanitize_http_outcome(err)),
+    }
+}
+
+/// Encodes a complete bounded HTTP/1.1 response with `Content-Type`, validated
+/// extra headers, exact `Content-Length`, `Connection: close`, and `body`.
+pub fn encode_response(
+    status: Status,
+    content_type: ContentType,
+    extra_headers: &[Header<'_>],
+    body: &[u8],
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    if !response_limits_valid(&limits) {
+        return Err(Error::Limit);
+    }
+    let Some(max_total) = limits.max_header_bytes.checked_add(limits.max_body_bytes) else {
+        return Err(Error::Limit);
+    };
+    match response::build_response_raw(status, content_type, extra_headers, body, limits) {
+        Ok(bytes) => {
+            if bytes.len() > max_total {
+                return Err(Error::Limit);
+            }
+            Ok(bytes)
+        }
+        Err(err) => Err(sanitize_http_outcome(err)),
+    }
+}
+
+/// Encodes a bounded `application/json` HTTP/1.1 response with `Connection: close`.
+pub fn encode_json_response(
+    status: Status,
+    json_body: &[u8],
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    encode_response(status, ContentType::ApplicationJson, &[], json_body, limits)
+}
+
+/// Encodes a bounded `200 OK` `application/json` response for a `//rpc` reply payload.
+pub fn encode_json_ok(json_body: &[u8], limits: ResponseLimits) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    encode_json_response(Status::HttpOk, json_body, limits)
+}
+
+/// Encodes an already-serialized `//rpc` error payload using Flux HTTP status mapping
+/// (`-32600` -> 400, `-32601` -> 404, other -> 500) and `Connection: close`.
+pub fn encode_json_rpc_error(
+    rpc_code: i32,
+    json_body: &[u8],
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    encode_json_response(status_for_rpc_error_code(rpc_code), json_body, limits)
+}
+
+/// Encodes a `401 Unauthorized` response with `WWW-Authenticate: Basic realm="jsonrpc"`
+/// and `Connection: close`.
+pub fn encode_unauthorized(limits: ResponseLimits) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err err ↦ specs.is_http_outcome err ≡ true
+        ]
+    }
+{
+    let extra = [Header {
+        name: b"WWW-Authenticate".as_slice(),
+        value: WWW_AUTHENTICATE_JSONRPC.as_bytes(),
+    }];
+    encode_response(
+        Status::Unauthorized,
+        ContentType::TextPlain,
+        extra.as_slice(),
+        b"unauthorized".as_slice(),
+        limits,
+    )
+}
+
+/// Encodes a plain-text HTTP error response for a terminal `HttpError`.
+///
+/// Fails with `Error::Incomplete` if called on `ErrorKind::IncompleteInput` so
+/// incomplete buffered input is never turned into a premature error response.
+pub fn encode_error_response(err: HttpError, limits: ResponseLimits) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err e ↦ specs.is_http_outcome e ≡ true
+        ]
+    }
+{
+    if err.kind == ErrorKind::AuthRejected {
+        return encode_unauthorized(limits);
+    }
+    if err.kind == ErrorKind::UnsupportedMethod {
+        let extra = [Header {
+            name: b"Allow".as_slice(),
+            value: b"POST".as_slice(),
+        }];
+        return encode_response(
+            Status::MethodNotAllowed,
+            ContentType::TextPlain,
+            extra.as_slice(),
+            err.message.as_bytes(),
+            limits,
+        );
+    }
+    let Some(status) = err.status else {
+        return Err(Error::Incomplete);
+    };
+    encode_response(
+        status,
+        ContentType::TextPlain,
+        &[],
+        err.message.as_bytes(),
+        limits,
+    )
+}
+
+#[cfg(test)]
+mod tests;

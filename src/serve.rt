@@ -1,0 +1,248 @@
+//! Authenticated loopback requests, either from a fixed archive or from
+//! a writer publishing verified generations in the same process. Each mode
+//! binds one listener and hands it to `rpcpool`, which serves one to three
+//! requests at once under the single-request rules of `rpcserve`.
+use crate::Storage;
+use archive::Archive;
+use http::ExpectedAuth;
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::path::RefPath;
+
+#[total]
+pub(super) fn bounded_count(count: u32) -> bool
+    ensures { result ≡ cond (ltb 0 count) (leb count 65535) false }
+{
+    count > 0 && count <= 65_535
+}
+
+// A file can end in LF or CRLF. Never trim other bytes from the token.
+fn authorization(bytes: &[u8]) -> Result<ExpectedAuth<'_>, Error> {
+    let header = match bytes.split_last() {
+        Some((&b'\n', prefix)) => match prefix.split_last() {
+            Some((&b'\r', first)) => first,
+            _ => prefix,
+        },
+        _ => bytes,
+    };
+    ExpectedAuth::new(header)
+}
+
+#[unconfined]
+fn listen(
+    path: RefPath<'_>, port: u16, count: u32, auth: &ExpectedAuth<'_>, storage: Storage<'_>,
+    workers: usize,
+) -> Result<(), Error> {
+    let store = storage.read_only(path)?;
+    let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let listener = rpcserve::bind_loopback(address)?;
+    let height = store.head()?.height;
+    println!("mainnet explorer=127.0.0.1:{port} height={height} connections={count}");
+    io::stdout().flush().map_err(|_| Error::Temporary)?;
+    // A short request or a client that times out consumes its own slot.
+    // Snapshot failures stop the listener. The pool checks the snapshot once
+    // more after the last client.
+    let _ = rpcpool::serve_fixed(&store, listener, auth, count, workers)?;
+    Ok(())
+}
+
+#[derive(Drop)]
+pub(super) enum Mode {
+    Fixed,
+    Local { ports: Vec<u16>, height: u32 },
+    Mainnet { source: ingest::PeerSource, height: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct Observer<'a> {
+    live: &'a explorer::Live,
+    failed: &'a AtomicBool,
+}
+
+impl<'a> ingest::Observer for Observer<'a> {
+    #[unconfined]
+    fn committed(&self, store: &Archive, peers: ingest::Connections) {
+        if self.live.refresh(store, peers.count, peers.ipv4, peers.ipv6).is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[unconfined]
+fn during(
+    path: RefPath<'_>, port: u16, count: u32, auth: &ExpectedAuth<'_>, mode: Mode, storage: Storage<'_>,
+    workers: usize,
+) -> Result<(), Error> {
+    // Reject unusable paths before binding, and a bad listener before dialing.
+    let _ = Archive::preflight_workspace(path, storage.workspace_path(), storage.rebuild)?;
+    let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let listener = rpcserve::bind_loopback(address)?;
+    listener.set_nonblocking(true).map_err(|_| Error::Temporary)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?.port();
+    let (mut session, target, local) = match mode {
+        Mode::Local { ports, height } =>
+            (storage.local(path, &ports, height, false)?, height, true),
+        Mode::Mainnet { source, height } =>
+            (storage.mainnet(path, source, height)?, height, false),
+        Mode::Fixed => return Err(Error::Malformed),
+    };
+    let peers = session.connections();
+    let height = session.archive_mut().head()?.height;
+    let live = explorer::Live::open(session.archive_mut(), target)?;
+    live.refresh(session.archive_mut(), peers.count, peers.ipv4, peers.ipv6)?;
+    let failed = AtomicBool::new(false);
+    let stop_at = RwLock::new(None);
+    let observer = Observer { live: &live, failed: &failed };
+    println!("mainnet explorer=127.0.0.1:{bound} height={height} target={target} connections={count}");
+    io::stdout().flush().map_err(|_| Error::Temporary)?;
+    // The pool polls the one nonblocking listener, so peer failure closes even
+    // an unused service. The five-second grace period starts when the writer
+    // finishes. Neither an active caller nor a rejected request can restart
+    // that clock.
+    let (read, sync) = std::thread::join(
+        || {
+            let result = rpcpool::serve_live(&live, listener, auth, count, workers, &failed, &stop_at);
+            // A pool that refused to start has not told the writer.
+            if result.is_err() { failed.store(true, Ordering::Release); }
+            result
+        },
+        || {
+            let result = session.run_controlled(&observer, &failed);
+            let end = Instant::try_now().ok().and_then(|t| t.checked_add(Duration::from_secs(5)));
+            if result.is_err() || end.is_none() { failed.store(true, Ordering::Release); }
+            *stop_at.write() = end;
+            result
+        },
+    );
+    live.check_health()?;
+    session.archive_mut().check_snapshot()?;
+    let report = sync?;
+    let requests = read?;
+    if failed.load(Ordering::Acquire) { return Err(Error::Temporary); }
+    crate::report_sync(report, local)?;
+    println!("explorer connections_handled={requests}");
+    Ok(())
+}
+
+#[unconfined]
+pub(super) fn run(
+    path: RefPath<'_>, port: u16, count: u32, storage: Storage<'_>, workers: usize,
+) -> Result<(), Error> {
+    if port == 0 { return Err(Error::Limit); }
+    run_mode(path, port, count, Mode::Fixed, storage, workers)
+}
+
+#[unconfined]
+pub(super) fn run_mode(
+    path: RefPath<'_>, port: u16, count: u32, mode: Mode, storage: Storage<'_>, workers: usize,
+) -> Result<(), Error> {
+    // Refuse either count before reading the credential, opening the archive
+    // or binding the listener.
+    if !bounded_count(count) || !rpcpool::bounded_workers(workers) { return Err(Error::Limit); }
+    // Reserve once for a maximum header, CRLF and one overflow indicator.
+    // Wipe the owned buffer even on short reads, bad credentials or bind failure.
+    let limit = http::MAX_AUTH_HEADER_BYTES.checked_add(3).ok_or(Error::Limit)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(limit).map_err(|_| Error::Temporary)?;
+    let result = match io::stdin().take(limit as u64).read_to_end(&mut bytes) {
+        Err(_) => Err(Error::Temporary),
+        Ok(_) => match authorization(&bytes) {
+            Err(err) => Err(err),
+            Ok(auth) => match mode {
+                Mode::Fixed => listen(path, port, count, &auth, storage, workers),
+                source => during(path, port, count, &auth, source, storage, workers),
+            },
+        },
+    };
+    for slot in bytes.as_mut_slice() { *slot = 0; }
+    let _ = std::hint::black_box(bytes.as_slice());
+    result
+}
+
+#[test]
+fn explicit_connection_bounds() {
+    assert!(!bounded_count(0));
+    assert!(bounded_count(1));
+    assert!(bounded_count(65_535));
+    assert!(!bounded_count(65_536));
+    assert!(!bounded_count(u32::MAX));
+}
+
+#[test]
+fn accepts_only_one_authorization_value() {
+    let expected = b"Basic dGVzdDp0ZXN0";
+    assert!(authorization(expected).unwrap().matches(expected));
+    assert!(authorization(b"Basic dGVzdDp0ZXN0\n").unwrap().matches(expected));
+    assert!(authorization(b"Basic dGVzdDp0ZXN0\r\n").unwrap().matches(expected));
+    assert!(authorization(b"").is_err());
+    assert!(authorization(b"\n").is_err());
+    assert!(authorization(b"Basic ").is_err());
+    assert!(authorization(b"Basic test \r\n").is_err());
+    assert!(authorization(b"Basic test\r").is_err());
+    assert!(authorization(b"Basic test\n\n").is_err());
+    assert!(authorization(b"Basic one\nBasic two\n").is_err());
+    assert!(authorization(b"Authorization: Basic test").is_err());
+    assert!(authorization(&[b'X'; 1027]).is_err());
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn service_ends_at_the_cap_or_fixed_deadline_and_releases_the_listener() {
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = root.as_path().join("live-service");
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let mut store = Archive::create(path.as_path(), &origin).unwrap();
+    let live = explorer::Live::open(&mut store, 0).unwrap();
+    let failed = AtomicBool::new(false);
+    let auth = authorization(b"Basic dGVzdDp0ZXN0").unwrap();
+    let timeout = Duration::from_secs(2);
+    // The default single worker, then the most the command line allows.
+    for workers in [1usize, 3] {
+        for expired in [false, true] {
+            let listener = rpcserve::bind_loopback(
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            ).unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut client = TcpStream::connect_timeout(&addr, timeout).unwrap();
+            client.set_write_timeout(Some(timeout)).unwrap();
+            client.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+            let now = Instant::try_now().unwrap();
+            let end = if expired { now } else { now.checked_add(timeout).unwrap() };
+            let deadline = RwLock::new(Some(end));
+            let handled = rpcpool::serve_live(&live, listener, &auth, 1, workers, &failed, &deadline);
+            if expired { assert_eq!(handled, Ok(0)); } else { assert_eq!(handled, Ok(1)); }
+            drop(client);
+            assert!(TcpStream::connect_timeout(&addr, timeout).is_err());
+            assert!(!failed.load(Ordering::Acquire));
+            store.check_snapshot().unwrap();
+        }
+    }
+}
+
+// The harness gives each test an empty standard input, and an empty
+// credential is malformed. A limit error therefore shows that the count was
+// refused before the read, which comes before the archive and the listener.
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn invalid_worker_counts_fail_before_the_credential_is_read() {
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = root.as_path().join("unopened-archive");
+    let storage = Storage { workspace: crate::WorkspaceArg::EphemeralRam, rebuild: false };
+    for workers in [0usize, 4, usize::MAX] {
+        assert_eq!(run(path.as_path(), 1, 1, storage, workers), Err(Error::Limit));
+        let peers = Mode::Local { ports: vec![1], height: 0 };
+        assert_eq!(run_mode(path.as_path(), 0, 1, peers, storage, workers), Err(Error::Limit));
+    }
+    assert!(!path.as_path().exists());
+}

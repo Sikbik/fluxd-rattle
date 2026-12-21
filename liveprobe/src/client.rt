@@ -1,0 +1,549 @@
+//! Bounded single-connection IPv4 `127.0.0.1:PORT` HTTP/1.1 client with strict
+//! connect/write/read/session deadlines, wire byte caps, immediate request buffer
+//! wiping, and zero credential logging or echo acceptance.
+
+use crate::metrics::{elapsed_nanos, read_monotonic};
+use crate::{
+    MAX_REQUEST_BODY_BYTES, MAX_REQUEST_WIRE_BYTES, MAX_RESPONSE_BODY_BYTES,
+    MAX_RESPONSE_HEAD_BYTES, SYNTHETIC_AUTH, SYNTHETIC_SECRET_B64, Stage, find_subslice,
+    is_ipv4_loopback_peer, is_loopback_ipv4_socket, is_valid_phase_timeout, is_valid_port,
+    is_valid_wire_budget, parse_canonical_usize, push_bytes, push_u64_decimal,
+};
+use outcome::Error;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+const CLIENT_READ_CHUNK_BYTES: usize = 8_192;
+const HTTP_200_STATUS_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientTimeouts {
+    pub connect_ms: u64,
+    pub read_ms: u64,
+    pub write_ms: u64,
+    pub max_wire_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct WireReply {
+    pub wire_bytes: usize,
+    pub head_len: usize,
+    pub body: Vec<u8>,
+    pub connect_ns: u128,
+    pub request_response_ns: u128,
+    pub http_verify_ns: u128,
+    pub response_at: Instant,
+}
+
+/// Overwrites temporary buffers that carried the synthetic Authorization header.
+fn wipe_bytes(buf: &mut [u8]) {
+    let zero = std::hint::black_box(0u8);
+    let mut acc: u8 = 0;
+    for i in 0usize..buf.len() {
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = zero;
+            acc = acc | *slot;
+        }
+    }
+    let _ = std::hint::black_box(acc);
+}
+
+#[unconfined]
+pub(crate) fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now()
+        .map_err(|_| Error::Temporary)?
+        .checked_add(timeout)
+        .ok_or(Error::Limit)
+}
+
+#[unconfined]
+pub(crate) fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+pub(crate) fn earlier(a: Instant, b: Instant) -> Instant {
+    if a < b { a } else { b }
+}
+
+pub(crate) fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a < b { a } else { b }
+}
+
+/// Frames one authenticated HTTP/1.1 `POST /` request targeted at `127.0.0.1:port`.
+pub(crate) fn build_post_request(port: u16, body: &[u8]) -> Result<Vec<u8>, Error> {
+    if !is_valid_port(port) {
+        return Err(Error::Limit);
+    }
+    if body.is_empty() || body.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"POST / HTTP/1.1\r\nHost: 127.0.0.1:".as_slice())?;
+    push_u64_decimal(&mut out, port as u64)?;
+    push_bytes(
+        &mut out,
+        b"\r\nContent-Type: application/json\r\nAuthorization: ".as_slice(),
+    )?;
+    push_bytes(&mut out, SYNTHETIC_AUTH.as_bytes())?;
+    push_bytes(&mut out, b"\r\nContent-Length: ".as_slice())?;
+    push_u64_decimal(&mut out, body.len() as u64)?;
+    push_bytes(&mut out, b"\r\nConnection: close\r\n\r\n".as_slice())?;
+    push_bytes(&mut out, body)?;
+    if out.len() > MAX_REQUEST_WIRE_BYTES {
+        wipe_bytes(out.as_mut_slice());
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+fn trim_http_ows(mut slice: &[u8]) -> &[u8] {
+    while let Some(&first) = slice.first() {
+        if first != b' ' && first != b'\t' {
+            break;
+        }
+        match slice.get(1..) {
+            Some(rest) => slice = rest,
+            None => return &[],
+        }
+    }
+    while let Some(&last) = slice.last() {
+        if last != b' ' && last != b'\t' {
+            break;
+        }
+        let next_len = slice.len().saturating_sub(1);
+        match slice.get(..next_len) {
+            Some(rest) => slice = rest,
+            None => return &[],
+        }
+    }
+    slice
+}
+
+/// Validates an HTTP/1.1 `200 OK` JSON response: exact `Content-Length`,
+/// `Content-Type: application/json`, `Connection: close`, no `Transfer-Encoding`,
+/// bounded head/body sizes, and zero leakage of the synthetic auth token.
+pub(crate) fn split_and_verify_http_200<'a>(
+    wire: &'a [u8],
+    max_wire_bytes: usize,
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    if !is_valid_wire_budget(max_wire_bytes) {
+        return Err(Error::Limit);
+    }
+    if wire.is_empty() {
+        return Err(Error::Incomplete);
+    }
+    if wire.len() > max_wire_bytes {
+        return Err(Error::Limit);
+    }
+    if find_subslice(wire, SYNTHETIC_SECRET_B64.as_bytes(), 0).is_some() {
+        return Err(Error::Corrupt);
+    }
+
+    let Some(sep) = find_subslice(wire, b"\r\n\r\n".as_slice(), 0) else {
+        return Err(Error::Malformed);
+    };
+    let head_end = sep.checked_add(4).ok_or(Error::Limit)?;
+    if head_end > MAX_RESPONSE_HEAD_BYTES {
+        return Err(Error::Limit);
+    }
+    let head = wire.get(..head_end).ok_or(Error::Corrupt)?;
+    let body = wire.get(head_end..).ok_or(Error::Corrupt)?;
+    if body.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if body.len() > MAX_RESPONSE_BODY_BYTES {
+        return Err(Error::Limit);
+    }
+
+    if !head.starts_with(HTTP_200_STATUS_LINE) {
+        return Err(Error::Corrupt);
+    }
+
+    let headers_end = sep.checked_add(2).ok_or(Error::Limit)?;
+    let headers_block = wire
+        .get(HTTP_200_STATUS_LINE.len()..headers_end)
+        .ok_or(Error::Malformed)?;
+
+    let mut saw_content_type = false;
+    let mut saw_connection_close = false;
+    let mut content_length: Option<usize> = None;
+
+    let mut pos: usize = 0;
+    while pos < headers_block.len() {
+        let Some(rel_eol) = find_subslice(headers_block, b"\r\n".as_slice(), pos) else {
+            return Err(Error::Malformed);
+        };
+        let line = headers_block.get(pos..rel_eol).ok_or(Error::Malformed)?;
+        if line.is_empty() {
+            return Err(Error::Malformed);
+        }
+        let Some(colon) = find_subslice(line, b":".as_slice(), 0) else {
+            return Err(Error::Malformed);
+        };
+        if colon == 0 {
+            return Err(Error::Malformed);
+        }
+        let name = line.get(..colon).ok_or(Error::Malformed)?;
+        let val_start = colon.checked_add(1).ok_or(Error::Limit)?;
+        let raw_val = line.get(val_start..).ok_or(Error::Malformed)?;
+        let val = trim_http_ows(raw_val);
+
+        if name.eq_ignore_ascii_case(b"transfer-encoding".as_slice()) {
+            return Err(Error::Unsupported);
+        } else if name.eq_ignore_ascii_case(b"content-type".as_slice()) {
+            if saw_content_type {
+                return Err(Error::Malformed);
+            }
+            if !val.eq_ignore_ascii_case(b"application/json".as_slice()) {
+                return Err(Error::Corrupt);
+            }
+            saw_content_type = true;
+        } else if name.eq_ignore_ascii_case(b"content-length".as_slice()) {
+            if content_length.is_some() {
+                return Err(Error::Malformed);
+            }
+            let parsed = parse_canonical_usize(val)?;
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case(b"connection".as_slice()) {
+            if saw_connection_close {
+                return Err(Error::Malformed);
+            }
+            if !val.eq_ignore_ascii_case(b"close".as_slice()) {
+                return Err(Error::Malformed);
+            }
+            saw_connection_close = true;
+        }
+
+        pos = rel_eol.checked_add(2).ok_or(Error::Limit)?;
+    }
+
+    if !saw_content_type || !saw_connection_close {
+        return Err(Error::Malformed);
+    }
+    if content_length != Some(body.len()) {
+        return Err(Error::Corrupt);
+    }
+
+    Ok((head, body))
+}
+
+#[unconfined]
+fn write_all_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let left = remaining(end)?;
+        socket
+            .set_write_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => {
+                bytes = bytes.get(n..).ok_or(Error::Temporary)?;
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn read_to_eof_bounded_deadline(
+    socket: &mut TcpStream,
+    max_wire_bytes: usize,
+    end: Instant,
+) -> Result<Vec<u8>, Error> {
+    if !is_valid_wire_budget(max_wire_bytes) {
+        return Err(Error::Limit);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; CLIENT_READ_CHUNK_BYTES];
+    loop {
+        let left = remaining(end)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.read(chunk.as_mut_slice()) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(got) = chunk.as_slice().get(..n) else {
+                    return Err(Error::Temporary);
+                };
+                let Some(next_len) = out.len().checked_add(got.len()) else {
+                    return Err(Error::Limit);
+                };
+                if next_len > max_wire_bytes {
+                    return Err(Error::Limit);
+                }
+                if out.try_extend_from_copies(got).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            Err(e) => {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[unconfined]
+fn connect_verified_loopback(
+    addr: SocketAddr,
+    connect_ms: u64,
+    session_end: Instant,
+) -> Result<TcpStream, (Stage, Error, &'static str)> {
+    let session_left = match remaining(session_end) {
+        Ok(d) => d,
+        Err(err) => {
+            return Err((Stage::Connect, err, "session deadline expired before connect"));
+        }
+    };
+    let connect_left = min_duration(Duration::from_millis(connect_ms), session_left);
+    let socket = match TcpStream::connect_timeout(&addr, connect_left) {
+        Ok(s) => s,
+        Err(_) => {
+            return Err((
+                Stage::Connect,
+                Error::Temporary,
+                "failed connecting to 127.0.0.1:PORT",
+            ));
+        }
+    };
+    let local = match socket.local_addr() {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((Stage::Connect, Error::Temporary, "missing local socket addr"));
+        }
+    };
+    let peer = match socket.peer_addr() {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((Stage::Connect, Error::Temporary, "missing peer socket addr"));
+        }
+    };
+    if !is_ipv4_loopback_peer(local) || peer != addr {
+        let _ = socket.shutdown(Shutdown::Both);
+        return Err((
+            Stage::Connect,
+            Error::Limit,
+            "connected socket endpoints did not match explicit 127.0.0.1:PORT",
+        ));
+    }
+    let _ = socket.set_nodelay(true);
+    Ok(socket)
+}
+
+/// Performs one bounded `Connection: close` HTTP/1.1 exchange on a fresh
+/// `127.0.0.1:PORT` TCP connection, wiping the request buffer immediately after
+/// writing and closing the socket before returning.
+#[unconfined]
+pub(crate) fn exchange_http_200(
+    addr: SocketAddr,
+    mut wire_req: Vec<u8>,
+    timeouts: ClientTimeouts,
+    session_end: Instant,
+) -> Result<WireReply, (Stage, Error, &'static str)> {
+    if !is_loopback_ipv4_socket(addr) {
+        wipe_bytes(wire_req.as_mut_slice());
+        return Err((Stage::Connect, Error::Limit, "endpoint is not 127.0.0.1:PORT"));
+    }
+    if !is_valid_phase_timeout(timeouts.connect_ms)
+        || !is_valid_phase_timeout(timeouts.read_ms)
+        || !is_valid_phase_timeout(timeouts.write_ms)
+        || !is_valid_wire_budget(timeouts.max_wire_bytes)
+    {
+        wipe_bytes(wire_req.as_mut_slice());
+        return Err((
+            Stage::Connect,
+            Error::Limit,
+            "invalid timeout or wire byte budget",
+        ));
+    }
+
+    let connect_start = match read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            wipe_bytes(wire_req.as_mut_slice());
+            return Err((
+                Stage::Connect,
+                err,
+                "failed reading monotonic clock before connect",
+            ));
+        }
+    };
+    let mut socket = match connect_verified_loopback(addr, timeouts.connect_ms, session_end) {
+        Ok(s) => s,
+        Err(err) => {
+            wipe_bytes(wire_req.as_mut_slice());
+            return Err(err);
+        }
+    };
+    let connect_end = match read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            wipe_bytes(wire_req.as_mut_slice());
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((
+                Stage::Connect,
+                err,
+                "failed reading monotonic clock after connect",
+            ));
+        }
+    };
+    let connect_ns = match elapsed_nanos(connect_start, connect_end) {
+        Ok(ns) => ns,
+        Err(err) => {
+            wipe_bytes(wire_req.as_mut_slice());
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((
+                Stage::Connect,
+                err,
+                "monotonic clock regressed during connect",
+            ));
+        }
+    };
+
+    let req_resp_start = connect_end;
+    let write_end = match req_resp_start.checked_add(Duration::from_millis(timeouts.write_ms)) {
+        Some(end) => earlier(end, session_end),
+        None => {
+            wipe_bytes(wire_req.as_mut_slice());
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((
+                Stage::HttpExchange,
+                Error::Limit,
+                "failed computing write deadline",
+            ));
+        }
+    };
+    let write_res = write_all_deadline(&mut socket, wire_req.as_slice(), write_end);
+    wipe_bytes(wire_req.as_mut_slice());
+    std::mem::drop(wire_req);
+    if let Err(err) = write_res {
+        let _ = socket.shutdown(Shutdown::Both);
+        return Err((Stage::HttpExchange, err, "failed writing HTTP request"));
+    }
+
+    let read_end = match deadline(Duration::from_millis(timeouts.read_ms)) {
+        Ok(end) => earlier(end, session_end),
+        Err(err) => {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((Stage::HttpExchange, err, "failed computing read deadline"));
+        }
+    };
+    let wire_resp =
+        match read_to_eof_bounded_deadline(&mut socket, timeouts.max_wire_bytes, read_end) {
+            Ok(resp) => resp,
+            Err(err) => {
+                let _ = socket.shutdown(Shutdown::Both);
+                return Err((
+                    Stage::HttpExchange,
+                    err,
+                    "failed reading bounded HTTP response",
+                ));
+            }
+        };
+    let req_resp_end = match read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((
+                Stage::HttpExchange,
+                err,
+                "failed reading monotonic clock after HTTP response",
+            ));
+        }
+    };
+    let request_response_ns = match elapsed_nanos(req_resp_start, req_resp_end) {
+        Ok(ns) => ns,
+        Err(err) => {
+            let _ = socket.shutdown(Shutdown::Both);
+            return Err((
+                Stage::HttpExchange,
+                err,
+                "monotonic clock regressed during HTTP exchange",
+            ));
+        }
+    };
+    let _ = socket.shutdown(Shutdown::Both);
+    std::mem::drop(socket);
+
+    let http_verify_start = match read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            return Err((
+                Stage::HttpResponse,
+                err,
+                "failed reading monotonic clock before HTTP verification",
+            ));
+        }
+    };
+    let (head, body_slice) =
+        match split_and_verify_http_200(wire_resp.as_slice(), timeouts.max_wire_bytes) {
+            Ok(parts) => parts,
+            Err(err) => {
+                return Err((
+                    Stage::HttpResponse,
+                    err,
+                    "HTTP response failed 200 OK JSON framing or policy checks",
+                ));
+            }
+        };
+
+    let mut body: Vec<u8> = Vec::new();
+    if body.try_reserve_exact(body_slice.len()).is_err()
+        || body.try_extend_from_copies(body_slice).is_err()
+    {
+        return Err((
+            Stage::HttpResponse,
+            Error::Temporary,
+            "failed copying verified HTTP body",
+        ));
+    }
+    let http_verify_end = match read_monotonic() {
+        Ok(t) => t,
+        Err(err) => {
+            return Err((
+                Stage::HttpResponse,
+                err,
+                "failed reading monotonic clock after HTTP verification",
+            ));
+        }
+    };
+    let http_verify_ns = match elapsed_nanos(http_verify_start, http_verify_end) {
+        Ok(ns) => ns,
+        Err(err) => {
+            return Err((
+                Stage::HttpResponse,
+                err,
+                "monotonic clock regressed during HTTP verification",
+            ));
+        }
+    };
+    Ok(WireReply {
+        wire_bytes: wire_resp.len(),
+        head_len: head.len(),
+        body,
+        connect_ns,
+        request_response_ns,
+        http_verify_ns,
+        response_at: req_resp_end,
+    })
+}

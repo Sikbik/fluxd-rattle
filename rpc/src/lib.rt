@@ -1,0 +1,921 @@
+//! Bounded read-only JSON-RPC request decoder and reply envelope builder for the
+//! Flux explorer contract.
+//!
+//! Decodes single and batched JSON-RPC requests into typed read-only explorer
+//! methods without touching live sockets, authentication state, chain state, or
+//! consensus verifiers. Enforces explicit byte, nesting-depth, batch-count, key,
+//! parameter, and ID length bounds; separates JSON parse errors (-32700) from
+//! invalid requests (-32600); rejects duplicate keys, trailing bytes, noncanonical
+//! escapes, and ambiguous method names or parameter coercions; and preserves raw
+//! validated ID tokens and per-item errors safely.
+#![targets("x86_64-linux")]
+
+use outcome::Error;
+
+mod json;
+mod reply;
+
+pub use reply::{
+    ReplyBuilder, batch_budget_error, encode_top_level_error, format_zatoshi, preflight_batch,
+    stale_chain_error, storage_corrupt_error, temporary_unavailable_error, unsupported_data_error,
+    write_zatoshi,
+};
+
+/// Fixed byte length of `{"result":` (10) + `,"error":null,"id":` (19) + `}` (1).
+pub const OK_ENVELOPE_FIXED_BYTES: usize = 30;
+
+/// Default request body byte cap (256 KiB), sufficient for 100-item explorer batches.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 262_144;
+/// Default batch item cap matching the docs/PLAN.md 100-item explorer workload.
+pub const DEFAULT_MAX_BATCH_LEN: usize = 100;
+/// Reference batch item cap from pinned fluxd-rust (`MAX_RPC_BATCH_SIZE = 64`).
+pub const RUST_MAX_BATCH_LEN: usize = 64;
+/// Target raw-block batch size from docs/PLAN.md (15 blocks at verbosity 0).
+pub const RAW_BLOCK_BATCH_TARGET: usize = 15;
+/// Default maximum JSON container nesting depth.
+pub const DEFAULT_MAX_DEPTH: usize = 8;
+/// Default maximum byte length of a raw JSON `id` token (including quotes for strings).
+pub const DEFAULT_MAX_ID_BYTES: usize = 128;
+/// Default maximum byte length of any JSON string or number token in a request.
+pub const DEFAULT_MAX_STRING_BYTES: usize = 256;
+/// Default maximum byte length of the optional `listfluxnodes` filter string.
+pub const DEFAULT_MAX_FILTER_BYTES: usize = 128;
+/// Default maximum keys permitted in a single JSON object.
+pub const DEFAULT_MAX_OBJECT_KEYS: usize = 16;
+/// Default maximum positional parameters retained when decoding a `params` array.
+pub const DEFAULT_MAX_PARAMS: usize = 8;
+/// Default response byte budget (64 MiB), fitting 15 worst-case 2,000,000-byte raw blocks.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 67_108_864;
+/// Quoted lowercase hex size for a maximum consensus block (`2 * 2,000,000 + 2`).
+pub const MAX_RAW_BLOCK_HEX_BYTES: usize = 4_000_002;
+/// Quoted lowercase hex size for a worst-case PoW header (`2 * (140 + 3 + 1,344) + 2`).
+pub const MAX_RAW_HEADER_HEX_BYTES: usize = 2_976;
+/// Fixed-point zatoshi denominator (1 FLUX = 10^8 zatoshis).
+pub const ZATOSHIS_PER_COIN: u64 = 100_000_000;
+/// Mainnet maximum money supply in zatoshis (440,000,000 FLUX).
+pub const MAX_MONEY_ZATOSHIS: i64 = 44_000_000_000_000_000;
+
+/// Standard JSON-RPC 2.0 and Flux compatibility error codes (`fluxd/src/rpc/protocol.h`).
+pub const RPC_PARSE_ERROR: i32 = -32_700;
+pub const RPC_INVALID_REQUEST: i32 = -32_600;
+pub const RPC_METHOD_NOT_FOUND: i32 = -32_601;
+pub const RPC_INVALID_PARAMS: i32 = -32_602;
+pub const RPC_INTERNAL_ERROR: i32 = -32_603;
+pub const RPC_MISC_ERROR: i32 = -1;
+pub const RPC_TYPE_ERROR: i32 = -3;
+pub const RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
+pub const RPC_INVALID_PARAMETER: i32 = -8;
+pub const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i32 = -10;
+pub const RPC_DATABASE_ERROR: i32 = -20;
+pub const RPC_IN_WARMUP: i32 = -28;
+
+/// Explicit bounds enforced before and during request decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_request_bytes: usize,
+    pub max_batch_len: usize,
+    pub max_depth: usize,
+    pub max_id_bytes: usize,
+    pub max_string_bytes: usize,
+    pub max_filter_bytes: usize,
+    pub max_object_keys: usize,
+    pub max_params: usize,
+}
+
+impl Limits {
+    /// Default bounds tailored to the docs/PLAN.md read-only explorer contract.
+    #[total]
+    pub fn default_explorer() -> Limits {
+        Limits {
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_batch_len: DEFAULT_MAX_BATCH_LEN,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_id_bytes: DEFAULT_MAX_ID_BYTES,
+            max_string_bytes: DEFAULT_MAX_STRING_BYTES,
+            max_filter_bytes: DEFAULT_MAX_FILTER_BYTES,
+            max_object_keys: DEFAULT_MAX_OBJECT_KEYS,
+            max_params: DEFAULT_MAX_PARAMS,
+        }
+    }
+
+    /// Reference bounds matching fluxd-rust's 64-item batch ceiling.
+    #[total]
+    pub fn rust_compat() -> Limits {
+        Limits {
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_batch_len: RUST_MAX_BATCH_LEN,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_id_bytes: DEFAULT_MAX_ID_BYTES,
+            max_string_bytes: DEFAULT_MAX_STRING_BYTES,
+            max_filter_bytes: DEFAULT_MAX_FILTER_BYTES,
+            max_object_keys: DEFAULT_MAX_OBJECT_KEYS,
+            max_params: DEFAULT_MAX_PARAMS,
+        }
+    }
+}
+
+/// Top-level classification distinguishing JSON syntax failures from request envelope errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeErrorKind {
+    /// Input is not valid canonical JSON (or exceeded parser depth/token limits): -32700.
+    JsonParse,
+    /// Input is valid JSON (or exceeded request/batch envelope limits), not a valid RPC envelope: -32600.
+    RequestInvalid,
+}
+
+/// Top-level error returned when an entire request payload cannot form a `Batch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    pub kind: DecodeErrorKind,
+    pub outcome: Error,
+    pub code: i32,
+    pub message: &'static str,
+}
+
+/// Fixed JSON-RPC and Flux application error classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcErrorKind {
+    ParseError,
+    InvalidRequest,
+    MethodNotFound,
+    InvalidParams,
+    InternalError,
+    MiscError,
+    TypeError,
+    InvalidAddressOrKey,
+    InvalidParameter,
+    InInitialDownload,
+    DatabaseError,
+    InWarmup,
+}
+
+/// Fixed-code JSON-RPC error object suitable for reply envelope serialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RpcError {
+    pub kind: RpcErrorKind,
+    pub code: i32,
+    pub message: &'static str,
+}
+
+/// Syntax category of a validated raw JSON-RPC `id` token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawIdKind {
+    Null,
+    Number,
+    Text,
+}
+
+/// Validated raw JSON token for a JSON-RPC `id` field.
+///
+/// Private fields prevent constructing unvalidated tokens; every `RawId` is safe
+/// to echo verbatim into `"id":<token>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawId<'a> {
+    kind: RawIdKind,
+    raw: &'a [u8],
+}
+
+impl<'a> RawId<'a> {
+    #[total]
+    pub fn null() -> RawId<'a> {
+        RawId {
+            kind: RawIdKind::Null,
+            raw: "null".as_bytes(),
+        }
+    }
+
+    #[total]
+    pub(crate) fn from_validated(kind: RawIdKind, raw: &'a [u8]) -> RawId<'a> {
+        RawId { kind, raw }
+    }
+
+    /// Validates an untrusted byte slice as a single JSON `null`, number, or string ID token.
+    pub fn parse(token: &'a [u8], max_bytes: usize) -> Result<RawId<'a>, Error> {
+        json::parse_raw_id_token(token, max_bytes)
+    }
+
+    #[total]
+    pub fn kind(&self) -> RawIdKind {
+        self.kind
+    }
+
+    #[total]
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    #[total]
+    pub fn is_null(&self) -> bool {
+        matches!(self.kind, RawIdKind::Null)
+    }
+}
+
+/// Canonical read-only explorer RPC methods supported by this decoder.
+/// Legacy aliases (`listzelnodes`, `viewdeterministicfluxnodelist`, etc.), wallet,
+/// mempool, mining, and general transaction lookup methods are explicitly unsupported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    GetBlockchainInfo,
+    GetBlockCount,
+    GetBestBlockHash,
+    GetBlockHash,
+    GetBlockHeader,
+    GetBlock,
+    GetNetworkInfo,
+    ListFluxNodes,
+}
+
+/// `getblock` verbosity selector (`0`, `1`, `2`, or legacy boolean `false` -> `0`, `true` -> `1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verbosity {
+    RawHex,
+    BlockSummary,
+    BlockWithTxs,
+}
+
+/// Unambiguous target for `getblock`: a 64-character JSON string is always a 64-hex
+/// display hash (converted to raw wire byte order, taking precedence over decimal heights);
+/// a JSON unsigned 32-bit integer or canonical unsigned 32-bit decimal string (`"0"` or
+/// `[1-9][0-9]*`) is a block height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockTarget {
+    ByHash([u8; 32]),
+    ByHeight(u32),
+}
+
+/// Typed read-only explorer request with validated arguments.
+/// All `[u8; 32]` block hashes are stored in raw wire/digest byte order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    BlockchainInfo,
+    BlockCount,
+    BestBlockHash,
+    BlockHash {
+        height: u32,
+    },
+    BlockHeader {
+        hash: [u8; 32],
+        verbose: bool,
+    },
+    Block {
+        target: BlockTarget,
+        verbosity: Verbosity,
+    },
+    NetworkInfo,
+    FluxNodes {
+        filter: Option<&'a [u8]>,
+    },
+}
+
+/// Per-item error preserved inside a single or batched request without discarding
+/// valid sibling items or validated ID tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemError {
+    pub kind: RpcErrorKind,
+    pub code: i32,
+    pub outcome: Error,
+    pub message: &'static str,
+}
+
+/// One decoded single request or batch element with its safe echoed ID token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item<'a> {
+    pub id: RawId<'a>,
+    pub request: Result<Request<'a>, ItemError>,
+}
+
+/// Decoded single request (`is_batch == false`, 1 item) or non-empty batch
+/// (`is_batch == true`, `1..=max_batch_len` items).
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct Batch<'a> {
+    is_batch: bool,
+    items: Vec<Item<'a>>,
+}
+
+/// Exact integer decomposition of a signed zatoshi amount into sign, whole FLUX,
+/// and 8-digit fractional zatoshis (`0..100_000_000`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZatoshiParts {
+    pub negative: bool,
+    pub whole: u64,
+    pub frac: u32,
+}
+
+/// Conservative per-method byte estimates for preflighting batch response memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseBudget {
+    pub max_response_bytes: usize,
+    pub per_item_overhead_bytes: usize,
+    pub raw_block_hex_bytes: usize,
+    pub decoded_block_v1_bytes: usize,
+    pub decoded_block_v2_bytes: usize,
+    pub raw_header_hex_bytes: usize,
+    pub decoded_header_bytes: usize,
+    pub block_hash_bytes: usize,
+    pub block_count_bytes: usize,
+    pub chain_info_bytes: usize,
+    pub network_info_bytes: usize,
+    pub fluxnode_list_bytes: usize,
+    pub error_item_bytes: usize,
+}
+
+/// Summary produced when a batch fits within a `ResponseBudget`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreflightReport {
+    pub item_count: usize,
+    pub valid_count: usize,
+    pub error_count: usize,
+    pub estimated_bytes: usize,
+    pub max_response_bytes: usize,
+}
+
+// ---- Core proved rules and contracts
+
+/// RFC 8259 JSON whitespace: space, horizontal tab, LF, CR.
+#[total]
+pub fn is_json_ws(byte: u8) -> bool
+    ensures { result ≡ specs.json_ws byte }
+{
+    byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d
+}
+
+/// ASCII decimal digit `0..=9`.
+#[total]
+pub fn is_ascii_digit(byte: u8) -> bool
+    ensures { result ≡ specs.ascii_digit byte }
+{
+    byte >= b'0' && byte <= b'9'
+}
+
+/// Printable ASCII `0x20..=0x7E`.
+#[total]
+pub fn is_printable_ascii(byte: u8) -> bool
+    ensures { result ≡ specs.printable_ascii byte }
+{
+    byte >= 0x20 && byte <= 0x7e
+}
+
+/// Strict canonical single-byte JSON escapes permitted in string IDs and skipped strings.
+/// Explicitly excludes `\uXXXX` and noncanonical `\/`.
+#[total]
+pub fn is_simple_json_escape(byte: u8) -> bool
+    ensures { result ≡ specs.simple_escape byte }
+{
+    byte == b'"'
+        || byte == b'\\'
+        || byte == b'b'
+        || byte == b'f'
+        || byte == b'n'
+        || byte == b'r'
+        || byte == b't'
+}
+
+/// RPC layer errors are strictly separated from consensus rejection (`Error::Invalid`).
+#[total]
+pub fn is_rpc_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_rpc_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+pub(crate) fn sanitize_rpc_outcome(err: Error) -> Error
+    ensures { specs.is_rpc_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+impl DecodeErrorKind {
+    #[total]
+    pub fn code(self) -> i32
+        ensures { result ≡ specs.decode_error_code self }
+    {
+        match self {
+            DecodeErrorKind::JsonParse => RPC_PARSE_ERROR,
+            DecodeErrorKind::RequestInvalid => RPC_INVALID_REQUEST,
+        }
+    }
+}
+
+impl DecodeError {
+    #[total]
+    pub fn parse(outcome: Error, message: &'static str) -> DecodeError
+        ensures {
+            (result.kind ≡ types.JsonParse)
+            × (result.code ≡ specs.decode_error_code types.JsonParse)
+            × (specs.is_rpc_outcome result.outcome ≡ true)
+        }
+    {
+        DecodeError {
+            kind: DecodeErrorKind::JsonParse,
+            outcome: sanitize_rpc_outcome(outcome),
+            code: RPC_PARSE_ERROR,
+            message,
+        }
+    }
+
+    #[total]
+    pub fn invalid_request(outcome: Error, message: &'static str) -> DecodeError
+        ensures {
+            (result.kind ≡ types.RequestInvalid)
+            × (result.code ≡ specs.decode_error_code types.RequestInvalid)
+            × (specs.is_rpc_outcome result.outcome ≡ true)
+        }
+    {
+        DecodeError {
+            kind: DecodeErrorKind::RequestInvalid,
+            outcome: sanitize_rpc_outcome(outcome),
+            code: RPC_INVALID_REQUEST,
+            message,
+        }
+    }
+
+    #[total]
+    pub fn to_rpc_error(self) -> RpcError {
+        match self.kind {
+            DecodeErrorKind::JsonParse => RpcError::new(RpcErrorKind::ParseError, self.message),
+            DecodeErrorKind::RequestInvalid => {
+                RpcError::new(RpcErrorKind::InvalidRequest, self.message)
+            }
+        }
+    }
+}
+
+impl RpcErrorKind {
+    #[total]
+    pub fn code(self) -> i32
+        ensures { result ≡ specs.rpc_error_code self }
+    {
+        match self {
+            RpcErrorKind::ParseError => RPC_PARSE_ERROR,
+            RpcErrorKind::InvalidRequest => RPC_INVALID_REQUEST,
+            RpcErrorKind::MethodNotFound => RPC_METHOD_NOT_FOUND,
+            RpcErrorKind::InvalidParams => RPC_INVALID_PARAMS,
+            RpcErrorKind::InternalError => RPC_INTERNAL_ERROR,
+            RpcErrorKind::MiscError => RPC_MISC_ERROR,
+            RpcErrorKind::TypeError => RPC_TYPE_ERROR,
+            RpcErrorKind::InvalidAddressOrKey => RPC_INVALID_ADDRESS_OR_KEY,
+            RpcErrorKind::InvalidParameter => RPC_INVALID_PARAMETER,
+            RpcErrorKind::InInitialDownload => RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+            RpcErrorKind::DatabaseError => RPC_DATABASE_ERROR,
+            RpcErrorKind::InWarmup => RPC_IN_WARMUP,
+        }
+    }
+}
+
+impl RpcError {
+    #[total]
+    pub fn new(kind: RpcErrorKind, message: &'static str) -> RpcError
+        ensures {
+            (result.kind ≡ kind)
+            × (result.code ≡ specs.rpc_error_code kind)
+        }
+    {
+        RpcError {
+            kind,
+            code: kind.code(),
+            message,
+        }
+    }
+}
+
+/// Maps shared `outcome::Error` variants to fixed JSON-RPC error kinds.
+#[total]
+pub fn outcome_to_rpc_kind(err: Error) -> RpcErrorKind
+    ensures { result ≡ specs.outcome_rpc_kind err }
+{
+    match err {
+        Error::Incomplete => RpcErrorKind::ParseError,
+        Error::Malformed => RpcErrorKind::InvalidRequest,
+        Error::NonCanonical => RpcErrorKind::ParseError,
+        Error::Limit => RpcErrorKind::InvalidRequest,
+        Error::Unsupported => RpcErrorKind::MethodNotFound,
+        Error::Stale => RpcErrorKind::InvalidAddressOrKey,
+        Error::Temporary => RpcErrorKind::InWarmup,
+        Error::Corrupt => RpcErrorKind::DatabaseError,
+        Error::Invalid => RpcErrorKind::InternalError,
+    }
+}
+
+/// Maps shared `outcome::Error` variants to a fixed-code `RpcError`.
+#[total]
+pub fn outcome_to_rpc_error(err: Error) -> RpcError
+    ensures { result.code ≡ specs.rpc_error_code (specs.outcome_rpc_kind err) }
+{
+    let kind = outcome_to_rpc_kind(err);
+    let message = match err {
+        Error::Incomplete => "incomplete JSON-RPC input",
+        Error::Malformed => "malformed JSON-RPC request",
+        Error::NonCanonical => "noncanonical JSON-RPC encoding",
+        Error::Limit => "JSON-RPC resource limit exceeded",
+        Error::Unsupported => "method or feature not supported",
+        Error::Stale => "chain state changed; retry against active tip",
+        Error::Temporary => "temporary node failure; retry",
+        Error::Corrupt => "committed storage integrity error",
+        Error::Invalid => "internal verification error",
+    };
+    RpcError::new(kind, message)
+}
+
+impl Verbosity {
+    #[total]
+    pub fn code(self) -> u8
+        ensures { result ≡ specs.verbosity_code self }
+    {
+        match self {
+            Verbosity::RawHex => 0,
+            Verbosity::BlockSummary => 1,
+            Verbosity::BlockWithTxs => 2,
+        }
+    }
+
+    #[total]
+    pub fn from_u32(value: u32) -> Option<Verbosity>
+        ensures { result ≡ specs.parse_verbosity value }
+    {
+        if value == 0 {
+            return Some(Verbosity::RawHex);
+        }
+        if value == 1 {
+            return Some(Verbosity::BlockSummary);
+        }
+        if value == 2 {
+            return Some(Verbosity::BlockWithTxs);
+        }
+        None
+    }
+}
+
+#[total]
+pub(crate) fn parse_bool_verbosity(flag: bool) -> Verbosity
+    ensures { result ≡ specs.parse_bool_verbosity flag }
+{
+    if flag {
+        Verbosity::BlockSummary
+    } else {
+        Verbosity::RawHex
+    }
+}
+
+#[total]
+pub(crate) fn is_hash_target_len(len: usize) -> bool
+    ensures { result ≡ specs.is_hash_target_len len }
+{
+    len == 64
+}
+
+#[total]
+pub(crate) fn is_decimal_leading_zero(len: usize, first: u8) -> bool
+    ensures { result ≡ specs.decimal_leading_zero len first }
+{
+    len > 1 && first == b'0'
+}
+
+#[total]
+pub(crate) fn remaining_result_budget(
+    is_batch: bool,
+    expected_len: usize,
+    written_len: usize,
+    used_bytes: usize,
+    max_bytes: usize,
+    id_len: usize,
+) -> usize
+    ensures {
+        result ≡ specs.remaining_result_budget
+            is_batch
+            expected_len
+            written_len
+            used_bytes
+            max_bytes
+            id_len
+    }
+{
+    if written_len >= expected_len {
+        return 0;
+    }
+    let write_limit = if is_batch {
+        max_bytes.saturating_sub(1)
+    } else {
+        max_bytes
+    };
+    let fixed: usize = if is_batch && written_len > 0 {
+        31
+    } else {
+        OK_ENVELOPE_FIXED_BYTES
+    };
+    write_limit
+        .saturating_sub(used_bytes)
+        .saturating_sub(fixed)
+        .saturating_sub(id_len)
+}
+
+impl Method {
+    #[total]
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::GetBlockchainInfo => "getblockchaininfo",
+            Method::GetBlockCount => "getblockcount",
+            Method::GetBestBlockHash => "getbestblockhash",
+            Method::GetBlockHash => "getblockhash",
+            Method::GetBlockHeader => "getblockheader",
+            Method::GetBlock => "getblock",
+            Method::GetNetworkInfo => "getnetworkinfo",
+            Method::ListFluxNodes => "listfluxnodes",
+        }
+    }
+
+    #[total]
+    pub fn expected_min_params(self) -> usize
+        ensures { result ≡ specs.method_min_params self }
+    {
+        match self {
+            Method::GetBlockchainInfo => 0,
+            Method::GetBlockCount => 0,
+            Method::GetBestBlockHash => 0,
+            Method::GetBlockHash => 1,
+            Method::GetBlockHeader => 1,
+            Method::GetBlock => 1,
+            Method::GetNetworkInfo => 0,
+            Method::ListFluxNodes => 0,
+        }
+    }
+
+    #[total]
+    pub fn expected_max_params(self) -> usize
+        ensures { result ≡ specs.method_max_params self }
+    {
+        match self {
+            Method::GetBlockchainInfo => 0,
+            Method::GetBlockCount => 0,
+            Method::GetBestBlockHash => 0,
+            Method::GetBlockHash => 1,
+            Method::GetBlockHeader => 2,
+            Method::GetBlock => 2,
+            Method::GetNetworkInfo => 0,
+            Method::ListFluxNodes => 1,
+        }
+    }
+
+    #[total]
+    pub fn arity_allowed(self, count: usize) -> bool
+        ensures { result ≡ specs.method_arity_ok self count }
+    {
+        count >= self.expected_min_params() && count <= self.expected_max_params()
+    }
+}
+
+impl<'a> Request<'a> {
+    #[total]
+    pub fn method(&self) -> Method {
+        match *self {
+            Request::BlockchainInfo => Method::GetBlockchainInfo,
+            Request::BlockCount => Method::GetBlockCount,
+            Request::BestBlockHash => Method::GetBestBlockHash,
+            Request::BlockHash { .. } => Method::GetBlockHash,
+            Request::BlockHeader { .. } => Method::GetBlockHeader,
+            Request::Block { .. } => Method::GetBlock,
+            Request::NetworkInfo => Method::GetNetworkInfo,
+            Request::FluxNodes { .. } => Method::ListFluxNodes,
+        }
+    }
+}
+
+impl ItemError {
+    #[total]
+    pub fn new(kind: RpcErrorKind, outcome: Error, message: &'static str) -> ItemError
+        ensures {
+            (result.code ≡ specs.rpc_error_code kind)
+            × (specs.is_rpc_outcome result.outcome ≡ true)
+        }
+    {
+        ItemError {
+            kind,
+            code: kind.code(),
+            outcome: sanitize_rpc_outcome(outcome),
+            message,
+        }
+    }
+
+    #[total]
+    pub fn to_rpc_error(self) -> RpcError
+        ensures { result.code ≡ specs.rpc_error_code self.kind }
+    {
+        RpcError::new(self.kind, self.message)
+    }
+}
+
+impl<'a> Batch<'a> {
+    pub(crate) fn new(is_batch: bool, items: Vec<Item<'a>>) -> Batch<'a> {
+        Batch { is_batch, items }
+    }
+
+    #[total]
+    pub fn is_batch(&self) -> bool {
+        self.is_batch
+    }
+
+    #[total]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[total]
+    pub fn items(&self) -> &[Item<'a>] {
+        self.items.as_slice()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Item<'a>> {
+        self.items.as_slice().get(index)
+    }
+
+    pub fn valid_count(&self) -> usize {
+        let mut count: usize = 0;
+        for item in self.items.as_slice() {
+            if item.request.is_ok() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    pub fn error_count(&self) -> usize {
+        let mut count: usize = 0;
+        for item in self.items.as_slice() {
+            if item.request.is_err() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+impl ResponseBudget {
+    /// Conservative explorer response byte budget (64 MiB default).
+    /// Fits 100 hash/header calls and 15 worst-case 2,000,000-byte raw blocks;
+    /// rejects oversized raw-block batches for smaller-batch retry.
+    #[total]
+    pub fn default_explorer() -> ResponseBudget {
+        ResponseBudget {
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            per_item_overhead_bytes: 160,
+            raw_block_hex_bytes: MAX_RAW_BLOCK_HEX_BYTES,
+            decoded_block_v1_bytes: 524_288,
+            decoded_block_v2_bytes: 8_388_608,
+            raw_header_hex_bytes: MAX_RAW_HEADER_HEX_BYTES,
+            decoded_header_bytes: 4_096,
+            block_hash_bytes: 66,
+            block_count_bytes: 16,
+            chain_info_bytes: 4_096,
+            network_info_bytes: 4_096,
+            fluxnode_list_bytes: 8_388_608,
+            error_item_bytes: 256,
+        }
+    }
+}
+
+/// Checks `used + add <= limit` without integer overflow.
+#[total]
+pub fn fits_budget(used: usize, add: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits_budget used add limit }
+{
+    if used > limit {
+        return false;
+    }
+    add <= limit - used
+}
+
+/// Checks that request decoding limits are non-zero and mutually consistent.
+#[total]
+pub fn limits_valid(limits: &Limits) -> bool
+    ensures {
+        result ≡ specs.limits_valid
+            limits.now.max_request_bytes
+            limits.now.max_batch_len
+            limits.now.max_depth
+            limits.now.max_id_bytes
+            limits.now.max_string_bytes
+            limits.now.max_filter_bytes
+            limits.now.max_object_keys
+            limits.now.max_params
+    }
+{
+    limits.max_request_bytes > 0
+        && limits.max_batch_len > 0
+        && limits.max_depth > 0
+        && limits.max_id_bytes >= 4
+        && limits.max_id_bytes <= limits.max_string_bytes
+        && limits.max_string_bytes <= limits.max_request_bytes
+        && limits.max_filter_bytes <= limits.max_string_bytes
+        && limits.max_object_keys > 0
+        && limits.max_params > 0
+}
+
+/// Checks that response budget parameters are positive.
+#[total]
+pub fn budget_valid(budget: &ResponseBudget) -> bool
+    ensures {
+        result ≡ specs.budget_valid
+            budget.now.max_response_bytes
+            budget.now.per_item_overhead_bytes
+            budget.now.error_item_bytes
+    }
+{
+    budget.max_response_bytes > 0
+        && budget.per_item_overhead_bytes > 0
+        && budget.error_item_bytes > 0
+}
+
+/// Exact quoted hex length for a raw block within consensus bounds (`1..=2,000,000`).
+#[total]
+pub fn raw_block_hex_len(block_bytes: usize) -> Option<usize>
+    ensures { result ≡ specs.raw_block_hex_bytes block_bytes }
+{
+    if !params::block_length_allowed(block_bytes) {
+        return None;
+    }
+    Some(block_bytes * 2 + 2)
+}
+
+/// Exact integer decomposition of a zatoshi amount with zero floating-point rounding.
+/// Handles all `i64` values including `i64::MIN` without overflow.
+#[total]
+pub fn zatoshi_parts(amount: i64) -> ZatoshiParts
+    ensures {
+        (result.negative ≡ specs.zatoshi_negative amount)
+        × (result.whole ≡ specs.zatoshi_whole amount)
+        × (result.frac ≡ specs.zatoshi_frac amount)
+        × (result.frac < 100000000)
+        × (result.whole * 100000000 + result.frac ≡ specs.zatoshi_mag amount)
+    }
+{
+    let negative = amount.is_negative();
+    let mag = amount.unsigned_abs();
+    let whole = mag / ZATOSHIS_PER_COIN;
+    let frac = (mag % ZATOSHIS_PER_COIN) as u32;
+    ZatoshiParts {
+        negative,
+        whole,
+        frac,
+    }
+}
+
+/// Checks whether a zatoshi balance lies in `0..=MAX_MONEY_ZATOSHIS` (`440,000,000` FLUX).
+#[total]
+pub fn money_range_zatoshis(amount: i64) -> bool
+    ensures { result ≡ specs.money_range amount }
+{
+    amount >= 0 && amount <= MAX_MONEY_ZATOSHIS
+}
+
+// ---- Public decoding entrypoints
+
+/// Decodes a JSON-RPC single or batch request under default explorer limits.
+/// Returns `outcome::Error` on top-level parse, limit, or envelope errors.
+pub fn decode<'a>(bytes: &'a [u8]) -> Result<Batch<'a>, Error> {
+    decode_with_limits(bytes, Limits::default_explorer())
+}
+
+/// Decodes a JSON-RPC single or batch request under caller-supplied `limits`.
+pub fn decode_with_limits<'a>(bytes: &'a [u8], limits: Limits) -> Result<Batch<'a>, Error> {
+    match decode_classified(bytes, limits) {
+        Ok(batch) => Ok(batch),
+        Err(err) => Err(err.outcome),
+    }
+}
+
+/// Decodes a JSON-RPC single or batch request while explicitly distinguishing
+/// top-level JSON parse errors (`-32700`) from invalid request envelopes (`-32600`).
+pub fn decode_classified<'a>(
+    bytes: &'a [u8],
+    limits: Limits,
+) -> Result<Batch<'a>, DecodeError> {
+    json::decode_payload(bytes, limits)
+}
+
+#[cfg(test)]
+mod tests;

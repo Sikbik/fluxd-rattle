@@ -1,0 +1,1198 @@
+//! Bounded read-only JSON serializer for Flux `listfluxnodes` /
+//! `viewdeterministicfluxnodelist` matching pinned `fluxd-rust` d8c2e40
+//! (`crates/node/src/rpc.rs:24470-24600`), cross-checked against Flux C++ v9.1.0
+//! (`src/rpc/fluxnode.cpp:1501-1626`).
+//!
+//! Recorded Rust d8c2e40 vs C++ v9.1.0 differences:
+//! - `collateral`: follows Rust `format_outpoint` (`"<64-hex>:<index>"`), matching
+//!   `blockjson` PoN header collateral formatting; C++ emits `"COutPoint(<64-hex>, <index>)"`.
+//! - `outidx`: follows Rust numeric JSON integer (`u32`); C++ `GetTxIndex()` emits a string.
+//! - `network`: follows Rust `fluxnode_network_info` (`"ipv4"`, `"ipv6"`, `"onion"`,
+//!   `"unknown"`, or `""` when trimmed IP is empty); C++ `GetNetworkName` emits `""` for
+//!   unroutable or unparseable hosts.
+//! - Legacy V5 P2SH `payment_address`: uses `payments::extract_destination_script`,
+//!   following C++ `GetFluxNodeP2SHDestination` (`ExtractDestination`) which canonicalizes
+//!   bare P2PK collateral scripts to `t1...` P2PKH addresses; Rust `script_pubkey_to_address`
+//!   handles P2PKH/P2SH only.
+//! - Non-UTF-8 raw IP wire bytes on emitted records fail closed with `Error::Unsupported`
+//!   rather than silently corrupting UTF-8 JSON output.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use fluxnode::{
+    CONFIRM_MAX_IP_V2, FluxnodeRecord, FluxnodeState, MAX_CPUBKEY_BYTES, NodeStatus, PayeeEntry,
+    Tier, is_null_outpoint, v6_has_normal_bit, v6_has_p2sh_bit,
+};
+use outcome::Error;
+use payments::{
+    FluxnodePayeeSource, MAX_REDEEM_SCRIPT_LEN, derive_fluxnode_payee_script,
+    extract_destination_script, is_legacy_p2sh_pubkey,
+};
+use transaction::cpubkey_expected_len;
+use utxo::UtxoView;
+
+use crate::script_json::encode_payee_address;
+use crate::writer::{JsonWriter, format_display_hash_buf, hex_lower_nibble};
+use crate::{
+    MAX_SNAPSHOT_FLUXNODES, MIN_FLUXNODE_ENTRY_BYTES, MIN_SNAPSHOT_ROW_BLOB_BYTES,
+    NODE_SNAPSHOT_ROW_META_BYTES, PAYMENT_MODE_LEGACY_V5_P2SH, PAYMENT_MODE_NORMAL,
+    PAYMENT_MODE_UPGRADED_P2SH, classify_payment_record_mode, filter_len_allowed, fits_budget,
+    fluxnode_tier_scan_limit, height_has_timestamp, sanitize_outcome, snapshot_array_add,
+    snapshot_blob_budget, snapshot_retained_bytes, snapshot_tier_allowed,
+};
+
+const TXHASH_HEX_BYTES: usize = 64;
+
+/// Pure read-only active-chain header timestamp lookup by block height.
+///
+/// Implementations must propagate read or storage integrity failures via `Err`
+/// rather than returning zero or consensus rejection.
+pub trait HeaderTimes {
+    fn at_height(&self, height: u32) -> Result<u32, Error>;
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let limit = haystack.len() - needle.len();
+    let Some(end_idx) = limit.checked_add(1) else {
+        return false;
+    };
+    for i in 0..end_idx {
+        let Some(end) = i.checked_add(needle.len()) else {
+            return false;
+        };
+        if let Some(window) = haystack.get(i..end) {
+            if window == needle {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_ascii_digits(bytes: &[u8]) -> bool {
+    for &b in bytes {
+        if b < b'0' || b > b'9' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Network classification matching Rust `fluxnode_network_info` (`rpc.rs:41627-41667`).
+fn classify_network(address: &str) -> &'static [u8] {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return b"".as_slice();
+    }
+
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return match sock.ip() {
+            IpAddr::V4(_) => b"ipv4".as_slice(),
+            IpAddr::V6(_) => b"ipv6".as_slice(),
+        };
+    }
+
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => trimmed,
+        }
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && all_ascii_digits(port.as_bytes()) {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if host.ends_with(".onion") {
+        b"onion".as_slice()
+    } else if host.parse::<Ipv4Addr>().is_ok() {
+        b"ipv4".as_slice()
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        b"ipv6".as_slice()
+    } else {
+        b"unknown".as_slice()
+    }
+}
+
+fn tier_label(tier: Tier) -> &'static [u8] {
+    match tier {
+        Tier::Cumulus => b"CUMULUS".as_slice(),
+        Tier::Nimbus => b"NIMBUS".as_slice(),
+        Tier::Stratus => b"STRATUS".as_slice(),
+    }
+}
+
+fn format_hex_130(bytes: &[u8]) -> Result<([u8; 130], usize), Error> {
+    if bytes.len() > MAX_CPUBKEY_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let mut out = [b'0'; 130];
+    let mut len: usize = 0;
+    for &b in bytes {
+        let Some(slot0) = out.as_mut_slice().get_mut(len) else {
+            return Err(Error::Corrupt);
+        };
+        *slot0 = hex_lower_nibble(b / 16);
+        let Some(next1) = len.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(slot1) = out.as_mut_slice().get_mut(next1) else {
+            return Err(Error::Corrupt);
+        };
+        *slot1 = hex_lower_nibble(b % 16);
+        let Some(next2) = next1.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        len = next2;
+    }
+    Ok((out, len))
+}
+
+#[derive(Clone, Copy)]
+enum PaymentSource<'a> {
+    UpgradedP2sh(&'a [u8]),
+    Normal(&'a [u8]),
+    LegacyV5P2sh(utxo::OutPoint),
+}
+
+/// Validates a confirmed `FluxnodeRecord`'s payment-address derivation fields and
+/// classifies whether resolving its payment address requires a collateral UTXO read.
+///
+/// Reused identically by `derive_payment_address` (`fluxnodes_json` / `NodeSnapshot::capture`)
+/// and `build_ranking_utxo_outpoints` (`ranking_utxo_outpoints`).
+fn classify_payment_source<'a>(rec: &'a FluxnodeRecord) -> Result<PaymentSource<'a>, Error> {
+    let is_legacy = match rec.collateral_pubkey.as_ref() {
+        Some(cpk) => is_legacy_p2sh_pubkey(cpk.as_slice()),
+        None => false,
+    };
+    let mode = classify_payment_record_mode(
+        rec.tx_version,
+        rec.flux_tx_version == 0,
+        v6_has_p2sh_bit(rec.flux_tx_version),
+        v6_has_normal_bit(rec.flux_tx_version),
+        rec.collateral_pubkey.is_some(),
+        rec.p2sh_redeem_script.is_some(),
+        is_legacy,
+    )?;
+    if mode == PAYMENT_MODE_UPGRADED_P2SH {
+        let Some(rs) = rec.p2sh_redeem_script.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        if rs.is_empty() || rs.len() > MAX_REDEEM_SCRIPT_LEN {
+            return Err(Error::Corrupt);
+        }
+        return Ok(PaymentSource::UpgradedP2sh(rs.as_slice()));
+    }
+    if mode == PAYMENT_MODE_LEGACY_V5_P2SH {
+        let op = rec.collateral();
+        if is_null_outpoint(op) {
+            return Err(Error::Corrupt);
+        }
+        return Ok(PaymentSource::LegacyV5P2sh(utxo::OutPoint::new(
+            op.hash, op.index,
+        )));
+    }
+    if mode == PAYMENT_MODE_NORMAL {
+        let Some(cpk) = rec.collateral_pubkey.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        let Some(&lead) = cpk.as_slice().first() else {
+            return Err(Error::Corrupt);
+        };
+        let expected = cpubkey_expected_len(lead);
+        if expected == 0 || cpk.len() != expected {
+            return Err(Error::Corrupt);
+        }
+        return Ok(PaymentSource::Normal(cpk.as_slice()));
+    }
+    Err(Error::Corrupt)
+}
+
+fn derive_payment_address<V: UtxoView>(
+    rec: &FluxnodeRecord,
+    coins: &V,
+) -> Result<([u8; 40], usize), Error> {
+    match classify_payment_source(rec)? {
+        PaymentSource::UpgradedP2sh(redeem_script) => {
+            let payee = match derive_fluxnode_payee_script(FluxnodePayeeSource::UpgradedP2sh {
+                redeem_script,
+            }) {
+                Ok(script) => script,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            encode_payee_address(&payee)
+        }
+        PaymentSource::Normal(collateral_pubkey) => {
+            let payee = match derive_fluxnode_payee_script(FluxnodePayeeSource::Normal {
+                collateral_pubkey,
+            }) {
+                Ok(script) => script,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            encode_payee_address(&payee)
+        }
+        PaymentSource::LegacyV5P2sh(utxo_op) => {
+            let Some(coin) = coins.get_coin(&utxo_op)? else {
+                return Ok(([0u8; 40], 0));
+            };
+            if !utxo::money_range(coin.value) {
+                return Err(Error::Corrupt);
+            }
+            let Some(payee) = extract_destination_script(coin.script_pubkey.as_slice()) else {
+                return Ok(([0u8; 40], 0));
+            };
+            encode_payee_address(&payee)
+        }
+    }
+}
+
+fn matches_filter(
+    needle: &[u8],
+    txhash: &[u8],
+    pubkey_hex: &[u8],
+    ip: &[u8],
+    payment_address: &[u8],
+) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    contains_bytes(txhash, needle)
+        || contains_bytes(pubkey_hex, needle)
+        || contains_bytes(ip, needle)
+        || contains_bytes(payment_address, needle)
+}
+
+fn validate_fluxnodes_filter<'a>(
+    filter: Option<&'a [u8]>,
+    max_bytes: usize,
+) -> Result<&'a [u8], Error> {
+    if max_bytes < 2 {
+        return Err(Error::Limit);
+    }
+    match filter {
+        Some(f) => {
+            if !filter_len_allowed(f.len()) {
+                return Err(Error::Limit);
+            }
+            if std::str::from_utf8(f).is_err() {
+                return Err(Error::Malformed);
+            }
+            Ok(f)
+        }
+        None => Ok(b"".as_slice()),
+    }
+}
+
+fn validate_confirmed_record<'a>(
+    state: &'a FluxnodeState,
+    entry: &PayeeEntry,
+    tier: Tier,
+) -> Result<&'a FluxnodeRecord, Error> {
+    let Some(rec) = state.get_record(&entry.collateral) else {
+        return Err(Error::Corrupt);
+    };
+    if rec.collateral() != entry.collateral
+        || is_null_outpoint(entry.collateral)
+        || rec.status != NodeStatus::Confirmed
+        || rec.tier != tier
+        || rec.confirmed_height == 0
+        || rec.confirmed_height != entry.confirmed_height
+        || rec.last_paid_height != entry.last_paid_height
+        || rec.ip.len() > CONFIRM_MAX_IP_V2
+        || rec.operator_pubkey.len() > MAX_CPUBKEY_BYTES
+        || rec.collateral_value < 0
+        || rec.collateral_value > rpc::MAX_MONEY_ZATOSHIS
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(rec)
+}
+
+fn lookup_row_timestamps<H: HeaderTimes>(
+    times: &H,
+    rec: &FluxnodeRecord,
+    height: u32,
+) -> Result<(Option<u32>, Option<u32>), Error> {
+    let active_since = if height_has_timestamp(rec.start_height, height) {
+        Some(times.at_height(rec.start_height)?)
+    } else {
+        None
+    };
+    let last_paid = if height_has_timestamp(rec.last_paid_height, height) {
+        Some(times.at_height(rec.last_paid_height)?)
+    } else {
+        None
+    };
+    Ok((active_since, last_paid))
+}
+
+#[derive(Clone, Copy)]
+struct WrittenRowOffsets {
+    base: usize,
+    txhash_start: usize,
+    ip_start: usize,
+    ip_escaped_len: usize,
+    addr_start: usize,
+    pubkey_start: usize,
+    json_end: usize,
+}
+
+fn write_fluxnode_entry(
+    w: &mut JsonWriter,
+    rec: &FluxnodeRecord,
+    txhash: &[u8],
+    pubkey_hex: &[u8],
+    payment_address: &[u8],
+    network: &[u8],
+    active_since: Option<u32>,
+    last_paid: Option<u32>,
+    rank: usize,
+) -> Result<WrittenRowOffsets, Error> {
+    let op = rec.collateral();
+    let base = w.len();
+    w.begin_object()?;
+    w.field_key(true, b"collateral".as_slice())?;
+    w.write_colon_outpoint(&op.hash, op.index)?;
+
+    w.field_key(false, b"txhash".as_slice())?;
+    let txhash_quote = w.len();
+    w.write_str_literal(txhash)?;
+    let Some(txhash_start) = txhash_quote.checked_add(1) else {
+        return Err(Error::Limit);
+    };
+
+    w.field_u32(false, b"outidx".as_slice(), op.index)?;
+
+    w.field_key(false, b"ip".as_slice())?;
+    let ip_quote_start = w.len();
+    w.write_escaped_str(rec.ip.as_slice())?;
+    let ip_quote_end = w.len();
+    let Some(ip_start) = ip_quote_start.checked_add(1) else {
+        return Err(Error::Limit);
+    };
+    let Some(ip_quoted_len) = ip_quote_end.checked_sub(ip_quote_start) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(ip_escaped_len) = ip_quoted_len.checked_sub(2) else {
+        return Err(Error::Corrupt);
+    };
+
+    w.field_str_literal(false, b"network".as_slice(), network)?;
+    w.field_u32(false, b"added_height".as_slice(), rec.start_height)?;
+    w.field_u32(false, b"confirmed_height".as_slice(), rec.confirmed_height)?;
+    w.field_u32(
+        false,
+        b"last_confirmed_height".as_slice(),
+        rec.last_confirmed_height,
+    )?;
+    w.field_u32(false, b"last_paid_height".as_slice(), rec.last_paid_height)?;
+    w.field_str_literal(false, b"tier".as_slice(), tier_label(rec.tier))?;
+
+    w.field_key(false, b"payment_address".as_slice())?;
+    let addr_quote = w.len();
+    w.write_str_literal(payment_address)?;
+    let Some(addr_start) = addr_quote.checked_add(1) else {
+        return Err(Error::Limit);
+    };
+
+    w.field_key(false, b"pubkey".as_slice())?;
+    let pubkey_quote = w.len();
+    w.write_str_literal(pubkey_hex)?;
+    let Some(pubkey_start) = pubkey_quote.checked_add(1) else {
+        return Err(Error::Limit);
+    };
+
+    w.field_key(false, b"activesince".as_slice())?;
+    if let Some(ts) = active_since {
+        w.write_u32_str(ts)?;
+    } else {
+        w.write_u32(0)?;
+    }
+
+    w.field_key(false, b"lastpaid".as_slice())?;
+    if let Some(ts) = last_paid {
+        w.write_u32_str(ts)?;
+    } else {
+        w.write_u32(0)?;
+    }
+
+    if rec.collateral_value > 0 {
+        w.field_money_str(false, b"amount".as_slice(), rec.collateral_value)?;
+    }
+    w.field_usize(false, b"rank".as_slice(), rank)?;
+    w.end_object()?;
+    let json_end = w.len();
+    Ok(WrittenRowOffsets {
+        base,
+        txhash_start,
+        ip_start,
+        ip_escaped_len,
+        addr_start,
+        pubkey_start,
+        json_end,
+    })
+}
+
+fn append_tier<V: UtxoView, H: HeaderTimes>(
+    w: &mut JsonWriter,
+    first_item: &mut bool,
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    tier: Tier,
+    needle: &[u8],
+    max_bytes: usize,
+) -> Result<(), Error> {
+    let tier_count = state.tier_confirmed_count(tier);
+    let has_filter = !needle.is_empty();
+    let Some(scan_limit) = fluxnode_tier_scan_limit(tier_count, has_filter, max_bytes) else {
+        return Err(Error::Limit);
+    };
+    if scan_limit == 0 {
+        return Ok(());
+    }
+
+    let queue = state.tier_payment_queue(tier, scan_limit)?;
+    if queue.len() != scan_limit {
+        return Err(Error::Corrupt);
+    }
+
+    for rank in 0..queue.len() {
+        let Some(&entry) = queue.as_slice().get(rank) else {
+            return Err(Error::Corrupt);
+        };
+        let rec = validate_confirmed_record(state, &entry, tier)?;
+
+        let txhash_buf = format_display_hash_buf(&entry.collateral.hash);
+        let (pubkey_buf, pubkey_len) = format_hex_130(rec.operator_pubkey.as_slice())?;
+        let Some(pubkey_hex) = pubkey_buf.as_slice().get(..pubkey_len) else {
+            return Err(Error::Corrupt);
+        };
+        let (addr_buf, addr_len) = derive_payment_address(rec, coins)?;
+        let Some(payment_address) = addr_buf.as_slice().get(..addr_len) else {
+            return Err(Error::Corrupt);
+        };
+
+        if !matches_filter(
+            needle,
+            txhash_buf.as_slice(),
+            pubkey_hex,
+            rec.ip.as_slice(),
+            payment_address,
+        ) {
+            continue;
+        }
+
+        let Ok(ip_str) = std::str::from_utf8(rec.ip.as_slice()) else {
+            return Err(Error::Unsupported);
+        };
+        let network = classify_network(ip_str);
+        let (active_since, last_paid) = lookup_row_timestamps(times, rec, height)?;
+
+        if !*first_item {
+            w.comma()?;
+        }
+        *first_item = false;
+        let _ = write_fluxnode_entry(
+            w,
+            rec,
+            txhash_buf.as_slice(),
+            pubkey_hex,
+            payment_address,
+            network,
+            active_since,
+            last_paid,
+            rank,
+        )?;
+    }
+
+    if scan_limit < tier_count {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+pub(crate) fn build_fluxnodes_json<V: UtxoView, H: HeaderTimes>(
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    filter: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let needle = validate_fluxnodes_filter(filter, max_bytes)?;
+
+    let base_gen = coins.generation();
+    let mut w = JsonWriter::new(max_bytes)?;
+    w.begin_array()?;
+    let mut first_item = true;
+    let tiers = [Tier::Cumulus, Tier::Nimbus, Tier::Stratus];
+    for &tier in tiers.as_slice() {
+        append_tier(
+            &mut w,
+            &mut first_item,
+            state,
+            coins,
+            times,
+            height,
+            tier,
+            needle,
+            max_bytes,
+        )?;
+    }
+    w.end_array()?;
+    if coins.generation() != base_gen {
+        return Err(Error::Stale);
+    }
+    w.finish()
+}
+
+#[total]
+fn to_u16_checked(value: usize) -> Option<u16> {
+    if value > 65_535 {
+        return None;
+    }
+    Some(value as u16)
+}
+
+/// Compact 24-byte index entry for one confirmed FluxNode row inside `NodeSnapshot::blob`.
+///
+/// For supported UTF-8 rows (`json_len >= 2`), `blob[base..base + json_len]` holds the
+/// pre-rendered JSON object `{...}` and `txhash_off`, `pubkey_off`, `addr_off`, and
+/// (whenever unescaped) `ip_off` point directly inside that slice with zero duplication.
+/// When the raw IP required JSON escaping, the exact raw IP bytes sit immediately after
+/// `base + json_len`. For non-UTF-8 raw IP rows (`json_len == 0`), `blob[base..]` stores
+/// only the four exact filter-match fields so matched queries still fail closed with
+/// `Error::Unsupported` while non-matching filters skip the row identically to `fluxnodes_json`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowMeta {
+    base: usize,
+    json_len: u16,
+    txhash_off: u16,
+    pubkey_off: u16,
+    pubkey_len: u16,
+    addr_off: u16,
+    addr_len: u16,
+    ip_off: u16,
+    ip_len: u16,
+}
+
+pub(crate) fn row_meta_size() -> usize {
+    std::mem::size_of::<RowMeta>()
+}
+
+impl RowMeta {
+    #[total]
+    fn is_unsupported(self) -> bool {
+        self.json_len == 0
+    }
+
+    fn slice_at<'a>(self, blob: &'a [u8], rel_off: u16, len: usize) -> Result<&'a [u8], Error> {
+        let Some(start) = self.base.checked_add(rel_off as usize) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(end) = start.checked_add(len) else {
+            return Err(Error::Corrupt);
+        };
+        match blob.get(start..end) {
+            Some(slice) => Ok(slice),
+            None => Err(Error::Corrupt),
+        }
+    }
+
+    fn json_slice<'a>(self, blob: &'a [u8]) -> Result<&'a [u8], Error> {
+        if self.json_len == 0 {
+            return Err(Error::Unsupported);
+        }
+        self.slice_at(blob, 0, self.json_len as usize)
+    }
+
+    fn matches_in(self, blob: &[u8], needle: &[u8]) -> Result<bool, Error> {
+        let txhash = self.slice_at(blob, self.txhash_off, TXHASH_HEX_BYTES)?;
+        let pubkey = self.slice_at(blob, self.pubkey_off, self.pubkey_len as usize)?;
+        let ip = self.slice_at(blob, self.ip_off, self.ip_len as usize)?;
+        let addr = self.slice_at(blob, self.addr_off, self.addr_len as usize)?;
+        Ok(matches_filter(needle, txhash, pubkey, ip, addr))
+    }
+}
+
+fn build_supported_row_meta(
+    written: WrittenRowOffsets,
+    raw_ip_start: usize,
+    pubkey_len: usize,
+    addr_len: usize,
+    ip_len: usize,
+) -> Result<RowMeta, Error> {
+    let Some(json_len_usize) = written.json_end.checked_sub(written.base) else {
+        return Err(Error::Corrupt);
+    };
+    if json_len_usize < 2 {
+        return Err(Error::Corrupt);
+    }
+    let Some(txhash_rel) = written.txhash_start.checked_sub(written.base) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(pubkey_rel) = written.pubkey_start.checked_sub(written.base) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(addr_rel) = written.addr_start.checked_sub(written.base) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(ip_rel) = raw_ip_start.checked_sub(written.base) else {
+        return Err(Error::Corrupt);
+    };
+
+    let (Some(json_len), Some(txhash_off), Some(pubkey_off), Some(pubkey_len_u16)) = (
+        to_u16_checked(json_len_usize),
+        to_u16_checked(txhash_rel),
+        to_u16_checked(pubkey_rel),
+        to_u16_checked(pubkey_len),
+    ) else {
+        return Err(Error::Corrupt);
+    };
+    let (Some(addr_off), Some(addr_len_u16), Some(ip_off), Some(ip_len_u16)) = (
+        to_u16_checked(addr_rel),
+        to_u16_checked(addr_len),
+        to_u16_checked(ip_rel),
+        to_u16_checked(ip_len),
+    ) else {
+        return Err(Error::Corrupt);
+    };
+
+    Ok(RowMeta {
+        base: written.base,
+        json_len,
+        txhash_off,
+        pubkey_off,
+        pubkey_len: pubkey_len_u16,
+        addr_off,
+        addr_len: addr_len_u16,
+        ip_off,
+        ip_len: ip_len_u16,
+    })
+}
+
+fn capture_unsupported_row(
+    w: &mut JsonWriter,
+    txhash: &[u8],
+    pubkey_hex: &[u8],
+    payment_address: &[u8],
+    raw_ip: &[u8],
+) -> Result<RowMeta, Error> {
+    if txhash.len() != TXHASH_HEX_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let base = w.len();
+    w.push_raw(txhash)?;
+    let pubkey_start = w.len();
+    w.push_raw(pubkey_hex)?;
+    let addr_start = w.len();
+    w.push_raw(payment_address)?;
+    let ip_start = w.len();
+    w.push_raw(raw_ip)?;
+
+    let Some(pubkey_rel) = pubkey_start.checked_sub(base) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(addr_rel) = addr_start.checked_sub(base) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(ip_rel) = ip_start.checked_sub(base) else {
+        return Err(Error::Corrupt);
+    };
+
+    let (Some(pubkey_off), Some(pubkey_len_u16), Some(addr_off), Some(addr_len_u16)) = (
+        to_u16_checked(pubkey_rel),
+        to_u16_checked(pubkey_hex.len()),
+        to_u16_checked(addr_rel),
+        to_u16_checked(payment_address.len()),
+    ) else {
+        return Err(Error::Corrupt);
+    };
+    let (Some(ip_off), Some(ip_len_u16)) = (to_u16_checked(ip_rel), to_u16_checked(raw_ip.len()))
+    else {
+        return Err(Error::Corrupt);
+    };
+
+    Ok(RowMeta {
+        base,
+        json_len: 0,
+        txhash_off: 0,
+        pubkey_off,
+        pubkey_len: pubkey_len_u16,
+        addr_off,
+        addr_len: addr_len_u16,
+        ip_off,
+        ip_len: ip_len_u16,
+    })
+}
+
+fn capture_tier<V: UtxoView, H: HeaderTimes>(
+    w: &mut JsonWriter,
+    rows: &mut Vec<RowMeta>,
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    tier: Tier,
+) -> Result<(), Error> {
+    let tier_count = state.tier_confirmed_count(tier);
+    if !snapshot_tier_allowed(tier_count) {
+        return Err(Error::Limit);
+    }
+    if tier_count == 0 {
+        return Ok(());
+    }
+
+    let queue = state.tier_payment_queue(tier, tier_count)?;
+    if queue.len() != tier_count {
+        return Err(Error::Corrupt);
+    }
+
+    for rank in 0..queue.len() {
+        let Some(&entry) = queue.as_slice().get(rank) else {
+            return Err(Error::Corrupt);
+        };
+        let rec = validate_confirmed_record(state, &entry, tier)?;
+
+        let txhash_buf = format_display_hash_buf(&entry.collateral.hash);
+        let (pubkey_buf, pubkey_len) = format_hex_130(rec.operator_pubkey.as_slice())?;
+        let Some(pubkey_hex) = pubkey_buf.as_slice().get(..pubkey_len) else {
+            return Err(Error::Corrupt);
+        };
+        let (addr_buf, addr_len) = derive_payment_address(rec, coins)?;
+        let Some(payment_address) = addr_buf.as_slice().get(..addr_len) else {
+            return Err(Error::Corrupt);
+        };
+
+        let meta = match std::str::from_utf8(rec.ip.as_slice()) {
+            Ok(ip_str) => {
+                let network = classify_network(ip_str);
+                let (active_since, last_paid) = lookup_row_timestamps(times, rec, height)?;
+                let written = write_fluxnode_entry(
+                    w,
+                    rec,
+                    txhash_buf.as_slice(),
+                    pubkey_hex,
+                    payment_address,
+                    network,
+                    active_since,
+                    last_paid,
+                    rank,
+                )?;
+                let raw_ip_start = if written.ip_escaped_len == rec.ip.len() {
+                    written.ip_start
+                } else {
+                    let start = w.len();
+                    w.push_raw(rec.ip.as_slice())?;
+                    start
+                };
+                build_supported_row_meta(
+                    written,
+                    raw_ip_start,
+                    pubkey_len,
+                    addr_len,
+                    rec.ip.len(),
+                )?
+            }
+            Err(_) => capture_unsupported_row(
+                w,
+                txhash_buf.as_slice(),
+                pubkey_hex,
+                payment_address,
+                rec.ip.as_slice(),
+            )?,
+        };
+
+        if rows.try_push(meta).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(())
+}
+
+fn checked_snapshot_total_rows(state: &FluxnodeState) -> Result<usize, Error> {
+    let count_c = state.tier_confirmed_count(Tier::Cumulus);
+    let count_n = state.tier_confirmed_count(Tier::Nimbus);
+    let count_s = state.tier_confirmed_count(Tier::Stratus);
+    if !snapshot_tier_allowed(count_c)
+        || !snapshot_tier_allowed(count_n)
+        || !snapshot_tier_allowed(count_s)
+    {
+        return Err(Error::Limit);
+    }
+    let Some(cn) = count_c.checked_add(count_n) else {
+        return Err(Error::Limit);
+    };
+    let Some(total_rows) = cn.checked_add(count_s) else {
+        return Err(Error::Limit);
+    };
+    Ok(total_rows)
+}
+
+fn collect_tier_ranking_outpoints(
+    out: &mut Vec<utxo::OutPoint>,
+    seen_rows: &mut usize,
+    state: &FluxnodeState,
+    tier: Tier,
+    key_cap: usize,
+) -> Result<(), Error> {
+    let tier_count = state.tier_confirmed_count(tier);
+    if !snapshot_tier_allowed(tier_count) {
+        return Err(Error::Limit);
+    }
+    if tier_count == 0 {
+        return Ok(());
+    }
+
+    let queue = state.tier_payment_queue(tier, tier_count)?;
+    if queue.len() != tier_count {
+        return Err(Error::Corrupt);
+    }
+
+    for rank in 0..queue.len() {
+        let Some(&entry) = queue.as_slice().get(rank) else {
+            return Err(Error::Corrupt);
+        };
+        let rec = validate_confirmed_record(state, &entry, tier)?;
+        let Some(next_seen) = (*seen_rows).checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        *seen_rows = next_seen;
+        if let PaymentSource::LegacyV5P2sh(utxo_op) = classify_payment_source(rec)? {
+            if !fits_budget(out.len(), 1, key_cap) {
+                return Err(Error::Limit);
+            }
+            if out.try_push(utxo_op).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_ranking_utxo_outpoints(
+    state: &FluxnodeState,
+    _height: u32,
+    max_keys: usize,
+) -> Result<Vec<utxo::OutPoint>, Error> {
+    let total_rows = checked_snapshot_total_rows(state)?;
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let key_cap = if max_keys < total_rows {
+        max_keys
+    } else {
+        total_rows
+    };
+
+    let mut out: Vec<utxo::OutPoint> = Vec::new();
+    let mut seen_rows: usize = 0;
+    let tiers = [Tier::Cumulus, Tier::Nimbus, Tier::Stratus];
+    for &tier in tiers.as_slice() {
+        collect_tier_ranking_outpoints(&mut out, &mut seen_rows, state, tier, key_cap)?;
+    }
+
+    if seen_rows != total_rows {
+        return Err(Error::Corrupt);
+    }
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+fn build_node_snapshot<V: UtxoView, H: HeaderTimes>(
+    state: &FluxnodeState,
+    coins: &V,
+    times: &H,
+    height: u32,
+    max_bytes: usize,
+) -> Result<NodeSnapshot, Error> {
+    if row_meta_size() != NODE_SNAPSHOT_ROW_META_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let base_gen = coins.generation();
+    let total_rows = checked_snapshot_total_rows(state)?;
+    let Some(blob_budget) = snapshot_blob_budget(total_rows, max_bytes) else {
+        return Err(Error::Limit);
+    };
+
+    if total_rows == 0 {
+        if coins.generation() != base_gen {
+            return Err(Error::Stale);
+        }
+        return Ok(NodeSnapshot {
+            height,
+            blob: Vec::new(),
+            rows: Vec::new(),
+            retained: 0,
+        });
+    }
+
+    let Some(min_blob_bytes) = total_rows.checked_mul(MIN_SNAPSHOT_ROW_BLOB_BYTES) else {
+        return Err(Error::Limit);
+    };
+    if blob_budget < min_blob_bytes {
+        return Err(Error::Limit);
+    }
+
+    let mut rows: Vec<RowMeta> = Vec::new();
+    if rows.try_reserve_exact(total_rows).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    let mut w = JsonWriter::new(blob_budget)?;
+    let hint = total_rows.saturating_mul(MIN_FLUXNODE_ENTRY_BYTES);
+    w.try_reserve_hint(hint)?;
+
+    let tiers = [Tier::Cumulus, Tier::Nimbus, Tier::Stratus];
+    for &tier in tiers.as_slice() {
+        capture_tier(&mut w, &mut rows, state, coins, times, height, tier)?;
+    }
+
+    if rows.len() != total_rows {
+        return Err(Error::Corrupt);
+    }
+    if coins.generation() != base_gen {
+        return Err(Error::Stale);
+    }
+
+    let mut blob = w.finish()?;
+    blob.shrink_to_fit();
+    let Some(retained) = snapshot_retained_bytes(blob.len(), rows.len()) else {
+        return Err(Error::Limit);
+    };
+    if retained > max_bytes {
+        return Err(Error::Limit);
+    }
+
+    Ok(NodeSnapshot {
+        height,
+        blob,
+        rows,
+        retained,
+    })
+}
+
+/// Bounded owned immutable rendering of confirmed FluxNode rows and exact filter-match bytes
+/// at one committed chain height, decoupled from borrowed `FluxnodeState`, UTXOs, header times,
+/// or subsequent mutable chain updates.
+#[derive(Drop)]
+pub struct NodeSnapshot {
+    height: u32,
+    blob: Vec<u8>,
+    rows: Vec<RowMeta>,
+    retained: usize,
+}
+
+impl NodeSnapshot {
+    /// Captures all confirmed FluxNode rows across Cumulus, Nimbus, and Stratus in exact
+    /// deterministic payment-queue order within `max_bytes` (including retained row metadata).
+    /// Fails closed on generation changes, storage faults, corruption, or budget limits,
+    /// and never emits `Error::Invalid`.
+    pub fn capture<V: UtxoView, H: HeaderTimes>(
+        state: &FluxnodeState,
+        coins: &V,
+        times: &H,
+        height: u32,
+        max_bytes: usize,
+    ) -> Result<Self, Error>
+        ensures {
+            elim result [
+              | Ok snap ↦
+                  (snap.height ≡ height)
+                  × (length snap.rows ≤ specs.max_snapshot_fluxnodes)
+                  × (snap.retained ≡ length snap.blob + length snap.rows * specs.snapshot_row_meta_bytes)
+                  × (snap.retained ≤ max_bytes)
+              | Err err ↦ specs.is_serializer_outcome err ≡ true
+            ]
+        }
+    {
+        match build_node_snapshot(state, coins, times, height, max_bytes) {
+            Ok(snap) => {
+                if snap.height != height || snap.rows.len() > MAX_SNAPSHOT_FLUXNODES {
+                    return Err(Error::Corrupt);
+                }
+                let Some(expected_retained) =
+                    snapshot_retained_bytes(snap.blob.len(), snap.rows.len())
+                else {
+                    return Err(Error::Limit);
+                };
+                if snap.retained != expected_retained || snap.retained > max_bytes {
+                    return Err(Error::Limit);
+                }
+                Ok(snap)
+            }
+            Err(err) => Err(sanitize_outcome(err)),
+        }
+    }
+
+    /// Renders the `listfluxnodes` JSON array for `filter` within `max_bytes`, producing the
+    /// exact same bytes and error outcomes as `fluxnodes_json` for all filters and limits.
+    pub fn render(&self, filter: Option<&[u8]>, max_bytes: usize) -> Result<Vec<u8>, Error>
+        ensures {
+            elim result [
+              | Ok buf ↦ (2 ≤ length buf) × (length buf ≤ max_bytes)
+              | Err err ↦ specs.is_serializer_outcome err ≡ true
+            ]
+        }
+    {
+        match self.build_render(filter, max_bytes) {
+            Ok(buf) => {
+                if buf.len() < 2 || buf.len() > max_bytes {
+                    return Err(Error::Limit);
+                }
+                Ok(buf)
+            }
+            Err(err) => Err(sanitize_outcome(err)),
+        }
+    }
+
+    /// Active chain height at which this snapshot was captured.
+    #[total]
+    pub fn height(&self) -> u32
+        ensures { result ≡ self.now.height }
+    {
+        self.height
+    }
+
+    /// Number of confirmed FluxNode rows retained in this snapshot.
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.rows }
+    {
+        self.rows.len()
+    }
+
+    /// Returns true iff this snapshot retains zero confirmed FluxNode rows.
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.rows) 0 }
+    {
+        self.rows.is_empty()
+    }
+
+    /// Total retained byte footprint (`blob.len() + rows.len() * NODE_SNAPSHOT_ROW_META_BYTES`).
+    #[total]
+    pub fn retained_bytes(&self) -> usize
+        ensures { result ≡ self.now.retained }
+    {
+        self.retained
+    }
+
+    fn render_unfiltered(&self, max_bytes: usize) -> Result<Vec<u8>, Error> {
+        let mut total: usize = 1;
+        let mut first = true;
+        for &row in self.rows.as_slice() {
+            if row.is_unsupported() {
+                return Err(Error::Unsupported);
+            }
+            let Some(add) = snapshot_array_add(first, row.json_len as usize) else {
+                return Err(Error::Limit);
+            };
+            if !fits_budget(total, add, max_bytes) {
+                return Err(Error::Limit);
+            }
+            let Some(next_total) = total.checked_add(add) else {
+                return Err(Error::Limit);
+            };
+            total = next_total;
+            first = false;
+        }
+        if !fits_budget(total, 1, max_bytes) {
+            return Err(Error::Limit);
+        }
+        let Some(final_len) = total.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+
+        let mut out: Vec<u8> = Vec::new();
+        if out.try_reserve_exact(final_len).is_err() {
+            return Err(Error::Temporary);
+        }
+        if out.try_push(b'[').is_err() {
+            return Err(Error::Temporary);
+        }
+        let blob = self.blob.as_slice();
+        let mut first_write = true;
+        for &row in self.rows.as_slice() {
+            let json = row.json_slice(blob)?;
+            if !first_write {
+                if out.try_push(b',').is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            first_write = false;
+            if out.try_extend_from_copies(json).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        if out.try_push(b']').is_err() {
+            return Err(Error::Temporary);
+        }
+        if out.len() != final_len {
+            return Err(Error::Corrupt);
+        }
+        Ok(out)
+    }
+
+    fn render_filtered(&self, needle: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+        let mut out: Vec<u8> = Vec::new();
+        if out.try_push(b'[').is_err() {
+            return Err(Error::Temporary);
+        }
+        let blob = self.blob.as_slice();
+        let mut first = true;
+        for &row in self.rows.as_slice() {
+            if !row.matches_in(blob, needle)? {
+                continue;
+            }
+            if row.is_unsupported() {
+                return Err(Error::Unsupported);
+            }
+            let json = row.json_slice(blob)?;
+            let Some(add) = snapshot_array_add(first, json.len()) else {
+                return Err(Error::Limit);
+            };
+            if !fits_budget(out.len(), add, max_bytes) {
+                return Err(Error::Limit);
+            }
+            if !first {
+                if out.try_push(b',').is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            first = false;
+            if out.try_extend_from_copies(json).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        if !fits_budget(out.len(), 1, max_bytes) {
+            return Err(Error::Limit);
+        }
+        if out.try_push(b']').is_err() {
+            return Err(Error::Temporary);
+        }
+        Ok(out)
+    }
+
+    fn build_render(&self, filter: Option<&[u8]>, max_bytes: usize) -> Result<Vec<u8>, Error> {
+        let needle = validate_fluxnodes_filter(filter, max_bytes)?;
+        if needle.is_empty() {
+            self.render_unfiltered(max_bytes)
+        } else {
+            self.render_filtered(needle, max_bytes)
+        }
+    }
+}

@@ -1,0 +1,435 @@
+//! Bounded multi-run immutable UTXO snapshot reader and `utxo::UtxoView` adapter.
+//!
+//! Resolves point queries, general `lower_bound_live`, and BIP30
+//! `next_outpoint_for_txid` across newest-to-oldest `//coinpage` runs using
+//! bounded O(K) zero-copy page cursors (no huge maps or filesystem writes).
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinpage::{EntryKind, RunIdentity, RunLimits, RunLookup, RunView};
+use outcome::Error;
+use utxo::{Coin, OutPoint, UtxoTotals, UtxoView};
+
+use crate::compact::CompactionMerger;
+use crate::cursor::{
+    OpenedRun, RunCursor, has_active_cursor, merge_next_entry, open_validated_runs, push_cursor,
+    reserve_cursors, stream_exact_totals,
+};
+use crate::rules::{
+    CompactionScope, LiveEntry, RunInput, SnapshotIdentity, SnapshotLimits, SnapshotLookup,
+    SnapshotSpec, check_compaction_range_scope, check_run_continuity, check_run_order_pair,
+    check_snapshot_binding, check_totals_bounds, checked_sub_usize,
+};
+
+/// Compute exact merged live `UtxoTotals` across a newest-to-oldest run stack
+/// using an O(K)-memory streaming pass over all verified pages.
+#[total]
+pub fn compute_snapshot_totals<'a>(
+    identity: SnapshotIdentity,
+    inputs: &[RunInput<'a>],
+    limits: SnapshotLimits,
+) -> Result<UtxoTotals, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let validated = open_validated_runs(&identity, inputs, limits, None, true)?;
+    stream_exact_totals(validated.layers.as_slice(), validated.total_input_entries)
+}
+
+/// Bounded, zero-copy multi-run immutable UTXO snapshot over verified `coinpage::RunView`s.
+///
+/// Runs are stored newest-to-oldest (`layer 0` has highest precedence), covering a
+/// gap-free generation span from base `0` up to `spec.identity.generation`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct RunSnapshot<'a> {
+    spec: SnapshotSpec,
+    limits: SnapshotLimits,
+    layers: Vec<OpenedRun<'a>>,
+    total_input_entries: u64,
+}
+
+impl<'a> RunSnapshot<'a> {
+    /// Open and verify a newest-to-oldest multi-run snapshot under a single mainnet
+    /// network, branch binding, snapshot generation and bounded `SnapshotLimits`.
+    ///
+    /// Verifies every run's sparse page index, SHA256d index checksum, generation span,
+    /// gap-free continuity from base `0` up to `spec.identity.generation`, strict ordering,
+    /// distinct run IDs and O(K) aggregate bounds on `spec.totals`. Individual pages are
+    /// verified on demand, or upfront via `verify_all_pages` / `verify_exact_totals`.
+    #[total]
+    pub fn open_checked(
+        spec: SnapshotSpec,
+        inputs: &[RunInput<'a>],
+        limits: SnapshotLimits,
+    ) -> Result<RunSnapshot<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let validated = open_validated_runs(&spec.identity, inputs, limits, None, true)?;
+        if !utxo::money_range(spec.totals.total_value) {
+            return Err(Error::Corrupt);
+        }
+        let totals_val_u64 = match u64::try_from(spec.totals.total_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        check_totals_bounds(
+            validated.layers.len(),
+            spec.totals.count,
+            totals_val_u64,
+            validated.min_live,
+            validated.max_live,
+            validated.min_live_value,
+            validated.max_live_value,
+        )?;
+        Ok(RunSnapshot {
+            spec,
+            limits,
+            layers: validated.layers,
+            total_input_entries: validated.total_input_entries,
+        })
+    }
+
+    #[total]
+    pub fn spec(&self) -> SnapshotSpec {
+        self.spec
+    }
+
+    #[total]
+    pub fn identity(&self) -> SnapshotIdentity {
+        self.spec.identity
+    }
+
+    #[total]
+    pub fn limits(&self) -> SnapshotLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn run_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    #[total]
+    pub fn is_empty_stack(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    #[total]
+    pub fn run_at(&self, layer: usize) -> Option<RunView<'a>> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(entry.view),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn base_generation_at(&self, layer: usize) -> Option<u64> {
+        match self.layers.as_slice().get(layer) {
+            Some(entry) => Some(entry.base_generation),
+            None => None,
+        }
+    }
+
+    #[total]
+    pub fn totals(&self) -> UtxoTotals {
+        self.spec.totals
+    }
+
+    #[total]
+    pub fn total_input_entries(&self) -> u64 {
+        self.total_input_entries
+    }
+
+    /// Re-verify explicit mainnet network, non-zero branch and snapshot generation.
+    #[total]
+    pub fn verify_identity(&self, expected: &SnapshotIdentity) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_snapshot_binding(
+            self.spec.identity.is_mainnet(),
+            expected.is_mainnet(),
+            self.spec.identity.is_branch_nonzero() && expected.is_branch_nonzero(),
+            self.spec.identity.branch == expected.branch,
+            self.spec.identity.generation,
+            expected.generation,
+        )
+    }
+
+    /// Eagerly verify every page checksum and structure across every run in this snapshot.
+    #[total]
+    pub fn verify_all_pages(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for layer in 0..self.layers.len() {
+            let Some(entry) = self.layers.as_slice().get(layer) else {
+                return Err(Error::Corrupt);
+            };
+            entry.view.verify_all_pages()?;
+        }
+        Ok(())
+    }
+
+    /// Stream across all runs in O(K) RAM to verify every page and check that the
+    /// exact merged live count and total value match `self.totals()`.
+    #[total]
+    pub fn verify_exact_totals(&self) -> Result<UtxoTotals, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let computed = stream_exact_totals(self.layers.as_slice(), self.total_input_entries)?;
+        if computed != self.spec.totals {
+            return Err(Error::Corrupt);
+        }
+        Ok(computed)
+    }
+
+    /// Exact point lookup across all layers from newest to oldest.
+    ///
+    /// A tombstone in a newer layer stops the search immediately so older coins
+    /// cannot resurrect. Any storage or integrity error propagates immediately.
+    #[total]
+    pub fn get(
+        &self,
+        expected: &SnapshotIdentity,
+        key: &OutPoint,
+    ) -> Result<SnapshotLookup<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        for layer in 0..self.layers.len() {
+            let Some(entry) = self.layers.as_slice().get(layer) else {
+                return Err(Error::Corrupt);
+            };
+            let run_id = entry.view.expected();
+            match entry.view.get(&run_id, key)? {
+                RunLookup::Coin(coin) => return Ok(SnapshotLookup::Coin(coin)),
+                RunLookup::Tombstone => return Ok(SnapshotLookup::Tombstone),
+                RunLookup::Absent(_) => {}
+            }
+        }
+        Ok(SnapshotLookup::Absent)
+    }
+
+    /// Find the smallest live coin with canonical `outpoint >= target` across all layers,
+    /// correctly skipping tombstoned keys and resolving replacements and shadowed older coins.
+    #[total]
+    pub fn lower_bound_live(
+        &self,
+        expected: &SnapshotIdentity,
+        target: &OutPoint,
+    ) -> Result<Option<LiveEntry<'a>>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        if self.layers.is_empty() {
+            return Ok(None);
+        }
+        let mut cursors = Vec::new();
+        reserve_cursors(&mut cursors, self.layers.len())?;
+        for layer in 0..self.layers.len() {
+            let Some(entry) = self.layers.as_slice().get(layer) else {
+                return Err(Error::Corrupt);
+            };
+            push_cursor(
+                &mut cursors,
+                RunCursor::seek_lower_bound(entry.view, target, None)?,
+            )?;
+        }
+
+        let mut last_key: Option<OutPoint> = None;
+        for _ in 0..self.limits.max_scan_steps {
+            match merge_next_entry(cursors.as_mut_slice(), &mut last_key)? {
+                None => return Ok(None),
+                Some(step) => {
+                    if let EntryKind::Coin(coin) = step.entry.kind {
+                        return Ok(Some(LiveEntry {
+                            outpoint: step.entry.outpoint,
+                            coin,
+                        }));
+                    }
+                }
+            }
+        }
+        if has_active_cursor(cursors.as_slice()) {
+            Err(Error::Limit)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Find the lowest-indexed live outpoint for `txid` with numeric `index >= start_index`
+    /// (BIP30 duplicate-txid check) across all layers, tombstones, replacements and page
+    /// boundaries, without overflowing at `u32::MAX`.
+    #[total]
+    pub fn next_live_outpoint_for_txid(
+        &self,
+        expected: &SnapshotIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.verify_identity(expected)?;
+        if self.layers.is_empty() {
+            return Ok(None);
+        }
+        let target = OutPoint::new(*txid, start_index);
+        let mut cursors = Vec::new();
+        reserve_cursors(&mut cursors, self.layers.len())?;
+        for layer in 0..self.layers.len() {
+            let Some(entry) = self.layers.as_slice().get(layer) else {
+                return Err(Error::Corrupt);
+            };
+            push_cursor(
+                &mut cursors,
+                RunCursor::seek_lower_bound(entry.view, &target, Some(*txid))?,
+            )?;
+        }
+
+        let mut last_key: Option<OutPoint> = None;
+        for _ in 0..self.limits.max_scan_steps {
+            match merge_next_entry(cursors.as_mut_slice(), &mut last_key)? {
+                None => return Ok(None),
+                Some(step) => {
+                    if step.entry.outpoint.txid != *txid || step.entry.outpoint.index < start_index {
+                        return Err(Error::Corrupt);
+                    }
+                    if let EntryKind::Coin(_) = step.entry.kind {
+                        return Ok(Some(step.entry.outpoint));
+                    }
+                }
+            }
+        }
+        if has_active_cursor(cursors.as_slice()) {
+            Err(Error::Limit)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Start a bounded streaming compaction over contiguous layers `start_layer..end_layer`
+    /// of this snapshot.
+    ///
+    /// Requires a non-empty slice on non-empty snapshots, exact newest generation match
+    /// (`output_identity.generation == selected[0].generation`), neighbor continuity and
+    /// ordering, and rejects `CompactionScope::FullDropTombstones` whenever older layers
+    /// remain below `end_layer` or the oldest selected layer has `base_generation > 0`.
+    #[total]
+    pub fn compact(
+        &self,
+        output_identity: RunIdentity,
+        start_layer: usize,
+        end_layer: usize,
+        scope: CompactionScope,
+        output_limits: RunLimits,
+    ) -> Result<CompactionMerger<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let stack_oldest_base = match self.layers.as_slice().last() {
+            Some(oldest) => oldest.base_generation,
+            None => 0,
+        };
+        check_compaction_range_scope(
+            start_layer,
+            end_layer,
+            self.layers.len(),
+            stack_oldest_base,
+            scope.drops_tombstones(),
+        )?;
+        if !output_identity.is_mainnet() {
+            return Err(Error::Unsupported);
+        }
+        for i in 0..self.layers.len() {
+            let Some(entry) = self.layers.as_slice().get(i) else {
+                return Err(Error::Corrupt);
+            };
+            if entry.view.expected().run_id == output_identity.run_id {
+                return Err(Error::Malformed);
+            }
+        }
+        if self.layers.is_empty() {
+            if output_identity.generation != 0 || self.spec.identity.generation != 0 {
+                return Err(Error::Stale);
+            }
+        } else {
+            let Some(newest_sel) = self.layers.as_slice().get(start_layer) else {
+                return Err(Error::Malformed);
+            };
+            let oldest_idx = checked_sub_usize(end_layer, 1, Error::Malformed)?;
+            let Some(oldest_sel) = self.layers.as_slice().get(oldest_idx) else {
+                return Err(Error::Malformed);
+            };
+            let newest_gen = newest_sel.view.expected().generation;
+            if output_identity.generation != newest_gen {
+                return Err(Error::Stale);
+            }
+            if scope.drops_tombstones() && oldest_sel.base_generation != 0 {
+                return Err(Error::Malformed);
+            }
+            if start_layer > 0 {
+                let above_idx = checked_sub_usize(start_layer, 1, Error::Corrupt)?;
+                let Some(above) = self.layers.as_slice().get(above_idx) else {
+                    return Err(Error::Corrupt);
+                };
+                check_run_continuity(above.base_generation, output_identity.generation)?;
+                let above_id = above.view.expected();
+                check_run_order_pair(
+                    above_id.generation,
+                    above_id.run_id,
+                    output_identity.generation,
+                    output_identity.run_id,
+                )?;
+            }
+            if end_layer < self.layers.len() {
+                let Some(below) = self.layers.as_slice().get(end_layer) else {
+                    return Err(Error::Corrupt);
+                };
+                let below_id = below.view.expected();
+                check_run_continuity(oldest_sel.base_generation, below_id.generation)?;
+                check_run_order_pair(
+                    output_identity.generation,
+                    output_identity.run_id,
+                    below_id.generation,
+                    below_id.run_id,
+                )?;
+            }
+        }
+        let Some(selected) = self.layers.as_slice().get(start_layer..end_layer) else {
+            return Err(Error::Malformed);
+        };
+        CompactionMerger::open_from_layers(
+            output_identity,
+            self.spec.identity.branch,
+            selected,
+            scope,
+            output_limits,
+        )
+    }
+}
+
+impl<'a> UtxoView for RunSnapshot<'a> {
+    #[total]
+    fn generation(&self) -> u64 {
+        self.spec.identity.generation
+    }
+
+    #[total]
+    fn totals(&self) -> UtxoTotals {
+        self.spec.totals
+    }
+
+    #[total]
+    fn get_coin(&self, outpoint: &OutPoint) -> Result<Option<Coin>, Error> {
+        match self.get(&self.spec.identity, outpoint)? {
+            SnapshotLookup::Coin(view) => Ok(Some(view.to_coin()?)),
+            SnapshotLookup::Tombstone | SnapshotLookup::Absent => Ok(None),
+        }
+    }
+
+    #[total]
+    fn next_outpoint_for_txid(
+        &self,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error> {
+        self.next_live_outpoint_for_txid(&self.spec.identity, txid, start_index)
+    }
+}

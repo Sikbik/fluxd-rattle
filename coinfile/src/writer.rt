@@ -1,0 +1,1194 @@
+//! Bounded streaming disk writer for one immutable `//coinpage` sparse UTXO run
+//! and shared explicit no-replace fresh regular file publication primitive on
+//! Linux x86-64 (`std::os::linux::renameat2` with `RENAME_NOREPLACE`).
+//!
+//! Writes encoded pages sequentially to a private temporary file via Linux
+//! `FileExt::write_all_at` (`pwrite64`) while holding at most one active page
+//! buffer and the bounded sparse page index in memory. On `finish()`, syncs and
+//! closes both temporary files before atomically publishing pages then index
+//! without replacement via pinned directory descriptors and directory fsync
+//! barriers, verifying `(dev, ino)` identity and latching closed on any failure.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+use coinpage::{
+    CoinView, EncodedPage, EntryKind, EntryView, RunIdentity, RunLimits, RunStreamBuilder,
+    UnsealedPage, check_committed_extent, seal_unsealed_pages_into,
+};
+use outcome::Error;
+use utxo::{Coin, DeltaEntry, OutPoint};
+
+use crate::rules::{
+    AT_SYMLINK_NOFOLLOW, ERRNO_ENOENT_U16, LINUX_NAME_MAX, O_DIRECTORY, O_NOFOLLOW,
+    RENAME_NOREPLACE, RunFileReceipt, RunPaths, STAT_STRUCT_BYTES, check_data_dir_path,
+    check_distinct_objects, check_file_identity_stable, check_file_metadata_regular,
+    check_publish_same_device, check_published_file_post, checked_add_usize,
+    classify_publish_rename_answer, classify_write_io_error, decode_linux_zero_answer,
+    make_linux_c_string, split_publish_file_path, trim_dir_trailing_slashes,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawStat {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) nlink: u64,
+    pub(crate) mode: u32,
+    pub(crate) size: u64,
+}
+
+impl RawStat {
+    #[total]
+    pub(crate) fn is_regular(self) -> bool {
+        ((self.mode >> 12) & 0x0f) == 8
+    }
+}
+
+#[total]
+fn parse_linux_stat(buf: &[u8; STAT_STRUCT_BYTES]) -> Result<RawStat, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let slice = buf.as_slice();
+    let mut pos: usize = 0;
+    let dev = match wire::read_u64(slice, &mut pos) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let ino = match wire::read_u64(slice, &mut pos) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let nlink = match wire::read_u64(slice, &mut pos) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let mode = match wire::read_u32(slice, &mut pos) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let mut size_pos: usize = 48;
+    let size = match wire::read_u64(slice, &mut size_pos) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    Ok(RawStat {
+        dev,
+        ino,
+        nlink,
+        mode,
+        size,
+    })
+}
+
+#[total]
+fn dir_raw_fd(dir: &File) -> Result<u32, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw = dir.as_raw_fd();
+    match u32::try_from(raw) {
+        Ok(fd) => Ok(fd),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+#[unconfined]
+fn open_directory_pinned(path: RefPath<'_>) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_data_dir_path(path)?;
+    let trimmed = trim_dir_trailing_slashes(path);
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let file = match options.open(trimmed) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::Corrupt);
+    }
+    Ok((file, meta.dev(), meta.ino()))
+}
+
+#[unconfined]
+fn verify_dir_fd(dir: &File, expected_dev: u64, expected_ino: u64) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let meta = match dir.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::Corrupt);
+    }
+    check_file_identity_stable(expected_dev, expected_ino, meta.dev(), meta.ino())
+}
+
+#[unconfined]
+fn verify_directory_path(
+    path: RefPath<'_>,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (reopened, cur_dev, cur_ino) = open_directory_pinned(path)?;
+    close_file(reopened)?;
+    check_file_identity_stable(expected_dev, expected_ino, cur_dev, cur_ino)
+}
+
+#[unconfined]
+pub(crate) fn stat_in_dir_nofollow(dir: &File, name: &[u8]) -> Result<Option<RawStat>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let dir_fd = dir_raw_fd(dir)?;
+    let name_c = make_linux_c_string(name, LINUX_NAME_MAX)?;
+    let mut buf = [0u8; STAT_STRUCT_BYTES];
+    let ans = linux::newfstatat(dir_fd, name_c.as_slice(), &mut buf, AT_SYMLINK_NOFOLLOW);
+    match decode_linux_zero_answer(ans) {
+        Ok(()) => Ok(Some(parse_linux_stat(&buf)?)),
+        Err(Some(errno)) => {
+            if errno == ERRNO_ENOENT_U16 {
+                Ok(None)
+            } else {
+                Err(classify_write_io_error(&io::Error::from_raw_os_error(
+                    errno as i32,
+                )))
+            }
+        }
+        Err(None) => Err(Error::Corrupt),
+    }
+}
+
+#[unconfined]
+fn ensure_absent_in_dir(dir: &File, name: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match stat_in_dir_nofollow(dir, name)? {
+        None => Ok(()),
+        Some(_) => Err(Error::Stale),
+    }
+}
+
+#[unconfined]
+pub(crate) fn unlink_in_dir_checked(dir: &File, name: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let dir_fd = dir_raw_fd(dir)?;
+    let name_c = make_linux_c_string(name, LINUX_NAME_MAX)?;
+    let ans = linux::unlinkat(dir_fd, name_c.as_slice(), 0);
+    match decode_linux_zero_answer(ans) {
+        Ok(()) => Ok(()),
+        Err(Some(errno)) => Err(classify_write_io_error(&io::Error::from_raw_os_error(
+            errno as i32,
+        ))),
+        Err(None) => Err(Error::Corrupt),
+    }
+}
+
+#[unconfined]
+fn create_new_regular_pinned(
+    path: RefPath<'_>,
+    dir_file: &File,
+    dir_dev: u64,
+    dir_ino: u64,
+    name: &[u8],
+) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    check_file_metadata_regular(meta.is_file(), meta.nlink())?;
+    if meta.len() != 0 {
+        return Err(Error::Corrupt);
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+    check_publish_same_device(dir_dev, dir_dev, dev)?;
+    check_distinct_objects(dir_dev, dir_ino, dev, ino)?;
+    let Some(dir_stat) = stat_in_dir_nofollow(dir_file, name)? else {
+        return Err(Error::Stale);
+    };
+    check_published_file_post(
+        dev,
+        ino,
+        0,
+        dir_stat.is_regular(),
+        dir_stat.nlink,
+        dir_stat.dev,
+        dir_stat.ino,
+        dir_stat.size,
+    )?;
+    Ok((file, dev, ino))
+}
+
+#[unconfined]
+pub(crate) fn check_open_file_identity_and_len(
+    file: &File,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_len: u64,
+    on_len_mismatch: Error,
+) -> Result<(), Error>
+    requires { on_len_mismatch ≢ Invalid }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    check_file_metadata_regular(meta.is_file(), meta.nlink())?;
+    check_file_identity_stable(expected_dev, expected_ino, meta.dev(), meta.ino())?;
+    if meta.len() != expected_len {
+        return Err(on_len_mismatch);
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub(crate) fn sync_file(file: &File) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn close_file(file: File) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.close() {
+        Ok(_) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+pub(crate) fn write_all_at_checked(file: &File, bytes: &[u8], offset: u64) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.write_all_at(bytes, offset) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_write_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn publish_fresh_between_dirs(
+    from_dir: &File,
+    from_dir_dev: u64,
+    from_dir_ino: u64,
+    from_name: &[u8],
+    to_dir: &File,
+    to_dir_dev: u64,
+    to_dir_ino: u64,
+    to_name: &[u8],
+    expected_src: Option<(u64, u64, u64)>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    verify_dir_fd(from_dir, from_dir_dev, from_dir_ino)?;
+    verify_dir_fd(to_dir, to_dir_dev, to_dir_ino)?;
+    if from_dir_dev != to_dir_dev {
+        return Err(Error::Unsupported);
+    }
+    if from_dir_ino == to_dir_ino && from_name == to_name {
+        return Err(Error::Malformed);
+    }
+
+    let from_name_c = make_linux_c_string(from_name, LINUX_NAME_MAX)?;
+    let to_name_c = make_linux_c_string(to_name, LINUX_NAME_MAX)?;
+    let from_dir_fd = dir_raw_fd(from_dir)?;
+    let to_dir_fd = dir_raw_fd(to_dir)?;
+
+    let Some(src) = stat_in_dir_nofollow(from_dir, from_name)? else {
+        return Err(Error::Temporary);
+    };
+    check_file_metadata_regular(src.is_regular(), src.nlink)?;
+    check_publish_same_device(from_dir_dev, to_dir_dev, src.dev)?;
+    check_distinct_objects(from_dir_dev, from_dir_ino, src.dev, src.ino)?;
+    check_distinct_objects(to_dir_dev, to_dir_ino, src.dev, src.ino)?;
+    if let Some((exp_dev, exp_ino, exp_len)) = expected_src {
+        check_published_file_post(
+            exp_dev,
+            exp_ino,
+            exp_len,
+            src.is_regular(),
+            src.nlink,
+            src.dev,
+            src.ino,
+            src.size,
+        )?;
+    }
+
+    let rc = linux::renameat2(
+        from_dir_fd,
+        from_name_c.as_slice(),
+        to_dir_fd,
+        to_name_c.as_slice(),
+        RENAME_NOREPLACE,
+    );
+    classify_publish_rename_answer(rc)?;
+
+    if stat_in_dir_nofollow(from_dir, from_name)?.is_some() {
+        return Err(Error::Stale);
+    }
+    let Some(dst) = stat_in_dir_nofollow(to_dir, to_name)? else {
+        return Err(Error::Corrupt);
+    };
+    check_published_file_post(
+        src.dev,
+        src.ino,
+        src.size,
+        dst.is_regular(),
+        dst.nlink,
+        dst.dev,
+        dst.ino,
+        dst.size,
+    )?;
+    check_distinct_objects(to_dir_dev, to_dir_ino, dst.dev, dst.ino)?;
+
+    sync_file(to_dir)?;
+    if from_dir_ino != to_dir_ino {
+        sync_file(from_dir)?;
+    }
+    Ok(())
+}
+
+/// Atomically publish a fresh single-link regular file from `from` to `to`
+/// without overwriting any existing target entry (regular file, symlink, broken
+/// symlink, directory, or special file) using Linux x86-64
+/// `std::os::linux::renameat2(..., RENAME_NOREPLACE)`.
+///
+/// Validates both paths as absolute, non-root, non-trailing-slash file paths
+/// without interior NUL or `.`/`..` components; opens parent directories with
+/// `O_NOFOLLOW | O_DIRECTORY`; requires same filesystem device and a single-link
+/// regular source file; verifies post-publish source absence, exact `(dev, ino)`
+/// and byte-length preservation at `to`, and syncs parent directory metadata.
+/// Callers must write, verify, sync, and close `from`'s contents beforehand.
+/// Never emits consensus `outcome::Error::Invalid`.
+#[unconfined]
+pub fn publish_fresh_file(from: RefPath<'_>, to: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (from_parent, from_name) = split_publish_file_path(from)?;
+    let (to_parent, to_name) = split_publish_file_path(to)?;
+    if from.as_os_str().as_bytes() == to.as_os_str().as_bytes() {
+        return Err(Error::Malformed);
+    }
+    let (from_dir, from_dir_dev, from_dir_ino) = open_directory_pinned(from_parent)?;
+    let (to_dir, to_dir_dev, to_dir_ino) = open_directory_pinned(to_parent)?;
+    let res = publish_fresh_between_dirs(
+        &from_dir,
+        from_dir_dev,
+        from_dir_ino,
+        from_name,
+        &to_dir,
+        to_dir_dev,
+        to_dir_ino,
+        to_name,
+        None,
+    );
+    let from_close = close_file(from_dir);
+    let to_close = close_file(to_dir);
+    res?;
+    from_close?;
+    to_close
+}
+
+/// Streaming bounded disk writer producing one immutable `//coinpage` pages file
+/// and its matching checksummed sparse page index file inside a configured directory.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct DiskRunWriter {
+    paths: RunPaths,
+    identity: RunIdentity,
+    limits: RunLimits,
+    dir_file: File,
+    dir_dev: u64,
+    dir_ino: u64,
+    pages_file: Option<File>,
+    pages_dev: u64,
+    pages_ino: u64,
+    builder: Option<RunStreamBuilder>,
+    batched: bool,
+    pending_offsets: Vec<u64>,
+    pending_pages: Vec<UnsealedPage>,
+    write_buf: Vec<u8>,
+    written_pages: usize,
+    written_page_bytes: u64,
+    flushed_pages: usize,
+    flushed_page_bytes: u64,
+    failed: bool,
+    finished: bool,
+}
+
+impl DiskRunWriter {
+    /// Start a new streaming immutable run inside `paths.dir()`, flushing each
+    /// completed page immediately as it rolls.
+    ///
+    /// Requires mainnet `identity`, valid `limits`, an existing non-symlink directory,
+    /// and absent destination/temporary files. Never overwrites existing files.
+    #[unconfined]
+    pub fn create(
+        paths: RunPaths,
+        identity: RunIdentity,
+        limits: RunLimits,
+    ) -> Result<DiskRunWriter, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        DiskRunWriter::create_with_mode(paths, identity, limits, false)
+    }
+
+    /// Start a new streaming immutable run inside `paths.dir()`, buffering up to 8
+    /// completed unsealed pages so checksum sealing uses proved 8-way AVX2 `SHA-256d`
+    /// and writes emit one contiguous `pwrite64` with one pre/post file identity check
+    /// per batch. Produces byte-identical files and identical fail-closed guarantees.
+    #[unconfined]
+    pub fn create_batched(
+        paths: RunPaths,
+        identity: RunIdentity,
+        limits: RunLimits,
+    ) -> Result<DiskRunWriter, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        DiskRunWriter::create_with_mode(paths, identity, limits, true)
+    }
+
+    #[unconfined]
+    fn create_with_mode(
+        paths: RunPaths,
+        identity: RunIdentity,
+        limits: RunLimits,
+        batched: bool,
+    ) -> Result<DiskRunWriter, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if !identity.is_mainnet() {
+            return Err(Error::Unsupported);
+        }
+        limits.validate()?;
+        let (dir_file, dir_dev, dir_ino, builder, pages_file, pages_dev, pages_ino) = {
+            let (_, pages_name) = split_publish_file_path(paths.pages_path())?;
+            let (_, index_name) = split_publish_file_path(paths.index_path())?;
+            let (_, pages_temp_name) = split_publish_file_path(paths.pages_temp_path())?;
+            let (_, index_temp_name) = split_publish_file_path(paths.index_temp_path())?;
+
+            let (dir_file, dir_dev, dir_ino) = open_directory_pinned(paths.dir())?;
+            ensure_absent_in_dir(&dir_file, pages_name)?;
+            ensure_absent_in_dir(&dir_file, index_name)?;
+            ensure_absent_in_dir(&dir_file, index_temp_name)?;
+            let builder = RunStreamBuilder::new(identity, limits)?;
+            let (pages_file, pages_dev, pages_ino) = create_new_regular_pinned(
+                paths.pages_temp_path(),
+                &dir_file,
+                dir_dev,
+                dir_ino,
+                pages_temp_name,
+            )?;
+            (
+                dir_file,
+                dir_dev,
+                dir_ino,
+                builder,
+                pages_file,
+                pages_dev,
+                pages_ino,
+            )
+        };
+        Ok(DiskRunWriter {
+            paths,
+            identity,
+            limits,
+            dir_file,
+            dir_dev,
+            dir_ino,
+            pages_file: Some(pages_file),
+            pages_dev,
+            pages_ino,
+            builder: Some(builder),
+            batched,
+            pending_offsets: Vec::new(),
+            pending_pages: Vec::new(),
+            write_buf: Vec::new(),
+            written_pages: 0,
+            written_page_bytes: 0,
+            flushed_pages: 0,
+            flushed_page_bytes: 0,
+            failed: false,
+            finished: false,
+        })
+    }
+
+    #[total]
+    pub fn paths(&self) -> &RunPaths {
+        &self.paths
+    }
+
+    #[total]
+    pub fn identity(&self) -> RunIdentity {
+        self.identity
+    }
+
+    #[total]
+    pub fn limits(&self) -> RunLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn written_pages(&self) -> usize {
+        self.written_pages
+    }
+
+    #[total]
+    pub fn written_page_bytes(&self) -> u64 {
+        self.written_page_bytes
+    }
+
+    #[total]
+    pub fn active_page_entries(&self) -> usize {
+        match self.builder.as_ref() {
+            Some(builder) => builder.active_page_entries(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn active_page_bytes(&self) -> usize {
+        match self.builder.as_ref() {
+            Some(builder) => builder.active_page_bytes(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn total_entries(&self) -> u64 {
+        match self.builder.as_ref() {
+            Some(builder) => builder.total_entries(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn total_live(&self) -> u64 {
+        match self.builder.as_ref() {
+            Some(builder) => builder.total_live(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn total_tombstones(&self) -> u64 {
+        match self.builder.as_ref() {
+            Some(builder) => builder.total_tombstones(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn total_live_value(&self) -> i64 {
+        match self.builder.as_ref() {
+            Some(builder) => builder.total_live_value(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn projected_index_bytes(&self) -> usize {
+        match self.builder.as_ref() {
+            Some(builder) => builder.projected_index_bytes(),
+            None => 0,
+        }
+    }
+
+    #[total]
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    #[total]
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Push one strictly ascending entry (`Coin` or `Tombstone`) into the run.
+    ///
+    /// Returns `Ok(true)` when a completed page was streamed to disk via `pwrite64`,
+    /// or `Ok(false)` when buffered in the single active page. Input validation
+    /// errors leave the writer healthy and unchanged; disk I/O failures latch the
+    /// writer closed (`is_failed() == true`) so it cannot publish partial state.
+    #[unconfined]
+    pub fn push_entry(&mut self, entry: EntryView<'_>) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Temporary);
+        }
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        if self.batched {
+            let emitted = match self.builder.as_mut() {
+                Some(builder) => builder.push_entry_unsealed(entry)?,
+                None => return Err(Error::Stale),
+            };
+            let Some((offset, page)) = emitted else {
+                return Ok(false);
+            };
+            if self.pending_pages.len() >= 8 {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            let page_len = page.byte_len_u32()?;
+            let next_offset = check_committed_extent(
+                self.written_page_bytes,
+                page_len,
+                self.written_page_bytes,
+                self.limits.max_page_bytes,
+            )?;
+            if offset != self.written_page_bytes || next_offset > self.limits.max_run_bytes {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            if self.pending_offsets.try_push(offset).is_err() {
+                self.failed = true;
+                return Err(Error::Temporary);
+            }
+            if self.pending_pages.try_push(page).is_err() {
+                let _ = self.pending_offsets.pop();
+                self.failed = true;
+                return Err(Error::Temporary);
+            }
+            self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+            self.written_page_bytes = next_offset;
+            if self.pending_pages.len() == 8 {
+                self.flush_pending_batch()?;
+            }
+            let expected_pages = match self.builder.as_ref() {
+                Some(builder) => builder.emitted_pages(),
+                None => return Err(Error::Corrupt),
+            };
+            let expected_bytes = match self.builder.as_ref() {
+                Some(builder) => builder.emitted_page_bytes(),
+                None => return Err(Error::Corrupt),
+            };
+            if self.written_pages != expected_pages || self.written_page_bytes != expected_bytes {
+                self.failed = true;
+                return Err(Error::Corrupt);
+            }
+            return Ok(true);
+        }
+
+        let emitted = match self.builder.as_mut() {
+            Some(builder) => builder.push_entry(entry)?,
+            None => return Err(Error::Stale),
+        };
+        let Some(page) = emitted else {
+            return Ok(false);
+        };
+        self.write_emitted_page(&page)?;
+        let expected_pages = match self.builder.as_ref() {
+            Some(builder) => builder.emitted_pages(),
+            None => return Err(Error::Corrupt),
+        };
+        let expected_bytes = match self.builder.as_ref() {
+            Some(builder) => builder.emitted_page_bytes(),
+            None => return Err(Error::Corrupt),
+        };
+        if self.written_pages != expected_pages || self.written_page_bytes != expected_bytes {
+            self.failed = true;
+            return Err(Error::Corrupt);
+        }
+        Ok(true)
+    }
+
+    #[unconfined]
+    pub fn push_coin(&mut self, outpoint: OutPoint, coin: &Coin) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_coin_view(outpoint, CoinView::from_coin(coin))
+    }
+
+    #[unconfined]
+    pub fn push_coin_view(
+        &mut self,
+        outpoint: OutPoint,
+        coin: CoinView<'_>,
+    ) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Coin(coin),
+        })
+    }
+
+    #[unconfined]
+    pub fn push_tombstone(&mut self, outpoint: OutPoint) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.push_entry(EntryView {
+            outpoint,
+            kind: EntryKind::Tombstone,
+        })
+    }
+
+    /// Stream one folded `utxo::DeltaEntry` (`after = Some` -> coin, `after = None` -> tombstone).
+    /// Rejects unfolded no-ops where `before == after` without latching the writer.
+    #[unconfined]
+    pub fn push_delta_entry(&mut self, delta: &DeltaEntry) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Temporary);
+        }
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        if delta.before == delta.after {
+            return Err(Error::Malformed);
+        }
+        match delta.after.as_ref() {
+            Some(coin) => self.push_coin(delta.outpoint, coin),
+            None => self.push_tombstone(delta.outpoint),
+        }
+    }
+
+    #[unconfined]
+    fn write_emitted_page(&mut self, page: &EncodedPage) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.failed = true;
+        if (page.header.identity.page_no as usize) != self.written_pages {
+            return Err(Error::Corrupt);
+        }
+        let page_len = page.byte_len_u32()?;
+        let next_offset = check_committed_extent(
+            self.written_page_bytes,
+            page_len,
+            self.written_page_bytes,
+            self.limits.max_page_bytes,
+        )?;
+        if next_offset > self.limits.max_run_bytes {
+            return Err(Error::Limit);
+        }
+        let next_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+        let Some(pages_file) = self.pages_file.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            self.written_page_bytes,
+            Error::Stale,
+        )?;
+        write_all_at_checked(pages_file, page.bytes.as_slice(), self.written_page_bytes)?;
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            next_offset,
+            Error::Corrupt,
+        )?;
+        self.written_page_bytes = next_offset;
+        self.written_pages = next_pages;
+        self.flushed_page_bytes = next_offset;
+        self.flushed_pages = next_pages;
+        self.failed = false;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn flush_pending_batch(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let count = self.pending_pages.len();
+        if count == 0 {
+            return Ok(());
+        }
+        self.failed = true;
+        if count > 8 || self.pending_offsets.len() != count {
+            return Err(Error::Corrupt);
+        }
+        let start_offset = self.flushed_page_bytes;
+        let mut cursor_offset = start_offset;
+        let mut cursor_page = self.flushed_pages;
+        for l in 0usize..count {
+            let page = &self.pending_pages[l];
+            if (page.header.identity.page_no as usize) != cursor_page {
+                return Err(Error::Corrupt);
+            }
+            if self.pending_offsets[l] != cursor_offset {
+                return Err(Error::Corrupt);
+            }
+            let page_len = page.byte_len_u32()?;
+            cursor_offset = check_committed_extent(
+                cursor_offset,
+                page_len,
+                cursor_offset,
+                self.limits.max_page_bytes,
+            )?;
+            if cursor_offset > self.limits.max_run_bytes {
+                return Err(Error::Limit);
+            }
+            cursor_page = checked_add_usize(cursor_page, 1, Error::Limit)?;
+        }
+
+        let checksums = seal_unsealed_pages_into(self.pending_pages.as_slice(), &mut self.write_buf)?;
+        if checksums.len() != count {
+            return Err(Error::Corrupt);
+        }
+        {
+            let Some(builder) = self.builder.as_mut() else {
+                return Err(Error::Corrupt);
+            };
+            for l in 0usize..count {
+                builder.push_sealed_index_entry(
+                    self.pending_offsets[l],
+                    &self.pending_pages[l],
+                    checksums[l],
+                )?;
+            }
+        }
+        let Some(pages_file) = self.pages_file.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            start_offset,
+            Error::Stale,
+        )?;
+        write_all_at_checked(pages_file, self.write_buf.as_slice(), start_offset)?;
+        check_open_file_identity_and_len(
+            pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            cursor_offset,
+            Error::Corrupt,
+        )?;
+        self.flushed_page_bytes = cursor_offset;
+        self.flushed_pages = cursor_page;
+        self.pending_pages.clear();
+        self.pending_offsets.clear();
+        self.write_buf.clear();
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Explicitly discard an unfinished run and remove only the staging pages
+    /// temporary file owned by this writer (matching its pinned directory and
+    /// `(dev, ino)` identity while its descriptor remains open). Preserves any
+    /// caller-owned collision objects at `pages_temp_path`, `index_temp_path`,
+    /// `pages_path`, or `index_path`.
+    #[unconfined]
+    pub fn abort(mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        self.failed = true;
+        self.finished = true;
+        self.builder = None;
+        self.pending_pages.clear();
+        self.pending_offsets.clear();
+        self.write_buf.clear();
+
+        verify_dir_fd(&self.dir_file, self.dir_dev, self.dir_ino)?;
+        if let Some(pages_file) = self.pages_file.take() {
+            let meta = match pages_file.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = pages_file.close();
+                    return Err(classify_write_io_error(&err));
+                }
+            };
+            if !meta.is_file() {
+                let _ = pages_file.close();
+                return Err(Error::Corrupt);
+            }
+            if let Err(err) = check_file_identity_stable(
+                self.pages_dev,
+                self.pages_ino,
+                meta.dev(),
+                meta.ino(),
+            ) {
+                let _ = pages_file.close();
+                return Err(err);
+            }
+
+            let unlink_res = {
+                let (_, pages_temp_name) = split_publish_file_path(self.paths.pages_temp_path())?;
+                match stat_in_dir_nofollow(&self.dir_file, pages_temp_name) {
+                    Ok(Some(st)) => {
+                        if let Err(err) = check_file_metadata_regular(st.is_regular(), st.nlink) {
+                            Err(err)
+                        } else if let Err(err) = check_file_identity_stable(
+                            self.pages_dev,
+                            self.pages_ino,
+                            st.dev,
+                            st.ino,
+                        ) {
+                            Err(err)
+                        } else {
+                            match unlink_in_dir_checked(&self.dir_file, pages_temp_name) {
+                                Ok(()) => match pages_file.metadata() {
+                                    Ok(after) => {
+                                        if after.nlink() != 0 {
+                                            Err(Error::Stale)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }
+                                    Err(err) => Err(classify_write_io_error(&err)),
+                                },
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if meta.nlink() == 0 {
+                            Ok(())
+                        } else {
+                            Err(Error::Stale)
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let close_res = close_file(pages_file);
+            unlink_res?;
+            close_res?;
+        }
+        sync_file(&self.dir_file)
+    }
+
+    /// Flush the final buffered page (if any), write the checksummed sparse page index,
+    /// sync and close both temporary files, atomically install pages then index without
+    /// replacement via `renameat2(..., RENAME_NOREPLACE)` and directory sync barriers,
+    /// verify published `(dev, ino)` identity and byte lengths, and return the pinned
+    /// `RunFileReceipt`.
+    #[unconfined]
+    pub fn finish(mut self) -> Result<RunFileReceipt, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Temporary);
+        }
+        if self.finished {
+            return Err(Error::Stale);
+        }
+        self.failed = true;
+
+        let (pages_file, finished) = if self.batched {
+            let final_opt = match self.builder.as_mut() {
+                Some(builder) => builder.take_final_unsealed()?,
+                None => return Err(Error::Corrupt),
+            };
+            if let Some((offset, page)) = final_opt {
+                if self.pending_pages.len() >= 8 {
+                    return Err(Error::Corrupt);
+                }
+                let page_len = page.byte_len_u32()?;
+                let next_offset = check_committed_extent(
+                    self.written_page_bytes,
+                    page_len,
+                    self.written_page_bytes,
+                    self.limits.max_page_bytes,
+                )?;
+                if offset != self.written_page_bytes || next_offset > self.limits.max_run_bytes {
+                    return Err(Error::Corrupt);
+                }
+                if self.pending_offsets.try_push(offset).is_err() {
+                    return Err(Error::Temporary);
+                }
+                if self.pending_pages.try_push(page).is_err() {
+                    return Err(Error::Temporary);
+                }
+                self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+                self.written_page_bytes = next_offset;
+            }
+            if !self.pending_pages.is_empty() {
+                self.flush_pending_batch()?;
+                self.failed = true;
+            }
+            let Some(builder) = self.builder.take() else {
+                return Err(Error::Corrupt);
+            };
+            let Some(pages_file) = self.pages_file.take() else {
+                return Err(Error::Corrupt);
+            };
+            let finished = builder.finish_sealed_index()?;
+            if self.flushed_pages != self.written_pages
+                || self.flushed_page_bytes != self.written_page_bytes
+            {
+                return Err(Error::Corrupt);
+            }
+            (pages_file, finished)
+        } else {
+            let Some(builder) = self.builder.take() else {
+                return Err(Error::Corrupt);
+            };
+            let Some(pages_file) = self.pages_file.take() else {
+                return Err(Error::Corrupt);
+            };
+            let finished = builder.finish()?;
+
+            if let Some(last_page) = finished.last_page.as_ref() {
+                if (last_page.header.identity.page_no as usize) != self.written_pages {
+                    return Err(Error::Corrupt);
+                }
+                let last_len = last_page.byte_len_u32()?;
+                let final_offset = check_committed_extent(
+                    self.written_page_bytes,
+                    last_len,
+                    self.written_page_bytes,
+                    self.limits.max_page_bytes,
+                )?;
+                if final_offset > self.limits.max_run_bytes {
+                    return Err(Error::Limit);
+                }
+                check_open_file_identity_and_len(
+                    &pages_file,
+                    self.pages_dev,
+                    self.pages_ino,
+                    self.written_page_bytes,
+                    Error::Stale,
+                )?;
+                write_all_at_checked(&pages_file, last_page.bytes.as_slice(), self.written_page_bytes)?;
+                self.written_page_bytes = final_offset;
+                self.written_pages = checked_add_usize(self.written_pages, 1, Error::Limit)?;
+            }
+            (pages_file, finished)
+        };
+
+        if self.written_pages != (finished.summary.page_count as usize)
+            || self.written_page_bytes != finished.summary.total_page_bytes
+        {
+            return Err(Error::Corrupt);
+        }
+        check_open_file_identity_and_len(
+            &pages_file,
+            self.pages_dev,
+            self.pages_ino,
+            finished.summary.total_page_bytes,
+            Error::Corrupt,
+        )?;
+        sync_file(&pages_file)?;
+        close_file(pages_file)?;
+
+        let index_file_bytes = finished.index_bytes.len() as u64;
+        {
+            let (_, pages_name) = split_publish_file_path(self.paths.pages_path())?;
+            let (_, index_name) = split_publish_file_path(self.paths.index_path())?;
+            let (_, pages_temp_name) = split_publish_file_path(self.paths.pages_temp_path())?;
+            let (_, index_temp_name) = split_publish_file_path(self.paths.index_temp_path())?;
+
+            verify_dir_fd(&self.dir_file, self.dir_dev, self.dir_ino)?;
+            verify_directory_path(self.paths.dir(), self.dir_dev, self.dir_ino)?;
+
+            let Some(staged_pages) = stat_in_dir_nofollow(&self.dir_file, pages_temp_name)? else {
+                return Err(Error::Stale);
+            };
+            check_published_file_post(
+                self.pages_dev,
+                self.pages_ino,
+                finished.summary.total_page_bytes,
+                staged_pages.is_regular(),
+                staged_pages.nlink,
+                staged_pages.dev,
+                staged_pages.ino,
+                staged_pages.size,
+            )?;
+
+            ensure_absent_in_dir(&self.dir_file, index_name)?;
+
+            let (index_file, index_dev, index_ino) = create_new_regular_pinned(
+                self.paths.index_temp_path(),
+                &self.dir_file,
+                self.dir_dev,
+                self.dir_ino,
+                index_temp_name,
+            )?;
+            check_distinct_objects(self.pages_dev, self.pages_ino, index_dev, index_ino)?;
+
+            write_all_at_checked(&index_file, finished.index_bytes.as_slice(), 0)?;
+            check_open_file_identity_and_len(
+                &index_file,
+                index_dev,
+                index_ino,
+                index_file_bytes,
+                Error::Corrupt,
+            )?;
+            sync_file(&index_file)?;
+            close_file(index_file)?;
+
+            verify_directory_path(self.paths.dir(), self.dir_dev, self.dir_ino)?;
+            ensure_absent_in_dir(&self.dir_file, index_name)?;
+
+            publish_fresh_between_dirs(
+                &self.dir_file,
+                self.dir_dev,
+                self.dir_ino,
+                pages_temp_name,
+                &self.dir_file,
+                self.dir_dev,
+                self.dir_ino,
+                pages_name,
+                Some((
+                    self.pages_dev,
+                    self.pages_ino,
+                    finished.summary.total_page_bytes,
+                )),
+            )?;
+            publish_fresh_between_dirs(
+                &self.dir_file,
+                self.dir_dev,
+                self.dir_ino,
+                index_temp_name,
+                &self.dir_file,
+                self.dir_dev,
+                self.dir_ino,
+                index_name,
+                Some((index_dev, index_ino, index_file_bytes)),
+            )?;
+            verify_directory_path(self.paths.dir(), self.dir_dev, self.dir_ino)?;
+        }
+
+        self.failed = false;
+        self.finished = true;
+        Ok(RunFileReceipt {
+            summary: finished.summary,
+            index_file_bytes,
+            pages_file_bytes: finished.summary.total_page_bytes,
+        })
+    }
+}

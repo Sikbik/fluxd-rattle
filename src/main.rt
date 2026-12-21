@@ -1,7 +1,13 @@
-//! Offline mainnet rule inspection. No peer, database or RPC listener is opened.
+//! Mainnet validation, local archive maintenance and loopback explorer queries.
 #![targets("x86_64-linux")]
 
+mod serve;
+
+use archive::Archive;
+use outcome::Error;
 use std::env;
+use std::io::{self, Read, Write};
+use std::path::RefPath;
 
 fn parse_height(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > 10 {
@@ -16,22 +22,444 @@ fn parse_height(bytes: &[u8]) -> Option<u32> {
     text.parse::<u32>().ok()
 }
 
+fn parse_ports(bytes: &[u8]) -> Option<Vec<u16>> {
+    // At most 16 decimal ports (5 digits each) and 15 commas.
+    if bytes.is_empty() || bytes.len() > 95 { return None; }
+    let mut ports = Vec::new();
+    for item in bytes.split(|b| *b == b',') {
+        if ports.len() == ingest::MAX_LINKS || item.len() > 5 { return None; }
+        let port = parse_port(item)?;
+        if ports.contains(&port) { return None; }
+        ports.try_push(port).ok()?;
+    }
+    Some(ports)
+}
+
+fn parse_port(bytes: &[u8]) -> Option<u16> {
+    let port = u16::try_from(parse_height(bytes)?).ok()?;
+    if port == 0 { return None; }
+    Some(port)
+}
+
+fn parse_workers(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() != 1 { return None; }
+    let count = parse_height(bytes)? as usize;
+    if rpcpool::bounded_workers(count) { Some(count) } else { None }
+}
+
+fn serves_explorer(command: &[u8]) -> bool {
+    command == b"serve" || command == b"sync-serve"
+        || command == b"sync-mainnet-serve" || command == b"sync-seeds-serve"
+}
+
+fn parse_directory(bytes: &[u8]) -> Option<RefPath<'_>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let path = RefPath::new(text);
+    if !path.is_absolute() || path.file_name().is_none() { return None; }
+    Some(path)
+}
+
+/// Selects between ephemeral RAM replay (default), durable Disk UTXO
+/// workspace (`--disk DIR`), and durable persisted-state RAM reload
+/// (`--ram-state DIR`), plus optional explicit `--rebuild`.
+#[derive(Clone, Copy)]
+enum WorkspaceArg<'a> {
+    EphemeralRam,
+    DurableDisk(RefPath<'a>),
+    DurableRam(RefPath<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Storage<'a> {
+    workspace: WorkspaceArg<'a>,
+    rebuild: bool,
+}
+
+impl<'a> Storage<'a> {
+    fn has_workspace(self) -> bool {
+        !matches!(self.workspace, WorkspaceArg::EphemeralRam)
+    }
+
+    fn workspace_path(self) -> Option<RefPath<'a>> {
+        match self.workspace {
+            WorkspaceArg::EphemeralRam => None,
+            WorkspaceArg::DurableDisk(dir) | WorkspaceArg::DurableRam(dir) => Some(dir),
+        }
+    }
+
+    fn ingest_choice(self) -> ingest::WorkspaceChoice<'a> {
+        match self.workspace {
+            WorkspaceArg::EphemeralRam => ingest::WorkspaceChoice::None,
+            WorkspaceArg::DurableDisk(dir) => ingest::WorkspaceChoice::Disk { dir, rebuild: self.rebuild },
+            WorkspaceArg::DurableRam(dir) => ingest::WorkspaceChoice::RamState { dir, rebuild: self.rebuild },
+        }
+    }
+
+    #[unconfined]
+    fn create(self, path: RefPath<'_>, ready: &connect::Transition<'_>) -> Result<Archive, Error> {
+        match self.workspace {
+            WorkspaceArg::EphemeralRam => Archive::create(path, ready),
+            WorkspaceArg::DurableDisk(dir) => Archive::create_disk(path, ready, dir),
+            WorkspaceArg::DurableRam(dir) => Archive::create_ram_state(path, ready, dir),
+        }
+    }
+
+    #[unconfined]
+    fn recover(self, path: RefPath<'_>) -> Result<Archive, Error> {
+        match self.workspace {
+            WorkspaceArg::EphemeralRam => Archive::recover(path),
+            WorkspaceArg::DurableDisk(dir) => {
+                if self.rebuild {
+                    Archive::recover_disk_rebuild(path, dir)
+                } else {
+                    Archive::recover_disk(path, dir)
+                }
+            }
+            WorkspaceArg::DurableRam(dir) => {
+                if self.rebuild {
+                    Archive::recover_ram_state_rebuild(path, dir)
+                } else {
+                    Archive::recover_ram_state(path, dir)
+                }
+            }
+        }
+    }
+
+    #[unconfined]
+    fn read_only(self, path: RefPath<'_>) -> Result<Archive, Error> {
+        match self.workspace {
+            WorkspaceArg::EphemeralRam => Archive::read_only(path),
+            WorkspaceArg::DurableDisk(dir) => Archive::read_only_disk(path, dir),
+            WorkspaceArg::DurableRam(dir) => Archive::read_only_ram_state(path, dir),
+        }
+    }
+
+    #[unconfined]
+    fn local(self, path: RefPath<'_>, ports: &[u16], target: u32, compact: bool)
+        -> Result<ingest::SyncSession, Error>
+    {
+        ingest::open_loopback_workspace(path, self.ingest_choice(), ports, target, compact)
+    }
+
+    #[unconfined]
+    fn mainnet(self, path: RefPath<'_>, source: ingest::PeerSource, target: u32)
+        -> Result<ingest::SyncSession, Error>
+    {
+        ingest::open_mainnet_workspace(path, self.ingest_choice(), source, target)
+    }
+}
+
+fn allows_rebuild(command: &[u8]) -> bool {
+    command == b"recover"
+        || command == b"append"
+        || command == b"sync"
+        || command == b"sync-compact"
+        || command == b"sync-peers"
+        || command == b"sync-mainnet"
+        || command == b"sync-seeds"
+        || command == b"sync-serve"
+        || command == b"sync-mainnet-serve"
+        || command == b"sync-seeds-serve"
+}
+
+#[unconfined]
+fn check_origin(create: Option<RefPath<'_>>, storage: Storage<'_>) -> Result<(), Error> {
+    let bytes = genesis::block()?;
+    let ready = connect::origin(&bytes)?;
+    if let Some(path) = create {
+        let opened = storage.create(path, &ready)?;
+        if opened.read_tip()?.as_slice() != ready.raw() { return Err(Error::Corrupt); }
+    }
+    let id = hexcodec::to_display(&ready.ancestor().id);
+    let work = hexcodec::to_display(&ready.work());
+    let outputs = ready.commitments().outputs;
+    println!("mainnet height=0 id={id} work={work} bytes={} utxos={outputs}", bytes.len());
+    Ok(())
+}
+
+#[unconfined]
+fn recover(path: RefPath<'_>, storage: Storage<'_>) -> Result<(), Error> {
+    let opened = storage.recover(path)?;
+    let head = opened.head()?;
+    let id = hexcodec::to_display(&head.tip);
+    let raw = opened.read_tip()?;
+    println!("mainnet recovered height={} id={id} bytes={}", head.height, raw.len());
+    Ok(())
+}
+
+#[unconfined]
+fn read_input(limit: usize) -> Result<Vec<u8>, Error> {
+    let stop = limit.checked_add(1).ok_or(Error::Limit)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(stop).map_err(|_| Error::Temporary)?;
+    let mut reader = io::stdin().take(stop as u64);
+    reader.read_to_end(&mut bytes).map_err(|_| Error::Temporary)?;
+    if bytes.len() > limit { return Err(Error::Limit); }
+    Ok(bytes)
+}
+
+#[unconfined]
+fn query(path: RefPath<'_>, storage: Storage<'_>) -> Result<(), Error> {
+    let body = read_input(rpc::DEFAULT_MAX_REQUEST_BYTES)?;
+    let store = storage.read_only(path)?;
+    let reply = explorer::respond(&store, &body, rpc::DEFAULT_MAX_RESPONSE_BYTES)?;
+    let mut out = io::stdout();
+    out.write_all(&reply).map_err(|_| Error::Temporary)?;
+    out.write_all(b"\n").map_err(|_| Error::Temporary)?;
+    out.flush().map_err(|_| Error::Temporary)
+}
+
+#[unconfined]
+fn append(path: RefPath<'_>, storage: Storage<'_>) -> Result<(), Error> {
+    let raw = read_input(params::MAX_BLOCK_BYTES)?;
+    let view = block::decode(&raw)?;
+    let mut store = storage.recover(path)?;
+    let row = store.append(&view)?;
+    let id = hexcodec::to_display(&row.tip);
+    println!("mainnet committed height={} id={id} bytes={}", row.height, raw.len());
+    Ok(())
+}
+
+#[unconfined]
+fn sync(path: RefPath<'_>, port: u16, height: u32, storage: Storage<'_>) -> Result<(), Error> {
+    let row = ingest::sync_loopback_workspace(path, storage.ingest_choice(), port, height)?;
+    let id = hexcodec::to_display(&row.tip);
+    println!("mainnet synced height={} id={id} peer=127.0.0.1:{port}", row.height);
+    Ok(())
+}
+
+#[unconfined]
+fn sync_peers(session: Result<ingest::SyncSession, Error>, local: bool) -> Result<(), Error> {
+    report_sync(session?.run_headless()?, local)
+}
+
+#[unconfined]
+fn report_sync(r: ingest::SyncReport, local: bool) -> Result<(), Error> {
+    let id = hexcodec::to_display(&r.tip.tip);
+    let field = if local { "loopback_peers" } else { "outbound_peers" };
+    println!("mainnet synced height={} id={id} {field}={} disconnected={}",
+             r.tip.height, r.peers, r.disconnected);
+    println!("headers={} getdata={} requested={} requeued={} hedges={} hedges_won={}",
+             r.header_requests, r.block_requests, r.requested_blocks, r.requeued, r.hedges, r.hedges_won);
+    if r.compact_requested != 0 {
+        println!("compact_requested={} compact_prefilled={} compact_followups={} compact_fallbacks={}",
+                 r.compact_requested, r.compact_prefilled, r.compact_followups, r.compact_fallbacks);
+    }
+    println!("publications={} largest_batch={} peak_reserved_bytes={}",
+             r.publications, r.max_publication, r.peak_reserved_bytes);
+    Ok(())
+}
+
+#[unconfined]
+fn status(result: Result<(), Error>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Mainnet operation failed ({:?})", error);
+            1
+        }
+    }
+}
+
+#[test]
+fn serving_during_sync_keeps_explicit_peer_policies() {
+    match parse_service(b"sync-serve", b"20001,20002", 123).unwrap() {
+        serve::Mode::Local { ports, height } => {
+            assert_eq!(ports.as_slice(), &[20001u16, 20002u16]);
+            assert_eq!(height, 123);
+        }
+        _ => assert!(false),
+    }
+    assert!(parse_service(b"sync-serve", b"1,1", 100).is_err());
+    assert!(parse_service(b"sync-serve", b"8.8.8.8:16125", 100).is_err());
+    assert!(parse_service(b"sync-mainnet-serve", b"127.0.0.1:16125", 100).is_err());
+    assert!(parse_service(b"sync-mainnet-serve", b"8.8.8.8:16125", 100).is_ok());
+    assert!(parse_service(b"sync-seeds-serve", b"fallback", 100).is_ok());
+    assert!(parse_service(b"sync-seeds-serve", b"example.invalid", 100).is_err());
+    assert!(parse_service(b"serve", b"20001", 100).is_err());
+    assert!(parse_service(b"sync-mainnet", b"8.8.8.8", 100).is_err());
+}
+
+fn parse_service(name: &[u8], peers: &[u8], height: u32) -> Result<serve::Mode, Error> {
+    match name {
+        b"sync-serve" => Ok(serve::Mode::Local {
+            ports: parse_ports(peers).ok_or(Error::Malformed)?, height,
+        }),
+        b"sync-mainnet-serve" => Ok(serve::Mode::Mainnet {
+            source: ingest::PeerSource::configured(peers)?, height,
+        }),
+        b"sync-seeds-serve" => Ok(serve::Mode::Mainnet {
+            source: ingest::PeerSource::seeded(peers)?, height,
+        }),
+        _ => Err(Error::Unsupported),
+    }
+}
+
 #[unconfined]
 fn main() -> u8 {
     let mut args = env::args();
     let _ = args.next_bytes();
-    let command = args.next_bytes();
+    let mut command = args.next_bytes();
+    let mut workspace = WorkspaceArg::EphemeralRam;
+    let mut rebuild = false;
+    let mut requested = None;
+    for _ in 0usize..3 {
+        if matches!(command, Some(flag) if flag == b"--disk") {
+            if !matches!(workspace, WorkspaceArg::EphemeralRam) {
+                eprintln!("Use at most one of --disk or --ram-state.");
+                return 2;
+            }
+            let Some(dir) = args.next_bytes().and_then(parse_directory) else {
+                eprintln!("--disk requires an absolute workspace directory.");
+                return 2;
+            };
+            workspace = WorkspaceArg::DurableDisk(dir);
+        } else if matches!(command, Some(flag) if flag == b"--ram-state") {
+            if !matches!(workspace, WorkspaceArg::EphemeralRam) {
+                eprintln!("Use at most one of --disk or --ram-state.");
+                return 2;
+            }
+            let Some(dir) = args.next_bytes().and_then(parse_directory) else {
+                eprintln!("--ram-state requires an absolute workspace directory.");
+                return 2;
+            };
+            workspace = WorkspaceArg::DurableRam(dir);
+        } else if matches!(command, Some(flag) if flag == b"--rebuild") {
+            if rebuild {
+                eprintln!("Use --rebuild only once.");
+                return 2;
+            }
+            rebuild = true;
+        } else if matches!(command, Some(flag) if flag == b"--rpc-workers") {
+            if requested.is_some() {
+                eprintln!("Use --rpc-workers only once.");
+                return 2;
+            }
+            let Some(workers) = args.next_bytes().and_then(parse_workers) else {
+                eprintln!("--rpc-workers requires 1, 2 or 3.");
+                return 2;
+            };
+            requested = Some(workers);
+        } else {
+            break;
+        }
+        command = args.next_bytes();
+    }
+    if requested.is_some() && !matches!(command, Some(name) if serves_explorer(name)) {
+        eprintln!("--rpc-workers applies only to explorer listeners.");
+        return 2;
+    }
+    if rebuild {
+        if matches!(workspace, WorkspaceArg::EphemeralRam) {
+            eprintln!("--rebuild requires --disk or --ram-state.");
+            return 2;
+        }
+        if !matches!(command, Some(name) if allows_rebuild(name)) {
+            eprintln!("--rebuild applies only to writable archive commands.");
+            return 2;
+        }
+    }
+    let workers = requested.unwrap_or(1);
+    let storage = Storage { workspace, rebuild };
     let value = args.next_bytes();
-    if args.next_bytes().is_none() {
+    let port = args.next_bytes();
+    if let Some(port_text) = port {
+        if let (Some(name), Some(dir), Some(target)) = (command, value, args.next_bytes()) {
+            if let Some(rpc_text) = args.next_bytes() {
+                let count_text = args.next_bytes();
+                if args.next_bytes().is_none() {
+                    if let (Some(path), Some(height), Some(rpc_port), Some(count)) = (
+                        parse_directory(dir), parse_height(target),
+                        parse_height(rpc_text).and_then(|p| u16::try_from(p).ok()),
+                        count_text.and_then(parse_height),
+                    ) {
+                        return status(match parse_service(name, port_text, height) {
+                            Ok(mode) => serve::run_mode(path, rpc_port, count, mode, storage, workers),
+                            Err(err) => Err(err),
+                        });
+                    }
+                }
+            } else {
+                if name == b"sync-mainnet" || name == b"sync-seeds" {
+                    if let (Some(path), Some(height)) = (parse_directory(dir), parse_height(target)) {
+                        let source = if name == b"sync-seeds" {
+                            ingest::PeerSource::seeded(port_text)
+                        } else {
+                            ingest::PeerSource::configured(port_text)
+                        };
+                        return match source {
+                            Ok(peers) => status(sync_peers(storage.mainnet(path, peers, height), false)),
+                            Err(err) => status(Err(err)),
+                        };
+                    }
+                }
+                if name == b"sync-peers" || name == b"sync-compact" {
+                    if let (Some(path), Some(ports), Some(height)) = (
+                        parse_directory(dir), parse_ports(port_text), parse_height(target),
+                    ) {
+                        let session = storage.local(path, &ports, height, name == b"sync-compact");
+                        return status(sync_peers(session, true));
+                    }
+                }
+                if let (Some(path), Some(number), Some(amount)) = (
+                    parse_directory(dir), parse_port(port_text), parse_height(target),
+                ) {
+                    if name == b"sync" {
+                        return status(sync(path, number, amount, storage));
+                    }
+                    if name == b"serve" && serve::bounded_count(amount) {
+                        return status(serve::run(path, number, amount, storage, workers));
+                    }
+                }
+            }
+        }
+    } else {
         if let Some(name) = command {
+            if storage.has_workspace() && (name == b"--version" || name == b"--help"
+                || name == b"genesis" || name == b"rules") {
+                eprintln!("--disk and --ram-state apply only to archive commands.");
+                return 2;
+            }
             if name == b"--version" && value.is_none() {
                 println!("fluxd-rattle development (protocol {})", params::PROTOCOL_VERSION);
                 return 0;
             }
             if name == b"--help" && value.is_none() {
-                println!("Usage: fluxd-rattle --version | rules HEIGHT");
-                println!("Inspect Flux mainnet rules offline. Network sync is unavailable.");
+                println!("Usage: fluxd-rattle --version | rules HEIGHT | genesis | init NEW_DIR | recover DIR");
+                println!("       fluxd-rattle sync DIR PORT HEIGHT (127.0.0.1 only)");
+                println!("       fluxd-rattle sync-compact DIR PORT[,PORT...] HEIGHT (opt-in loopback)");
+                println!("       fluxd-rattle sync-peers DIR PORT[,PORT...] HEIGHT (1 to 16 loopback peers)");
+                println!("       fluxd-rattle sync-mainnet DIR IP[:PORT][,...] HEIGHT (public numeric peers only)");
+                println!("       fluxd-rattle sync-seeds DIR fallback|RESOLVER_IP:PORT HEIGHT (peer discovery)");
+                println!("       fluxd-rattle append DIR < raw-block");
+                println!("       fluxd-rattle query DIR < rpc-request.json");
+                println!("       fluxd-rattle serve DIR PORT CONNECTIONS < authorization-file");
+                println!("       fluxd-rattle sync-serve DIR PORT[,PORT...] HEIGHT RPC_PORT CONNECTIONS < authorization-file");
+                println!("       fluxd-rattle sync-mainnet-serve DIR IP[:PORT][,...] HEIGHT RPC_PORT CONNECTIONS < authorization-file");
+                println!("       fluxd-rattle sync-seeds-serve DIR fallback|RESOLVER_IP:PORT HEIGHT RPC_PORT CONNECTIONS < authorization-file");
+                println!("Serve on 127.0.0.1 for 1 to 65535 connections with one snapshot per request.");
+                println!("Prefix listener commands with --rpc-workers 1, 2 or 3 (default 1).");
+                println!("Supply one complete Basic authorization value on standard input.");
+                println!("Use absolute archive paths. Unsupported consensus paths stop connection.");
+                println!("Without a workspace flag, commands run ephemeral RAM replay from genesis.");
+                println!("Prefix archive commands with --disk ABS_DIR for a durable, reopenable Disk UTXO workspace.");
+                println!("Prefix archive commands with --ram-state ABS_DIR for durable persisted state reloaded into RAM.");
+                println!("Add --rebuild on writable commands to discard a workspace and replay cleanly from genesis.");
+                println!("Recovery verifies committed data before removing uncommitted tails and fails closed on corruption.");
                 return 0;
+            }
+            if name == b"genesis" && value.is_none() {
+                return status(check_origin(None, storage));
+            }
+            if name == b"init" || name == b"recover" || name == b"append" || name == b"query" {
+                if let Some(bytes) = value {
+                    if let Some(path) = parse_directory(bytes) {
+                        if name == b"init" { return status(check_origin(Some(path), storage)); }
+                        if name == b"query" { return status(query(path, storage)); }
+                        if name == b"append" { return status(append(path, storage)); }
+                        return status(recover(path, storage));
+                    }
+                }
             }
             if name == b"rules" {
                 if let Some(bytes) = value {
@@ -45,8 +473,34 @@ fn main() -> u8 {
             }
         }
     }
-    eprintln!("Usage: fluxd-rattle --help | --version | rules HEIGHT");
+    eprintln!("Invalid arguments. Run fluxd-rattle --help for usage.");
     2
+}
+
+#[test]
+fn worker_option_is_bounded_and_listener_only() {
+    assert_eq!(parse_workers(b"1"), Some(1));
+    assert_eq!(parse_workers(b"2"), Some(2));
+    assert_eq!(parse_workers(b"3"), Some(3));
+    for word in [b"".as_slice(), b"0", b"01", b"4", b"-1", b"3 ", b"\xff"] {
+        assert_eq!(parse_workers(word), None);
+    }
+    for name in [b"serve".as_slice(), b"sync-serve", b"sync-mainnet-serve", b"sync-seeds-serve"] {
+        assert!(serves_explorer(name));
+    }
+    for name in [b"query".as_slice(), b"sync", b"sync-mainnet", b"--help", b"rpc-serve"] {
+        assert!(!serves_explorer(name));
+    }
+}
+
+#[test]
+fn rejects_missing_or_relative_directories() {
+    assert!(parse_directory(b"").is_none());
+    assert!(parse_directory(b"/").is_none());
+    assert!(parse_directory(b"data").is_none());
+    assert!(parse_directory(b"./data").is_none());
+    assert!(parse_directory(b"/\xff").is_none());
+    assert!(parse_directory(b"/tmp/offline-fixture").is_some());
 }
 
 #[test]
@@ -60,4 +514,54 @@ fn height_is_unsigned_decimal() {
     assert_eq!(parse_height(b"-1"), None);
     assert_eq!(parse_height(b"12 "), None);
     assert_eq!(parse_height(b"\xff"), None);
+}
+
+#[test]
+fn port_is_a_nonzero_decimal_u16() {
+    assert_eq!(parse_port(b"0"), None);
+    assert_eq!(parse_port(b"1"), Some(1));
+    assert_eq!(parse_port(b"65535"), Some(u16::MAX));
+    assert_eq!(parse_port(b"65536"), None);
+    assert_eq!(parse_port(b"127.0.0.1:1234"), None);
+    assert_eq!(parse_port(b"-1"), None);
+}
+
+#[test]
+fn explicit_loopback_peers_are_distinct_nonzero_and_bounded() {
+    assert_eq!(parse_ports(b"3,300,65535"), Some(vec![3, 300, 65535]));
+    assert_eq!(parse_ports(b"1"), Some(vec![1]));
+    for bad in [b"".as_slice(), b"0", b"65536", b"1,2,1", b"1,01", b"1,",
+                b",2", b"1,,3", b"127.0.0.1:1", b"+1", b"1, 2",
+                b"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"] {
+        assert_eq!(parse_ports(bad), None);
+    }
+}
+
+#[test]
+fn rebuild_flag_is_restricted_to_writable_archive_commands() {
+    for ok in [
+        b"recover".as_slice(),
+        b"append",
+        b"sync",
+        b"sync-compact",
+        b"sync-peers",
+        b"sync-mainnet",
+        b"sync-seeds",
+        b"sync-serve",
+        b"sync-mainnet-serve",
+        b"sync-seeds-serve",
+    ] {
+        assert!(allows_rebuild(ok));
+    }
+    for no in [
+        b"init".as_slice(),
+        b"query",
+        b"serve",
+        b"genesis",
+        b"rules",
+        b"--help",
+        b"--version",
+    ] {
+        assert!(!allows_rebuild(no));
+    }
 }

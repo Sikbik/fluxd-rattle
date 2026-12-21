@@ -1,0 +1,1626 @@
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, FileExt, symlink};
+use std::path::{PathBuf, RefPath};
+
+use coindelta::{Group, Limits as GroupLimits};
+use coinfile::{DiskRunWriter, OwnedEntry, OwnedEntryKind, RunPaths};
+use coinlayers::{
+    DiskSnapshot, LayerDescriptor, LayerLimits, LayerManifest, SnapshotIdentity,
+};
+use coinpage::{RunIdentity, RunLimits};
+use outcome::Error;
+use utxo::{Coin, DeltaEntry, MAX_MONEY, OutPoint, UtxoDelta, UtxoTable, UtxoTotals};
+
+use crate::hash::commitments_with_alloc_limit;
+use crate::rules::{
+    MAX_HEIGHT, MAX_SCRIPT_SIZE, MERGE_DONE, MERGE_DROP_SPENT, MERGE_EMIT_GROUP_CREATE,
+    MERGE_EMIT_GROUP_OVERWRITE, MERGE_EMIT_SNAP, check_commitments_summary, check_group_coin,
+    check_height, check_merge_step_bound, check_money_range, check_snap_coin,
+    check_snapshot_group_binding, check_totals_exact, check_totals_valid, check_walk_complete,
+    checked_add_live_totals, classify_merge_step,
+};
+use super::commitments;
+
+#[unconfined]
+fn scratch_dir(name: &str) -> PathBuf {
+    let base = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    dir
+}
+
+fn txid(tag: u8) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    if let Some(first) = id.as_mut_slice().get_mut(0) {
+        *first = tag;
+    }
+    if let Some(last) = id.as_mut_slice().get_mut(31) {
+        *last = tag;
+    }
+    id
+}
+
+fn branch(tag: u8) -> [u8; 32] {
+    [tag; 32]
+}
+
+fn p2pkh_script(tag: u8) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.push(0x76u8);
+    s.push(0xa9u8);
+    s.push(0x14u8);
+    for _ in 0..20 {
+        s.push(tag);
+    }
+    s.push(0x88u8);
+    s.push(0xacu8);
+    s
+}
+
+fn p2sh_script(tag: u8) -> Vec<u8> {
+    let mut s = Vec::new();
+    s.push(0xa9u8);
+    s.push(0x14u8);
+    for _ in 0..20 {
+        s.push(tag);
+    }
+    s.push(0x87u8);
+    s
+}
+
+fn sized_script(tag: u8, len: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    for i in 0..len {
+        let byte = if i == 0 { 0x51u8 } else { tag };
+        s.push(byte);
+    }
+    s
+}
+
+fn make_coin(value: i64, script: Vec<u8>, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, script, height, coinbase)
+}
+
+fn small_page_limits(max_entries_per_page: usize) -> RunLimits {
+    let mut lim = RunLimits::default_bounds();
+    lim.max_entries_per_page = max_entries_per_page;
+    lim
+}
+
+#[unconfined]
+fn write_layer(
+    dir: RefPath<'_>,
+    identity: RunIdentity,
+    br: [u8; 32],
+    base_generation: u64,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> LayerDescriptor {
+    let paths = RunPaths::for_run(dir, identity.run_id).unwrap();
+    let mut writer = DiskRunWriter::create(paths.clone(), identity, limits).unwrap();
+    for entry in entries.iter() {
+        let _ = writer.push_entry(entry.as_view()).unwrap();
+    }
+    let receipt = writer.finish().unwrap();
+    LayerDescriptor::new(paths, receipt, br, base_generation)
+}
+
+#[unconfined]
+fn write_file_bytes(path: RefPath<'_>, data: &[u8]) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    let file = options.open(path).unwrap();
+    file.write_all_at(data, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn mutate_file_byte(path: RefPath<'_>, offset: u64, mask: u8) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    let cur = *byte.as_slice().get(0).unwrap();
+    *byte.as_mut_slice().get_mut(0).unwrap() = cur ^ mask;
+    file.write_all_at(&byte, offset).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn truncate_file(path: RefPath<'_>, new_len: u64) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    file.set_len(new_len).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn build_ram_table(live_coins: &[(OutPoint, Coin)], generation: u64) -> UtxoTable {
+    let mut table = UtxoTable::new();
+    let mut delta_entries = Vec::new();
+    for item in live_coins.iter() {
+        delta_entries.push(DeltaEntry {
+            outpoint: item.0,
+            before: None,
+            after: Some(item.1.clone()),
+        });
+    }
+    let mut cur_gen: u64 = 0;
+    if !delta_entries.is_empty() {
+        let delta = UtxoDelta {
+            base_generation: 0,
+            entries: delta_entries,
+        };
+        table.apply_delta(&delta).unwrap();
+        cur_gen = 1;
+    }
+    let rem = generation.checked_sub(cur_gen).unwrap();
+    for _ in 0..rem {
+        let empty = UtxoDelta {
+            base_generation: cur_gen,
+            entries: Vec::new(),
+        };
+        table.apply_delta(&empty).unwrap();
+        cur_gen = cur_gen.checked_add(1).unwrap();
+    }
+    assert_eq!(table.generation(), generation);
+    table
+}
+
+#[test]
+fn pure_rules_and_merge_classification_matrix() {
+    assert_eq!(check_height(0), Ok(()));
+    assert_eq!(check_height(MAX_HEIGHT), Ok(()));
+    assert_eq!(check_height(2_147_483_648), Err(Error::Limit));
+    assert_eq!(check_height(u32::MAX), Err(Error::Limit));
+
+    assert!(check_money_range(0));
+    assert!(check_money_range(MAX_MONEY));
+    assert!(!check_money_range(-1));
+    assert!(!check_money_range(MAX_MONEY.checked_add(1).unwrap()));
+
+    assert_eq!(check_totals_valid(UtxoTotals::empty()), Ok(()));
+    assert_eq!(
+        check_totals_valid(UtxoTotals {
+            count: 1,
+            total_value: 0,
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        check_totals_valid(UtxoTotals {
+            count: 0,
+            total_value: 1,
+        }),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_totals_valid(UtxoTotals {
+            count: 1,
+            total_value: -1,
+        }),
+        Err(Error::Corrupt)
+    );
+
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 6, 2, true, true, true, true, false, false),
+        Ok(())
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 4, 0, true, true, true, true, true, true),
+        Ok(())
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 5, 5, 0, true, true, true, true, true, true),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 4, 0, true, true, true, false, true, true),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 4, 0, false, true, true, true, true, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 5, 4, 0, true, true, true, true, true, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 6, 1, true, true, true, true, false, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_snapshot_group_binding(4, 4, 5, 1, true, true, true, true, true, false),
+        Err(Error::Corrupt)
+    );
+
+    assert_eq!(check_group_coin(0, 0), Ok(()));
+    assert_eq!(check_group_coin(MAX_MONEY, MAX_SCRIPT_SIZE), Ok(()));
+    assert_eq!(check_group_coin(-1, 0), Err(Error::Malformed));
+    assert_eq!(check_group_coin(1, MAX_SCRIPT_SIZE.checked_add(1).unwrap()), Err(Error::Malformed));
+    assert_eq!(check_snap_coin(0, 0), Ok(()));
+    assert_eq!(check_snap_coin(-1, 0), Err(Error::Corrupt));
+    assert_eq!(check_snap_coin(1, MAX_SCRIPT_SIZE.checked_add(1).unwrap()), Err(Error::Corrupt));
+
+    assert_eq!(check_merge_step_bound(0, 0), Err(Error::Corrupt));
+    assert_eq!(check_merge_step_bound(1, 0), Ok(1));
+    assert_eq!(check_merge_step_bound(10, 5), Ok(15));
+    assert_eq!(check_merge_step_bound(usize::MAX, 1), Err(Error::Limit));
+
+    // Exhaustive merge step classification cases.
+    assert_eq!(
+        classify_merge_step(false, false, false, false, false, false, false, false),
+        Ok(MERGE_DONE)
+    );
+    assert_eq!(
+        classify_merge_step(true, false, false, false, false, false, false, false),
+        Ok(MERGE_EMIT_SNAP)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, true, true, true, true, true, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, true, false, true, false, false, false),
+        Ok(MERGE_EMIT_SNAP)
+    );
+    assert_eq!(
+        classify_merge_step(false, true, false, false, false, false, false, false),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, true, true, true, true),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        classify_merge_step(false, true, false, false, true, false, false, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, true, true, true, false, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        classify_merge_step(false, true, false, false, false, true, false, false),
+        Ok(MERGE_EMIT_GROUP_CREATE)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, true, false, true, false, false),
+        Ok(MERGE_EMIT_GROUP_CREATE)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, false, true, false, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, true, false, false, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, true, true, false, false),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, true, false, true, false),
+        Ok(MERGE_DROP_SPENT)
+    );
+    assert_eq!(
+        classify_merge_step(true, true, false, false, true, true, true, false),
+        Ok(MERGE_EMIT_GROUP_OVERWRITE)
+    );
+
+    assert_eq!(
+        checked_add_live_totals(UtxoTotals::empty(), 100),
+        Ok(UtxoTotals {
+            count: 1,
+            total_value: 100,
+        })
+    );
+    assert_eq!(
+        checked_add_live_totals(
+            UtxoTotals {
+                count: u64::MAX,
+                total_value: 0,
+            },
+            1
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        checked_add_live_totals(
+            UtxoTotals {
+                count: 1,
+                total_value: MAX_MONEY,
+            },
+            1
+        ),
+        Err(Error::Corrupt)
+    );
+
+    assert_eq!(
+        check_totals_exact(UtxoTotals::empty(), UtxoTotals::empty()),
+        Ok(())
+    );
+    assert_eq!(
+        check_totals_exact(
+            UtxoTotals {
+                count: 2,
+                total_value: 100,
+            },
+            UtxoTotals {
+                count: 2,
+                total_value: 101,
+            }
+        ),
+        Err(Error::Corrupt)
+    );
+
+    assert_eq!(check_walk_complete(true, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Ok(()));
+    assert_eq!(check_walk_complete(false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Err(Error::Corrupt));
+    assert_eq!(check_walk_complete(true, false, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Err(Error::Corrupt));
+    assert_eq!(check_walk_complete(true, false, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0), Err(Error::Corrupt));
+
+    assert_eq!(check_commitments_summary(0, 0, 0, 0), Ok(()));
+    assert_eq!(check_commitments_summary(0, 1, 1, 1), Err(Error::Corrupt));
+    assert_eq!(check_commitments_summary(8, 1, 2, 2), Ok(()));
+    assert_eq!(check_commitments_summary(8, 3, 2, 2), Err(Error::Corrupt));
+    assert_eq!(check_commitments_summary(8, 0, 2, 2), Err(Error::Corrupt));
+    assert_eq!(check_commitments_summary(8, 1, 2, 3), Err(Error::Corrupt));
+    assert_eq!(check_commitments_summary(2_147_483_648, 0, 0, 0), Err(Error::Limit));
+}
+
+#[test]
+#[unconfined]
+fn empty_snapshot_and_empty_merged_state_match_ram() {
+    let dir = scratch_dir("coinhash-empty");
+    let br = branch(0x11);
+    let limits = LayerLimits::default_bounds();
+    let tip_a = [0xaa; 32];
+    let tip_b = [0xbb; 32];
+
+    // 1. Empty DiskSnapshot (gen 0) + empty Group at height 0 and height 7.
+    let empty_id = SnapshotIdentity::mainnet(br, 0);
+    let empty_manifest = LayerManifest::new(empty_id, UtxoTotals::empty(), Vec::new());
+    let empty_snap = DiskSnapshot::open_checked(empty_id, &empty_manifest, limits).unwrap();
+    let empty_group = Group::new(0, UtxoTotals::empty(), GroupLimits::default_bounds()).unwrap();
+
+    let ram_empty = UtxoTable::new();
+    let c_gen0 = commitments(&empty_snap, empty_id, &empty_group, 0, &tip_a).unwrap();
+    let r_gen0 = ram_empty.commitments(0, &tip_a).unwrap();
+    assert_eq!(c_gen0, r_gen0);
+    assert_eq!(c_gen0.transactions, 0);
+    assert_eq!(c_gen0.outputs, 0);
+
+    let c_h7 = commitments_with_alloc_limit(&empty_snap, empty_id, &empty_group, 7, &tip_a, 0).unwrap();
+    let r_h7 = ram_empty.commitments(7, &tip_a).unwrap();
+    assert_eq!(c_h7, r_h7);
+    assert_eq!(c_gen0.legacy, c_h7.legacy);
+    assert_ne!(c_gen0.v1, c_h7.v1);
+
+    let c_tip_b = commitments(&empty_snap, empty_id, &empty_group, 7, &tip_b).unwrap();
+    assert_eq!(c_tip_b, ram_empty.commitments(7, &tip_b).unwrap());
+    assert_ne!(c_tip_b.legacy, c_h7.legacy);
+    assert_ne!(c_tip_b.v1, c_h7.v1);
+
+    // 2. Non-empty DiskSnapshot with empty Group (0 deltas and cancelled net no-op deltas)
+    //    and with spend-all Group reducing live state back to empty.
+    let op1 = OutPoint::new(txid(1), 0);
+    let op2 = OutPoint::new(txid(2), 1);
+    let c1 = make_coin(500, p2pkh_script(1), 1, true);
+    let c2 = make_coin(250, p2sh_script(2), 2, false);
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 2),
+        br,
+        0,
+        small_page_limits(2),
+        &[
+            OwnedEntry {
+                outpoint: op1,
+                kind: OwnedEntryKind::Coin(c1.clone()),
+            },
+            OwnedEntry {
+                outpoint: op2,
+                kind: OwnedEntryKind::Coin(c2.clone()),
+            },
+        ],
+    );
+    let snap_id = SnapshotIdentity::mainnet(br, 2);
+    let base_totals = UtxoTotals {
+        count: 2,
+        total_value: 750,
+    };
+    let manifest = LayerManifest::new(snap_id, base_totals, vec![l0]);
+    let snap = DiskSnapshot::open_checked(snap_id, &manifest, limits).unwrap();
+    let mut ram = build_ram_table(&[(op1, c1.clone()), (op2, c2.clone())], 2);
+
+    // Empty group with zero deltas transfers owned disk rows with 0 script copies.
+    let g_zero = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    assert_eq!(
+        commitments_with_alloc_limit(&snap, snap_id, &g_zero, 5, &tip_a, 0).unwrap(),
+        ram.commitments(5, &tip_a).unwrap()
+    );
+
+    // Empty group after create-then-spend cancellation (deltas_pushed == 2, entries empty).
+    let op_tmp = OutPoint::new(txid(9), 0);
+    let c_tmp = make_coin(99, p2pkh_script(9), 3, false);
+    let mut g_cancel = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_cancel
+        .push(&UtxoDelta {
+            base_generation: 2,
+            entries: vec![DeltaEntry {
+                outpoint: op_tmp,
+                before: None,
+                after: Some(c_tmp.clone()),
+            }],
+        })
+        .unwrap();
+    g_cancel
+        .push(&UtxoDelta {
+            base_generation: 3,
+            entries: vec![DeltaEntry {
+                outpoint: op_tmp,
+                before: Some(c_tmp),
+                after: None,
+            }],
+        })
+        .unwrap();
+    assert!(g_cancel.is_empty());
+    assert_eq!(g_cancel.deltas_pushed(), 2);
+    assert_eq!(
+        commitments_with_alloc_limit(&snap, snap_id, &g_cancel, 5, &tip_a, 0).unwrap(),
+        ram.commitments(5, &tip_a).unwrap()
+    );
+
+    // Spend-all group empties the UTXO set completely with 0 script copies.
+    let spend_all = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op1,
+                before: Some(c1),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op2,
+                before: Some(c2),
+                after: None,
+            },
+        ],
+    };
+    let mut g_spend_all = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_spend_all.push(&spend_all).unwrap();
+    ram.apply_delta(&spend_all).unwrap();
+    let drained = commitments_with_alloc_limit(&snap, snap_id, &g_spend_all, 7, &tip_a, 0).unwrap();
+    assert_eq!(drained, ram.commitments(7, &tip_a).unwrap());
+    assert_eq!(drained, r_h7);
+}
+
+#[test]
+#[unconfined]
+fn creates_spends_and_overwrites_parity_to_ram() {
+    let dir = scratch_dir("coinhash-creates-spends-overwrites");
+    let br = branch(0x22);
+    let limits = LayerLimits::default_bounds();
+    let run_lim = small_page_limits(2);
+    let tip = [0x33; 32];
+
+    // Multi-layer base snapshot (3 layers across multiple pages with tombstones & shadowing):
+    // L2 (gen 0..1): op_b (100), op_c (200), op_d (300), op_e (400)
+    // L1 (gen 1..2): op_c replaced (250, h=2), op_d tombstoned, op_g created (700)
+    // L0 (gen 2..3): op_e replaced (450, h=3), op_h created (800, h=3)
+    // Live at gen 3: op_b(100), op_c(250), op_e(450), op_g(700), op_h(800) -> count=5, val=2300.
+    let op_a = OutPoint::new(txid(1), 0);
+    let op_b = OutPoint::new(txid(2), 0);
+    let op_c = OutPoint::new(txid(3), 0);
+    let op_d = OutPoint::new(txid(4), 0);
+    let op_e = OutPoint::new(txid(5), 0);
+    let op_f = OutPoint::new(txid(6), 0);
+    let op_g = OutPoint::new(txid(7), 0);
+    let op_h = OutPoint::new(txid(8), 0);
+    let op_z = OutPoint::new(txid(20), 0);
+
+    let c_b = make_coin(100, p2pkh_script(2), 1, true);
+    let c_c_old = make_coin(200, p2pkh_script(3), 1, false);
+    let c_c = make_coin(250, p2sh_script(3), 2, false);
+    let c_d_old = make_coin(300, p2pkh_script(4), 1, false);
+    let c_e_old = make_coin(400, p2pkh_script(5), 1, false);
+    let c_e = make_coin(450, sized_script(5, 260), 3, false);
+    let c_g = make_coin(700, p2pkh_script(7), 2, false);
+    let c_h = make_coin(800, p2pkh_script(8), 3, true);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op_b,
+                kind: OwnedEntryKind::Coin(c_b.clone()),
+            },
+            OwnedEntry {
+                outpoint: op_c,
+                kind: OwnedEntryKind::Coin(c_c_old),
+            },
+            OwnedEntry {
+                outpoint: op_d,
+                kind: OwnedEntryKind::Coin(c_d_old),
+            },
+            OwnedEntry {
+                outpoint: op_e,
+                kind: OwnedEntryKind::Coin(c_e_old),
+            },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op_c,
+                kind: OwnedEntryKind::Coin(c_c.clone()),
+            },
+            OwnedEntry {
+                outpoint: op_d,
+                kind: OwnedEntryKind::Tombstone,
+            },
+            OwnedEntry {
+                outpoint: op_g,
+                kind: OwnedEntryKind::Coin(c_g.clone()),
+            },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op_e,
+                kind: OwnedEntryKind::Coin(c_e.clone()),
+            },
+            OwnedEntry {
+                outpoint: op_h,
+                kind: OwnedEntryKind::Coin(c_h.clone()),
+            },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let base_totals = UtxoTotals {
+        count: 5,
+        total_value: 2300,
+    };
+    let manifest = LayerManifest::new(snap_id, base_totals, vec![l0, l1, l2]);
+    let snap = DiskSnapshot::open_checked(snap_id, &manifest, limits).unwrap();
+    let mut ram = build_ram_table(
+        &[
+            (op_b, c_b.clone()),
+            (op_c, c_c.clone()),
+            (op_e, c_e.clone()),
+            (op_g, c_g.clone()),
+            (op_h, c_h.clone()),
+        ],
+        3,
+    );
+    let mut group = Group::new(3, base_totals, GroupLimits::default_bounds()).unwrap();
+
+    // Base parity at height 3.
+    let base_commit = commitments(&snap, snap_id, &group, 3, &tip).unwrap();
+    assert_eq!(base_commit, ram.commitments(3, &tip).unwrap());
+
+    // Block 4: create op_a (before disk min, zero-value empty script), spend op_c (shadowed layer),
+    // spend op_e (prep for overwrite in block 5), create op_f (interleaved, >253-byte script),
+    // create op_z (after disk max).
+    let c_a = make_coin(0, Vec::new(), 4, false);
+    let c_f = make_coin(600, sized_script(6, 300), 4, false);
+    let c_z = make_coin(900, p2pkh_script(20), 4, false);
+    let d4 = UtxoDelta {
+        base_generation: 3,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_a,
+                before: None,
+                after: Some(c_a.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_c,
+                before: Some(c_c.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_e,
+                before: Some(c_e.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_f,
+                before: None,
+                after: Some(c_f.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_z,
+                before: None,
+                after: Some(c_z.clone()),
+            },
+        ],
+    };
+    group.push(&d4).unwrap();
+    ram.apply_delta(&d4).unwrap();
+    assert_eq!(
+        commitments(&snap, snap_id, &group, 4, &tip).unwrap(),
+        ram.commitments(4, &tip).unwrap()
+    );
+
+    // Block 5: overwrite op_e (recreate with different value & script), spend op_g + spend op_h,
+    // recreate op_c identically (cancels to net no-op in group, leaving disk op_c live!).
+    let c_e_new = make_coin(455, p2sh_script(55), 5, true);
+    let d5 = UtxoDelta {
+        base_generation: 4,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_c,
+                before: None,
+                after: Some(c_c),
+            },
+            DeltaEntry {
+                outpoint: op_e,
+                before: None,
+                after: Some(c_e_new),
+            },
+            DeltaEntry {
+                outpoint: op_g,
+                before: Some(c_g.clone()),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_h,
+                before: Some(c_h.clone()),
+                after: None,
+            },
+        ],
+    };
+    group.prepare_push_owned(d5.clone()).unwrap().commit();
+    ram.apply_delta(&d5).unwrap();
+    let c5 = commitments(&snap, snap_id, &group, 5, &tip).unwrap();
+    assert_eq!(c5, ram.commitments(5, &tip).unwrap());
+
+    // Block 6: overwrite op_g (recreate with SAME value & script, DIFFERENT height only)
+    // and overwrite op_h (recreate with SAME value & script & height, DIFFERENT coinbase only).
+    // Legacy ignores height & coinbase while v1 commits to both.
+    let c_g_height = make_coin(c_g.value, c_g.script_pubkey.clone(), 6, c_g.coinbase);
+    let c_h_cb = make_coin(c_h.value, c_h.script_pubkey.clone(), c_h.height, !c_h.coinbase);
+    let d6 = UtxoDelta {
+        base_generation: 5,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_g,
+                before: None,
+                after: Some(c_g_height),
+            },
+            DeltaEntry {
+                outpoint: op_h,
+                before: None,
+                after: Some(c_h_cb),
+            },
+        ],
+    };
+    group.push(&d6).unwrap();
+    ram.apply_delta(&d6).unwrap();
+    let c6 = commitments(&snap, snap_id, &group, 6, &tip).unwrap();
+    assert_eq!(c6, ram.commitments(6, &tip).unwrap());
+
+    // Verify fallible copy count: live group entries with non-empty scripts are:
+    // op_e (overwrite, non-empty), op_f (create, non-empty), op_g (overwrite, non-empty),
+    // op_h (overwrite, non-empty), op_z (create, non-empty) = 5 copies.
+    // op_a has empty script (0 allocations), op_b and op_c are untouched disk rows (0 copies).
+    assert_eq!(
+        commitments_with_alloc_limit(&snap, snap_id, &group, 6, &tip, 4),
+        Err(Error::Temporary)
+    );
+    assert_eq!(
+        commitments_with_alloc_limit(&snap, snap_id, &group, 6, &tip, 5).unwrap(),
+        c6
+    );
+
+    // Check metadata-only overwrite (height/coinbase change) directly against baseline:
+    // legacy matches when only height/coinbase change, while v1 diverges.
+    let mut g_meta = Group::new(3, base_totals, GroupLimits::default_bounds()).unwrap();
+    let d_meta_spend = UtxoDelta {
+        base_generation: 3,
+        entries: vec![DeltaEntry {
+            outpoint: op_b,
+            before: Some(c_b.clone()),
+            after: None,
+        }],
+    };
+    let d_meta_recreate = UtxoDelta {
+        base_generation: 4,
+        entries: vec![DeltaEntry {
+            outpoint: op_b,
+            before: None,
+            after: Some(make_coin(c_b.value, c_b.script_pubkey, 4, !c_b.coinbase)),
+        }],
+    };
+    g_meta.push(&d_meta_spend).unwrap();
+    g_meta.push(&d_meta_recreate).unwrap();
+    let c_meta = commitments(&snap, snap_id, &g_meta, 5, &tip).unwrap();
+    let c_base_h5 = commitments(
+        &snap,
+        snap_id,
+        &Group::new(3, base_totals, GroupLimits::default_bounds()).unwrap(),
+        5,
+        &tip,
+    )
+    .unwrap();
+    assert_eq!(c_meta.legacy, c_base_h5.legacy);
+    assert_ne!(c_meta.v1, c_base_h5.v1);
+
+    // MAX_MONEY boundary overwrite: replacing a MAX_MONEY coin with another MAX_MONEY coin.
+    let mm_dir = scratch_dir("coinhash-max-money");
+    let op_mm = OutPoint::new(txid(0x40), 0);
+    let c_mm_old = make_coin(MAX_MONEY, p2pkh_script(1), 1, false);
+    let c_mm_new = make_coin(MAX_MONEY, p2sh_script(2), 2, false);
+    let l_mm = write_layer(
+        mm_dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op_mm,
+            kind: OwnedEntryKind::Coin(c_mm_old.clone()),
+        }],
+    );
+    let mm_id = SnapshotIdentity::mainnet(br, 1);
+    let mm_totals = UtxoTotals {
+        count: 1,
+        total_value: MAX_MONEY,
+    };
+    let mm_manifest = LayerManifest::new(mm_id, mm_totals, vec![l_mm]);
+    let mm_snap = DiskSnapshot::open_checked(mm_id, &mm_manifest, limits).unwrap();
+    let mut mm_ram = build_ram_table(&[(op_mm, c_mm_old.clone())], 1);
+    let mut mm_group = Group::new(1, mm_totals, GroupLimits::default_bounds()).unwrap();
+    let mm_d1 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![DeltaEntry {
+            outpoint: op_mm,
+            before: Some(c_mm_old),
+            after: Some(c_mm_new),
+        }],
+    };
+    mm_group.push(&mm_d1).unwrap();
+    mm_ram.apply_delta(&mm_d1).unwrap();
+    assert_eq!(
+        commitments(&mm_snap, mm_id, &mm_group, 2, &tip).unwrap(),
+        mm_ram.commitments(2, &tip).unwrap()
+    );
+}
+
+#[test]
+#[unconfined]
+fn same_txid_numeric_index_and_pinned_d8c2e40_vectors() {
+    let br = branch(0x33);
+    let limits = LayerLimits::default_bounds();
+    let run_lim = small_page_limits(2);
+
+    // Pinned d8c2e40 Vector 1 (chainstate/src/state/publication_tests.rs:517-580):
+    // vout 256 sorts before vout 1 by LE bytes (v1), after vout 1 numerically (legacy).
+    let tx_v1 = [0x20u8; 32];
+    let tip_v1 = [0x10u8; 32];
+    let op1 = OutPoint::new(tx_v1, 1);
+    let op2 = OutPoint::new(tx_v1, 2);
+    let op256 = OutPoint::new(tx_v1, 256);
+    let c1 = make_coin(17, vec![0x51], 2, true);
+    let c2 = make_coin(5, vec![0x51], 2, false);
+    let c256 = make_coin(11, vec![0x51], 4, false);
+    let c256_old = make_coin(99, p2pkh_script(9), 2, false);
+    let expected_legacy = hexcodec::decode(
+        b"58cafee847abd8ec6fc004240dbbb98258ace08f5975e5c4c2aec431cf80dc17",
+        32,
+    )
+    .unwrap();
+    let expected_v1 = hexcodec::decode(
+        b"83078abdff860adb73c67ceabdd6c2a9045d9bbed9ad61b65be04418ab0397d8",
+        32,
+    )
+    .unwrap();
+
+    // (a) vout 1 on disk + vout 256 created in group.
+    let dir_a = scratch_dir("coinhash-vec1-a");
+    let la = write_layer(
+        dir_a.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1.clone()),
+        }],
+    );
+    let id_a = SnapshotIdentity::mainnet(br, 1);
+    let tot_a = UtxoTotals {
+        count: 1,
+        total_value: 17,
+    };
+    let snap_a =
+        DiskSnapshot::open_checked(id_a, &LayerManifest::new(id_a, tot_a, vec![la]), limits)
+            .unwrap();
+    let mut g_a = Group::new(1, tot_a, GroupLimits::default_bounds()).unwrap();
+    g_a.push(&UtxoDelta {
+        base_generation: 1,
+        entries: vec![DeltaEntry {
+            outpoint: op256,
+            before: None,
+            after: Some(c256.clone()),
+        }],
+    })
+    .unwrap();
+    let res_a = commitments(&snap_a, id_a, &g_a, 8, &tip_v1).unwrap();
+    assert_eq!(res_a.transactions, 1);
+    assert_eq!(res_a.outputs, 2);
+    assert_eq!(res_a.legacy.as_slice(), expected_legacy.as_slice());
+    assert_eq!(res_a.v1.as_slice(), expected_v1.as_slice());
+
+    // (b) vout 256 on disk + vout 1 created in group (group key strictly < disk key on same txid!).
+    let dir_b = scratch_dir("coinhash-vec1-b");
+    let lb = write_layer(
+        dir_b.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op256,
+            kind: OwnedEntryKind::Coin(c256.clone()),
+        }],
+    );
+    let id_b = SnapshotIdentity::mainnet(br, 1);
+    let tot_b = UtxoTotals {
+        count: 1,
+        total_value: 11,
+    };
+    let snap_b =
+        DiskSnapshot::open_checked(id_b, &LayerManifest::new(id_b, tot_b, vec![lb]), limits)
+            .unwrap();
+    let mut g_b = Group::new(1, tot_b, GroupLimits::default_bounds()).unwrap();
+    g_b.push(&UtxoDelta {
+        base_generation: 1,
+        entries: vec![DeltaEntry {
+            outpoint: op1,
+            before: None,
+            after: Some(c1.clone()),
+        }],
+    })
+    .unwrap();
+    let res_b = commitments(&snap_b, id_b, &g_b, 8, &tip_v1).unwrap();
+    assert_eq!(res_b, res_a);
+
+    // (c) vout 1 + vout 2 + vout 256_old on disk; group spends vout 2 and overwrites vout 256.
+    let dir_c = scratch_dir("coinhash-vec1-c");
+    let lc = write_layer(
+        dir_c.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op1,
+                kind: OwnedEntryKind::Coin(c1.clone()),
+            },
+            OwnedEntry {
+                outpoint: op2,
+                kind: OwnedEntryKind::Coin(c2.clone()),
+            },
+            OwnedEntry {
+                outpoint: op256,
+                kind: OwnedEntryKind::Coin(c256_old.clone()),
+            },
+        ],
+    );
+    let id_c = SnapshotIdentity::mainnet(br, 1);
+    let tot_c = UtxoTotals {
+        count: 3,
+        total_value: 121,
+    };
+    let snap_c =
+        DiskSnapshot::open_checked(id_c, &LayerManifest::new(id_c, tot_c, vec![lc]), limits)
+            .unwrap();
+    let mut g_c = Group::new(1, tot_c, GroupLimits::default_bounds()).unwrap();
+    g_c.push(&UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op2,
+                before: Some(c2),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op256,
+                before: Some(c256_old),
+                after: Some(c256.clone()),
+            },
+        ],
+    })
+    .unwrap();
+    let res_c = commitments(&snap_c, id_c, &g_c, 8, &tip_v1).unwrap();
+    assert_eq!(res_c, res_a);
+
+    // Height sensitivity: height 9 preserves legacy, changes v1; tip change flips both.
+    let res_h9 = commitments(&snap_c, id_c, &g_c, 9, &tip_v1).unwrap();
+    assert_eq!(res_h9.legacy, res_a.legacy);
+    assert_ne!(res_h9.v1, res_a.v1);
+    let res_alt_tip = commitments(&snap_c, id_c, &g_c, 8, &[0x11u8; 32]).unwrap();
+    assert_ne!(res_alt_tip.legacy, res_a.legacy);
+    assert_ne!(res_alt_tip.v1, res_a.v1);
+
+    // Pinned d8c2e40 Vector 2 (chainstate/src/state/publication_tests.rs:797-841):
+    // C++ coins vector with vouts 0, 1 (zero value, empty script), 256 (p2sh), height 42.
+    let dir_v2 = scratch_dir("coinhash-vec2");
+    let tx_v2 = [0x11u8; 32];
+    let mut tip_v2 = [0u8; 32];
+    for i in 0..32usize {
+        if let Some(slot) = tip_v2.as_mut_slice().get_mut(i) {
+            *slot = i as u8;
+        }
+    }
+    let v2_op0 = OutPoint::new(tx_v2, 0);
+    let v2_op1 = OutPoint::new(tx_v2, 1);
+    let v2_op127 = OutPoint::new(tx_v2, 127);
+    let v2_op256 = OutPoint::new(tx_v2, 256);
+    let v2_c0 = make_coin(1, vec![0x51], 7, true);
+    let v2_c1 = make_coin(0, Vec::new(), 7, true);
+    let v2_c127 = make_coin(77, vec![0x51], 7, false);
+    let v2_c256 = make_coin(100_000_000, p2sh_script(0x33), 7, true);
+
+    let lv2_base = write_layer(
+        dir_v2.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: v2_op0,
+                kind: OwnedEntryKind::Coin(v2_c0.clone()),
+            },
+            OwnedEntry {
+                outpoint: v2_op127,
+                kind: OwnedEntryKind::Coin(v2_c127.clone()),
+            },
+            OwnedEntry {
+                outpoint: v2_op256,
+                kind: OwnedEntryKind::Coin(v2_c256.clone()),
+            },
+        ],
+    );
+    let id_v2 = SnapshotIdentity::mainnet(br, 1);
+    let tot_v2 = UtxoTotals {
+        count: 3,
+        total_value: 100_000_078,
+    };
+    let snap_v2 = DiskSnapshot::open_checked(
+        id_v2,
+        &LayerManifest::new(id_v2, tot_v2, vec![lv2_base]),
+        limits,
+    )
+    .unwrap();
+    let v2_delta = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: v2_op1,
+                before: None,
+                after: Some(v2_c1.clone()),
+            },
+            DeltaEntry {
+                outpoint: v2_op127,
+                before: Some(v2_c127),
+                after: None,
+            },
+        ],
+    };
+    let mut g_v2 = Group::new(1, tot_v2, GroupLimits::default_bounds()).unwrap();
+    g_v2.push(&v2_delta).unwrap();
+    let ram_v2 = build_ram_table(&[(v2_op0, v2_c0), (v2_op1, v2_c1), (v2_op256, v2_c256)], 2);
+    let res_v2 = commitments(&snap_v2, id_v2, &g_v2, 42, &tip_v2).unwrap();
+    assert_eq!(res_v2, ram_v2.commitments(42, &tip_v2).unwrap());
+    assert_eq!(res_v2.transactions, 1);
+    assert_eq!(res_v2.outputs, 3);
+    assert_eq!(
+        res_v2.v1.as_slice(),
+        hexcodec::decode(
+            b"aef2605559ee5ad7da001b5cc206a744d299919fe291215d6abbeef42eaf99d7",
+            32
+        )
+        .unwrap()
+        .as_slice()
+    );
+
+    // Wide same-txid numeric vout boundaries including varint thresholds and u32::MAX.
+    let dir_wide = scratch_dir("coinhash-wide-vout");
+    let tx_w = txid(0x55);
+    let w_vouts: [u32; 10] = [0, 1, 126, 127, 128, 255, 256, 65_535, 65_536, u32::MAX];
+    let mut disk_entries = Vec::new();
+    let mut ram_base_rows = Vec::new();
+    let mut disk_val: i64 = 0;
+    for idx in 0..10usize {
+        let &vout = w_vouts.as_slice().get(idx).unwrap();
+        if idx % 2 == 0 {
+            let val = (idx as i64).checked_add(10).unwrap();
+            let coin = make_coin(val, p2pkh_script((idx as u8).checked_add(1).unwrap()), 3, idx == 0);
+            let op = OutPoint::new(tx_w, vout);
+            disk_entries.push(OwnedEntry {
+                outpoint: op,
+                kind: OwnedEntryKind::Coin(coin.clone()),
+            });
+            ram_base_rows.push((op, coin));
+            disk_val = disk_val.checked_add(val).unwrap();
+        }
+    }
+    let lw = write_layer(
+        dir_wide.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        disk_entries.as_slice(),
+    );
+    let id_w = SnapshotIdentity::mainnet(br, 1);
+    let tot_w = UtxoTotals {
+        count: ram_base_rows.len() as u64,
+        total_value: disk_val,
+    };
+    let snap_w =
+        DiskSnapshot::open_checked(id_w, &LayerManifest::new(id_w, tot_w, vec![lw]), limits)
+            .unwrap();
+    let mut ram_w = build_ram_table(ram_base_rows.as_slice(), 1);
+    let mut g_w = Group::new(1, tot_w, GroupLimits::default_bounds()).unwrap();
+
+    // Create all odd-index vouts (including u32::MAX!), spend vout 128, overwrite vout 256.
+    let mut delta_entries = Vec::new();
+    for idx in 0..10usize {
+        let &vout = w_vouts.as_slice().get(idx).unwrap();
+        let op = OutPoint::new(tx_w, vout);
+        if idx % 2 == 1 {
+            let val = (idx as i64).checked_add(100).unwrap();
+            let coin = make_coin(val, p2sh_script((idx as u8).checked_add(10).unwrap()), 5, false);
+            delta_entries.push(DeltaEntry {
+                outpoint: op,
+                before: None,
+                after: Some(coin),
+            });
+        } else if vout == 128 {
+            let old = ram_w.get(&op).unwrap().clone();
+            delta_entries.push(DeltaEntry {
+                outpoint: op,
+                before: Some(old),
+                after: None,
+            });
+        } else if vout == 256 {
+            let old = ram_w.get(&op).unwrap().clone();
+            let repl = make_coin(777, p2sh_script(0x77), 5, false);
+            delta_entries.push(DeltaEntry {
+                outpoint: op,
+                before: Some(old),
+                after: Some(repl),
+            });
+        }
+    }
+    let d_w = UtxoDelta {
+        base_generation: 1,
+        entries: delta_entries,
+    };
+    g_w.push(&d_w).unwrap();
+    ram_w.apply_delta(&d_w).unwrap();
+    let res_w = commitments(&snap_w, id_w, &g_w, 10, &tip_v1).unwrap();
+    assert_eq!(res_w, ram_w.commitments(10, &tip_v1).unwrap());
+    assert_eq!(res_w.transactions, 1);
+    assert_eq!(res_w.outputs, 9);
+}
+
+#[test]
+#[unconfined]
+fn stale_malformed_preimage_and_table_mismatch_rejections() {
+    let dir = scratch_dir("coinhash-rejections");
+    let br = branch(0x44);
+    let limits = LayerLimits::default_bounds();
+    let run_lim = small_page_limits(2);
+    let tip = [0x44; 32];
+
+    let op_before = OutPoint::new(txid(1), 0);
+    let op_a = OutPoint::new(txid(2), 0);
+    let op_mid = OutPoint::new(txid(3), 0);
+    let op_tomb = OutPoint::new(txid(4), 0);
+    let op_b = OutPoint::new(txid(5), 0);
+    let op_after = OutPoint::new(txid(6), 0);
+
+    let c_a = make_coin(100, p2pkh_script(2), 2, false);
+    let c_tomb = make_coin(150, p2pkh_script(4), 1, false);
+    let c_b = make_coin(200, p2sh_script(5), 3, true);
+
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op_a,
+                kind: OwnedEntryKind::Coin(c_a.clone()),
+            },
+            OwnedEntry {
+                outpoint: op_tomb,
+                kind: OwnedEntryKind::Coin(c_tomb.clone()),
+            },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry {
+                outpoint: op_tomb,
+                kind: OwnedEntryKind::Tombstone,
+            },
+            OwnedEntry {
+                outpoint: op_b,
+                kind: OwnedEntryKind::Coin(c_b.clone()),
+            },
+        ],
+    );
+    let good_id = SnapshotIdentity::mainnet(br, 2);
+    let base_totals = UtxoTotals {
+        count: 2,
+        total_value: 300,
+    };
+    let snap = DiskSnapshot::open_checked(
+        good_id,
+        &LayerManifest::new(good_id, base_totals, vec![l0.clone(), l1.clone()]),
+        limits,
+    )
+    .unwrap();
+    let empty_g = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+
+    // 1. Identity, height, and coin-height/script/null-key rejections.
+    assert_eq!(
+        commitments(&snap, SnapshotIdentity::new([0u8; 4], br, 2), &empty_g, 5, &tip),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        commitments(&snap, SnapshotIdentity::mainnet([0u8; 32], 2), &empty_g, 5, &tip),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        commitments(&snap, SnapshotIdentity::mainnet(branch(0x99), 2), &empty_g, 5, &tip),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        commitments(&snap, SnapshotIdentity::mainnet(br, 3), &empty_g, 5, &tip),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        commitments(&snap, good_id, &empty_g, 2_147_483_648, &tip),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        commitments(&snap, good_id, &empty_g, u32::MAX, &tip),
+        Err(Error::Limit)
+    );
+    // Non-empty snapshot at genesis height 0 or height < coin.height (c_b has height 3) -> Malformed.
+    assert_eq!(
+        commitments(&snap, good_id, &empty_g, 0, &tip),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        commitments(&snap, good_id, &empty_g, 2, &tip),
+        Err(Error::Malformed)
+    );
+
+    // Group creating OP_RETURN or OutPoint::null() or future coin height -> Malformed.
+    let mut g_opret = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_opret
+        .push(&UtxoDelta {
+            base_generation: 2,
+            entries: vec![DeltaEntry {
+                outpoint: op_after,
+                before: None,
+                after: Some(make_coin(1, vec![0x6a, 0x01], 4, false)),
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        commitments(&snap, good_id, &g_opret, 5, &tip),
+        Err(Error::Malformed)
+    );
+
+    let mut g_null = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_null
+        .push(&UtxoDelta {
+            base_generation: 2,
+            entries: vec![DeltaEntry {
+                outpoint: OutPoint::null(),
+                before: None,
+                after: Some(make_coin(1, vec![0x51], 4, false)),
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        commitments(&snap, good_id, &g_null, 5, &tip),
+        Err(Error::Malformed)
+    );
+
+    let mut g_future = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_future
+        .push(&UtxoDelta {
+            base_generation: 2,
+            entries: vec![DeltaEntry {
+                outpoint: op_after,
+                before: None,
+                after: Some(make_coin(1, vec![0x51], 6, false)),
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        commitments(&snap, good_id, &g_future, 5, &tip),
+        Err(Error::Malformed)
+    );
+
+    // 2. Base generation and base totals mismatches -> Stale.
+    let g_old_gen = Group::new(1, base_totals, GroupLimits::default_bounds()).unwrap();
+    assert_eq!(commitments(&snap, good_id, &g_old_gen, 5, &tip), Err(Error::Stale));
+    let g_new_gen = Group::new(3, base_totals, GroupLimits::default_bounds()).unwrap();
+    assert_eq!(commitments(&snap, good_id, &g_new_gen, 5, &tip), Err(Error::Stale));
+    let g_bad_count = Group::new(
+        2,
+        UtxoTotals {
+            count: 3,
+            total_value: 300,
+        },
+        GroupLimits::default_bounds(),
+    )
+    .unwrap();
+    assert_eq!(commitments(&snap, good_id, &g_bad_count, 5, &tip), Err(Error::Stale));
+    let g_bad_val = Group::new(
+        2,
+        UtxoTotals {
+            count: 2,
+            total_value: 301,
+        },
+        GroupLimits::default_bounds(),
+    )
+    .unwrap();
+    assert_eq!(commitments(&snap, good_id, &g_bad_val, 5, &tip), Err(Error::Stale));
+
+    // 3. Duplicate create on existing disk key -> Stale.
+    let mut g_dup_create = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+    g_dup_create
+        .push(&UtxoDelta {
+            base_generation: 2,
+            entries: vec![DeltaEntry {
+                outpoint: op_a,
+                before: None,
+                after: Some(make_coin(50, vec![0x51], 4, false)),
+            }],
+        })
+        .unwrap();
+    assert_eq!(commitments(&snap, good_id, &g_dup_create, 5, &tip), Err(Error::Stale));
+
+    // 4. Spend or overwrite of MISSING keys (before first, between, after last, and tombstoned).
+    for missing_op in [op_before, op_mid, op_tomb, op_after] {
+        let mut g_miss_spend = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+        g_miss_spend
+            .push(&UtxoDelta {
+                base_generation: 2,
+                entries: vec![DeltaEntry {
+                    outpoint: missing_op,
+                    before: Some(c_tomb.clone()),
+                    after: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            commitments(&snap, good_id, &g_miss_spend, 5, &tip),
+            Err(Error::Stale)
+        );
+
+        let mut g_miss_over = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+        g_miss_over
+            .push(&UtxoDelta {
+                base_generation: 2,
+                entries: vec![DeltaEntry {
+                    outpoint: missing_op,
+                    before: Some(c_tomb.clone()),
+                    after: Some(make_coin(150, vec![0x51], 4, false)),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            commitments(&snap, good_id, &g_miss_over, 5, &tip),
+            Err(Error::Stale)
+        );
+    }
+
+    // 5. Exact preimage mismatch on existing key (value, height, coinbase, script).
+    let wrong_preimages = [
+        make_coin(101, c_a.script_pubkey.clone(), c_a.height, c_a.coinbase),
+        make_coin(c_a.value, c_a.script_pubkey.clone(), 4, c_a.coinbase),
+        make_coin(c_a.value, c_a.script_pubkey.clone(), c_a.height, !c_a.coinbase),
+        make_coin(c_a.value, p2sh_script(9), c_a.height, c_a.coinbase),
+    ];
+    for wrong_before in wrong_preimages.iter() {
+        let mut g_wrong_spend = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+        g_wrong_spend
+            .push(&UtxoDelta {
+                base_generation: 2,
+                entries: vec![DeltaEntry {
+                    outpoint: op_a,
+                    before: Some(wrong_before.clone()),
+                    after: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            commitments(&snap, good_id, &g_wrong_spend, 5, &tip),
+            Err(Error::Stale)
+        );
+
+        let mut g_wrong_over = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+        g_wrong_over
+            .push(&UtxoDelta {
+                base_generation: 2,
+                entries: vec![DeltaEntry {
+                    outpoint: op_a,
+                    before: Some(wrong_before.clone()),
+                    after: Some(make_coin(100, vec![0x51], 4, false)),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            commitments(&snap, good_id, &g_wrong_over, 5, &tip),
+            Err(Error::Stale)
+        );
+    }
+
+    // 6. Table mismatch: manifest declared totals within O(K) heuristic bounds (so open_checked
+    //    succeeds), matched by group base_totals, caught by walk_all_checked -> Corrupt.
+    let bogus_totals = UtxoTotals {
+        count: 2,
+        total_value: 299,
+    };
+    let bogus_snap = DiskSnapshot::open_checked(
+        good_id,
+        &LayerManifest::new(good_id, bogus_totals, vec![l0, l1]),
+        limits,
+    )
+    .unwrap();
+    let bogus_g = Group::new(2, bogus_totals, GroupLimits::default_bounds()).unwrap();
+    assert_eq!(
+        commitments(&bogus_snap, good_id, &bogus_g, 5, &tip),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+#[unconfined]
+fn disk_faults_tampering_file_swaps_and_page_budget() {
+    let br = branch(0x55);
+    let limits = LayerLimits::default_bounds();
+    let run_lim = small_page_limits(2);
+    let tip = [0x66; 32];
+    let op1 = OutPoint::new(txid(1), 0);
+    let op2 = OutPoint::new(txid(2), 0);
+    let c1 = make_coin(100, sized_script(1, 200), 1, false);
+    let c2 = make_coin(200, sized_script(2, 200), 2, false);
+    let base_totals = UtxoTotals {
+        count: 2,
+        total_value: 300,
+    };
+    let id = SnapshotIdentity::mainnet(br, 2);
+    let group = Group::new(2, base_totals, GroupLimits::default_bounds()).unwrap();
+
+    // 1. Corrupted page byte on disk after open_checked -> Corrupt.
+    let dir_bit = scratch_dir("coinhash-fault-bitflip");
+    let lb1 = write_layer(
+        dir_bit.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1.clone()),
+        }],
+    );
+    let lb0 = write_layer(
+        dir_bit.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op2,
+            kind: OwnedEntryKind::Coin(c2.clone()),
+        }],
+    );
+    let snap_bit = DiskSnapshot::open_checked(
+        id,
+        &LayerManifest::new(id, base_totals, vec![lb0.clone(), lb1.clone()]),
+        limits,
+    )
+    .unwrap();
+    assert!(commitments(&snap_bit, id, &group, 5, &tip).is_ok());
+    mutate_file_byte(lb1.paths.pages_path(), 100, 0x01);
+    assert_eq!(commitments(&snap_bit, id, &group, 5, &tip), Err(Error::Corrupt));
+
+    // 2. Truncated and extended backing pages file after open_checked -> Corrupt.
+    let dir_len = scratch_dir("coinhash-fault-len");
+    let ll1 = write_layer(
+        dir_len.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1.clone()),
+        }],
+    );
+    let ll0 = write_layer(
+        dir_len.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op2,
+            kind: OwnedEntryKind::Coin(c2.clone()),
+        }],
+    );
+    let snap_len = DiskSnapshot::open_checked(
+        id,
+        &LayerManifest::new(id, base_totals, vec![ll0.clone(), ll1.clone()]),
+        limits,
+    )
+    .unwrap();
+    let orig_len = ll0.receipt.pages_file_bytes;
+    truncate_file(ll0.paths.pages_path(), orig_len.checked_sub(1).unwrap());
+    assert_eq!(commitments(&snap_len, id, &group, 5, &tip), Err(Error::Corrupt));
+    truncate_file(ll0.paths.pages_path(), orig_len.checked_add(1).unwrap());
+    assert_eq!(commitments(&snap_len, id, &group, 5, &tip), Err(Error::Corrupt));
+
+    // 3. Replaced index inode via rename -> Stale; symlinked index -> Corrupt; unlinked index -> Corrupt.
+    let dir_swap = scratch_dir("coinhash-fault-swap");
+    let ls1 = write_layer(
+        dir_swap.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1.clone()),
+        }],
+    );
+    let ls0 = write_layer(
+        dir_swap.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op2,
+            kind: OwnedEntryKind::Coin(c2.clone()),
+        }],
+    );
+    let snap_swap = DiskSnapshot::open_checked(
+        id,
+        &LayerManifest::new(id, base_totals, vec![ls0.clone(), ls1.clone()]),
+        limits,
+    )
+    .unwrap();
+    let pages = fs::read(ls0.paths.pages_path()).unwrap();
+    let replacement = dir_swap.as_path().join("repl.pages.flx");
+    write_file_bytes(replacement.as_path(), pages.as_slice());
+    fs::rename(replacement.as_path(), ls0.paths.pages_path()).unwrap();
+    assert_eq!(commitments(&snap_swap, id, &group, 5, &tip), Err(Error::Stale));
+    let snap_swap = DiskSnapshot::open_checked(
+        id, &LayerManifest::new(id, base_totals, vec![ls0.clone(), ls1.clone()]), limits,
+    ).unwrap();
+    let idx_bytes = fs::read(ls0.paths.index_path()).unwrap();
+    let repl_idx = dir_swap.as_path().join("repl.index.flx");
+    write_file_bytes(repl_idx.as_path(), idx_bytes.as_slice());
+    fs::rename(repl_idx.as_path(), ls0.paths.index_path()).unwrap();
+    assert_eq!(commitments(&snap_swap, id, &group, 5, &tip), Err(Error::Stale));
+
+    let outside_idx = dir_swap.as_path().join("outside.index.flx");
+    write_file_bytes(outside_idx.as_path(), idx_bytes.as_slice());
+    fs::remove_file(ls0.paths.index_path()).unwrap();
+    assert_eq!(commitments(&snap_swap, id, &group, 5, &tip), Err(Error::Corrupt));
+    symlink(outside_idx.as_path(), ls0.paths.index_path()).unwrap();
+    assert_eq!(commitments(&snap_swap, id, &group, 5, &tip), Err(Error::Corrupt));
+
+    // 4. Unlinked backing pages file -> Corrupt (nlink == 0 on open fd).
+    let dir_unlink = scratch_dir("coinhash-fault-unlink");
+    let lu1 = write_layer(
+        dir_unlink.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1.clone()),
+        }],
+    );
+    let lu0 = write_layer(
+        dir_unlink.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op2,
+            kind: OwnedEntryKind::Coin(c2.clone()),
+        }],
+    );
+    let snap_unlink = DiskSnapshot::open_checked(
+        id,
+        &LayerManifest::new(id, base_totals, vec![lu0.clone(), lu1.clone()]),
+        limits,
+    )
+    .unwrap();
+    fs::remove_file(lu1.paths.pages_path()).unwrap();
+    assert_eq!(commitments(&snap_unlink, id, &group, 5, &tip), Err(Error::Corrupt));
+
+    // 5. Tight aggregate page RAM budget exceeded during simultaneous multi-layer walk -> Limit.
+    let dir_bud = scratch_dir("coinhash-fault-budget");
+    let lp1 = write_layer(
+        dir_bud.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op1,
+            kind: OwnedEntryKind::Coin(c1),
+        }],
+    );
+    let lp0 = write_layer(
+        dir_bud.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[OwnedEntry {
+            outpoint: op2,
+            kind: OwnedEntryKind::Coin(c2),
+        }],
+    );
+    let one_page = lp0.receipt.pages_file_bytes as usize;
+    let tight_snap = DiskSnapshot::open_checked_with_page_budget(
+        id,
+        &LayerManifest::new(id, base_totals, vec![lp0, lp1]),
+        limits,
+        one_page,
+    )
+    .unwrap();
+    assert_eq!(commitments(&tight_snap, id, &group, 5, &tip), Err(Error::Limit));
+}

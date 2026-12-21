@@ -1,0 +1,436 @@
+//! Pure Rattle offline paired commit-batching benchmark comparing per-body
+//! `archive::Archive::append` vs bounded grouped `archive::Archive::activate`
+//! extending the current head over the pinned `flux-0-5500` mainnet corpus.
+//!
+//! Engineering baseline: `fluxd-rust` d8c2e40
+//! `crates/chainstate/src/state/{connect_windows,publication}.rs` and
+//! `docs/PLAN.md` / `docs/BENCHMARKS.md`.
+//!
+//! Uses `//chainreplay` public corpus APIs and `//archive` directly (not its
+//! CLI), verifies exact concatenated `blocks.dat` + `strict-state.tsv` inputs
+//! before touching disk, creates a fresh non-existent absolute `PARENT` with
+//! distinct child dirs per mode and round (no deletions or prior archives),
+//! checks exact receipt tip/work/state seal, readback, final UTXO commitments
+//! and full `Archive::recover` with no trusted checkpoints, and keeps sync and
+//! validation duration separate from recovery and final readback.
+#![targets("x86_64-linux")]
+
+mod bench;
+
+pub use bench::{benchmark_from_parts, benchmark_pinned_corpus, compare_receipts};
+
+use chainreplay::{
+    ArchiveSnapshot, Field, FieldDiff, ReplayFailure, TargetHeight, parse_bounded_u32,
+    parse_directory_str, parse_target_height,
+};
+use manifest::Receipt;
+use outcome::Error;
+use std::path::{Component, RefPath};
+
+pub const MIN_BATCH: u32 = 1;
+pub const MAX_BATCH: u32 = 8_192;
+pub const MIN_ROUNDS: u32 = 1;
+pub const MAX_ROUNDS: u32 = 50;
+
+// ---- Pure proved scalar predicates and batch math
+
+#[total]
+pub fn is_valid_batch(batch: u32) -> bool
+    ensures { result ≡ specs.valid_batch batch }
+{
+    if batch < MIN_BATCH { return false; }
+    batch <= MAX_BATCH
+}
+
+#[total]
+pub fn is_valid_rounds(rounds: u32) -> bool
+    ensures { result ≡ specs.valid_rounds rounds }
+{
+    if rounds < MIN_ROUNDS { return false; }
+    rounds <= MAX_ROUNDS
+}
+
+#[total]
+pub fn first_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.first_mode round }
+{
+    if round % 2 == 0 { 0 } else { 1 }
+}
+
+#[total]
+pub fn second_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.second_mode round }
+{
+    if round % 2 == 0 { 1 } else { 0 }
+}
+
+#[total]
+pub fn extension_batches(height: u32, batch: u32) -> u32
+    requires { (1 ≤ batch) × (batch ≤ 8192) × (height ≤ 5500) }
+    ensures { result ≡ specs.extension_batches height batch }
+{
+    height.div_ceil(batch)
+}
+
+#[total]
+pub fn publication_batches(height: u32, batch: u32) -> u64
+    requires { (1 ≤ batch) × (batch ≤ 8192) × (height ≤ 5500) }
+    ensures { result ≡ specs.publication_batches height batch }
+{
+    1u64 + (extension_batches(height, batch) as u64)
+}
+
+#[total]
+pub fn group_size(remaining: u32, batch: u32) -> u32
+    requires { (1 ≤ remaining) × (1 ≤ batch) × (batch ≤ 8192) }
+    ensures {
+        (result ≡ specs.group_size remaining batch)
+            × (1 ≤ result)
+            × (result ≤ 8192)
+            × (result ≤ remaining)
+    }
+{
+    if remaining < batch { remaining } else { batch }
+}
+
+// ---- Core types and proved invariants
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Append,
+    Batched,
+}
+
+impl Mode {
+    #[total]
+    pub fn code(self) -> u8 {
+        match self { Mode::Append => 0, Mode::Batched => 1 }
+    }
+
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self { Mode::Append => "append", Mode::Batched => "batched" }
+    }
+
+    #[total]
+    pub fn dir_suffix(self) -> &'static str {
+        match self { Mode::Append => "append", Mode::Batched => "batch" }
+    }
+
+    #[total]
+    pub fn order_label(self) -> &'static str {
+        match self { Mode::Append => "append_first", Mode::Batched => "batched_first" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    CliArgs,
+    StdinRead,
+    CorpusIdentity,
+    BlocksFrame,
+    TsvParse,
+    CreateParent,
+    Origin,
+    CreateArchive,
+    DecodeBlock,
+    AppendBlock,
+    ActivateBatch,
+    LiveVerify,
+    RecoverArchive,
+    FinalReadback,
+    VerifyState,
+    CrossCheck,
+}
+
+impl Stage {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::CliArgs => "cli_args",
+            Stage::StdinRead => "stdin_read",
+            Stage::CorpusIdentity => "corpus_identity",
+            Stage::BlocksFrame => "blocks_frame",
+            Stage::TsvParse => "tsv_parse",
+            Stage::CreateParent => "create_parent",
+            Stage::Origin => "origin",
+            Stage::CreateArchive => "create_archive",
+            Stage::DecodeBlock => "decode_block",
+            Stage::AppendBlock => "append_block",
+            Stage::ActivateBatch => "activate_batch",
+            Stage::LiveVerify => "live_verify",
+            Stage::RecoverArchive => "recover_archive",
+            Stage::FinalReadback => "final_readback",
+            Stage::VerifyState => "verify_state",
+            Stage::CrossCheck => "cross_check",
+        }
+    }
+}
+
+/// Structured benchmark failure with stage, round, mode, height, field, and diff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchFailure {
+    pub stage: Stage,
+    pub round: Option<u32>,
+    pub mode: Option<Mode>,
+    pub height: Option<u32>,
+    pub field: Option<Field>,
+    pub diff: Option<FieldDiff>,
+    pub error: Error,
+    pub detail: &'static str,
+}
+
+impl BenchFailure {
+    #[total]
+    pub fn at_stage(stage: Stage, error: Error, detail: &'static str) -> BenchFailure {
+        BenchFailure { stage, round: None, mode: None, height: None, field: None, diff: None, error, detail }
+    }
+
+    #[total]
+    pub fn at_block(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, height: u32,
+        error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure { stage, round, mode, height: Some(height), field: None, diff: None, error, detail }
+    }
+
+    #[total]
+    pub fn at_field(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, height: Option<u32>,
+        field: Field, error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure { stage, round, mode, height, field: Some(field), diff: None, error, detail }
+    }
+
+    #[total]
+    pub fn at_diff(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, height: u32,
+        field: Field, diff: FieldDiff, error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure { stage, round, mode, height: Some(height), field: Some(field), diff: Some(diff), error, detail }
+    }
+
+    #[total]
+    pub fn from_replay(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, failure: ReplayFailure,
+    ) -> BenchFailure {
+        BenchFailure {
+            stage, round, mode, height: failure.height, field: failure.field,
+            diff: failure.diff, error: failure.error, detail: failure.detail,
+        }
+    }
+}
+
+/// Bounded benchmark configuration enforcing corpus height, batch limit, and rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchConfig {
+    target: TargetHeight,
+    height: u32,
+    batch: u32,
+    rounds: u32,
+    ghost height_in_range: { height ≤ 5500 },
+    ghost batch_in_range: { (1 ≤ batch) × (batch ≤ 8192) },
+    ghost rounds_in_range: { (1 ≤ rounds) × (rounds ≤ 50) },
+}
+
+impl BenchConfig {
+    #[total]
+    pub fn new(target: TargetHeight, batch: u32, rounds: u32) -> Result<BenchConfig, Error>
+        ensures {
+            elim result [
+                | Ok cfg ↦ (cfg.batch ≡ batch) × (cfg.rounds ≡ rounds)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let height = target.value();
+        if batch < MIN_BATCH { return Err(Error::Invalid); }
+        if batch > MAX_BATCH { return Err(Error::Limit); }
+        if rounds < MIN_ROUNDS { return Err(Error::Invalid); }
+        if rounds > MAX_ROUNDS { return Err(Error::Limit); }
+        Ok(BenchConfig { target, height, batch, rounds })
+    }
+
+    #[total] pub fn target(self) -> TargetHeight { self.target }
+
+    #[total]
+    pub fn height(self) -> u32
+        ensures { (result ≡ self.height) × (result ≤ 5500) }
+    { self.height }
+
+    #[total]
+    pub fn batch(self) -> u32
+        ensures { (result ≡ self.batch) × (1 ≤ result) × (result ≤ 8192) }
+    { self.batch }
+
+    #[total]
+    pub fn rounds(self) -> u32
+        ensures { (result ≡ self.rounds) × (1 ≤ result) × (result ≤ 50) }
+    { self.rounds }
+
+    #[total]
+    pub fn append_publication_batches(self) -> u64
+        ensures { result ≡ specs.publication_batches self.height 1 }
+    { publication_batches(self.height, 1) }
+
+    #[total]
+    pub fn batched_extension_batches(self) -> u32
+        ensures { result ≡ specs.extension_batches self.height self.batch }
+    { extension_batches(self.height, self.batch) }
+
+    #[total]
+    pub fn batched_publication_batches(self) -> u64
+        ensures { result ≡ specs.publication_batches self.height self.batch }
+    { publication_batches(self.height, self.batch) }
+}
+
+/// Alternating execution schedule for one paired round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundPlan {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost modes_complete: { first_code + second_code ≡ 1 },
+}
+
+impl RoundPlan {
+    #[total]
+    pub fn for_round(round: u32) -> RoundPlan
+        ensures {
+            (result.round ≡ round)
+                × (result.first_code ≡ specs.first_mode round)
+                × (result.second_code ≡ specs.second_mode round)
+        }
+    {
+        RoundPlan { round, first_code: first_mode_code(round), second_code: second_mode_code(round) }
+    }
+
+    #[total] pub fn round(self) -> u32 ensures { result ≡ self.round } { self.round }
+    #[total] pub fn first_mode(self) -> Mode { if self.first_code == 0 { Mode::Append } else { Mode::Batched } }
+    #[total] pub fn second_mode(self) -> Mode { if self.second_code == 0 { Mode::Append } else { Mode::Batched } }
+}
+
+/// Measurements and verified outputs for one mode inside one round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeResult {
+    pub mode: Mode,
+    pub batch_limit: u32,
+    pub blocks: usize,
+    pub extension_batches: u64,
+    pub publication_batches: u64,
+    pub raw_block_bytes: u64,
+    pub records_bytes: u64,
+    pub receipts_bytes: u64,
+    pub manifest_bytes_written: u64,
+    pub archive_bytes: u64,
+    pub tsv_receipt_rows_checked: usize,
+    pub tip_row_checked: bool,
+    pub sync_nanos: u128,
+    pub recover_nanos: u128,
+    pub readback_nanos: u128,
+    pub head: Receipt,
+    pub final_snapshot: ArchiveSnapshot,
+}
+
+/// Paired results for one alternating round after cross-mode verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundResult {
+    pub round: u32,
+    pub first_mode: Mode,
+    pub append: ModeResult,
+    pub batched: ModeResult,
+}
+
+/// Complete verified benchmark summary across all rounds.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct BenchSummary {
+    pub config: BenchConfig,
+    pub blocks_sha256: [u8; 32],
+    pub tsv_sha256: [u8; 32],
+    pub rounds: Vec<RoundResult>,
+    pub final_head: Receipt,
+    pub final_snapshot: ArchiveSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Help,
+    Run { parent: &'a str, config: BenchConfig },
+}
+
+// ---- Strict CLI and child directory naming
+
+pub fn parse_parent_dir(bytes: &[u8]) -> Result<&str, Error> {
+    let text = parse_directory_str(bytes)?;
+    for comp in RefPath::new(text).components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(text)
+}
+
+/// Parse strict CLI arguments: `--help` / `-h` or `PARENT HEIGHT BATCH ROUNDS`.
+pub fn parse_cli_args<'a>(
+    first: Option<&'a [u8]>,
+    second: Option<&'a [u8]>,
+    third: Option<&'a [u8]>,
+    fourth: Option<&'a [u8]>,
+    has_fifth: bool,
+) -> Result<CliAction<'a>, Error> {
+    if has_fifth { return Err(Error::Malformed); }
+    match (first, second, third, fourth) {
+        (Some(a1), None, None, None) => {
+            if a1 == b"--help".as_slice() || a1 == b"-h".as_slice() {
+                return Ok(CliAction::Help);
+            }
+            Err(Error::Malformed)
+        }
+        (Some(a1), Some(a2), Some(a3), Some(a4)) => {
+            let parent = parse_parent_dir(a1)?;
+            let target = parse_target_height(a2)?;
+            let batch = parse_bounded_u32(a3, MIN_BATCH, MAX_BATCH)?;
+            let rounds = parse_bounded_u32(a4, MIN_ROUNDS, MAX_ROUNDS)?;
+            Ok(CliAction::Run { parent, config: BenchConfig::new(target, batch, rounds)? })
+        }
+        _ => Err(Error::Malformed),
+    }
+}
+
+fn push_u32(out: &mut String, mut value: u32) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let digits = b"0123456789";
+    let mut rev = [0u8; 10];
+    let mut len: usize = 0;
+    for idx in 0usize..10 {
+        if value == 0 { break; }
+        if let Some(&ch) = digits.get((value % 10) as usize) {
+            if let Some(slot) = rev.get_mut(idx) { *slot = ch; }
+        }
+        value /= 10;
+        len = idx.saturating_add(1);
+    }
+    for step in 0usize..len {
+        let pos = len.saturating_sub(1).saturating_sub(step);
+        if let Some(&ch) = rev.get(pos) { out.push(ch as char); }
+    }
+}
+
+/// Deterministic distinct child directory name for `(round, mode)`.
+pub fn child_dir_name(round: u32, mode: Mode) -> String {
+    let mut name = String::with_capacity(16);
+    name.push('r');
+    push_u32(&mut name, round);
+    name.push('-');
+    name.push_str(mode.dir_suffix());
+    name
+}
+
+#[cfg(test)]
+mod tests;

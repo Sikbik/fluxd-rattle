@@ -1,0 +1,730 @@
+//! Offline paired execution of per-body `Archive::append` vs bounded grouped
+//! `Archive::activate` with separate sync, recovery, and readback timings.
+
+use crate::{
+    BenchConfig, BenchFailure, BenchSummary, Mode, ModeResult, RoundPlan, RoundResult, Stage,
+    child_dir_name, group_size,
+};
+use archive::{Archive, BlockSource};
+use chainreplay::{
+    ArchiveSnapshot, BlockIndex, CORPUS_BLOCK_COUNT, Field, FieldDiff, Stage as ReplayStage,
+    StrictStateTable, TargetHeight, capture_snapshot, compare_snapshot_to_row, compare_snapshots,
+    index_blocks_dat, parse_strict_state_tsv, verify_corpus_bytes,
+};
+use manifest::Receipt;
+use outcome::Error;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, RefPath};
+use std::time::Instant;
+
+const NOFOLLOW: i32 = 0o400000;
+const DIRECTORY: i32 = 0o200000;
+
+fn add_u64(a: u64, b: u64, stage: Stage, round: u32, mode: Mode, h: u32) -> Result<u64, BenchFailure> {
+    a.checked_add(b).ok_or_else(|| {
+        BenchFailure::at_block(stage, Some(round), Some(mode), h, Error::Limit, "u64 counter overflow")
+    })
+}
+
+fn add_usize(a: usize, b: usize, stage: Stage, round: u32, mode: Mode, h: u32) -> Result<usize, BenchFailure> {
+    a.checked_add(b).ok_or_else(|| {
+        BenchFailure::at_block(stage, Some(round), Some(mode), h, Error::Limit, "usize counter overflow")
+    })
+}
+
+#[unconfined]
+fn read_clock(stage: Stage, round: u32, mode: Mode, h: u32) -> Result<Instant, BenchFailure> {
+    Instant::try_now().map_err(|_| {
+        BenchFailure::at_block(stage, Some(round), Some(mode), h, Error::Temporary, "monotonic clock read failed")
+    })
+}
+
+fn elapsed_nanos(
+    start: Instant, end: Instant, stage: Stage, round: u32, mode: Mode, h: u32,
+) -> Result<u128, BenchFailure> {
+    end.checked_duration_since(start).map(|d| d.as_nanos()).ok_or_else(|| {
+        BenchFailure::at_block(stage, Some(round), Some(mode), h, Error::Temporary, "monotonic clock went backwards")
+    })
+}
+
+fn check_bytes_equal(
+    expected: &[u8], actual: &[u8], stage: Stage, round: u32, mode: Mode, h: u32, detail: &'static str,
+) -> Result<(), BenchFailure> {
+    if actual.len() != expected.len() {
+        return Err(BenchFailure::at_diff(
+            stage, Some(round), Some(mode), h, Field::BlockBytes,
+            FieldDiff::Usize { expected: expected.len(), actual: actual.len() },
+            Error::Corrupt, detail,
+        ));
+    }
+    if actual != expected {
+        return Err(BenchFailure::at_diff(
+            stage, Some(round), Some(mode), h, Field::BlockBytes,
+            FieldDiff::HashRaw { expected: digest::sha256(expected), actual: digest::sha256(actual) },
+            Error::Corrupt, detail,
+        ));
+    }
+    Ok(())
+}
+
+/// Compare two `Receipt` values field by field, reporting exact diffs on height,
+/// tip hash, cumulative work, and state seal.
+pub fn compare_receipts(
+    expected: &Receipt, actual: &Receipt, stage: Stage,
+    round: Option<u32>, mode: Option<Mode>, detail: &'static str,
+) -> Result<(), BenchFailure> {
+    let h = expected.height;
+    if actual.height != expected.height {
+        return Err(BenchFailure::at_diff(
+            stage, round, mode, h, Field::Height,
+            FieldDiff::U32 { expected: expected.height, actual: actual.height }, Error::Corrupt, detail,
+        ));
+    }
+    if actual.tip != expected.tip {
+        return Err(BenchFailure::at_diff(
+            stage, round, mode, h, Field::BlockHash,
+            FieldDiff::HashDisplay { expected: expected.tip, actual: actual.tip }, Error::Corrupt, detail,
+        ));
+    }
+    if actual.work != expected.work {
+        return Err(BenchFailure::at_diff(
+            stage, round, mode, h, Field::ChainworkBe,
+            FieldDiff::HashDisplay { expected: expected.work, actual: actual.work }, Error::Corrupt, detail,
+        ));
+    }
+    if actual.state != expected.state {
+        return Err(BenchFailure::at_diff(
+            stage, round, mode, h, Field::StateSeal,
+            FieldDiff::HashRaw { expected: expected.state, actual: actual.state }, Error::Corrupt, detail,
+        ));
+    }
+    if actual.sequence != expected.sequence || actual.parent != expected.parent
+        || actual.start != expected.start || actual.split != expected.split
+        || actual.end != expected.end || actual.records != expected.records
+        || actual.previous != expected.previous
+    {
+        return Err(BenchFailure::at_field(stage, round, mode, Some(h), Field::Receipt, Error::Corrupt, detail));
+    }
+    Ok(())
+}
+
+/// Atomically create a fresh absolute disposable parent directory. Never reuses
+/// or deletes an existing path and refuses symlinked enclosing directories.
+#[unconfined]
+fn create_fresh_parent(parent: RefPath<'_>) -> Result<(), BenchFailure> {
+    if !parent.is_absolute() || parent.file_name().is_none() {
+        return Err(BenchFailure::at_stage(
+            Stage::CreateParent, Error::Malformed, "parent path must be an absolute non-root directory path",
+        ));
+    }
+    for comp in parent.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(BenchFailure::at_stage(
+                Stage::CreateParent, Error::Malformed, "parent path must not contain '..' components",
+            ));
+        }
+    }
+    let base = parent.parent().ok_or_else(|| {
+        BenchFailure::at_stage(Stage::CreateParent, Error::Malformed, "parent path has no enclosing directory")
+    })?;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
+    let base_dir = options.open(base).map_err(|err| {
+        let code = if err.raw_os_error() == Some(40) { Error::Corrupt } else { segment::classify_io_error(err.kind(), false) };
+        BenchFailure::at_stage(Stage::CreateParent, code, "enclosing directory for parent is missing or invalid")
+    })?;
+    if let Err(err) = DirBuilder::new().mode(0o700).create(parent) {
+        let detail = if err.kind() == io::ErrorKind::AlreadyExists {
+            "disposable parent directory already exists; refusing to reuse or delete"
+        } else {
+            "failed creating fresh disposable parent directory"
+        };
+        return Err(BenchFailure::at_stage(
+            Stage::CreateParent, segment::classify_io_error(err.kind(), false), detail,
+        ));
+    }
+    base_dir.sync_all().map_err(|err| {
+        BenchFailure::at_stage(
+            Stage::CreateParent, segment::classify_io_error(err.kind(), false),
+            "failed syncing enclosing directory after creating parent",
+        )
+    })
+}
+
+/// Sequential raw block feeder for one bounded `Archive::activate` group.
+#[derive(Clone, Copy)]
+struct GroupSource<'a> {
+    blocks_dat: &'a [u8],
+    index: &'a BlockIndex,
+    parent_height: u32,
+    count: usize,
+    served: usize,
+    served_bytes: u64,
+}
+
+impl BlockSource for GroupSource<'_> {
+    fn block(&mut self, index: usize) -> Result<Vec<u8>, Error> {
+        if index != self.served || index >= self.count { return Err(Error::Stale); }
+        let next_served = self.served.checked_add(1).ok_or(Error::Limit)?;
+        let step = u32::try_from(next_served).map_err(|_| Error::Limit)?;
+        let height = self.parent_height.checked_add(step).ok_or(Error::Limit)?;
+        let raw = self.index.slice(self.blocks_dat, height).map_err(|f| f.error)?;
+        let next_bytes = self.served_bytes.checked_add(raw.len() as u64).ok_or(Error::Limit)?;
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
+        self.served = next_served;
+        self.served_bytes = next_bytes;
+        Ok(copy)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SyncOutcome {
+    head: Receipt,
+    extension_batches: u64,
+    publication_batches: u64,
+    raw_block_bytes: u64,
+    sync_nanos: u128,
+}
+
+#[unconfined]
+fn create_origin_archive(
+    dir: RefPath<'_>, blocks_dat: &[u8], block_index: &BlockIndex, round: u32, mode: Mode,
+) -> Result<(Archive, Receipt, u64), BenchFailure> {
+    let raw0 = block_index.slice(blocks_dat, 0)
+        .map_err(|f| BenchFailure::from_replay(Stage::BlocksFrame, Some(round), Some(mode), f))?;
+    let origin_tx = connect::origin(raw0)
+        .map_err(|e| BenchFailure::at_block(Stage::Origin, Some(round), Some(mode), 0, e, "connect::origin failed"))?;
+    let store = Archive::create(dir, &origin_tx)
+        .map_err(|e| BenchFailure::at_block(Stage::CreateArchive, Some(round), Some(mode), 0, e, "Archive::create failed"))?;
+    let head0 = store.head()
+        .map_err(|e| BenchFailure::at_block(Stage::CreateArchive, Some(round), Some(mode), 0, e, "Archive::head failed"))?;
+    if head0.height != 0 || head0.sequence != 1 || head0.parent != 0 {
+        return Err(BenchFailure::at_field(
+            Stage::CreateArchive, Some(round), Some(mode), Some(0), Field::Receipt,
+            Error::Corrupt, "origin receipt metadata did not match genesis",
+        ));
+    }
+    if head0.tip != origin_tx.ancestor().id {
+        return Err(BenchFailure::at_diff(
+            Stage::CreateArchive, Some(round), Some(mode), 0, Field::BlockHash,
+            FieldDiff::HashDisplay { expected: origin_tx.ancestor().id, actual: head0.tip },
+            Error::Corrupt, "origin receipt tip disagreed with connect::origin",
+        ));
+    }
+    if head0.work != origin_tx.work() {
+        return Err(BenchFailure::at_diff(
+            Stage::CreateArchive, Some(round), Some(mode), 0, Field::ChainworkBe,
+            FieldDiff::HashDisplay { expected: origin_tx.work(), actual: head0.work },
+            Error::Corrupt, "origin receipt work disagreed with connect::origin",
+        ));
+    }
+    if head0.state != origin_tx.state() {
+        return Err(BenchFailure::at_diff(
+            Stage::CreateArchive, Some(round), Some(mode), 0, Field::StateSeal,
+            FieldDiff::HashRaw { expected: origin_tx.state(), actual: head0.state },
+            Error::Corrupt, "origin receipt state seal disagreed with connect::origin",
+        ));
+    }
+    Ok((store, head0, raw0.len() as u64))
+}
+
+#[unconfined]
+fn sync_append_mode(
+    dir: RefPath<'_>, config: BenchConfig, blocks_dat: &[u8], block_index: &BlockIndex, round: u32,
+) -> Result<(Archive, SyncOutcome), BenchFailure> {
+    let target_h = config.height();
+    let start = read_clock(Stage::Origin, round, Mode::Append, 0)?;
+    let (mut store, mut prev_head, mut raw_bytes) =
+        create_origin_archive(dir, blocks_dat, block_index, round, Mode::Append)?;
+    let mut ext_batches: u64 = 0;
+    let mut pub_batches: u64 = 1;
+
+    for step in 0u32..target_h {
+        let h = step.checked_add(1).ok_or_else(|| {
+            BenchFailure::at_stage(Stage::AppendBlock, Error::Limit, "height overflow in append loop")
+        })?;
+        let raw = block_index.slice(blocks_dat, h)
+            .map_err(|f| BenchFailure::from_replay(Stage::BlocksFrame, Some(round), Some(Mode::Append), f))?;
+        let view = block::decode(raw).map_err(|e| {
+            BenchFailure::at_block(Stage::DecodeBlock, Some(round), Some(Mode::Append), h, e, "block::decode failed")
+        })?;
+        let view_id = view.header().id;
+        let row = store.append(&view).map_err(|e| {
+            BenchFailure::at_block(Stage::AppendBlock, Some(round), Some(Mode::Append), h, e, "Archive::append failed")
+        })?;
+        if row.height != h {
+            return Err(BenchFailure::at_diff(
+                Stage::AppendBlock, Some(round), Some(Mode::Append), h, Field::Height,
+                FieldDiff::U32 { expected: h, actual: row.height }, Error::Corrupt, "append receipt height mismatch",
+            ));
+        }
+        if row.tip != view_id {
+            return Err(BenchFailure::at_diff(
+                Stage::AppendBlock, Some(round), Some(Mode::Append), h, Field::BlockHash,
+                FieldDiff::HashDisplay { expected: view_id, actual: row.tip }, Error::Corrupt, "append receipt tip mismatch",
+            ));
+        }
+        if row.parent != prev_head.sequence || prev_head.sequence.checked_add(1) != Some(row.sequence) {
+            return Err(BenchFailure::at_field(
+                Stage::AppendBlock, Some(round), Some(Mode::Append), Some(h), Field::Receipt,
+                Error::Corrupt, "append receipt sequence continuity failed",
+            ));
+        }
+        prev_head = row;
+        raw_bytes = add_u64(raw_bytes, raw.len() as u64, Stage::AppendBlock, round, Mode::Append, h)?;
+        ext_batches = add_u64(ext_batches, 1, Stage::AppendBlock, round, Mode::Append, h)?;
+        pub_batches = add_u64(pub_batches, 1, Stage::AppendBlock, round, Mode::Append, h)?;
+    }
+    let end = read_clock(Stage::AppendBlock, round, Mode::Append, target_h)?;
+    let sync_nanos = elapsed_nanos(start, end, Stage::AppendBlock, round, Mode::Append, target_h)?;
+    Ok((store, SyncOutcome { head: prev_head, extension_batches: ext_batches, publication_batches: pub_batches, raw_block_bytes: raw_bytes, sync_nanos }))
+}
+
+#[unconfined]
+fn sync_batched_mode(
+    dir: RefPath<'_>, config: BenchConfig, blocks_dat: &[u8], block_index: &BlockIndex, round: u32,
+) -> Result<(Archive, SyncOutcome), BenchFailure> {
+    let target_h = config.height();
+    let batch = config.batch();
+    let expected_groups = config.batched_extension_batches();
+    let start = read_clock(Stage::Origin, round, Mode::Batched, 0)?;
+    let (mut store, mut prev_head, mut raw_bytes) =
+        create_origin_archive(dir, blocks_dat, block_index, round, Mode::Batched)?;
+    let mut ext_batches: u64 = 0;
+    let mut pub_batches: u64 = 1;
+
+    for _ in 0u32..expected_groups {
+        let remaining = target_h.checked_sub(prev_head.height).ok_or_else(|| {
+            BenchFailure::at_block(Stage::ActivateBatch, Some(round), Some(Mode::Batched), prev_head.height, Error::Corrupt, "batched head overtook target")
+        })?;
+        if remaining == 0 {
+            return Err(BenchFailure::at_block(
+                Stage::ActivateBatch, Some(round), Some(Mode::Batched), prev_head.height,
+                Error::Corrupt, "empty batch group requested after reaching target",
+            ));
+        }
+        let step_u32 = group_size(remaining, batch);
+        let group_len = step_u32 as usize;
+        let end_h = prev_head.height.checked_add(step_u32).ok_or_else(|| {
+            BenchFailure::at_block(Stage::ActivateBatch, Some(round), Some(Mode::Batched), prev_head.height, Error::Limit, "batch height overflow")
+        })?;
+        let mut source = GroupSource {
+            blocks_dat, index: block_index, parent_height: prev_head.height,
+            count: group_len, served: 0, served_bytes: 0,
+        };
+        let row = store.activate(prev_head.height, group_len, &mut source).map_err(|e| {
+            BenchFailure::at_block(Stage::ActivateBatch, Some(round), Some(Mode::Batched), end_h, e, "Archive::activate failed")
+        })?;
+        if source.served != group_len {
+            return Err(BenchFailure::at_diff(
+                Stage::ActivateBatch, Some(round), Some(Mode::Batched), end_h, Field::Height,
+                FieldDiff::Usize { expected: group_len, actual: source.served }, Error::Corrupt, "activate source count mismatch",
+            ));
+        }
+        if row.height != end_h {
+            return Err(BenchFailure::at_diff(
+                Stage::ActivateBatch, Some(round), Some(Mode::Batched), end_h, Field::Height,
+                FieldDiff::U32 { expected: end_h, actual: row.height }, Error::Corrupt, "activate receipt height mismatch",
+            ));
+        }
+        if prev_head.sequence.checked_add(group_len as u64) != Some(row.sequence)
+            || row.sequence.checked_sub(1) != Some(row.parent)
+        {
+            return Err(BenchFailure::at_field(
+                Stage::ActivateBatch, Some(round), Some(Mode::Batched), Some(end_h), Field::Receipt,
+                Error::Corrupt, "activate receipt sequence continuity failed",
+            ));
+        }
+        prev_head = row;
+        raw_bytes = add_u64(raw_bytes, source.served_bytes, Stage::ActivateBatch, round, Mode::Batched, end_h)?;
+        ext_batches = add_u64(ext_batches, 1, Stage::ActivateBatch, round, Mode::Batched, end_h)?;
+        pub_batches = add_u64(pub_batches, 1, Stage::ActivateBatch, round, Mode::Batched, end_h)?;
+    }
+    if prev_head.height != target_h {
+        return Err(BenchFailure::at_diff(
+            Stage::ActivateBatch, Some(round), Some(Mode::Batched), target_h, Field::Height,
+            FieldDiff::U32 { expected: target_h, actual: prev_head.height }, Error::Corrupt, "batched sync ended at wrong height",
+        ));
+    }
+    let end = read_clock(Stage::ActivateBatch, round, Mode::Batched, target_h)?;
+    let sync_nanos = elapsed_nanos(start, end, Stage::ActivateBatch, round, Mode::Batched, target_h)?;
+    Ok((store, SyncOutcome { head: prev_head, extension_batches: ext_batches, publication_batches: pub_batches, raw_block_bytes: raw_bytes, sync_nanos }))
+}
+
+#[unconfined]
+fn check_file_len(
+    dir: RefPath<'_>, name: &str, expected: u64, round: u32, mode: Mode, h: u32, detail: &'static str,
+) -> Result<u64, BenchFailure> {
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(path.as_path()).map_err(|err| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, segment::classify_io_error(err.kind(), true), detail)
+    })?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, Error::Corrupt, detail));
+    }
+    let actual = meta.len();
+    if actual != expected {
+        return Err(BenchFailure::at_diff(
+            Stage::FinalReadback, Some(round), Some(mode), h, Field::Receipt,
+            FieldDiff::U64 { expected, actual }, Error::Corrupt, detail,
+        ));
+    }
+    Ok(actual)
+}
+
+#[unconfined]
+fn check_archive_files(
+    dir: RefPath<'_>, head: &Receipt, round: u32, mode: Mode,
+) -> Result<(u64, u64, u64), BenchFailure> {
+    let h = head.height;
+    let index_end = head.index_end().map_err(|e| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, e, "receipt index_end overflow")
+    })?;
+    let records_bytes = check_file_len(dir, "records.flx", head.end, round, mode, h, "records.flx size mismatch")?;
+    let receipts_bytes = check_file_len(dir, "receipts.flx", index_end, round, mode, h, "receipts.flx size mismatch")?;
+    let current_bytes = check_file_len(dir, "CURRENT", manifest::ROW_BYTES as u64, round, mode, h, "CURRENT size mismatch")?;
+    let pending = dir.join("CURRENT.next");
+    match fs::symlink_metadata(pending.as_path()) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(BenchFailure::at_block(
+                Stage::FinalReadback, Some(round), Some(mode), h, Error::Corrupt, "unexpected CURRENT.next after recovery",
+            ));
+        }
+        Err(err) => {
+            return Err(BenchFailure::at_block(
+                Stage::FinalReadback, Some(round), Some(mode), h,
+                segment::classify_io_error(err.kind(), true), "failed checking absence of CURRENT.next",
+            ));
+        }
+    }
+    let pair_bytes = add_u64(records_bytes, receipts_bytes, Stage::FinalReadback, round, mode, h)?;
+    let archive_bytes = add_u64(pair_bytes, current_bytes, Stage::FinalReadback, round, mode, h)?;
+    Ok((records_bytes, receipts_bytes, archive_bytes))
+}
+
+#[unconfined]
+fn check_blocks_and_tsv_receipts(
+    recovered: &Archive, target: TargetHeight, blocks_dat: &[u8], block_index: &BlockIndex,
+    tsv: &StrictStateTable, rec_head: &Receipt, expected_raw_bytes: u64, round: u32, mode: Mode,
+) -> Result<usize, BenchFailure> {
+    let target_h = target.value();
+    let mut readback_bytes: u64 = 0;
+    let mut tsv_rows_checked: usize = 0;
+    let mut next_tsv_idx: usize = 0;
+    let mut prev_seq: u64 = 0;
+
+    for idx in 0usize..target.block_count() {
+        let h = u32::try_from(idx).map_err(|_| {
+            BenchFailure::at_stage(Stage::FinalReadback, Error::Limit, "readback height overflow")
+        })?;
+        let row = recovered.at_height(h).map_err(|e| {
+            BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, e, "recovered at_height failed")
+        })?;
+        let expected_seq = add_u64(idx as u64, 1, Stage::FinalReadback, round, mode, h)?;
+        if row.height != h || row.sequence != expected_seq || row.parent != prev_seq {
+            return Err(BenchFailure::at_field(
+                Stage::FinalReadback, Some(round), Some(mode), Some(h), Field::Receipt,
+                Error::Corrupt, "recovered receipt linkage mismatch",
+            ));
+        }
+        let mapped = recovered.height_of(&row.tip).map_err(|e| {
+            BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, e, "recovered height_of failed")
+        })?;
+        if mapped != Some(h) {
+            return Err(BenchFailure::at_field(
+                Stage::FinalReadback, Some(round), Some(mode), Some(h), Field::Height,
+                Error::Corrupt, "recovered height_of disagreed with receipt height",
+            ));
+        }
+        let expected_raw = block_index.slice(blocks_dat, h)
+            .map_err(|f| BenchFailure::from_replay(Stage::FinalReadback, Some(round), Some(mode), f))?;
+        let actual_raw = recovered.read_block(h).map_err(|e| {
+            BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), h, e, "recovered read_block failed")
+        })?;
+        check_bytes_equal(expected_raw, actual_raw.as_slice(), Stage::FinalReadback, round, mode, h, "read_block mismatch")?;
+        readback_bytes = add_u64(readback_bytes, actual_raw.len() as u64, Stage::FinalReadback, round, mode, h)?;
+
+        if let Some(tsv_row) = tsv.rows().get(next_tsv_idx) {
+            if tsv_row.height == h {
+                if row.tip != tsv_row.blockhash_raw {
+                    return Err(BenchFailure::at_diff(
+                        Stage::VerifyState, Some(round), Some(mode), h, Field::BlockHash,
+                        FieldDiff::HashDisplay { expected: tsv_row.blockhash_raw, actual: row.tip },
+                        Error::Corrupt, "recovered receipt blockhash disagreed with strict-state.tsv",
+                    ));
+                }
+                if row.work != tsv_row.chainwork_le {
+                    return Err(BenchFailure::at_diff(
+                        Stage::VerifyState, Some(round), Some(mode), h, Field::ChainworkBe,
+                        FieldDiff::HashDisplay { expected: tsv_row.chainwork_le, actual: row.work },
+                        Error::Corrupt, "recovered receipt chainwork disagreed with strict-state.tsv",
+                    ));
+                }
+                tsv_rows_checked = add_usize(tsv_rows_checked, 1, Stage::VerifyState, round, mode, h)?;
+                next_tsv_idx = add_usize(next_tsv_idx, 1, Stage::VerifyState, round, mode, h)?;
+            }
+        }
+        if h == target_h {
+            compare_receipts(rec_head, &row, Stage::FinalReadback, Some(round), Some(mode), "at_height(target) mismatch")?;
+        }
+        prev_seq = row.sequence;
+    }
+
+    if readback_bytes != expected_raw_bytes {
+        return Err(BenchFailure::at_diff(
+            Stage::FinalReadback, Some(round), Some(mode), target_h, Field::BlockBytes,
+            FieldDiff::U64 { expected: expected_raw_bytes, actual: readback_bytes },
+            Error::Corrupt, "summed readback bytes disagreed with synced raw bytes",
+        ));
+    }
+    let expected_tsv = tsv.applicable_count(target);
+    if tsv_rows_checked != expected_tsv {
+        return Err(BenchFailure::at_diff(
+            Stage::VerifyState, Some(round), Some(mode), target_h, Field::Height,
+            FieldDiff::Usize { expected: expected_tsv, actual: tsv_rows_checked },
+            Error::Corrupt, "checked TSV receipt count disagreed with reference rows",
+        ));
+    }
+    Ok(tsv_rows_checked)
+}
+
+#[unconfined]
+fn check_tip_and_commitments(
+    recovered: &Archive, target: TargetHeight, blocks_dat: &[u8], block_index: &BlockIndex,
+    tsv: &StrictStateTable, rec_head: &Receipt, live_snapshot: &ArchiveSnapshot, round: u32, mode: Mode,
+) -> Result<(bool, ArchiveSnapshot), BenchFailure> {
+    let target_h = target.value();
+    let tip_expected = block_index.slice(blocks_dat, target_h)
+        .map_err(|f| BenchFailure::from_replay(Stage::FinalReadback, Some(round), Some(mode), f))?;
+    let tip_raw = recovered.read_tip().map_err(|e| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), target_h, e, "recovered read_tip failed")
+    })?;
+    check_bytes_equal(tip_expected, tip_raw.as_slice(), Stage::FinalReadback, round, mode, target_h, "read_tip mismatch")?;
+    let decoded_tip = block::decode(tip_raw.as_slice()).map_err(|e| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), target_h, e, "decoded tip readback failed")
+    })?;
+    if decoded_tip.header().id != rec_head.tip {
+        return Err(BenchFailure::at_diff(
+            Stage::FinalReadback, Some(round), Some(mode), target_h, Field::BlockHash,
+            FieldDiff::HashDisplay { expected: rec_head.tip, actual: decoded_tip.header().id },
+            Error::Corrupt, "decoded tip id disagreed with recovered head receipt",
+        ));
+    }
+    let recovered_snapshot = capture_snapshot(recovered, ReplayStage::RecoverState)
+        .map_err(|f| BenchFailure::from_replay(Stage::VerifyState, Some(round), Some(mode), f))?;
+    compare_snapshots(live_snapshot, &recovered_snapshot, ReplayStage::RecoverState)
+        .map_err(|f| BenchFailure::from_replay(Stage::VerifyState, Some(round), Some(mode), f))?;
+    let tip_row_checked = match tsv.find_height(target_h) {
+        Some(row) => {
+            compare_snapshot_to_row(&recovered_snapshot, &row, ReplayStage::RecoverState)
+                .map_err(|f| BenchFailure::from_replay(Stage::VerifyState, Some(round), Some(mode), f))?;
+            true
+        }
+        None => false,
+    };
+    Ok((tip_row_checked, recovered_snapshot))
+}
+
+#[unconfined]
+pub(crate) fn run_single_mode(
+    dir: RefPath<'_>, config: BenchConfig, mode: Mode,
+    blocks_dat: &[u8], block_index: &BlockIndex, tsv: &StrictStateTable, round: u32,
+) -> Result<ModeResult, BenchFailure> {
+    let target = config.target();
+    let target_h = config.height();
+
+    // Phase 1: Sync and validation (timed separately from recovery and final readback).
+    let (store, sync_out) = match mode {
+        Mode::Append => sync_append_mode(dir, config, blocks_dat, block_index, round)?,
+        Mode::Batched => sync_batched_mode(dir, config, blocks_dat, block_index, round)?,
+    };
+
+    // Untimed pre-drop verification: verify live receipt and capture UTXO commitments.
+    store.check_snapshot().map_err(|e| {
+        BenchFailure::at_block(Stage::LiveVerify, Some(round), Some(mode), target_h, e, "pre-drop check_snapshot failed")
+    })?;
+    let live_head = store.head().map_err(|e| {
+        BenchFailure::at_block(Stage::LiveVerify, Some(round), Some(mode), target_h, e, "pre-drop Archive::head failed")
+    })?;
+    compare_receipts(&sync_out.head, &live_head, Stage::LiveVerify, Some(round), Some(mode), "live head receipt mismatch")?;
+    let live_snapshot = capture_snapshot(&store, ReplayStage::VerifyState)
+        .map_err(|f| BenchFailure::from_replay(Stage::LiveVerify, Some(round), Some(mode), f))?;
+    if let Some(row) = tsv.find_height(target_h) {
+        compare_snapshot_to_row(&live_snapshot, &row, ReplayStage::VerifyState)
+            .map_err(|f| BenchFailure::from_replay(Stage::VerifyState, Some(round), Some(mode), f))?;
+    }
+    std::mem::drop(store);
+
+    // Phase 2: Full durable recovery from genesis via Archive::recover.
+    let recover_start = read_clock(Stage::RecoverArchive, round, mode, target_h)?;
+    let recovered = Archive::recover(dir).map_err(|e| {
+        BenchFailure::at_block(Stage::RecoverArchive, Some(round), Some(mode), target_h, e, "Archive::recover failed")
+    })?;
+    let recover_end = read_clock(Stage::RecoverArchive, round, mode, target_h)?;
+    let recover_nanos = elapsed_nanos(recover_start, recover_end, Stage::RecoverArchive, round, mode, target_h)?;
+
+    // Phase 3: Final readback, file-byte checks, and post-recovery commitment checks.
+    let readback_start = read_clock(Stage::FinalReadback, round, mode, target_h)?;
+    recovered.check_snapshot().map_err(|e| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), target_h, e, "recovered check_snapshot failed")
+    })?;
+    let rec_head = recovered.head().map_err(|e| {
+        BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), target_h, e, "recovered head failed")
+    })?;
+    compare_receipts(&live_head, &rec_head, Stage::FinalReadback, Some(round), Some(mode), "recovered receipt mismatch")?;
+    let (records_bytes, receipts_bytes, archive_bytes) = check_archive_files(dir, &rec_head, round, mode)?;
+    let tsv_receipt_rows_checked = check_blocks_and_tsv_receipts(
+        &recovered, target, blocks_dat, block_index, tsv, &rec_head, sync_out.raw_block_bytes, round, mode,
+    )?;
+    let (tip_row_checked, final_snapshot) = check_tip_and_commitments(
+        &recovered, target, blocks_dat, block_index, tsv, &rec_head, &live_snapshot, round, mode,
+    )?;
+    std::mem::drop(recovered);
+    let readback_end = read_clock(Stage::FinalReadback, round, mode, target_h)?;
+    let readback_nanos = elapsed_nanos(readback_start, readback_end, Stage::FinalReadback, round, mode, target_h)?;
+
+    let manifest_bytes_written = sync_out.publication_batches
+        .checked_mul(manifest::ROW_BYTES as u64)
+        .ok_or_else(|| BenchFailure::at_block(Stage::FinalReadback, Some(round), Some(mode), target_h, Error::Limit, "manifest byte count overflow"))?;
+
+    Ok(ModeResult {
+        mode,
+        batch_limit: match mode { Mode::Append => 1, Mode::Batched => config.batch() },
+        blocks: target.block_count(),
+        extension_batches: sync_out.extension_batches,
+        publication_batches: sync_out.publication_batches,
+        raw_block_bytes: sync_out.raw_block_bytes,
+        records_bytes,
+        receipts_bytes,
+        manifest_bytes_written,
+        archive_bytes,
+        tsv_receipt_rows_checked,
+        tip_row_checked,
+        sync_nanos: sync_out.sync_nanos,
+        recover_nanos,
+        readback_nanos,
+        head: live_head,
+        final_snapshot,
+    })
+}
+
+fn check_pair_consistency(
+    config: BenchConfig, round: u32, append: &ModeResult, batched: &ModeResult,
+) -> Result<(), BenchFailure> {
+    let target_h = config.height();
+    compare_receipts(&append.head, &batched.head, Stage::CrossCheck, Some(round), None, "batched vs append receipt mismatch")?;
+    compare_snapshots(&append.final_snapshot, &batched.final_snapshot, ReplayStage::VerifyState)
+        .map_err(|f| BenchFailure::from_replay(Stage::CrossCheck, Some(round), None, f))?;
+    let expected_append = config.append_publication_batches();
+    if append.publication_batches != expected_append {
+        return Err(BenchFailure::at_diff(
+            Stage::CrossCheck, Some(round), Some(Mode::Append), target_h, Field::Receipt,
+            FieldDiff::U64 { expected: expected_append, actual: append.publication_batches },
+            Error::Corrupt, "append publication batch count mismatch",
+        ));
+    }
+    let expected_batched = config.batched_publication_batches();
+    if batched.publication_batches != expected_batched {
+        return Err(BenchFailure::at_diff(
+            Stage::CrossCheck, Some(round), Some(Mode::Batched), target_h, Field::Receipt,
+            FieldDiff::U64 { expected: expected_batched, actual: batched.publication_batches },
+            Error::Corrupt, "batched publication batch count mismatch",
+        ));
+    }
+    if append.blocks != batched.blocks || append.raw_block_bytes != batched.raw_block_bytes
+        || append.records_bytes != batched.records_bytes || append.receipts_bytes != batched.receipts_bytes
+        || append.archive_bytes != batched.archive_bytes
+        || append.tsv_receipt_rows_checked != batched.tsv_receipt_rows_checked
+        || append.tip_row_checked != batched.tip_row_checked
+    {
+        return Err(BenchFailure::at_field(
+            Stage::CrossCheck, Some(round), None, Some(target_h), Field::BlockBytes,
+            Error::Corrupt, "batched and append byte or check totals disagreed",
+        ));
+    }
+    Ok(())
+}
+
+/// Run the paired commit benchmark from pre-indexed blocks and parsed reference TSV
+/// under a newly created disposable absolute parent directory.
+#[unconfined]
+pub fn benchmark_from_parts(
+    parent: RefPath<'_>, config: BenchConfig, blocks_dat: &[u8], block_index: &BlockIndex,
+    tsv: &StrictStateTable, blocks_sha256: [u8; 32], tsv_sha256: [u8; 32],
+) -> Result<BenchSummary, BenchFailure> {
+    let required = config.target().block_count();
+    if block_index.len() < required {
+        return Err(BenchFailure::at_diff(
+            Stage::BlocksFrame, None, None, config.height(), Field::Height,
+            FieldDiff::Usize { expected: required, actual: block_index.len() },
+            Error::Incomplete, "blocks.dat contained fewer blocks than requested height",
+        ));
+    }
+    create_fresh_parent(parent)?;
+
+    let mut rounds_out = Vec::new();
+    if rounds_out.try_reserve_exact(config.rounds() as usize).is_err() {
+        return Err(BenchFailure::at_stage(Stage::CrossCheck, Error::Temporary, "allocation failed for round results"));
+    }
+    let mut baseline_head: Option<Receipt> = None;
+    let mut baseline_snapshot: Option<ArchiveSnapshot> = None;
+
+    for round in 0u32..config.rounds() {
+        let plan = RoundPlan::for_round(round);
+        let first_mode = plan.first_mode();
+        let second_mode = plan.second_mode();
+
+        let first_dir = parent.join(child_dir_name(round, first_mode));
+        let first_res = run_single_mode(first_dir.as_path(), config, first_mode, blocks_dat, block_index, tsv, round)?;
+        let second_dir = parent.join(child_dir_name(round, second_mode));
+        let second_res = run_single_mode(second_dir.as_path(), config, second_mode, blocks_dat, block_index, tsv, round)?;
+
+        let (append, batched) = match first_mode {
+            Mode::Append => (first_res, second_res),
+            Mode::Batched => (second_res, first_res),
+        };
+        check_pair_consistency(config, round, &append, &batched)?;
+
+        match (baseline_head, baseline_snapshot) {
+            (Some(base_head), Some(base_snap)) => {
+                compare_receipts(&base_head, &append.head, Stage::CrossCheck, Some(round), None, "round vs baseline receipt mismatch")?;
+                compare_snapshots(&base_snap, &append.final_snapshot, ReplayStage::VerifyState)
+                    .map_err(|f| BenchFailure::from_replay(Stage::CrossCheck, Some(round), None, f))?;
+            }
+            _ => {
+                baseline_head = Some(append.head);
+                baseline_snapshot = Some(append.final_snapshot);
+            }
+        }
+        if rounds_out.try_push(RoundResult { round, first_mode, append, batched }).is_err() {
+            return Err(BenchFailure::at_stage(Stage::CrossCheck, Error::Temporary, "failed appending round result"));
+        }
+    }
+
+    let (Some(final_head), Some(final_snapshot)) = (baseline_head, baseline_snapshot) else {
+        return Err(BenchFailure::at_stage(Stage::CrossCheck, Error::Corrupt, "benchmark completed with zero rounds"));
+    };
+    Ok(BenchSummary { config, blocks_sha256, tsv_sha256, rounds: rounds_out, final_head, final_snapshot })
+}
+
+/// Full pinned benchmark entry point: verifies exact concatenated sizes and
+/// SHA-256 digests of `blocks.dat` + `strict-state.tsv` via `//chainreplay`
+/// public APIs before creating `parent` or opening any archive.
+#[unconfined]
+pub fn benchmark_pinned_corpus(
+    parent: RefPath<'_>, config: BenchConfig, stdin_bytes: &[u8],
+) -> Result<BenchSummary, BenchFailure> {
+    let slices = verify_corpus_bytes(stdin_bytes)
+        .map_err(|f| BenchFailure::from_replay(Stage::CorpusIdentity, None, None, f))?;
+    let block_index = index_blocks_dat(slices.blocks_dat, CORPUS_BLOCK_COUNT)
+        .map_err(|f| BenchFailure::from_replay(Stage::BlocksFrame, None, None, f))?;
+    let tsv = parse_strict_state_tsv(slices.tsv_text, true)
+        .map_err(|f| BenchFailure::from_replay(Stage::TsvParse, None, None, f))?;
+    benchmark_from_parts(
+        parent, config, slices.blocks_dat, &block_index, &tsv, slices.blocks_sha256, slices.tsv_sha256,
+    )
+}

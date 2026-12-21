@@ -1,0 +1,2371 @@
+//! Workload builders and concurrent pure-Rattle TCP execution for three
+//! independent indexer-shaped client streams:
+//! - Stream 0: mixed height, header, decoded-block (v1/v2) batches up to 100 items
+//!   plus snapshot metadata (`getblockchaininfo`, `getnetworkinfo`, `listfluxnodes`).
+//! - Stream 1: independent raw-block (`getblock` verbosity 0) batches of 15 items
+//!   plus live two-step `getrawtransaction` -> `getblockhash` + raw fallback.
+//! - Stream 2: explicitly disabled optional mempool paths, non-ASCII/filter/IP
+//!   and HTTP auth/framing/envelope error probes interleaved with valid reads.
+
+use crate::client::{
+    ClientTimeouts, SYNTHETIC_AUTH, SYNTHETIC_WRONG_AUTH, build_custom_request,
+    build_post_request, exchange_http,
+};
+use crate::verify::{
+    check_block_count_reply, check_block_v1_reply, check_block_v2_reply, check_chain_info_reply,
+    check_error_reply, check_fluxnodes_reply, check_hash_reply, check_header_json_reply,
+    check_network_info_reply, check_raw_block_reply, check_raw_header_reply,
+    compute_expected_block_pools, direct_explorer_reply, extract_ok_string,
+    extract_tx_from_raw_block, verify_ordered_id_markers, verify_single_vs_batch,
+};
+use crate::{
+    ErrorPolicySummary, FallbackSummary, HarnessConfig, HeightRange, MAX_MIXED_BATCH_ITEMS,
+    MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BODY_BYTES, RETAINED_ORACLE_BYTES_CAP, SnapshotAnchor,
+    StreamSummary, copy_bytes, push_byte, push_bytes, push_display_hash, push_i64_decimal,
+    push_u64_decimal, sanitize_harness_outcome,
+};
+use archive::Archive;
+use digest::Sha256;
+use http::{ContentType, Status};
+use outcome::Error;
+use std::net::SocketAddr;
+use std::time::Instant;
+
+/// One planned HTTP/1.1 loopback exchange with direct-oracle expectations.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct PlannedExchange {
+    pub wire_req: Vec<u8>,
+    pub expected_status: Status,
+    pub expected_content_type: ContentType,
+    pub rpc_items: usize,
+    pub is_batch: bool,
+    pub expected_ids: Vec<Vec<u8>>,
+    pub expected_body_len: Option<usize>,
+    pub expected_body_sha256: Option<[u8; 32]>,
+    pub retained_expected_body: Option<Vec<u8>>,
+}
+
+/// Target transaction verified live via the two-step `getblockhash` + raw fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FallbackTarget {
+    pub height: u32,
+    pub block_hash: [u8; 32],
+    pub txid: [u8; 32],
+    pub is_non_coinbase: bool,
+}
+
+/// Planned fallback flow executed live inside Stream 1.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct FallbackPlan {
+    pub unavailable_single: PlannedExchange,
+    pub unavailable_batch: PlannedExchange,
+    pub targets: Vec<FallbackTarget>,
+}
+
+/// Live client-side observation collected from the two-step TCP fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FallbackObservation {
+    pub height: u32,
+    pub wire_block_hash: [u8; 32],
+    pub raw_block_len: usize,
+    pub raw_block_sha256: [u8; 32],
+    pub txid: [u8; 32],
+    pub tx_len: usize,
+    pub tx_sha256: [u8; 32],
+    pub is_non_coinbase: bool,
+}
+
+/// All three pre-verified client stream plans ready for concurrent `std::thread::join`.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub(crate) struct BuiltStreams {
+    pub stream0: Vec<PlannedExchange>,
+    pub stream1: Vec<PlannedExchange>,
+    pub stream2: Vec<PlannedExchange>,
+    pub fallback_plan: FallbackPlan,
+    pub total_connections: usize,
+    pub total_supply: i64,
+    pub max_mixed_batch_seen: usize,
+    pub max_raw_batch_seen: usize,
+    pub error_policy: ErrorPolicySummary,
+}
+
+// ---- Request JSON builders
+
+pub(crate) fn build_single_request(
+    id_raw: &[u8],
+    method: &[u8],
+    params_json: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut req = Vec::new();
+    push_bytes(&mut req, b"{\"jsonrpc\":\"2.0\",\"id\":".as_slice())?;
+    push_bytes(&mut req, id_raw)?;
+    push_bytes(&mut req, b",\"method\":\"".as_slice())?;
+    push_bytes(&mut req, method)?;
+    push_bytes(&mut req, b"\",\"params\":".as_slice())?;
+    push_bytes(&mut req, params_json)?;
+    push_byte(&mut req, b'}')?;
+    if req.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(req)
+}
+
+pub(crate) fn build_batch_request(singles: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if singles.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if singles.len() > MAX_MIXED_BATCH_ITEMS {
+        return Err(Error::Limit);
+    }
+    let mut out = Vec::new();
+    push_byte(&mut out, b'[')?;
+    for idx in 0usize..singles.len() {
+        if idx > 0 {
+            push_byte(&mut out, b',')?;
+        }
+        let item = singles.get(idx).ok_or(Error::Corrupt)?;
+        push_bytes(&mut out, item.as_slice())?;
+        if out.len() >= MAX_REQUEST_BODY_BYTES {
+            return Err(Error::Limit);
+        }
+    }
+    push_byte(&mut out, b']')?;
+    if out.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+fn make_string_id(prefix: &[u8], seq: usize) -> Result<Vec<u8>, Error> {
+    let mut id = Vec::new();
+    push_byte(&mut id, b'"')?;
+    push_bytes(&mut id, prefix)?;
+    push_byte(&mut id, b'-')?;
+    push_u64_decimal(&mut id, seq as u64)?;
+    push_byte(&mut id, b'"')?;
+    Ok(id)
+}
+
+fn make_int_id(value: i64) -> Result<Vec<u8>, Error> {
+    let mut id = Vec::new();
+    push_i64_decimal(&mut id, value)?;
+    Ok(id)
+}
+
+fn build_height_param(height: u32) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    push_u64_decimal(&mut p, height as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+fn build_height_verbosity_param(height: u32, verbosity: u8) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    push_u64_decimal(&mut p, height as u64)?;
+    push_byte(&mut p, b',')?;
+    push_u64_decimal(&mut p, verbosity as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+fn build_str_height_bool_param(height: u32, verbose: bool) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_u64_decimal(&mut p, height as u64)?;
+    if verbose {
+        push_bytes(&mut p, b"\",true]".as_slice())?;
+    } else {
+        push_bytes(&mut p, b"\",false]".as_slice())?;
+    }
+    Ok(p)
+}
+
+fn build_hash_bool_param(wire_hash: &[u8; 32], verbose: bool) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_display_hash(&mut p, wire_hash)?;
+    if verbose {
+        push_bytes(&mut p, b"\",true]".as_slice())?;
+    } else {
+        push_bytes(&mut p, b"\",false]".as_slice())?;
+    }
+    Ok(p)
+}
+
+fn build_hash_verbosity_param(wire_hash: &[u8; 32], verbosity: u8) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_display_hash(&mut p, wire_hash)?;
+    push_bytes(&mut p, b"\",".as_slice())?;
+    push_u64_decimal(&mut p, verbosity as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+fn build_single_hash_param(wire_hash: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_display_hash(&mut p, wire_hash)?;
+    push_bytes(&mut p, b"\"]".as_slice())?;
+    Ok(p)
+}
+
+fn build_oob_height_param(tip_height: u32) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    match tip_height.checked_add(1) {
+        Some(next) => push_u64_decimal(&mut p, next as u64)?,
+        None => push_bytes(&mut p, b"4294967296".as_slice())?,
+    }
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+#[unconfined]
+fn find_absent_hash(store: &Archive, seed: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let mut cand = *seed;
+    cand[0] = cand[0] ^ 0x01;
+    cand[31] = cand[31] ^ 0x80;
+    for _ in 0usize..1_024 {
+        if store
+            .height_of(&cand)
+            .map_err(sanitize_harness_outcome)?
+            .is_none()
+        {
+            return Ok(cand);
+        }
+        cand[0] = cand[0].wrapping_add(1);
+        cand[1] = cand[1].wrapping_add(3);
+    }
+    Err(Error::Corrupt)
+}
+
+fn maybe_retain_body(body: Vec<u8>, retained_total: &mut usize) -> Option<Vec<u8>> {
+    if let Some(next) = retained_total.checked_add(body.len()) {
+        if next <= RETAINED_ORACLE_BYTES_CAP {
+            *retained_total = next;
+            return Some(body);
+        }
+    }
+    None
+}
+
+fn make_rpc_exchange(
+    port: u16,
+    req_body: &[u8],
+    expected_status: Status,
+    rpc_items: usize,
+    is_batch: bool,
+    expected_ids: Vec<Vec<u8>>,
+    direct_reply: Vec<u8>,
+    retained_total: &mut usize,
+) -> Result<PlannedExchange, Error> {
+    if rpcserve::status_for_reply_body(direct_reply.as_slice()) != expected_status {
+        return Err(Error::Corrupt);
+    }
+    let wire_req = build_post_request(
+        port,
+        Some(SYNTHETIC_AUTH.as_bytes()),
+        Some(b"application/json".as_slice()),
+        req_body,
+    )?;
+    let expected_body_len = direct_reply.len();
+    let expected_body_sha256 = digest::sha256(direct_reply.as_slice());
+    let retained_expected_body = maybe_retain_body(direct_reply, retained_total);
+    Ok(PlannedExchange {
+        wire_req,
+        expected_status,
+        expected_content_type: ContentType::ApplicationJson,
+        rpc_items,
+        is_batch,
+        expected_ids,
+        expected_body_len: Some(expected_body_len),
+        expected_body_sha256: Some(expected_body_sha256),
+        retained_expected_body,
+    })
+}
+
+fn make_http_rejection_exchange(
+    wire_req: Vec<u8>,
+    expected_status: Status,
+) -> PlannedExchange {
+    PlannedExchange {
+        wire_req,
+        expected_status,
+        expected_content_type: ContentType::TextPlain,
+        rpc_items: 0,
+        is_batch: false,
+        expected_ids: Vec::new(),
+        expected_body_len: None,
+        expected_body_sha256: None,
+        retained_expected_body: None,
+    }
+}
+
+fn push_exchange(out: &mut Vec<PlannedExchange>, ex: PlannedExchange) -> Result<(), Error> {
+    if out.try_push(ex).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn push_pair(
+    singles: &mut Vec<Vec<u8>>,
+    ids: &mut Vec<Vec<u8>>,
+    id_raw: Vec<u8>,
+    req: Vec<u8>,
+) -> Result<(), Error> {
+    if singles.try_push(req).is_err() || ids.try_push(id_raw).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+// ---- Stream 0 builder: snapshot metadata + mixed height/header/decoded-block batches (up to 100)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedItemKind {
+    BlockHash,
+    HeaderRaw,
+    HeaderJson,
+    BlockV1,
+    BlockV2,
+}
+
+#[derive(Clone, Copy)]
+struct MixedItemMeta {
+    height: u32,
+    kind: MixedItemKind,
+}
+
+#[unconfined]
+fn build_stream0(
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    range: HeightRange,
+    config: HarnessConfig,
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(Vec<PlannedExchange>, i64, usize), Error> {
+    let mut exchanges: Vec<PlannedExchange> = Vec::new();
+    let mut max_batch_seen: usize = 0;
+
+    // 1. Snapshot metadata batch (diverse IDs: string, 0, negative, null, escaped string).
+    let mut meta_singles: Vec<Vec<u8>> = Vec::new();
+    let mut meta_ids: Vec<Vec<u8>> = Vec::new();
+
+    let id0 = copy_bytes(b"\"s0-info\"".as_slice())?;
+    let r0 = build_single_request(id0.as_slice(), b"getblockchaininfo".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id0, r0)?;
+
+    let id1 = copy_bytes(b"0".as_slice())?;
+    let r1 = build_single_request(id1.as_slice(), b"getblockcount".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id1, r1)?;
+
+    let id2 = copy_bytes(b"-7".as_slice())?;
+    let r2 = build_single_request(id2.as_slice(), b"getbestblockhash".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id2, r2)?;
+
+    let id3 = copy_bytes(b"\"s0-net\"".as_slice())?;
+    let r3 = build_single_request(id3.as_slice(), b"getnetworkinfo".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id3, r3)?;
+
+    let id4 = copy_bytes(b"null".as_slice())?;
+    let r4 = build_single_request(id4.as_slice(), b"listfluxnodes".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id4, r4)?;
+
+    let id5 = copy_bytes(b"\"s0\\\"fn\\\\n\"".as_slice())?;
+    let r5 = build_single_request(id5.as_slice(), b"listfluxnodes".as_slice(), b"[null]".as_slice())?;
+    push_pair(&mut meta_singles, &mut meta_ids, id5, r5)?;
+
+    let id6 = copy_bytes(b"42".as_slice())?;
+    let r6 = build_single_request(
+        id6.as_slice(),
+        b"listfluxnodes".as_slice(),
+        b"[\"CUMULUS\"]".as_slice(),
+    )?;
+    push_pair(&mut meta_singles, &mut meta_ids, id6, r6)?;
+
+    let meta_batch = build_batch_request(meta_singles.as_slice())?;
+    let (meta_replies, _, meta_batch_reply) = verify_single_vs_batch(
+        store,
+        meta_singles.as_slice(),
+        meta_batch.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+
+    let total_supply = check_chain_info_reply(
+        meta_replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        anchor,
+    )?;
+    check_block_count_reply(
+        meta_replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        anchor.head.height,
+    )?;
+    check_hash_reply(
+        meta_replies.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        &anchor.head.tip,
+    )?;
+    check_network_info_reply(
+        meta_replies.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+    check_fluxnodes_reply(
+        meta_replies.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+    check_fluxnodes_reply(
+        meta_replies.as_slice().get(5).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(5).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+    check_fluxnodes_reply(
+        meta_replies.as_slice().get(6).ok_or(Error::Corrupt)?.as_slice(),
+        meta_ids.as_slice().get(6).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+
+    if meta_singles.len() > max_batch_seen {
+        max_batch_seen = meta_singles.len();
+    }
+    let meta_ex = make_rpc_exchange(
+        port,
+        meta_batch.as_slice(),
+        Status::HttpOk,
+        meta_singles.len(),
+        true,
+        meta_ids,
+        meta_batch_reply,
+        retained_total,
+    )?;
+    push_exchange(&mut exchanges, meta_ex)?;
+
+    // 2. Mixed height, header, and decoded-block (v1/v2) batches up to `mixed_batch_cap` (100).
+    // Each height produces 4 mixed calls (25 heights = 100 items per batch).
+    // On short ranges (< 25 blocks, e.g. genesis+1), cycle valid heights to still hit a full
+    // `mixed_batch_cap`-item mixed batch over live loopback TCP.
+    let cap = config.mixed_batch_cap();
+    let heights_per_batch = if cap >= 4 { cap / 4 } else { 1usize };
+    let total_slots = if range.len() >= heights_per_batch {
+        range.len()
+    } else {
+        heights_per_batch
+    };
+
+    let mut slot: usize = 0;
+    let mut seq: usize = 0;
+    while slot < total_slots {
+        let mut chunk_singles: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_ids: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_meta: Vec<MixedItemMeta> = Vec::new();
+
+        while slot < total_slots {
+            let room = cap.checked_sub(chunk_singles.len()).ok_or(Error::Corrupt)?;
+            if room == 0 || (cap >= 4 && room < 4) {
+                break;
+            }
+            let off = slot % range.len();
+            let off_u32 = u32::try_from(off).map_err(|_| Error::Limit)?;
+            let height = range.start().checked_add(off_u32).ok_or(Error::Limit)?;
+            let row = store.at_height(height).map_err(sanitize_harness_outcome)?;
+            if row.height != height {
+                return Err(Error::Corrupt);
+            }
+
+            // Call A: getblockhash(height)
+            let id_bh = make_string_id(b"s0-bh".as_slice(), seq)?;
+            let p_bh = build_height_param(height)?;
+            let req_bh = build_single_request(id_bh.as_slice(), b"getblockhash".as_slice(), p_bh.as_slice())?;
+            push_pair(&mut chunk_singles, &mut chunk_ids, id_bh, req_bh)?;
+            if chunk_meta
+                .try_push(MixedItemMeta {
+                    height,
+                    kind: MixedItemKind::BlockHash,
+                })
+                .is_err()
+            {
+                return Err(Error::Temporary);
+            }
+            seq = seq.checked_add(1).ok_or(Error::Limit)?;
+
+            if chunk_singles.len() < cap {
+                // Call B: getblockheader(hash, verbose) alternating decoded and raw hex
+                let raw_hdr = slot % 5 == 0;
+                let seq_i64 = i64::try_from(seq).map_err(|_| Error::Limit)?;
+                let id_hdr = make_int_id(10_000i64.checked_add(seq_i64).ok_or(Error::Limit)?)?;
+                let p_hdr = build_hash_bool_param(&row.tip, !raw_hdr)?;
+                let req_hdr = build_single_request(
+                    id_hdr.as_slice(),
+                    b"getblockheader".as_slice(),
+                    p_hdr.as_slice(),
+                )?;
+                push_pair(&mut chunk_singles, &mut chunk_ids, id_hdr, req_hdr)?;
+                let kind = if raw_hdr {
+                    MixedItemKind::HeaderRaw
+                } else {
+                    MixedItemKind::HeaderJson
+                };
+                if chunk_meta.try_push(MixedItemMeta { height, kind }).is_err() {
+                    return Err(Error::Temporary);
+                }
+                seq = seq.checked_add(1).ok_or(Error::Limit)?;
+            }
+
+            if chunk_singles.len() < cap {
+                // Call C: getblock verbosity 1 (alternating 64-hex hash + 1 and string height + true)
+                let id_v1 = make_string_id(b"s0-v1".as_slice(), seq)?;
+                let p_v1 = if slot % 2 == 0 {
+                    build_hash_verbosity_param(&row.tip, 1)?
+                } else {
+                    build_str_height_bool_param(height, true)?
+                };
+                let req_v1 =
+                    build_single_request(id_v1.as_slice(), b"getblock".as_slice(), p_v1.as_slice())?;
+                push_pair(&mut chunk_singles, &mut chunk_ids, id_v1, req_v1)?;
+                if chunk_meta
+                    .try_push(MixedItemMeta {
+                        height,
+                        kind: MixedItemKind::BlockV1,
+                    })
+                    .is_err()
+                {
+                    return Err(Error::Temporary);
+                }
+                seq = seq.checked_add(1).ok_or(Error::Limit)?;
+            }
+
+            if chunk_singles.len() < cap {
+                // Call D: getblock verbosity 2 (alternating integer height and 64-hex hash)
+                let seq_i64 = i64::try_from(seq).map_err(|_| Error::Limit)?;
+                let id_v2 = make_int_id(20_000i64.checked_add(seq_i64).ok_or(Error::Limit)?)?;
+                let p_v2 = if slot % 2 == 0 {
+                    build_height_verbosity_param(height, 2)?
+                } else {
+                    build_hash_verbosity_param(&row.tip, 2)?
+                };
+                let req_v2 =
+                    build_single_request(id_v2.as_slice(), b"getblock".as_slice(), p_v2.as_slice())?;
+                push_pair(&mut chunk_singles, &mut chunk_ids, id_v2, req_v2)?;
+                if chunk_meta
+                    .try_push(MixedItemMeta {
+                        height,
+                        kind: MixedItemKind::BlockV2,
+                    })
+                    .is_err()
+                {
+                    return Err(Error::Temporary);
+                }
+                seq = seq.checked_add(1).ok_or(Error::Limit)?;
+            }
+
+            slot = slot.checked_add(1).ok_or(Error::Limit)?;
+        }
+
+        let batch_req = build_batch_request(chunk_singles.as_slice())?;
+        let (single_replies, _, batch_reply) = verify_single_vs_batch(
+            store,
+            chunk_singles.as_slice(),
+            batch_req.as_slice(),
+            MAX_RESPONSE_BODY_BYTES,
+        )?;
+
+        // Independently verify every item against `&store` receipts, disk bytes, and pools.
+        for j in 0usize..chunk_meta.len() {
+            let meta = *chunk_meta.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let reply = single_replies.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let id_raw = chunk_ids.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let receipt = store
+                .at_height(meta.height)
+                .map_err(sanitize_harness_outcome)?;
+            if receipt.height != meta.height {
+                return Err(Error::Corrupt);
+            }
+            match meta.kind {
+                MixedItemKind::BlockHash => {
+                    check_hash_reply(reply.as_slice(), id_raw.as_slice(), &receipt.tip)?;
+                }
+                MixedItemKind::HeaderRaw => {
+                    let disk_raw = store
+                        .read_block(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    check_raw_header_reply(
+                        reply.as_slice(),
+                        id_raw.as_slice(),
+                        disk_raw.as_slice(),
+                        &receipt,
+                    )?;
+                }
+                MixedItemKind::HeaderJson => {
+                    let disk_raw = store
+                        .read_block(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    let view = block::decode(disk_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+                    let next_hash = if meta.height < anchor.head.height {
+                        let next_h = meta.height.checked_add(1).ok_or(Error::Corrupt)?;
+                        Some(
+                            store
+                                .at_height(next_h)
+                                .map_err(sanitize_harness_outcome)?
+                                .tip,
+                        )
+                    } else {
+                        None
+                    };
+                    let median = store
+                        .median_time(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    check_header_json_reply(
+                        reply.as_slice(),
+                        id_raw.as_slice(),
+                        meta.height,
+                        anchor.head.height,
+                        &view,
+                        &receipt,
+                        next_hash,
+                        median,
+                    )?;
+                }
+                MixedItemKind::BlockV1 => {
+                    let disk_raw = store
+                        .read_block(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    let view = block::decode(disk_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+                    let next_hash = if meta.height < anchor.head.height {
+                        let next_h = meta.height.checked_add(1).ok_or(Error::Corrupt)?;
+                        Some(
+                            store
+                                .at_height(next_h)
+                                .map_err(sanitize_harness_outcome)?
+                                .tip,
+                        )
+                    } else {
+                        None
+                    };
+                    let median = store
+                        .median_time(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    let pools = compute_expected_block_pools(store, anchor, meta.height, &view)?;
+                    check_block_v1_reply(
+                        reply.as_slice(),
+                        id_raw.as_slice(),
+                        meta.height,
+                        anchor.head.height,
+                        &view,
+                        &receipt,
+                        next_hash,
+                        median,
+                        &pools,
+                    )?;
+                }
+                MixedItemKind::BlockV2 => {
+                    let disk_raw = store
+                        .read_block(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    let view = block::decode(disk_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+                    let next_hash = if meta.height < anchor.head.height {
+                        let next_h = meta.height.checked_add(1).ok_or(Error::Corrupt)?;
+                        Some(
+                            store
+                                .at_height(next_h)
+                                .map_err(sanitize_harness_outcome)?
+                                .tip,
+                        )
+                    } else {
+                        None
+                    };
+                    let median = store
+                        .median_time(meta.height)
+                        .map_err(sanitize_harness_outcome)?;
+                    let pools = compute_expected_block_pools(store, anchor, meta.height, &view)?;
+                    check_block_v2_reply(
+                        reply.as_slice(),
+                        id_raw.as_slice(),
+                        meta.height,
+                        anchor.head.height,
+                        &view,
+                        &receipt,
+                        next_hash,
+                        median,
+                        &pools,
+                    )?;
+                }
+            }
+        }
+
+        if chunk_singles.len() > max_batch_seen {
+            max_batch_seen = chunk_singles.len();
+        }
+        let ex = make_rpc_exchange(
+            port,
+            batch_req.as_slice(),
+            Status::HttpOk,
+            chunk_singles.len(),
+            true,
+            chunk_ids,
+            batch_reply,
+            retained_total,
+        )?;
+        push_exchange(&mut exchanges, ex)?;
+    }
+
+    Ok((exchanges, total_supply, max_batch_seen))
+}
+
+// ---- Stream 1 builder: independent raw-block batches of 15 + live fallback plan
+
+#[unconfined]
+fn build_stream1_and_fallback(
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    range: HeightRange,
+    config: HarnessConfig,
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(Vec<PlannedExchange>, FallbackPlan, usize), Error> {
+    let mut exchanges: Vec<PlannedExchange> = Vec::new();
+    let mut max_raw_seen: usize = 0;
+
+    let raw_cap = config.raw_batch_cap();
+    let total_slots = if range.len() >= raw_cap {
+        range.len()
+    } else {
+        raw_cap
+    };
+
+    let mut non_coinbase_target: Option<FallbackTarget> = None;
+
+    let mut slot: usize = 0;
+    while slot < total_slots {
+        let mut chunk_singles: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_ids: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_heights: Vec<u32> = Vec::new();
+
+        while slot < total_slots && chunk_singles.len() < raw_cap {
+            let off = slot % range.len();
+            let off_u32 = u32::try_from(off).map_err(|_| Error::Limit)?;
+            let height = range.start().checked_add(off_u32).ok_or(Error::Limit)?;
+            let row = store.at_height(height).map_err(sanitize_harness_outcome)?;
+            if row.height != height {
+                return Err(Error::Corrupt);
+            }
+
+            let id = if slot % 2 == 0 {
+                make_string_id(b"s1-raw".as_slice(), slot)?
+            } else {
+                let slot_i64 = i64::try_from(slot).map_err(|_| Error::Limit)?;
+                make_int_id(30_000i64.checked_add(slot_i64).ok_or(Error::Limit)?)?
+            };
+            let params = if slot % 3 == 0 {
+                build_height_verbosity_param(height, 0)?
+            } else if slot % 3 == 1 {
+                build_hash_verbosity_param(&row.tip, 0)?
+            } else {
+                build_str_height_bool_param(height, false)?
+            };
+            let req = build_single_request(id.as_slice(), b"getblock".as_slice(), params.as_slice())?;
+            push_pair(&mut chunk_singles, &mut chunk_ids, id, req)?;
+            if chunk_heights.try_push(height).is_err() {
+                return Err(Error::Temporary);
+            }
+            slot = slot.checked_add(1).ok_or(Error::Limit)?;
+        }
+
+        let batch_req = build_batch_request(chunk_singles.as_slice())?;
+        let (single_replies, _, batch_reply) = verify_single_vs_batch(
+            store,
+            chunk_singles.as_slice(),
+            batch_req.as_slice(),
+            MAX_RESPONSE_BODY_BYTES,
+        )?;
+
+        for j in 0usize..chunk_heights.len() {
+            let height = *chunk_heights.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let reply = single_replies.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let id_raw = chunk_ids.as_slice().get(j).ok_or(Error::Corrupt)?;
+            let receipt = store.at_height(height).map_err(sanitize_harness_outcome)?;
+            let disk_raw = store.read_block(height).map_err(sanitize_harness_outcome)?;
+            check_raw_block_reply(
+                reply.as_slice(),
+                id_raw.as_slice(),
+                disk_raw.as_slice(),
+                &receipt,
+            )?;
+
+            if non_coinbase_target.is_none() {
+                let view = block::decode(disk_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+                if let Some(tx1) = view.transactions().get(1) {
+                    non_coinbase_target = Some(FallbackTarget {
+                        height,
+                        block_hash: receipt.tip,
+                        txid: tx1.id,
+                        is_non_coinbase: true,
+                    });
+                }
+            }
+        }
+
+        if chunk_singles.len() > max_raw_seen {
+            max_raw_seen = chunk_singles.len();
+        }
+        let ex = make_rpc_exchange(
+            port,
+            batch_req.as_slice(),
+            Status::HttpOk,
+            chunk_singles.len(),
+            true,
+            chunk_ids,
+            batch_reply,
+            retained_total,
+        )?;
+        push_exchange(&mut exchanges, ex)?;
+    }
+
+    // Build live fallback targets: end height coinbase, plus either first non-coinbase tx
+    // in `[start, end]` (e.g. height 110 JoinSplit tx) or `start` height coinbase.
+    let mut targets: Vec<FallbackTarget> = Vec::new();
+    let end_receipt = store
+        .at_height(range.end())
+        .map_err(sanitize_harness_outcome)?;
+    let end_raw = store
+        .read_block(range.end())
+        .map_err(sanitize_harness_outcome)?;
+    let end_view = block::decode(end_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+    let end_cb = end_view.transactions().first().ok_or(Error::Corrupt)?;
+    let primary_target = FallbackTarget {
+        height: range.end(),
+        block_hash: end_receipt.tip,
+        txid: end_cb.id,
+        is_non_coinbase: false,
+    };
+    if targets.try_push(primary_target).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    if let Some(nc_target) = non_coinbase_target {
+        if targets.try_push(nc_target).is_err() {
+            return Err(Error::Temporary);
+        }
+    } else if range.start() < range.end() {
+        let start_receipt = store
+            .at_height(range.start())
+            .map_err(sanitize_harness_outcome)?;
+        let start_raw = store
+            .read_block(range.start())
+            .map_err(sanitize_harness_outcome)?;
+        let start_view = block::decode(start_raw.as_slice()).map_err(sanitize_harness_outcome)?;
+        let start_cb = start_view.transactions().first().ok_or(Error::Corrupt)?;
+        let start_target = FallbackTarget {
+            height: range.start(),
+            block_hash: start_receipt.tip,
+            txid: start_cb.id,
+            is_non_coinbase: false,
+        };
+        if targets.try_push(start_target).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    // Build and pre-verify the two `getrawtransaction` unavailability probes
+    // (single -> HTTP 404 + -32601; batched -> HTTP 200 with sibling success + -32601).
+    let probe_txid = match non_coinbase_target {
+        Some(t) => t.txid,
+        None => primary_target.txid,
+    };
+    let mut tx_params = Vec::new();
+    push_bytes(&mut tx_params, b"[\"".as_slice())?;
+    push_display_hash(&mut tx_params, &probe_txid)?;
+    push_bytes(&mut tx_params, b"\",1]".as_slice())?;
+
+    let unavail_id = copy_bytes(b"\"fb-getrawtx-single\"".as_slice())?;
+    let unavail_req = build_single_request(
+        unavail_id.as_slice(),
+        b"getrawtransaction".as_slice(),
+        tx_params.as_slice(),
+    )?;
+    let unavail_reply = direct_explorer_reply(store, unavail_req.as_slice())?;
+    check_error_reply(
+        unavail_reply.as_slice(),
+        unavail_id.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    let mut unavail_ids = Vec::new();
+    if unavail_ids.try_push(unavail_id).is_err() {
+        return Err(Error::Temporary);
+    }
+    let unavailable_single = make_rpc_exchange(
+        port,
+        unavail_req.as_slice(),
+        Status::NotFound,
+        1,
+        false,
+        unavail_ids,
+        unavail_reply,
+        retained_total,
+    )?;
+
+    let mut fb_batch_singles: Vec<Vec<u8>> = Vec::new();
+    let mut fb_batch_ids: Vec<Vec<u8>> = Vec::new();
+    let b_id0 = copy_bytes(b"\"fb-cnt\"".as_slice())?;
+    let b_r0 = build_single_request(b_id0.as_slice(), b"getblockcount".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut fb_batch_singles, &mut fb_batch_ids, b_id0, b_r0)?;
+
+    let b_id1 = copy_bytes(b"\"fb-getrawtx-batch\"".as_slice())?;
+    let b_r1 = build_single_request(
+        b_id1.as_slice(),
+        b"getrawtransaction".as_slice(),
+        tx_params.as_slice(),
+    )?;
+    push_pair(&mut fb_batch_singles, &mut fb_batch_ids, b_id1, b_r1)?;
+
+    let fb_batch_req = build_batch_request(fb_batch_singles.as_slice())?;
+    let (fb_batch_replies, _, fb_batch_reply) = verify_single_vs_batch(
+        store,
+        fb_batch_singles.as_slice(),
+        fb_batch_req.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    check_block_count_reply(
+        fb_batch_replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        fb_batch_ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        anchor.head.height,
+    )?;
+    check_error_reply(
+        fb_batch_replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        fb_batch_ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    let unavailable_batch = make_rpc_exchange(
+        port,
+        fb_batch_req.as_slice(),
+        Status::HttpOk,
+        fb_batch_singles.len(),
+        true,
+        fb_batch_ids,
+        fb_batch_reply,
+        retained_total,
+    )?;
+
+    let fallback_plan = FallbackPlan {
+        unavailable_single,
+        unavailable_batch,
+        targets,
+    };
+
+    Ok((exchanges, fallback_plan, max_raw_seen))
+}
+
+// ---- Stream 2 builder: disabled mempool, non-ASCII, filter, IP/Host, auth, envelope + valid reads
+
+#[unconfined]
+fn add_valid_interleave_probe(
+    exchanges: &mut Vec<PlannedExchange>,
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    height: u32,
+    tag: &[u8],
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(), Error> {
+    let mut singles: Vec<Vec<u8>> = Vec::new();
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+
+    let id0 = make_string_id(tag, 0)?;
+    let r0 = build_single_request(id0.as_slice(), b"getblockcount".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut singles, &mut ids, id0, r0)?;
+
+    let id1 = make_string_id(tag, 1)?;
+    let p1 = build_height_param(height)?;
+    let r1 = build_single_request(id1.as_slice(), b"getblockhash".as_slice(), p1.as_slice())?;
+    push_pair(&mut singles, &mut ids, id1, r1)?;
+
+    let batch_req = build_batch_request(singles.as_slice())?;
+    let (replies, _, batch_reply) = verify_single_vs_batch(
+        store,
+        singles.as_slice(),
+        batch_req.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    check_block_count_reply(
+        replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        anchor.head.height,
+    )?;
+    let row = store.at_height(height).map_err(sanitize_harness_outcome)?;
+    check_hash_reply(
+        replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        &row.tip,
+    )?;
+
+    let ex = make_rpc_exchange(
+        port,
+        batch_req.as_slice(),
+        Status::HttpOk,
+        singles.len(),
+        true,
+        ids,
+        batch_reply,
+        retained_total,
+    )?;
+    push_exchange(exchanges, ex)
+}
+
+#[unconfined]
+fn add_unsupported_single(
+    exchanges: &mut Vec<PlannedExchange>,
+    store: &Archive,
+    id_lit: &[u8],
+    method: &[u8],
+    params_json: &[u8],
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(), Error> {
+    let id = copy_bytes(id_lit)?;
+    let req = build_single_request(id.as_slice(), method, params_json)?;
+    let reply = direct_explorer_reply(store, req.as_slice())?;
+    check_error_reply(
+        reply.as_slice(),
+        id.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    let mut ids = Vec::new();
+    if ids.try_push(id).is_err() {
+        return Err(Error::Temporary);
+    }
+    let ex = make_rpc_exchange(
+        port,
+        req.as_slice(),
+        Status::NotFound,
+        1,
+        false,
+        ids,
+        reply,
+        retained_total,
+    )?;
+    push_exchange(exchanges, ex)
+}
+
+#[unconfined]
+fn add_top_level_rpc_error(
+    exchanges: &mut Vec<PlannedExchange>,
+    store: &Archive,
+    req_body: &[u8],
+    expected_status: Status,
+    expected_code: i32,
+    expected_msg_substr: &[u8],
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(), Error> {
+    let reply = direct_explorer_reply(store, req_body)?;
+    check_error_reply(
+        reply.as_slice(),
+        b"null".as_slice(),
+        expected_code,
+        expected_msg_substr,
+    )?;
+    let mut ids = Vec::new();
+    if ids.try_push(copy_bytes(b"null".as_slice())?).is_err() {
+        return Err(Error::Temporary);
+    }
+    let ex = make_rpc_exchange(
+        port,
+        req_body,
+        expected_status,
+        1,
+        false,
+        ids,
+        reply,
+        retained_total,
+    )?;
+    push_exchange(exchanges, ex)
+}
+
+fn host_with_port(prefix: &[u8], port: u16) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    push_bytes(&mut out, prefix)?;
+    push_u64_decimal(&mut out, port as u64)?;
+    Ok(out)
+}
+
+#[unconfined]
+fn build_stream2(
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    range: HeightRange,
+    port: u16,
+    retained_total: &mut usize,
+) -> Result<(Vec<PlannedExchange>, ErrorPolicySummary), Error> {
+    let mut exchanges: Vec<PlannedExchange> = Vec::new();
+    let mut mempool_disabled_checks: usize = 0;
+    let mut non_ascii_checks: usize = 0;
+    let mut filter_checks: usize = 0;
+    let mut ip_host_checks: usize = 0;
+    let mut auth_framing_checks: usize = 0;
+    let mut rpc_envelope_checks: usize = 0;
+    let mut interleaved_valid_checks: usize = 0;
+
+    let missing_hash = find_absent_hash(store, &anchor.head.tip)?;
+    let tip_hash_param = build_single_hash_param(&anchor.head.tip)?;
+    let mut txout_param = Vec::new();
+    push_bytes(&mut txout_param, b"[\"".as_slice())?;
+    push_display_hash(&mut txout_param, &anchor.head.tip)?;
+    push_bytes(&mut txout_param, b"\",0]".as_slice())?;
+
+    // Valid read before error sequence.
+    add_valid_interleave_probe(
+        &mut exchanges,
+        store,
+        anchor,
+        range.start(),
+        b"s2-pre".as_slice(),
+        port,
+        retained_total,
+    )?;
+    interleaved_valid_checks = interleaved_valid_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // 1. Explicitly disabled optional mempool & live-tx paths (single 404 + -32601).
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-raw\"".as_slice(),
+        b"getrawmempool".as_slice(),
+        b"[]".as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-info\"".as_slice(),
+        b"getmempoolinfo".as_slice(),
+        b"[]".as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-entry\"".as_slice(),
+        b"getmempoolentry".as_slice(),
+        tip_hash_param.as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-send\"".as_slice(),
+        b"sendrawtransaction".as_slice(),
+        b"[\"00\"]".as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-addr\"".as_slice(),
+        b"getaddressmempool".as_slice(),
+        b"[{}]".as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"mp-txout\"".as_slice(),
+        b"gettxout".as_slice(),
+        txout_param.as_slice(),
+        port,
+        retained_total,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Mixed batch combining disabled mempool calls with valid snapshot queries.
+    let mut mp_singles: Vec<Vec<u8>> = Vec::new();
+    let mut mp_ids: Vec<Vec<u8>> = Vec::new();
+    let mid0 = copy_bytes(b"\"mpb-cnt\"".as_slice())?;
+    let mr0 = build_single_request(mid0.as_slice(), b"getblockcount".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut mp_singles, &mut mp_ids, mid0, mr0)?;
+
+    let mid1 = copy_bytes(b"\"mpb-raw\"".as_slice())?;
+    let mr1 = build_single_request(mid1.as_slice(), b"getrawmempool".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut mp_singles, &mut mp_ids, mid1, mr1)?;
+
+    let mid2 = copy_bytes(b"\"mpb-info\"".as_slice())?;
+    let mr2 = build_single_request(mid2.as_slice(), b"getmempoolinfo".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut mp_singles, &mut mp_ids, mid2, mr2)?;
+
+    let mid3 = copy_bytes(b"\"mpb-tip\"".as_slice())?;
+    let mr3 = build_single_request(mid3.as_slice(), b"getbestblockhash".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut mp_singles, &mut mp_ids, mid3, mr3)?;
+
+    let mid4 = copy_bytes(b"\"mpb-send\"".as_slice())?;
+    let mr4 = build_single_request(
+        mid4.as_slice(),
+        b"sendrawtransaction".as_slice(),
+        b"[\"00\"]".as_slice(),
+    )?;
+    push_pair(&mut mp_singles, &mut mp_ids, mid4, mr4)?;
+
+    let mp_batch = build_batch_request(mp_singles.as_slice())?;
+    let (mp_replies, _, mp_batch_reply) = verify_single_vs_batch(
+        store,
+        mp_singles.as_slice(),
+        mp_batch.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    check_block_count_reply(
+        mp_replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        mp_ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        anchor.head.height,
+    )?;
+    check_error_reply(
+        mp_replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        mp_ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    check_error_reply(
+        mp_replies.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        mp_ids.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    check_hash_reply(
+        mp_replies.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        mp_ids.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        &anchor.head.tip,
+    )?;
+    check_error_reply(
+        mp_replies.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+        mp_ids.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    push_exchange(
+        &mut exchanges,
+        make_rpc_exchange(
+            port,
+            mp_batch.as_slice(),
+            Status::HttpOk,
+            mp_singles.len(),
+            true,
+            mp_ids,
+            mp_batch_reply,
+            retained_total,
+        )?,
+    )?;
+    mempool_disabled_checks = mempool_disabled_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // 2. Non-ASCII and filter error probes (single + mixed batch + invalid UTF-8 + unicode escape).
+    // Valid UTF-8 non-ASCII filter: "caf\xc3\xa9" -> per-item -8 ("printable ASCII").
+    let non_ascii_param: [u8; 9] = [b'[', b'"', b'c', b'a', b'f', 0xc3, 0xa9, b'"', b']'];
+    let na_single_id = copy_bytes(b"\"na-filter-single\"".as_slice())?;
+    let na_single_req = build_single_request(
+        na_single_id.as_slice(),
+        b"listfluxnodes".as_slice(),
+        non_ascii_param.as_slice(),
+    )?;
+    let na_single_reply = direct_explorer_reply(store, na_single_req.as_slice())?;
+    check_error_reply(
+        na_single_reply.as_slice(),
+        na_single_id.as_slice(),
+        rpc::RPC_INVALID_PARAMETER,
+        b"printable ASCII".as_slice(),
+    )?;
+    let mut na_single_ids = Vec::new();
+    if na_single_ids.try_push(na_single_id).is_err() {
+        return Err(Error::Temporary);
+    }
+    push_exchange(
+        &mut exchanges,
+        make_rpc_exchange(
+            port,
+            na_single_req.as_slice(),
+            Status::InternalServerError,
+            1,
+            false,
+            na_single_ids,
+            na_single_reply,
+            retained_total,
+        )?,
+    )?;
+    non_ascii_checks = non_ascii_checks.checked_add(1).ok_or(Error::Limit)?;
+    filter_checks = filter_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Unsupported `getblockfilter` (single 404 + -32601).
+    add_unsupported_single(
+        &mut exchanges,
+        store,
+        b"\"flt-getblockfilter\"".as_slice(),
+        b"getblockfilter".as_slice(),
+        tip_hash_param.as_slice(),
+        port,
+        retained_total,
+    )?;
+    filter_checks = filter_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Mixed filter + non-ASCII batch (HTTP 200 preserving sibling results and exact IDs).
+    let mut flt_singles: Vec<Vec<u8>> = Vec::new();
+    let mut flt_ids: Vec<Vec<u8>> = Vec::new();
+
+    let fid0 = copy_bytes(b"\"flt-ok\"".as_slice())?;
+    let fr0 = build_single_request(
+        fid0.as_slice(),
+        b"listfluxnodes".as_slice(),
+        b"[\"CUMULUS\"]".as_slice(),
+    )?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid0, fr0)?;
+
+    let fid1 = copy_bytes(b"\"flt-nonascii\"".as_slice())?;
+    let fr1 = build_single_request(
+        fid1.as_slice(),
+        b"listfluxnodes".as_slice(),
+        non_ascii_param.as_slice(),
+    )?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid1, fr1)?;
+
+    let fid2 = copy_bytes(b"\"flt-escape\"".as_slice())?;
+    let fr2 = build_single_request(
+        fid2.as_slice(),
+        b"listfluxnodes".as_slice(),
+        b"[\"node\\n1\"]".as_slice(),
+    )?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid2, fr2)?;
+
+    let mut long_filter_param = Vec::new();
+    push_bytes(&mut long_filter_param, b"[\"".as_slice())?;
+    for _ in 0usize..129 {
+        push_byte(&mut long_filter_param, b'a')?;
+    }
+    push_bytes(&mut long_filter_param, b"\"]".as_slice())?;
+    let fid3 = copy_bytes(b"\"flt-long\"".as_slice())?;
+    let fr3 = build_single_request(
+        fid3.as_slice(),
+        b"listfluxnodes".as_slice(),
+        long_filter_param.as_slice(),
+    )?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid3, fr3)?;
+
+    let fid4 = copy_bytes(b"\"flt-type\"".as_slice())?;
+    let fr4 = build_single_request(fid4.as_slice(), b"listfluxnodes".as_slice(), b"[123]".as_slice())?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid4, fr4)?;
+
+    let fid5 = copy_bytes(b"\"flt-blk\"".as_slice())?;
+    let fr5 = build_single_request(
+        fid5.as_slice(),
+        b"getblockfilter".as_slice(),
+        tip_hash_param.as_slice(),
+    )?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid5, fr5)?;
+
+    let fid6 = copy_bytes(b"\"flt-cnt\"".as_slice())?;
+    let fr6 = build_single_request(fid6.as_slice(), b"getblockcount".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut flt_singles, &mut flt_ids, fid6, fr6)?;
+
+    let flt_batch = build_batch_request(flt_singles.as_slice())?;
+    let (flt_replies, _, flt_batch_reply) = verify_single_vs_batch(
+        store,
+        flt_singles.as_slice(),
+        flt_batch.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    check_fluxnodes_reply(
+        flt_replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+    check_error_reply(
+        flt_replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_INVALID_PARAMETER,
+        b"printable ASCII".as_slice(),
+    )?;
+    check_error_reply(
+        flt_replies.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_INVALID_PARAMETER,
+        b"escape sequences".as_slice(),
+    )?;
+    check_error_reply(
+        flt_replies.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_INVALID_PARAMETER,
+        b"exceeds byte limit".as_slice(),
+    )?;
+    check_error_reply(
+        flt_replies.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(4).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_TYPE_ERROR,
+        b"JSON string or null".as_slice(),
+    )?;
+    check_error_reply(
+        flt_replies.as_slice().get(5).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(5).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_METHOD_NOT_FOUND,
+        b"method not supported".as_slice(),
+    )?;
+    check_block_count_reply(
+        flt_replies.as_slice().get(6).ok_or(Error::Corrupt)?.as_slice(),
+        flt_ids.as_slice().get(6).ok_or(Error::Corrupt)?.as_slice(),
+        anchor.head.height,
+    )?;
+    push_exchange(
+        &mut exchanges,
+        make_rpc_exchange(
+            port,
+            flt_batch.as_slice(),
+            Status::HttpOk,
+            flt_singles.len(),
+            true,
+            flt_ids,
+            flt_batch_reply,
+            retained_total,
+        )?,
+    )?;
+    non_ascii_checks = non_ascii_checks.checked_add(1).ok_or(Error::Limit)?;
+    filter_checks = filter_checks.checked_add(5).ok_or(Error::Limit)?;
+
+    // Invalid raw UTF-8 bytes inside JSON string -> HTTP 500 + -32700.
+    let mut bad_utf8_json = Vec::new();
+    push_bytes(
+        &mut bad_utf8_json,
+        b"{\"id\":\"u8\",\"method\":\"listfluxnodes\",\"params\":[\"".as_slice(),
+    )?;
+    push_byte(&mut bad_utf8_json, 0xff)?;
+    push_byte(&mut bad_utf8_json, 0xfe)?;
+    push_bytes(&mut bad_utf8_json, b"\"]}".as_slice())?;
+    add_top_level_rpc_error(
+        &mut exchanges,
+        store,
+        bad_utf8_json.as_slice(),
+        Status::InternalServerError,
+        rpc::RPC_PARSE_ERROR,
+        b"invalid UTF-8".as_slice(),
+        port,
+        retained_total,
+    )?;
+    non_ascii_checks = non_ascii_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Disallowed `\u00e9` unicode escape in JSON string -> HTTP 500 + -32700.
+    add_top_level_rpc_error(
+        &mut exchanges,
+        store,
+        b"{\"id\":\"ue\",\"method\":\"listfluxnodes\",\"params\":[\"\\u00e9\"]}".as_slice(),
+        Status::InternalServerError,
+        rpc::RPC_PARSE_ERROR,
+        b"unicode escape".as_slice(),
+        port,
+        retained_total,
+    )?;
+    non_ascii_checks = non_ascii_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Non-ASCII byte inside HTTP request header value -> HTTP 400 Bad Request (head-only).
+    let local_host = host_with_port(b"127.0.0.1:".as_slice(), port)?;
+    let na_hdr_val: [u8; 5] = [b'c', b'a', b'f', 0xc3, 0xa9];
+    let na_http_req = build_custom_request(
+        b"POST".as_slice(),
+        b"/".as_slice(),
+        local_host.as_slice(),
+        Some(SYNTHETIC_AUTH.as_bytes()),
+        Some(b"application/json".as_slice()),
+        &[(b"X-Probe".as_slice(), na_hdr_val.as_slice())],
+        Some(b"2".as_slice()),
+        b"".as_slice(),
+    )?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(na_http_req, Status::BadRequest),
+    )?;
+    non_ascii_checks = non_ascii_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Interleaved valid read in the middle of error checks.
+    add_valid_interleave_probe(
+        &mut exchanges,
+        store,
+        anchor,
+        range.end(),
+        b"s2-mid".as_slice(),
+        port,
+        retained_total,
+    )?;
+    interleaved_valid_checks = interleaved_valid_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // 3. IP / Host / Origin policy error probes (head-only, zero body sent).
+    let ext_v4_host = host_with_port(b"192.0.2.1:".as_slice(), port)?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                ext_v4_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    let wild_v4_host = host_with_port(b"0.0.0.0:".as_slice(), port)?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                wild_v4_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    let ext_v6_host = host_with_port(b"[2001:db8::1]:".as_slice(), port)?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                ext_v6_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    let mapped_v6_host = host_with_port(b"[::ffff:127.0.0.1]:".as_slice(), port)?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                mapped_v6_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                b"::1".as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::BadRequest,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                b"127.0.0.1:0".as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::BadRequest,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                b"127.0.0.1:080".as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::BadRequest,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Browser Origin and Sec-Fetch-Site fail closed with 403 Forbidden.
+    let mut origin_val = Vec::new();
+    push_bytes(&mut origin_val, b"http://127.0.0.1:".as_slice())?;
+    push_u64_decimal(&mut origin_val, port as u64)?;
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[(b"Origin".as_slice(), origin_val.as_slice())],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[(b"Sec-Fetch-Site".as_slice(), b"cross-site".as_slice())],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Forbidden,
+        ),
+    )?;
+    ip_host_checks = ip_host_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // 4. Auth and HTTP framing rejection probes (head-only, zero body sent).
+    // Missing auth + huge declared Content-Length -> 401 before body read/allocation.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                None,
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"999999999".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Unauthorized,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Wrong same-length synthetic auth + huge declared Content-Length -> 401, zero leak.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_WRONG_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"999999999".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::Unauthorized,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // GET / -> 405 Method Not Allowed + Allow: POST.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"GET".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                None,
+                None,
+                &[],
+                Some(b"0".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::MethodNotAllowed,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // POST /rpc -> 404 Not Found.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/rpc".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::NotFound,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Content-Type: text/plain -> 415 Unsupported Media Type.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"text/plain".as_slice()),
+                &[],
+                Some(b"2".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::UnsupportedMediaType,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Transfer-Encoding: chunked -> 501 Not Implemented.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[(b"Transfer-Encoding".as_slice(), b"chunked".as_slice())],
+                Some(b"".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::NotImplemented,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Declared Content-Length 1 byte over 256 KiB cap -> 413 Payload Too Large.
+    push_exchange(
+        &mut exchanges,
+        make_http_rejection_exchange(
+            build_custom_request(
+                b"POST".as_slice(),
+                b"/".as_slice(),
+                local_host.as_slice(),
+                Some(SYNTHETIC_AUTH.as_bytes()),
+                Some(b"application/json".as_slice()),
+                &[],
+                Some(b"262145".as_slice()),
+                b"".as_slice(),
+            )?,
+            Status::PayloadTooLarge,
+        ),
+    )?;
+    auth_framing_checks = auth_framing_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // 5. JSON-RPC envelope, 101-item batch cap, out-of-range height, and stale hash checks.
+    add_top_level_rpc_error(
+        &mut exchanges,
+        store,
+        b"{bad".as_slice(),
+        Status::InternalServerError,
+        rpc::RPC_PARSE_ERROR,
+        b"".as_slice(),
+        port,
+        retained_total,
+    )?;
+    rpc_envelope_checks = rpc_envelope_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    add_top_level_rpc_error(
+        &mut exchanges,
+        store,
+        b"[]".as_slice(),
+        Status::BadRequest,
+        rpc::RPC_INVALID_REQUEST,
+        b"empty batch".as_slice(),
+        port,
+        retained_total,
+    )?;
+    rpc_envelope_checks = rpc_envelope_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    let mut over_batch = Vec::new();
+    push_byte(&mut over_batch, b'[')?;
+    for idx in 0usize..101 {
+        if idx > 0 {
+            push_byte(&mut over_batch, b',')?;
+        }
+        push_bytes(
+            &mut over_batch,
+            b"{\"id\":1,\"method\":\"getblockcount\"}".as_slice(),
+        )?;
+    }
+    push_byte(&mut over_batch, b']')?;
+    add_top_level_rpc_error(
+        &mut exchanges,
+        store,
+        over_batch.as_slice(),
+        Status::BadRequest,
+        rpc::RPC_INVALID_REQUEST,
+        b"maximum item count".as_slice(),
+        port,
+        retained_total,
+    )?;
+    rpc_envelope_checks = rpc_envelope_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Mixed batch with out-of-range height (-8), absent/stale hash (-5), and valid tip queries.
+    let mut err_singles: Vec<Vec<u8>> = Vec::new();
+    let mut err_ids: Vec<Vec<u8>> = Vec::new();
+
+    let eid0 = copy_bytes(b"\"err-oob\"".as_slice())?;
+    let oob_p = build_oob_height_param(anchor.head.height)?;
+    let er0 = build_single_request(eid0.as_slice(), b"getblockhash".as_slice(), oob_p.as_slice())?;
+    push_pair(&mut err_singles, &mut err_ids, eid0, er0)?;
+
+    let eid1 = copy_bytes(b"\"err-stale\"".as_slice())?;
+    let stale_p = build_hash_verbosity_param(&missing_hash, 0)?;
+    let er1 = build_single_request(eid1.as_slice(), b"getblock".as_slice(), stale_p.as_slice())?;
+    push_pair(&mut err_singles, &mut err_ids, eid1, er1)?;
+
+    let eid2 = copy_bytes(b"\"err-info\"".as_slice())?;
+    let er2 = build_single_request(eid2.as_slice(), b"getblockchaininfo".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut err_singles, &mut err_ids, eid2, er2)?;
+
+    let eid3 = copy_bytes(b"\"err-net\"".as_slice())?;
+    let er3 = build_single_request(eid3.as_slice(), b"getnetworkinfo".as_slice(), b"[]".as_slice())?;
+    push_pair(&mut err_singles, &mut err_ids, eid3, er3)?;
+
+    let err_batch = build_batch_request(err_singles.as_slice())?;
+    let (err_replies, _, err_batch_reply) = verify_single_vs_batch(
+        store,
+        err_singles.as_slice(),
+        err_batch.as_slice(),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    let oob_needle = if anchor.head.height < u32::MAX {
+        b"Block height out of range".as_slice()
+    } else {
+        b"block height".as_slice()
+    };
+    check_error_reply(
+        err_replies.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        err_ids.as_slice().get(0).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_INVALID_PARAMETER,
+        oob_needle,
+    )?;
+    check_error_reply(
+        err_replies.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        err_ids.as_slice().get(1).ok_or(Error::Corrupt)?.as_slice(),
+        rpc::RPC_INVALID_ADDRESS_OR_KEY,
+        b"no longer on the active chain".as_slice(),
+    )?;
+    let _ = check_chain_info_reply(
+        err_replies.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        err_ids.as_slice().get(2).ok_or(Error::Corrupt)?.as_slice(),
+        anchor,
+    )?;
+    check_network_info_reply(
+        err_replies.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+        err_ids.as_slice().get(3).ok_or(Error::Corrupt)?.as_slice(),
+    )?;
+    push_exchange(
+        &mut exchanges,
+        make_rpc_exchange(
+            port,
+            err_batch.as_slice(),
+            Status::HttpOk,
+            err_singles.len(),
+            true,
+            err_ids,
+            err_batch_reply,
+            retained_total,
+        )?,
+    )?;
+    rpc_envelope_checks = rpc_envelope_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    // Final valid read after all negative probes confirm zero connection poisoning.
+    add_valid_interleave_probe(
+        &mut exchanges,
+        store,
+        anchor,
+        anchor.head.height,
+        b"s2-post".as_slice(),
+        port,
+        retained_total,
+    )?;
+    interleaved_valid_checks = interleaved_valid_checks.checked_add(1).ok_or(Error::Limit)?;
+
+    let summary = ErrorPolicySummary {
+        mempool_disabled_checks,
+        non_ascii_checks,
+        filter_checks,
+        ip_host_checks,
+        auth_framing_checks,
+        rpc_envelope_checks,
+        interleaved_valid_checks,
+    };
+
+    Ok((exchanges, summary))
+}
+
+#[unconfined]
+pub(crate) fn build_all_streams(
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    range: HeightRange,
+    config: HarnessConfig,
+    port: u16,
+) -> Result<BuiltStreams, Error> {
+    let mut retained_total: usize = 0;
+
+    let (stream0, total_supply, max_mixed_batch_seen) =
+        build_stream0(store, anchor, range, config, port, &mut retained_total)?;
+    let (stream1, fallback_plan, max_raw_batch_seen) =
+        build_stream1_and_fallback(store, anchor, range, config, port, &mut retained_total)?;
+    let (stream2, error_policy) =
+        build_stream2(store, anchor, range, port, &mut retained_total)?;
+
+    let fallback_steps = fallback_plan
+        .targets
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(2))
+        .ok_or(Error::Limit)?;
+    let total_connections = stream0
+        .len()
+        .checked_add(stream1.len())
+        .and_then(|n| n.checked_add(fallback_steps))
+        .and_then(|n| n.checked_add(stream2.len()))
+        .ok_or(Error::Limit)?;
+
+    Ok(BuiltStreams {
+        stream0,
+        stream1,
+        stream2,
+        fallback_plan,
+        total_connections,
+        total_supply,
+        max_mixed_batch_seen,
+        max_raw_batch_seen,
+        error_policy,
+    })
+}
+
+// ---- Concurrent client stream executors
+
+#[unconfined]
+fn run_one_planned_exchange(
+    addr: SocketAddr,
+    ex: &PlannedExchange,
+    timeouts: ClientTimeouts,
+    session_end: Instant,
+    acc: &mut Sha256,
+    summary: &mut StreamSummary,
+) -> Result<(), Error> {
+    let reply = exchange_http(
+        addr,
+        ex.wire_req.as_slice(),
+        ex.expected_status,
+        ex.expected_content_type,
+        timeouts,
+        session_end,
+    )?;
+
+    if let Some(exp_len) = ex.expected_body_len {
+        if reply.body.len() != exp_len {
+            return Err(Error::Corrupt);
+        }
+    }
+    if let Some(exp_sha) = ex.expected_body_sha256 {
+        let got_sha = digest::sha256(reply.body.as_slice());
+        if got_sha != exp_sha {
+            return Err(Error::Corrupt);
+        }
+        summary.digest_matches = summary.digest_matches.checked_add(1).ok_or(Error::Limit)?;
+    }
+    if let Some(exp_bytes) = ex.retained_expected_body.as_ref() {
+        if reply.body.as_slice() != exp_bytes.as_slice() {
+            return Err(Error::Corrupt);
+        }
+        summary.direct_byte_matches = summary
+            .direct_byte_matches
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+    }
+    if !ex.expected_ids.is_empty() {
+        verify_ordered_id_markers(reply.body.as_slice(), ex.expected_ids.as_slice(), ex.is_batch)?;
+    }
+
+    summary.connections = summary.connections.checked_add(1).ok_or(Error::Limit)?;
+    summary.rpc_items = summary
+        .rpc_items
+        .checked_add(ex.rpc_items)
+        .ok_or(Error::Limit)?;
+    if ex.expected_status == Status::HttpOk {
+        summary.ok_http_responses = summary
+            .ok_http_responses
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+    } else {
+        summary.error_http_responses = summary
+            .error_http_responses
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+    }
+    summary.wire_request_bytes = summary
+        .wire_request_bytes
+        .checked_add(ex.wire_req.len())
+        .ok_or(Error::Limit)?;
+    summary.wire_response_bytes = summary
+        .wire_response_bytes
+        .checked_add(reply.wire_bytes)
+        .ok_or(Error::Limit)?;
+    summary.body_bytes = summary
+        .body_bytes
+        .checked_add(reply.body.len())
+        .ok_or(Error::Limit)?;
+    acc.update(reply.body.as_slice());
+    Ok(())
+}
+
+#[unconfined]
+pub(crate) fn execute_exchange_stream(
+    stream_id: u8,
+    addr: SocketAddr,
+    plan: &[PlannedExchange],
+    timeouts: ClientTimeouts,
+    session_end: Instant,
+) -> Result<StreamSummary, Error> {
+    let mut acc = Sha256::new();
+    let mut summary = StreamSummary {
+        stream_id,
+        connections: 0,
+        rpc_items: 0,
+        ok_http_responses: 0,
+        error_http_responses: 0,
+        direct_byte_matches: 0,
+        digest_matches: 0,
+        wire_request_bytes: 0,
+        wire_response_bytes: 0,
+        body_bytes: 0,
+        combined_digest: [0u8; 32],
+    };
+
+    for idx in 0usize..plan.len() {
+        let Some(ex) = plan.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        run_one_planned_exchange(addr, ex, timeouts, session_end, &mut acc, &mut summary)?;
+    }
+
+    summary.combined_digest = acc.finalize();
+    Ok(summary)
+}
+
+#[unconfined]
+pub(crate) fn execute_raw_and_fallback_stream(
+    addr: SocketAddr,
+    port: u16,
+    raw_plan: &[PlannedExchange],
+    fallback: &FallbackPlan,
+    timeouts: ClientTimeouts,
+    session_end: Instant,
+) -> Result<(StreamSummary, Vec<FallbackObservation>), Error> {
+    let mut acc = Sha256::new();
+    let mut summary = StreamSummary {
+        stream_id: 1,
+        connections: 0,
+        rpc_items: 0,
+        ok_http_responses: 0,
+        error_http_responses: 0,
+        direct_byte_matches: 0,
+        digest_matches: 0,
+        wire_request_bytes: 0,
+        wire_response_bytes: 0,
+        body_bytes: 0,
+        combined_digest: [0u8; 32],
+    };
+
+    // 1. Run independent raw-block batches of 15 items.
+    for idx in 0usize..raw_plan.len() {
+        let Some(ex) = raw_plan.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        run_one_planned_exchange(addr, ex, timeouts, session_end, &mut acc, &mut summary)?;
+    }
+
+    // 2. Confirm `getrawtransaction` is explicitly unavailable (both single and batched).
+    run_one_planned_exchange(
+        addr,
+        &fallback.unavailable_single,
+        timeouts,
+        session_end,
+        &mut acc,
+        &mut summary,
+    )?;
+    run_one_planned_exchange(
+        addr,
+        &fallback.unavailable_batch,
+        timeouts,
+        session_end,
+        &mut acc,
+        &mut summary,
+    )?;
+
+    // 3. Execute live two-step `getblockhash(height)` -> `getblock(wire_hash, 0)` fallback
+    //    over real loopback TCP and decode the target transaction from the raw block bytes.
+    let mut observations: Vec<FallbackObservation> = Vec::new();
+    for idx in 0usize..fallback.targets.len() {
+        let target = *fallback.targets.as_slice().get(idx).ok_or(Error::Corrupt)?;
+
+        // Step A: live `getblockhash([height])`.
+        let hash_id = make_string_id(b"fb-hash".as_slice(), idx)?;
+        let hash_params = build_height_param(target.height)?;
+        let hash_req_body = build_single_request(
+            hash_id.as_slice(),
+            b"getblockhash".as_slice(),
+            hash_params.as_slice(),
+        )?;
+        let hash_wire_req = build_post_request(
+            port,
+            Some(SYNTHETIC_AUTH.as_bytes()),
+            Some(b"application/json".as_slice()),
+            hash_req_body.as_slice(),
+        )?;
+        let hash_reply = exchange_http(
+            addr,
+            hash_wire_req.as_slice(),
+            Status::HttpOk,
+            ContentType::ApplicationJson,
+            timeouts,
+            session_end,
+        )?;
+        let wire_hash_hex = extract_ok_string(hash_reply.body.as_slice(), hash_id.as_slice())?;
+        let wire_block_hash =
+            hexcodec::from_display(wire_hash_hex).map_err(sanitize_harness_outcome)?;
+        if wire_block_hash != target.block_hash {
+            return Err(Error::Corrupt);
+        }
+
+        summary.connections = summary.connections.checked_add(1).ok_or(Error::Limit)?;
+        summary.rpc_items = summary.rpc_items.checked_add(1).ok_or(Error::Limit)?;
+        summary.ok_http_responses = summary
+            .ok_http_responses
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+        summary.wire_request_bytes = summary
+            .wire_request_bytes
+            .checked_add(hash_wire_req.len())
+            .ok_or(Error::Limit)?;
+        summary.wire_response_bytes = summary
+            .wire_response_bytes
+            .checked_add(hash_reply.wire_bytes)
+            .ok_or(Error::Limit)?;
+        summary.body_bytes = summary
+            .body_bytes
+            .checked_add(hash_reply.body.len())
+            .ok_or(Error::Limit)?;
+        acc.update(hash_reply.body.as_slice());
+
+        // Step B: live `getblock([wire_hash_hex, 0])` using the exact hash from Step A.
+        let raw_id = make_string_id(b"fb-raw".as_slice(), idx)?;
+        let mut raw_params = Vec::new();
+        push_bytes(&mut raw_params, b"[\"".as_slice())?;
+        push_bytes(&mut raw_params, wire_hash_hex)?;
+        push_bytes(&mut raw_params, b"\",0]".as_slice())?;
+        let raw_req_body = build_single_request(
+            raw_id.as_slice(),
+            b"getblock".as_slice(),
+            raw_params.as_slice(),
+        )?;
+        let raw_wire_req = build_post_request(
+            port,
+            Some(SYNTHETIC_AUTH.as_bytes()),
+            Some(b"application/json".as_slice()),
+            raw_req_body.as_slice(),
+        )?;
+        let raw_reply = exchange_http(
+            addr,
+            raw_wire_req.as_slice(),
+            Status::HttpOk,
+            ContentType::ApplicationJson,
+            timeouts,
+            session_end,
+        )?;
+        let raw_hex = extract_ok_string(raw_reply.body.as_slice(), raw_id.as_slice())?;
+        let raw_block = hexcodec::decode(raw_hex, params::MAX_BLOCK_BYTES)
+            .map_err(sanitize_harness_outcome)?;
+        let (tx_sha256, tx_len) = extract_tx_from_raw_block(
+            raw_block.as_slice(),
+            &wire_block_hash,
+            &target.txid,
+        )?;
+
+        let obs = FallbackObservation {
+            height: target.height,
+            wire_block_hash,
+            raw_block_len: raw_block.len(),
+            raw_block_sha256: digest::sha256(raw_block.as_slice()),
+            txid: target.txid,
+            tx_len,
+            tx_sha256,
+            is_non_coinbase: target.is_non_coinbase,
+        };
+        if observations.try_push(obs).is_err() {
+            return Err(Error::Temporary);
+        }
+
+        summary.connections = summary.connections.checked_add(1).ok_or(Error::Limit)?;
+        summary.rpc_items = summary.rpc_items.checked_add(1).ok_or(Error::Limit)?;
+        summary.ok_http_responses = summary
+            .ok_http_responses
+            .checked_add(1)
+            .ok_or(Error::Limit)?;
+        summary.wire_request_bytes = summary
+            .wire_request_bytes
+            .checked_add(raw_wire_req.len())
+            .ok_or(Error::Limit)?;
+        summary.wire_response_bytes = summary
+            .wire_response_bytes
+            .checked_add(raw_reply.wire_bytes)
+            .ok_or(Error::Limit)?;
+        summary.body_bytes = summary
+            .body_bytes
+            .checked_add(raw_reply.body.len())
+            .ok_or(Error::Limit)?;
+        acc.update(raw_reply.body.as_slice());
+    }
+
+    summary.combined_digest = acc.finalize();
+    Ok((summary, observations))
+}
+
+/// Independently cross-checks the live TCP fallback observations against the single
+/// read-only `&Archive` and direct `explorer::respond`.
+#[unconfined]
+pub(crate) fn verify_fallback_observations(
+    store: &Archive,
+    plan: &FallbackPlan,
+    observations: &[FallbackObservation],
+) -> Result<FallbackSummary, Error> {
+    if plan.targets.is_empty() || plan.targets.len() != observations.len() {
+        return Err(Error::Corrupt);
+    }
+
+    let mut non_coinbase_verified = false;
+    for idx in 0usize..observations.len() {
+        let target = *plan.targets.as_slice().get(idx).ok_or(Error::Corrupt)?;
+        let obs = *observations.get(idx).ok_or(Error::Corrupt)?;
+        if obs.height != target.height
+            || obs.wire_block_hash != target.block_hash
+            || obs.txid != target.txid
+            || obs.is_non_coinbase != target.is_non_coinbase
+        {
+            return Err(Error::Corrupt);
+        }
+
+        let receipt = store
+            .at_height(obs.height)
+            .map_err(sanitize_harness_outcome)?;
+        if receipt.tip != obs.wire_block_hash {
+            return Err(Error::Corrupt);
+        }
+        let disk_raw = store
+            .read_block(obs.height)
+            .map_err(sanitize_harness_outcome)?;
+        if disk_raw.len() != obs.raw_block_len
+            || digest::sha256(disk_raw.as_slice()) != obs.raw_block_sha256
+        {
+            return Err(Error::Corrupt);
+        }
+        let (expected_tx_sha, expected_tx_len) =
+            extract_tx_from_raw_block(disk_raw.as_slice(), &receipt.tip, &obs.txid)?;
+        if expected_tx_sha != obs.tx_sha256 || expected_tx_len != obs.tx_len {
+            return Err(Error::Corrupt);
+        }
+
+        // Also compare directly against `explorer::respond` for both fallback RPC calls.
+        let h_id = make_string_id(b"fb-hash".as_slice(), idx)?;
+        let h_params = build_height_param(obs.height)?;
+        let h_req = build_single_request(
+            h_id.as_slice(),
+            b"getblockhash".as_slice(),
+            h_params.as_slice(),
+        )?;
+        let h_direct = direct_explorer_reply(store, h_req.as_slice())?;
+        check_hash_reply(h_direct.as_slice(), h_id.as_slice(), &receipt.tip)?;
+
+        let r_id = make_string_id(b"fb-raw".as_slice(), idx)?;
+        let r_params = build_hash_verbosity_param(&receipt.tip, 0)?;
+        let r_req = build_single_request(r_id.as_slice(), b"getblock".as_slice(), r_params.as_slice())?;
+        let r_direct = direct_explorer_reply(store, r_req.as_slice())?;
+        check_raw_block_reply(r_direct.as_slice(), r_id.as_slice(), disk_raw.as_slice(), &receipt)?;
+
+        if obs.is_non_coinbase {
+            non_coinbase_verified = true;
+        }
+    }
+
+    let first = *observations.first().ok_or(Error::Corrupt)?;
+    let last = *observations.last().ok_or(Error::Corrupt)?;
+
+    Ok(FallbackSummary {
+        unavailable_single_checked: true,
+        unavailable_batch_checked: true,
+        targets_verified: observations.len(),
+        non_coinbase_verified,
+        first_height: first.height,
+        first_txid: first.txid,
+        first_tx_bytes: first.tx_len,
+        last_height: last.height,
+        last_txid: last.txid,
+        last_tx_bytes: last.tx_len,
+    })
+}

@@ -1,0 +1,408 @@
+//! Ordered transparent spends, including inputs produced earlier in the block.
+//! The result is a state delta, never authority to install or serve a block.
+#![targets("x86_64-linux")]
+
+mod checks;
+
+use block::Block;
+use outcome::Error;
+pub use script::KeyTableCache;
+use transaction::Transaction;
+use utxo::{Coin, OutPoint, OverlayLimits, UtxoDelta, UtxoOverlay, UtxoTable, UtxoView};
+
+#[derive(Drop)]
+pub struct Changes {
+    pub delta: UtxoDelta,
+    pub fees: i64,
+    pub sigops: u32,
+    pub probes: prefetch::Stats,
+}
+
+#[total]
+fn fits(used: u32, extra: u32) -> bool
+    ensures { result ≡ specs.fits used extra }
+{
+    used <= params::MAX_BLOCK_SIGOPS && extra <= params::MAX_BLOCK_SIGOPS - used
+}
+
+#[total]
+fn output_allowed(height: u32, coinbase: bool, count: usize) -> bool
+    ensures { result ≡ specs.allowed_output height coinbase count }
+{
+    !(coinbase && height < params::FLUX_HEIGHT && count > 0)
+}
+
+#[total]
+fn check_generation(pinned: u64, current: u64) -> Result<(), Error>
+    ensures { result ≡ specs.check_generation pinned current }
+{
+    if pinned == current { Ok(()) } else { Err(Error::Stale) }
+}
+
+#[total]
+fn fence_error(pinned: u64, current: u64, err: Error) -> Error
+    ensures { result ≡ specs.fence_error pinned current err }
+{
+    if pinned == current { err } else { Error::Stale }
+}
+
+#[total]
+fn classify_bip30(found: bool, same_txid: bool) -> Result<(), Error>
+    ensures { result ≡ specs.classify_bip30 found same_txid }
+{
+    if found {
+        if same_txid { Err(Error::Invalid) } else { Err(Error::Corrupt) }
+    } else {
+        Ok(())
+    }
+}
+
+fn finish_pinned(
+    pinned: u64, current: u64, outcome: Result<Changes, Error>,
+) -> Result<Changes, Error> {
+    match outcome {
+        Ok(changes) => {
+            check_generation(pinned, current)?;
+            check_generation(pinned, changes.delta.base_generation)?;
+            Ok(changes)
+        }
+        Err(err) => Err(fence_error(pinned, current, err)),
+    }
+}
+
+#[total]
+fn charge(used: &mut u32, extra: u32) -> Result<(), Error> {
+    if !fits(*used, extra) { return Err(Error::Invalid); }
+    *used = used.checked_add(extra).ok_or(Error::Invalid)?;
+    Ok(())
+}
+
+fn preflight(view: &Block<'_>) -> Result<(u32, usize), Error> {
+    let raw = view.raw();
+    let mut spends = 0usize;
+    let mut sigops = 0;
+    for tx in view.transactions() {
+        if !tx.coinbase {
+            spends = spends.checked_add(tx.inputs.len()).ok_or(Error::Limit)?;
+        }
+        for input in tx.inputs.as_slice() {
+            let bytes = input.script_sig.slice(raw).ok_or(Error::Incomplete)?;
+            charge(&mut sigops, script::sigops(bytes, false))?;
+        }
+        for output in tx.outputs.as_slice() {
+            let bytes = output.script_pubkey.slice(raw).ok_or(Error::Incomplete)?;
+            charge(&mut sigops, script::sigops(bytes, false))?;
+        }
+    }
+    Ok((sigops, spends))
+}
+
+/// The overlay is local to one attempt. On any error all staged changes
+/// disappear together, including those applied before a script failed.
+fn spend<V: UtxoView>(
+    base: &V, overlay: &mut UtxoOverlay, bound: block::BoundTx<'_>,
+    height: u32, sigops: &mut u32, parallel: bool,
+    key_cache: Option<&mut KeyTableCache>,
+) -> Result<i64, Error> {
+    let tx = bound.tx();
+    let raw = bound.raw();
+    if tx.inputs.is_empty() { return Ok(0); }
+    let transaction = script::Verifier::from_bound(bound, height)?;
+    let verifier = match key_cache {
+        Some(cache) => {
+            cache.prepare_tx(raw, tx);
+            transaction.for_spends_with_cache(&*cache)
+        }
+        None => transaction.for_spends(),
+    };
+    let mut incoming = 0i64;
+    let mut checks = checks::Checks::new(tx.inputs.len(), parallel);
+    for (index, input) in tx.inputs.iter().enumerate() {
+        match resolve(base, overlay, input, raw, tx.outputs.len(), height, sigops, &mut incoming) {
+            Ok(coin) => checks.check(&verifier, index, coin)?,
+            Err(err) => {
+                checks.finish(&verifier, index)?;
+                return Err(err);
+            }
+        }
+    }
+    checks.finish(&verifier, tx.inputs.len())?;
+    Ok(incoming)
+}
+
+fn resolve<V: UtxoView>(
+    base: &V, overlay: &mut UtxoOverlay, input: &transaction::TxIn, raw: &[u8],
+    outputs: usize, height: u32, sigops: &mut u32, incoming: &mut i64,
+) -> Result<Coin, Error> {
+    let point = OutPoint::new(input.prevout.hash, input.prevout.index);
+    let coin = overlay.spend(base, point)?;
+    if coin.height > height || !utxo::money_range(coin.value) { return Err(Error::Corrupt); }
+    utxo::check_coin_spend_rules(&coin, height)?;
+    if !output_allowed(height, coin.coinbase, outputs) { return Err(Error::Invalid); }
+    *incoming = economics::checked_add_money(*incoming, coin.value)?;
+    let sig = input.script_sig.slice(raw).ok_or(Error::Incomplete)?;
+    if script::is_p2sh(&coin.script_pubkey) {
+        charge(sigops, script::p2sh_sigops(&coin.script_pubkey, sig))?;
+    }
+    Ok(coin)
+}
+
+fn create<V: UtxoView>(
+    base: &V, overlay: &mut UtxoOverlay, raw: &[u8], tx: &Transaction, height: u32,
+) -> Result<i64, Error> {
+    let mut outgoing = 0i64;
+    for (index, output) in tx.outputs.iter().enumerate() {
+        outgoing = economics::checked_add_money(outgoing, output.value)?;
+        let script = output.script_pubkey.slice(raw).ok_or(Error::Incomplete)?;
+        if utxo::is_unspendable_script(script) { continue; }
+        let key = OutPoint::new(tx.id, u32::try_from(index).map_err(|_| Error::Limit)?);
+        let mut owned = Vec::new();
+        owned.try_extend_from_copies(script).map_err(|_| Error::Temporary)?;
+        overlay.create(base, key, Coin::new(output.value, owned, height, tx.coinbase))?;
+    }
+    Ok(outgoing)
+}
+
+/// Purely transparent, non-genesis blocks. Header, post-Acadia tree roots
+/// and mandatory recipient checks remain the connector's responsibility.
+pub fn stage(
+    base: &UtxoTable, view: &Block<'_>, height: u32, limits: OverlayLimits,
+) -> Result<Changes, Error> {
+    for tx in view.transactions() {
+        if tx.is_fluxnode() || tx.has_shielded() {
+            view.check_transaction_context(height)?;
+            return Err(Error::Unsupported);
+        }
+    }
+    stage_ledger(base, view, height, limits)
+}
+
+/// Compute only the transparent effects, fees and script checks of a block.
+/// The connector must validate proofs, shielded state, node transactions
+/// and payouts before it can consume this delta. No caller can publish it.
+pub fn stage_ledger(
+    base: &UtxoTable, view: &Block<'_>, height: u32, limits: OverlayLimits,
+) -> Result<Changes, Error> {
+    if height == 0 { return Err(Error::Unsupported); }
+    view.check_transaction_context(height)?;
+    let (sigops, spends) = preflight(view)?;
+    if prefetch::should_parallel_bip30(view.transactions().len())
+        || prefetch::should_parallel_spends(spends) {
+        let probes = prefetch::prepare(base, view)?;
+        let pinned = probes.pinned_generation();
+        let outcome = ordered(&probes, pinned, view, height, limits, sigops, spends, probes.stats(), true, None);
+        return finish_pinned(pinned, probes.generation(), outcome);
+    }
+    direct(base, view, height, limits, sigops, spends, true, None)
+}
+
+/// Compute the same transparent effects, fees and script checks against any
+/// generation-pinned immutable `UtxoView`, such as a populated single-block
+/// probe view. The connector must validate proofs, shielded state, node
+/// transactions and payouts before consuming this delta. No caller can publish it.
+pub fn stage_view<V: UtxoView>(
+    base: &V, view: &Block<'_>, height: u32, limits: OverlayLimits,
+) -> Result<Changes, Error> {
+    if height == 0 { return Err(Error::Unsupported); }
+    view.check_transaction_context(height)?;
+    let (sigops, spends) = preflight(view)?;
+    direct(base, view, height, limits, sigops, spends, true, None)
+}
+
+/// Same as `stage_view`, reusing a bounded read-only public-key precomputation
+/// table cache (`KeyTableCache`) across transactions.
+pub fn stage_view_with_cache<V: UtxoView>(
+    base: &V, view: &Block<'_>, height: u32, limits: OverlayLimits,
+    key_cache: &mut KeyTableCache,
+) -> Result<Changes, Error> {
+    if height == 0 { return Err(Error::Unsupported); }
+    view.check_transaction_context(height)?;
+    let (sigops, spends) = preflight(view)?;
+    direct(base, view, height, limits, sigops, spends, true, Some(key_cache))
+}
+
+/// Identical to `stage_view`, but runs script verification on the caller's
+/// thread (still using 8-way AVX2 sighash and public-key tables) to avoid
+/// nested OS thread spawns when an outer pipeline already saturates the CPUs.
+pub fn stage_view_serial<V: UtxoView>(
+    base: &V, view: &Block<'_>, height: u32, limits: OverlayLimits,
+) -> Result<Changes, Error> {
+    if height == 0 { return Err(Error::Unsupported); }
+    view.check_transaction_context(height)?;
+    let (sigops, spends) = preflight(view)?;
+    direct(base, view, height, limits, sigops, spends, false, None)
+}
+
+/// Same as `stage_view_serial`, reusing a bounded read-only public-key
+/// precomputation table cache (`KeyTableCache`) across transactions.
+pub fn stage_view_serial_with_cache<V: UtxoView>(
+    base: &V, view: &Block<'_>, height: u32, limits: OverlayLimits,
+    key_cache: &mut KeyTableCache,
+) -> Result<Changes, Error> {
+    if height == 0 { return Err(Error::Unsupported); }
+    view.check_transaction_context(height)?;
+    let (sigops, spends) = preflight(view)?;
+    direct(base, view, height, limits, sigops, spends, false, Some(key_cache))
+}
+
+// Duplicate IDs within the block were checked by block::decode. BIP30
+// probes the immutable parent before an earlier spend can hide a duplicate.
+fn direct<V: UtxoView>(
+    base: &V, view: &Block<'_>, height: u32, limits: OverlayLimits, sigops: u32, spends: usize,
+    parallel: bool, key_cache: Option<&mut KeyTableCache>,
+) -> Result<Changes, Error> {
+    let pinned = base.generation();
+    let outcome = direct_pinned(base, pinned, view, height, limits, sigops, spends, parallel, key_cache);
+    finish_pinned(pinned, base.generation(), outcome)
+}
+
+fn direct_pinned<V: UtxoView>(
+    base: &V, pinned: u64, view: &Block<'_>, height: u32, limits: OverlayLimits, sigops: u32,
+    spends: usize, parallel: bool, key_cache: Option<&mut KeyTableCache>,
+) -> Result<Changes, Error> {
+    for tx in view.transactions() {
+        match base.next_outpoint_for_txid(&tx.id, 0)? {
+            Some(found) => classify_bip30(true, found.txid == tx.id)?,
+            None => classify_bip30(false, false)?,
+        }
+        check_generation(pinned, base.generation())?;
+    }
+    let mut stats = prefetch::Stats::empty();
+    stats.bip30_probes = view.transactions().len();
+    ordered(base, pinned, view, height, limits, sigops, spends, stats, parallel, key_cache)
+}
+
+// Even when probes overlap, consume all spends in wire order. A positive
+// cached input never overrides the overlay's own changes or spent marker.
+fn ordered<V: UtxoView>(
+    base: &V, pinned: u64, view: &Block<'_>, height: u32, limits: OverlayLimits,
+    mut sigops: u32, spends: usize, probes: prefetch::Stats, parallel: bool,
+    mut key_cache: Option<&mut KeyTableCache>,
+) -> Result<Changes, Error> {
+    let mut overlay = UtxoOverlay::for_block(base, limits)?;
+    check_generation(pinned, overlay.base_generation())?;
+    let mut fees = 0i64;
+    let mut reward = 0i64;
+    let mut block_checks = checks::BlockChecks::new(spends, parallel);
+    if block_checks.is_active() {
+        let raw = view.raw();
+        for (index, tx) in view.transactions().iter().enumerate() {
+            if tx.is_fluxnode() {
+                if tx.coinbase || !tx.inputs.is_empty() || !tx.outputs.is_empty() || tx.has_shielded() {
+                    let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                    block_checks.finish(view, height, cache_ref)?;
+                    return Err(Error::Invalid);
+                }
+                continue;
+            }
+            if tx.coinbase {
+                if tx.has_shielded() {
+                    let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                    block_checks.finish(view, height, cache_ref)?;
+                    return Err(Error::Invalid);
+                }
+                match create(base, &mut overlay, raw, tx, height) {
+                    Ok(v) => reward = v,
+                    Err(err) => {
+                        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                        block_checks.finish(view, height, cache_ref)?;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let mut input = 0i64;
+                if !tx.inputs.is_empty() {
+                    if let Some(ref mut cache) = key_cache {
+                        cache.prepare_tx(raw, tx);
+                    }
+                    for (inp_idx, inp) in tx.inputs.iter().enumerate() {
+                        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                        match resolve(base, &mut overlay, inp, raw, tx.outputs.len(), height, &mut sigops, &mut input) {
+                            Ok(coin) => block_checks.push(view, height, cache_ref, index, inp_idx, coin)?,
+                            Err(err) => {
+                                block_checks.finish(view, height, cache_ref)?;
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                let output = match create(base, &mut overlay, raw, tx, height) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                        block_checks.finish(view, height, cache_ref)?;
+                        return Err(err);
+                    }
+                };
+                let fee_res = if tx.has_shielded() {
+                    match txrules::tx_value_totals(raw, tx) {
+                        Ok(totals) => mixed_fee(input, totals),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    economics::transaction_fee(input, output)
+                };
+                let fee = match fee_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                        block_checks.finish(view, height, cache_ref)?;
+                        return Err(err);
+                    }
+                };
+                match economics::checked_add_money(fees, fee) {
+                    Ok(v) => fees = v,
+                    Err(err) => {
+                        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+                        block_checks.finish(view, height, cache_ref)?;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let cache_ref = match key_cache { Some(ref c) => Some(&**c), None => None };
+        block_checks.finish(view, height, cache_ref)?;
+        economics::check_coinbase_value(height, reward, fees)?;
+        return Ok(Changes { delta: overlay.into_delta()?, fees, sigops, probes });
+    }
+    for (index, tx) in view.transactions().iter().enumerate() {
+        if tx.is_fluxnode() {
+            // The collateral is a reference, not a transparent input.
+            if tx.coinbase || !tx.inputs.is_empty() || !tx.outputs.is_empty() || tx.has_shielded() {
+                return Err(Error::Invalid);
+            }
+            continue;
+        }
+        if tx.coinbase {
+            if tx.has_shielded() { return Err(Error::Invalid); }
+            reward = create(base, &mut overlay, view.raw(), tx, height)?;
+        } else {
+            let bound = view.bound_transaction(index).ok_or(Error::Corrupt)?;
+            let cache_reborrow = match key_cache {
+                Some(ref mut c) => Some(&mut **c),
+                None => None,
+            };
+            let input = spend(base, &mut overlay, bound, height, &mut sigops, parallel, cache_reborrow)?;
+            let output = create(base, &mut overlay, view.raw(), tx, height)?;
+            let fee = if tx.has_shielded() {
+                // Counting only the net pool change can hide gross overflow.
+                let totals = txrules::tx_value_totals(view.raw(), tx)?;
+                mixed_fee(input, totals)?
+            } else {
+                economics::transaction_fee(input, output)?
+            };
+            fees = economics::checked_add_money(fees, fee)?;
+        }
+    }
+    economics::check_coinbase_value(height, reward, fees)?;
+    Ok(Changes { delta: overlay.into_delta()?, fees, sigops, probes })
+}
+
+#[total]
+fn mixed_fee(input: i64, totals: txrules::TxValueTotals) -> Result<i64, Error> {
+    let incoming = economics::checked_add_money(input, totals.shielded_value_in)?;
+    economics::transaction_fee(incoming, totals.value_out)
+}
+
+#[cfg(test)]
+mod tests;

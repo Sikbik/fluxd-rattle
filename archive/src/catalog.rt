@@ -1,0 +1,1312 @@
+//! The on-disk receipt is verified against this replay-built index at every
+//! lookup. Even a valid replacement checksum cannot rebind a live snapshot.
+use crate::ActiveChain as Chain;
+use manifest::Receipt;
+use outcome::Error;
+use std::collections::BTreeMap;
+use std::fs::File;
+
+const MARK_STARTER_CAP: usize = 32;
+const MARK_CHUNK_LEN: usize = 1024;
+const MARK_MAX_CAP: usize = 18_446_744_073_709_550_592;
+
+#[total]
+fn mark_chunk_index(slot: usize) -> usize
+    ensures { result ≡ specs.mark_chunk_index slot }
+{
+    slot / MARK_CHUNK_LEN
+}
+
+#[total]
+fn mark_chunk_offset(slot: usize) -> usize
+    ensures { result ≡ specs.mark_chunk_offset slot }
+{
+    slot % MARK_CHUNK_LEN
+}
+
+#[total]
+fn mark_chunk_count(len: usize) -> usize
+    ensures { result ≡ specs.mark_chunk_count len }
+{
+    if len == 0 {
+        0
+    } else {
+        ((len - 1) / MARK_CHUNK_LEN) + 1
+    }
+}
+
+#[total]
+fn mark_last_chunk_len(len: usize) -> usize
+    ensures { result ≡ specs.mark_last_chunk_len len }
+{
+    if len == 0 {
+        0
+    } else {
+        ((len - 1) % MARK_CHUNK_LEN) + 1
+    }
+}
+
+#[total]
+fn mark_first_chunk_cap(needed: usize) -> usize
+    ensures { result ≡ specs.mark_first_chunk_cap needed }
+{
+    if needed == 0 {
+        0
+    } else if needed <= MARK_STARTER_CAP {
+        MARK_STARTER_CAP
+    } else {
+        MARK_CHUNK_LEN
+    }
+}
+
+#[total]
+fn mark_reserved_capacity(needed: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.mark_reserved_capacity_checked needed }
+{
+    if needed == 0 {
+        Ok(0)
+    } else if needed <= MARK_STARTER_CAP {
+        Ok(MARK_STARTER_CAP)
+    } else if needed > MARK_MAX_CAP {
+        Err(Error::Temporary)
+    } else {
+        Ok(mark_chunk_count(needed) * MARK_CHUNK_LEN)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Mark {
+    sequence: u64,
+    checksum: [u8; 32],
+    pub(super) block_checksum: [u8; 32],
+    time: u32,
+    pub(super) median: u32,
+}
+
+trait ChunkBuilder {
+    fn reserve_index(
+        &mut self, chunks: &mut Vec<Vec<Mark>>, additional: usize, exact: bool,
+    ) -> Result<(), Error>;
+    fn grow_first(&mut self, chunk: &mut Vec<Mark>, target_cap: usize) -> Result<(), Error>;
+    fn alloc_chunk(&mut self, cap: usize) -> Result<Vec<Mark>, Error>;
+}
+
+#[derive(Clone, Copy)]
+struct GlobalChunks;
+
+impl ChunkBuilder for GlobalChunks {
+    fn reserve_index(
+        &mut self, chunks: &mut Vec<Vec<Mark>>, additional: usize, exact: bool,
+    ) -> Result<(), Error> {
+        if exact {
+            chunks.try_reserve_exact(additional).map_err(|_| Error::Temporary)
+        } else {
+            chunks.try_reserve(additional).map_err(|_| Error::Temporary)
+        }
+    }
+
+    fn grow_first(&mut self, chunk: &mut Vec<Mark>, target_cap: usize) -> Result<(), Error> {
+        let extra = target_cap.saturating_sub(chunk.len());
+        chunk.try_reserve_exact(extra).map_err(|_| Error::Temporary)
+    }
+
+    fn alloc_chunk(&mut self, cap: usize) -> Result<Vec<Mark>, Error> {
+        let mut chunk = Vec::new();
+        chunk.try_reserve_exact(cap).map_err(|_| Error::Temporary)?;
+        Ok(chunk)
+    }
+}
+
+/// Fixed-width chunked mark storage with a small starter allocation for short
+/// one to 32 bodies and bounded 1,024-entry chunks for active tables and reorgs.
+/// Trailing empty chunks stay allocated across pops for zero-allocation reuse.
+#[derive(Drop)]
+struct MarkStore {
+    chunks: Vec<Vec<Mark>>,
+    len: usize,
+}
+
+impl MarkStore {
+    fn new() -> MarkStore {
+        MarkStore { chunks: Vec::new(), len: 0 }
+    }
+
+    fn len(&self) -> usize { self.len }
+
+    fn capacity(&self) -> usize {
+        match self.chunks.len() {
+            0 => 0,
+            1 => match self.chunks.get(0) {
+                Some(first) => first.capacity().min(MARK_CHUNK_LEN),
+                None => 0,
+            },
+            count => count.saturating_mul(MARK_CHUNK_LEN),
+        }
+    }
+
+    fn get(&self, slot: usize) -> Option<Mark> {
+        if slot >= self.len {
+            return None;
+        }
+        let chunk = self.chunks.get(mark_chunk_index(slot))?;
+        chunk.get(mark_chunk_offset(slot)).copied()
+    }
+
+    fn last(&self) -> Option<&Mark> {
+        let last = self.len.checked_sub(1)?;
+        let chunk = self.chunks.get(mark_chunk_index(last))?;
+        chunk.get(mark_chunk_offset(last))
+    }
+
+    fn pop(&mut self) -> Option<Mark> {
+        let last = self.len.checked_sub(1)?;
+        let chunk_idx = mark_chunk_index(last);
+        let offset = mark_chunk_offset(last);
+        let expected = offset.checked_add(1)?;
+        let chunk = self.chunks.get_mut(chunk_idx)?;
+        if chunk.len() != expected {
+            return None;
+        }
+        let mark = chunk.pop()?;
+        self.len = last;
+        Some(mark)
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
+        let mut alloc = GlobalChunks;
+        self.try_reserve_with(additional, &mut alloc)
+    }
+
+    fn try_reserve_with<B: ChunkBuilder>(
+        &mut self, additional: usize, builder: &mut B,
+    ) -> Result<(), Error> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let target = self.len.checked_add(additional).ok_or(Error::Temporary)?;
+        let _ = mark_reserved_capacity(target)?;
+        let needed_chunks = mark_chunk_count(target);
+        let first_cap = mark_first_chunk_cap(target);
+        let old_chunks = self.chunks.len();
+
+        if needed_chunks > self.chunks.capacity() {
+            let extra_chunks = needed_chunks.checked_sub(old_chunks).ok_or(Error::Temporary)?;
+            let exact = old_chunks == 0 && needed_chunks == 1;
+            builder.reserve_index(&mut self.chunks, extra_chunks, exact)?;
+            if self.chunks.capacity() < needed_chunks {
+                return Err(Error::Temporary);
+            }
+        }
+
+        if old_chunks > 0 {
+            let need_grow_first = match self.chunks.get(0) {
+                Some(first) => first.capacity() < first_cap,
+                None => return Err(Error::Corrupt),
+            };
+            if need_grow_first {
+                let first = self.chunks.get_mut(0).ok_or(Error::Corrupt)?;
+                builder.grow_first(first, first_cap)?;
+                if first.capacity() < first_cap {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+
+        for _ in old_chunks..needed_chunks {
+            let cap = if self.chunks.is_empty() { first_cap } else { MARK_CHUNK_LEN };
+            let chunk = match builder.alloc_chunk(cap) {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    self.chunks.truncate(old_chunks);
+                    return Err(err);
+                }
+            };
+            if !chunk.is_empty() || chunk.capacity() < cap {
+                self.chunks.truncate(old_chunks);
+                return Err(Error::Temporary);
+            }
+            if self.chunks.push_within_capacity(chunk).is_err() {
+                self.chunks.truncate(old_chunks);
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_reserved(&mut self, mark: Mark) -> Result<(), Error> {
+        let next_len = self.len.checked_add(1).ok_or(Error::Temporary)?;
+        let _ = mark_reserved_capacity(next_len)?;
+        let chunk_idx = mark_chunk_index(self.len);
+        let offset = mark_chunk_offset(self.len);
+        let chunk = self.chunks.get_mut(chunk_idx).ok_or(Error::Temporary)?;
+        if chunk.len() != offset {
+            return Err(Error::Corrupt);
+        }
+        if chunk.push_within_capacity(mark).is_err() {
+            return Err(Error::Temporary);
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    fn is_well_formed(&self) -> bool {
+        let active = mark_chunk_count(self.len);
+        if self.chunks.len() < active {
+            return false;
+        }
+        for idx in 0usize..self.chunks.len() {
+            let Some(chunk) = self.chunks.get(idx) else { return false; };
+            let expected_len = if idx < active {
+                if idx.checked_add(1) == Some(active) {
+                    mark_last_chunk_len(self.len)
+                } else {
+                    MARK_CHUNK_LEN
+                }
+            } else {
+                0
+            };
+            if chunk.len() != expected_len || chunk.len() > MARK_CHUNK_LEN {
+                return false;
+            }
+            if self.chunks.len() > 1 && chunk.capacity() < MARK_CHUNK_LEN {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_splice_capacity(&self, base: usize, added: usize) -> Result<(), Error> {
+        let final_len = base.checked_add(added).ok_or(Error::Temporary)?;
+        if final_len == 0 {
+            return Ok(());
+        }
+        let _ = mark_reserved_capacity(final_len)?;
+        let end_chunks = mark_chunk_count(final_len);
+        if self.chunks.len() < end_chunks {
+            return Err(Error::Temporary);
+        }
+        let start_chunk = mark_chunk_index(base);
+        for idx in start_chunk..end_chunks {
+            let chunk = self.chunks.get(idx).ok_or(Error::Temporary)?;
+            let required_cap = if end_chunks == 1 {
+                final_len
+            } else {
+                MARK_CHUNK_LEN
+            };
+            if chunk.capacity().min(MARK_CHUNK_LEN) < required_cap {
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_reserved_for(&self, additional: usize) -> Result<(), Error> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let target = self.len.checked_add(additional).ok_or(Error::Temporary)?;
+        let _ = mark_reserved_capacity(target)?;
+        let start_chunk = mark_chunk_index(self.len);
+        let start_off = mark_chunk_offset(self.len);
+        let end_chunks = mark_chunk_count(target);
+        if self.chunks.len() < end_chunks {
+            return Err(Error::Temporary);
+        }
+        for idx in start_chunk..end_chunks {
+            let chunk = self.chunks.get(idx).ok_or(Error::Temporary)?;
+            let expected_len = if idx == start_chunk { start_off } else { 0 };
+            if chunk.len() != expected_len {
+                return Err(Error::Corrupt);
+            }
+            let required_cap = if end_chunks == 1 {
+                target
+            } else {
+                MARK_CHUNK_LEN
+            };
+            if chunk.capacity().min(MARK_CHUNK_LEN) < required_cap {
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(())
+    }
+
+    fn extend_reserved(&mut self, other: &MarkStore) -> Result<(), Error> {
+        if !other.is_well_formed() {
+            return Err(Error::Corrupt);
+        }
+        if other.len == 0 {
+            return Ok(());
+        }
+        self.check_reserved_for(other.len)?;
+        let src_chunks = mark_chunk_count(other.len);
+        for idx in 0usize..src_chunks {
+            let chunk = other.chunks.get(idx).ok_or(Error::Corrupt)?;
+            for mark in chunk.as_slice() {
+                self.push_reserved(*mark)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// End-of-block Sprout anchor and shielded balances in zatoshis. No
+/// serialized value is accepted as state. Replay derives every change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pools {
+    pub anchor: [u8; 32],
+    pub sprout: i64,
+    pub sapling: i64,
+}
+
+#[derive(Clone, Copy)]
+struct Change {
+    height: u32,
+    pools: Pools,
+}
+
+#[derive(Drop)]
+pub(super) struct Table {
+    changes: Vec<Change>,
+    marks: MarkStore,
+    // None reserves a new hash slot before the durability barrier. It is
+    // indistinguishable from an absent key to all active readers.
+    heights: BTreeMap<[u8; 32], Option<u32>>,
+}
+
+impl Table {
+    pub(super) fn new() -> Table {
+        Table { changes: Vec::new(), marks: MarkStore::new(), heights: BTreeMap::new() }
+    }
+
+    pub(super) fn len(&self) -> usize { self.marks.len() }
+
+    pub(super) fn height(&self, id: &[u8; 32]) -> Option<u32> {
+        self.heights.get(id).copied().flatten()
+    }
+
+    pub(super) fn mark(&self, slot: usize) -> Result<Mark, Error> {
+        self.marks.get(slot).ok_or(Error::Incomplete)
+    }
+
+    pub(super) fn export_changes(&self) -> Result<Vec<statecheckpoint::PoolChangeEntry>, Error> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.changes.len()).map_err(|_| Error::Temporary)?;
+        for c in self.changes.as_slice() {
+            out.try_push(statecheckpoint::PoolChangeEntry {
+                height: c.height,
+                anchor: c.pools.anchor,
+                sprout: c.pools.sprout,
+                sapling: c.pools.sapling,
+            })
+            .map_err(|_| Error::Temporary)?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn pools(&self, height: u32) -> Option<Pools> {
+        let end = self.changes.as_slice().partition_point(|change| change.height <= height);
+        let i = end.checked_sub(1)?;
+        Some(self.changes.get(i)?.pools)
+    }
+
+    fn remove(&mut self, row: &Receipt, reuse: bool) -> Result<(), Error> {
+        if !matches!(self.marks.last(), Some(m) if m.sequence == row.sequence) {
+            return Err(Error::Corrupt);
+        }
+        let previous = if reuse {
+            self.heights.get_mut(&row.tip).ok_or(Error::Corrupt)?.take()
+        } else {
+            self.heights.remove(&row.tip).ok_or(Error::Corrupt)?
+        };
+        if previous != Some(row.height) { return Err(Error::Corrupt); }
+        if let Some(last) = self.changes.last() {
+            if last.height > row.height { return Err(Error::Corrupt); }
+            if last.height == row.height { let _ = self.changes.pop(); }
+        }
+        let _ = self.marks.pop().ok_or(Error::Corrupt)?;
+        Ok(())
+    }
+
+    /// Reserve before installing CURRENT. Existing heights must continue
+    /// resolving to the old tip, including any hashes repeated by a suffix.
+    /// Any failure after this point requires reopening the archive.
+    pub(super) fn prepare(
+        &mut self, base: usize, displaced: &[Receipt], tail: &Table,
+    ) -> Result<(), Error> {
+        if base.checked_add(displaced.len()) != Some(self.len())
+            || self.heights.len() != self.len() || tail.heights.len() != tail.len()
+            || !tail.marks.is_well_formed() {
+            return Err(Error::Corrupt);
+        }
+        for row in displaced {
+            let mark = self.mark(row.height as usize).map_err(|_| Error::Corrupt)?;
+            if mark.sequence != row.sequence || self.height(&row.tip) != Some(row.height) {
+                return Err(Error::Corrupt);
+            }
+        }
+        self.marks.try_reserve(tail.len().saturating_sub(displaced.len()))?;
+        self.changes.try_reserve(tail.changes.len()).map_err(|_| Error::Temporary)?;
+        for (id, slot) in tail.heights.iter() {
+            let h = slot.ok_or(Error::Corrupt)?;
+            if (h as usize) < base || (h as usize) >= base.saturating_add(tail.len()) {
+                return Err(Error::Corrupt);
+            }
+            if let Some(old) = self.height(id) {
+                let index = (old as usize).checked_sub(base).ok_or(Error::Corrupt)?;
+                if displaced.get(index).ok_or(Error::Corrupt)?.tip != *id {
+                    return Err(Error::Corrupt);
+                }
+            } else {
+                self.heights.try_put(*id, None).map_err(|_| Error::Temporary)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Only called with exclusive access to the public index after CURRENT
+    /// and its directory have been synced. A failed splice halts the reader.
+    pub(super) fn splice(
+        &mut self, base: usize, displaced: &[Receipt], tail: &Table,
+    ) -> Result<(), Error> {
+        if base.checked_add(displaced.len()) != Some(self.len())
+            || tail.heights.len() != tail.len() || !tail.marks.is_well_formed() {
+            return Err(Error::Corrupt);
+        }
+        self.marks.check_splice_capacity(base, tail.len())?;
+        for row in displaced.iter().rev() {
+            self.remove(row, tail.heights.contains_key(&row.tip))?;
+        }
+        self.marks.extend_reserved(&tail.marks)?;
+        self.changes.try_extend_from_copies(tail.changes.as_slice()).map_err(|_| Error::Temporary)?;
+        for (id, height) in tail.heights.iter() {
+            let reserved = self.heights.get_mut(id).ok_or(Error::Corrupt)?;
+            if reserved.is_some() || height.is_none() { return Err(Error::Corrupt); }
+            *reserved = *height;
+        }
+        if self.heights.len() != self.len() { return Err(Error::Corrupt); }
+        Ok(())
+    }
+}
+
+impl Mark {
+    /// The digest pins the full row, including the active block identifier.
+    #[unconfined]
+    pub(super) fn lookup(&self, index: &File, height: u32) -> Result<Receipt, Error> {
+        let (row, checksum) = crate::read_row_checked(index, manifest::row_offset(self.sequence)?)?;
+        if row.sequence != self.sequence || row.height != height || checksum != self.checksum {
+            return Err(Error::Corrupt);
+        }
+        Ok(row)
+    }
+}
+
+/// Without readers the tail is the entire catalog, with no locking. Enabling
+/// readers moves the existing table into the shared prefix exactly once.
+/// During a reorg only the writer's logical prefix length changes. This keeps
+/// the old generation readable until the final durable replacement.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Catalog {
+    pub(super) tail: Table,
+    pub(super) base: usize,
+    pub(super) reader: Option<crate::Reader>,
+}
+
+impl Catalog {
+    pub(crate) fn new() -> Catalog {
+        Catalog { tail: Table::new(), base: 0, reader: None }
+    }
+
+    /// Reconstructs a committed `Catalog` from verified checkpoint marks and
+    /// historical pool-change entries, rejecting duplicate active block hashes
+    /// or height/order inconsistencies.
+    pub(crate) fn from_checkpoint(
+        marks: &[statecheckpoint::MarkEntry],
+        changes: &[statecheckpoint::PoolChangeEntry],
+    ) -> Result<Catalog, Error> {
+        if marks.is_empty() || changes.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        let mut table = Table::new();
+        table.marks.try_reserve(marks.len())?;
+        table.changes.try_reserve_exact(changes.len()).map_err(|_| Error::Temporary)?;
+        for (idx, entry) in marks.iter().enumerate() {
+            let expected_h = u32::try_from(idx).map_err(|_| Error::Limit)?;
+            if entry.height != expected_h {
+                return Err(Error::Corrupt);
+            }
+            if table.heights.contains_key(&entry.tip) {
+                return Err(Error::Corrupt);
+            }
+            table
+                .heights
+                .try_put(entry.tip, Some(expected_h))
+                .map_err(|_| Error::Temporary)?;
+            table.marks.push_reserved(Mark {
+                sequence: entry.sequence,
+                checksum: entry.checksum,
+                block_checksum: entry.block_checksum,
+                time: entry.time,
+                median: entry.median,
+            })?;
+        }
+        let max_h = u32::try_from(marks.len() - 1).map_err(|_| Error::Limit)?;
+        let mut prev_h = 0u32;
+        for (idx, ch) in changes.iter().enumerate() {
+            if ch.height > max_h || (idx == 0 && ch.height != 0) || (idx > 0 && ch.height <= prev_h) {
+                return Err(Error::Corrupt);
+            }
+            table
+                .changes
+                .try_push(Change {
+                    height: ch.height,
+                    pools: Pools { anchor: ch.anchor, sprout: ch.sprout, sapling: ch.sapling },
+                })
+                .map_err(|_| Error::Temporary)?;
+            prev_h = ch.height;
+        }
+        Ok(Catalog { tail: table, base: 0, reader: None })
+    }
+
+    pub(crate) fn mark_sequence(&self, height: u32) -> Result<u64, Error> {
+        Ok(self.mark(height)?.sequence)
+    }
+
+    #[unconfined]
+    pub(crate) fn export_marks_range(
+        &self,
+        index: &File,
+        start_height: u32,
+        end_height: u32,
+    ) -> Result<Vec<statecheckpoint::MarkEntry>, Error> {
+        use std::os::unix::fs::FileExt;
+        if start_height > end_height {
+            return Ok(Vec::new());
+        }
+        let count = (end_height - start_height) as usize + 1;
+        let mut out = Vec::new();
+        out.try_reserve_exact(count).map_err(|_| Error::Temporary)?;
+        const BATCH_ROWS: usize = 256;
+        let mut buf = Vec::new();
+        buf.try_resize(BATCH_ROWS * manifest::ROW_BYTES, 0u8)
+            .map_err(|_| Error::Temporary)?;
+        let mut h = start_height;
+        while h <= end_height {
+            let m0 = self.mark(h)?;
+            // Count how many consecutive heights have contiguous sequence numbers.
+            let mut run = 1usize;
+            while run < BATCH_ROWS {
+                let Some(next_h) = h.checked_add(run as u32) else {
+                    break;
+                };
+                if next_h > end_height {
+                    break;
+                }
+                let mh = self.mark(next_h)?;
+                if mh.sequence != m0.sequence.saturating_add(run as u64) {
+                    break;
+                }
+                run += 1;
+            }
+            let offset = manifest::row_offset(m0.sequence)?;
+            let byte_len = run.checked_mul(manifest::ROW_BYTES).ok_or(Error::Limit)?;
+            let slice = buf.get_mut(..byte_len).ok_or(Error::Corrupt)?;
+            index.read_exact_at(slice, offset).map_err(crate::stored_error)?;
+            for i in 0usize..run {
+                let delta_u32 = u32::try_from(i).map_err(|_| Error::Limit)?;
+                let cur_h = h.checked_add(delta_u32).ok_or(Error::Limit)?;
+                let m = self.mark(cur_h)?;
+                let row_off = i.checked_mul(manifest::ROW_BYTES).ok_or(Error::Limit)?;
+                let row_end = row_off.checked_add(manifest::ROW_BYTES).ok_or(Error::Limit)?;
+                let row_bytes = slice.get(row_off..row_end).ok_or(Error::Corrupt)?;
+                let (row, checksum) = manifest::decode_with_checksum(row_bytes)?;
+                if row.sequence != m.sequence || row.height != cur_h || checksum != m.checksum {
+                    return Err(Error::Corrupt);
+                }
+                out.try_push(statecheckpoint::MarkEntry {
+                    height: cur_h,
+                    sequence: m.sequence,
+                    checksum: m.checksum,
+                    block_checksum: m.block_checksum,
+                    tip: row.tip,
+                    time: m.time,
+                    median: m.median,
+                })
+                .map_err(|_| Error::Temporary)?;
+            }
+            let step_u32 = u32::try_from(run).map_err(|_| Error::Limit)?;
+            let Some(next_h) = h.checked_add(step_u32) else {
+                break;
+            };
+            h = next_h;
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn export_pool_changes(&self) -> Result<Vec<statecheckpoint::PoolChangeEntry>, Error> {
+        match &self.reader {
+            Some(reader) => {
+                if self.tail.len() != 0 {
+                    return Err(Error::Corrupt);
+                }
+                reader.export_pool_changes()
+            }
+            None => self.tail.export_changes(),
+        }
+    }
+
+    fn mark(&self, height: u32) -> Result<Mark, Error> {
+        let i = height as usize;
+        if let Some(j) = i.checked_sub(self.base) { return self.tail.mark(j); }
+        self.reader.as_ref().ok_or(Error::Corrupt)?.mark(i)
+    }
+
+    pub(crate) fn add(
+        &mut self, row: &Receipt, chain: &Chain, block_checksum: [u8; 32],
+    ) -> Result<(), Error> {
+        if !crate::replay::bound(chain, row)
+            || self.base.checked_add(self.tail.len()) != Some(row.height as usize)
+            || self.height(&row.tip).is_some() {
+            return Err(Error::Corrupt);
+        }
+        let time = chain.tip().time;
+        let median = history::median_time_past(chain.history())?;
+        let mark = Mark { sequence: row.sequence, checksum: row.checksum()?, block_checksum, time, median };
+        let balances = chain.balances();
+        let pools = Pools {
+            anchor: chain.sprout_root(), sprout: balances.sprout, sapling: balances.sapling,
+        };
+        let changed = if let Some(prev) = self.tail.changes.last() {
+            prev.pools != pools
+        } else if self.base == 0 {
+            true
+        } else {
+            self.pools(row.height.checked_sub(1).ok_or(Error::Corrupt)?)? != pools
+        };
+        if changed { self.tail.changes.try_reserve(1).map_err(|_| Error::Temporary)?; }
+        self.tail.marks.try_reserve(1)?;
+        self.tail.heights.try_put(row.tip, Some(row.height)).map_err(|_| Error::Temporary)?;
+        if changed { self.tail.changes.push(Change { height: row.height, pools }); }
+        self.tail.marks.push_reserved(mark)?;
+        Ok(())
+    }
+
+    pub(crate) fn pop_tip(&mut self, row: &Receipt) -> Result<(), Error> {
+        let mark = self.mark(row.height).map_err(|_| Error::Corrupt)?;
+        if row.height == 0 || mark.sequence != row.sequence || mark.checksum != row.checksum()?
+            || self.base.checked_add(self.tail.len()) != (row.height as usize).checked_add(1)
+            || self.height(&row.tip) != Some(row.height) {
+            return Err(Error::Corrupt);
+        }
+        if self.tail.len() != 0 { return self.tail.remove(row, false); }
+        self.base = self.base.checked_sub(1).ok_or(Error::Corrupt)?;
+        Ok(())
+    }
+
+    pub(crate) fn pools(&self, height: u32) -> Result<Pools, Error> {
+        if (height as usize) >= self.base.saturating_add(self.tail.len()) { return Err(Error::Incomplete); }
+        if let Some(pools) = self.tail.pools(height) { return Ok(pools); }
+        let end = self.base.checked_sub(1).ok_or(Error::Corrupt)?;
+        let last = u32::try_from(end).map_err(|_| Error::Corrupt)?;
+        self.reader.as_ref().ok_or(Error::Corrupt)?.pools(last.min(height))
+    }
+
+    pub(crate) fn height(&self, id: &[u8; 32]) -> Option<u32> {
+        if let Some(height) = self.tail.height(id) { return Some(height); }
+        let height = self.reader.as_ref()?.height(id)?;
+        if (height as usize) < self.base { Some(height) } else { None }
+    }
+
+    pub(crate) fn timestamp(&self, height: u32) -> Result<u32, Error> {
+        Ok(self.mark(height)?.time)
+    }
+
+    pub(crate) fn median(&self, height: u32) -> Result<u32, Error> {
+        Ok(self.mark(height)?.median)
+    }
+
+    pub(crate) fn block_checksum(&self, height: u32) -> Result<[u8; 32], Error> {
+        Ok(self.mark(height)?.block_checksum)
+    }
+
+    #[unconfined]
+    pub(crate) fn lookup(&self, index: &File, height: u32) -> Result<Receipt, Error> {
+        let row = self.mark(height)?.lookup(index, height)?;
+        if self.height(&row.tip) != Some(height) { return Err(Error::Corrupt); }
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash32(seed: u64, tag: u8) -> [u8; 32] {
+        let b = seed.to_le_bytes();
+        [
+            tag, b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+            b[7], tag.wrapping_add(1), b[0].wrapping_add(tag), b[1].wrapping_add(tag),
+            b[2], b[3], b[4], b[5],
+            b[6], b[7], tag.wrapping_add(2), b[0] ^ tag, b[1] ^ tag, b[2] ^ tag, b[3] ^ tag, b[4] ^ tag,
+            b[5] ^ tag, b[6] ^ tag, b[7] ^ tag, tag.wrapping_add(3), b[0], b[1], b[2], b[3],
+        ]
+    }
+
+    fn make_mark(height: u32, seq: u64, tag: u8) -> Mark {
+        Mark {
+            sequence: seq,
+            checksum: hash32(seq, tag),
+            block_checksum: hash32(seq, tag.wrapping_add(0x55)),
+            time: 1_500_000_000u32.wrapping_add(height),
+            median: 1_499_999_000u32.wrapping_add(height),
+        }
+    }
+
+    fn make_receipt(height: u32, seq: u64, tip: [u8; 32]) -> Receipt {
+        Receipt {
+            height,
+            sequence: seq,
+            parent: seq.saturating_sub(1),
+            start: 0,
+            split: 100,
+            end: 200,
+            tip,
+            work: [1u8; 32],
+            state: [2u8; 32],
+            records: [3u8; 32],
+            previous: [4u8; 32],
+        }
+    }
+
+    fn make_pools(height: u32, tag: u8) -> Pools {
+        Pools {
+            anchor: hash32(height as u64, tag.wrapping_add(0x99)),
+            sprout: height as i64,
+            sapling: (height as i64).checked_mul(2).unwrap(),
+        }
+    }
+
+    fn assert_mark_eq(actual: Mark, expected: Mark) {
+        assert_eq!(actual.sequence, expected.sequence);
+        assert_eq!(actual.checksum, expected.checksum);
+        assert_eq!(actual.block_checksum, expected.block_checksum);
+        assert_eq!(actual.time, expected.time);
+        assert_eq!(actual.median, expected.median);
+    }
+
+    #[derive(Clone, Copy)]
+    struct FaultChunks {
+        remaining: usize,
+        index_allocs: usize,
+        grow_allocs: usize,
+        chunk_allocs: usize,
+    }
+
+    impl FaultChunks {
+        fn new(budget: usize) -> FaultChunks {
+            FaultChunks { remaining: budget, index_allocs: 0, grow_allocs: 0, chunk_allocs: 0 }
+        }
+
+        fn take_budget(&mut self) -> Result<(), Error> {
+            let next = self.remaining.checked_sub(1).ok_or(Error::Temporary)?;
+            self.remaining = next;
+            Ok(())
+        }
+    }
+
+    impl ChunkBuilder for FaultChunks {
+        fn reserve_index(
+            &mut self, chunks: &mut Vec<Vec<Mark>>, additional: usize, exact: bool,
+        ) -> Result<(), Error> {
+            self.take_budget()?;
+            self.index_allocs = self.index_allocs.checked_add(1).ok_or(Error::Temporary)?;
+            let mut global = GlobalChunks;
+            global.reserve_index(chunks, additional, exact)
+        }
+
+        fn grow_first(&mut self, chunk: &mut Vec<Mark>, target_cap: usize) -> Result<(), Error> {
+            self.take_budget()?;
+            self.grow_allocs = self.grow_allocs.checked_add(1).ok_or(Error::Temporary)?;
+            let mut global = GlobalChunks;
+            global.grow_first(chunk, target_cap)
+        }
+
+        fn alloc_chunk(&mut self, cap: usize) -> Result<Vec<Mark>, Error> {
+            self.take_budget()?;
+            self.chunk_allocs = self.chunk_allocs.checked_add(1).ok_or(Error::Temporary)?;
+            let mut global = GlobalChunks;
+            global.alloc_chunk(cap)
+        }
+    }
+
+    fn row_sequence(height: u32) -> u64 {
+        (height as u64).checked_add(1).unwrap()
+    }
+
+    fn build_store(count: u32, tag: u8) -> MarkStore {
+        let mut store = MarkStore::new();
+        for h in 0u32..count {
+            let seq = row_sequence(h);
+            store.try_reserve(1).unwrap();
+            store.push_reserved(make_mark(h, seq, tag)).unwrap();
+        }
+        store
+    }
+
+    fn verify_store_marks(store: &MarkStore, count: u32, tag: u8) {
+        assert_eq!(store.len(), count as usize);
+        assert!(store.is_well_formed());
+        for h in 0u32..count {
+            let seq = row_sequence(h);
+            assert_mark_eq(store.get(h as usize).unwrap(), make_mark(h, seq, tag));
+        }
+        assert!(store.get(count as usize).is_none());
+    }
+
+    fn push_table_row(
+        table: &mut Table, height: u32, seq: u64, tag: u8, tip: [u8; 32], record_pool: bool,
+    ) -> (Receipt, Mark) {
+        let mark = make_mark(height, seq, tag);
+        let row = make_receipt(height, seq, tip);
+        table.marks.try_reserve(1).unwrap();
+        table.heights.try_put(tip, Some(height)).unwrap();
+        if record_pool {
+            table.changes.push(Change { height, pools: make_pools(height, tag) });
+        }
+        table.marks.push_reserved(mark).unwrap();
+        (row, mark)
+    }
+
+    #[test]
+    fn mark_store_scalar_mapping_and_capacity_bounds() {
+        assert_eq!(MARK_STARTER_CAP, 32);
+        assert_eq!(MARK_CHUNK_LEN, 1024);
+
+        assert_eq!(mark_chunk_index(0), 0);
+        assert_eq!(mark_chunk_offset(0), 0);
+        assert_eq!(mark_chunk_index(31), 0);
+        assert_eq!(mark_chunk_offset(31), 31);
+        assert_eq!(mark_chunk_index(1023), 0);
+        assert_eq!(mark_chunk_offset(1023), 1023);
+        assert_eq!(mark_chunk_index(1024), 1);
+        assert_eq!(mark_chunk_offset(1024), 0);
+        assert_eq!(mark_chunk_index(2_097_151), 2_047);
+        assert_eq!(mark_chunk_offset(2_097_151), 1023);
+        assert_eq!(mark_chunk_index(2_097_152), 2_048);
+        assert_eq!(mark_chunk_offset(2_097_152), 0);
+
+        assert_eq!(mark_chunk_count(0), 0);
+        assert_eq!(mark_chunk_count(1), 1);
+        assert_eq!(mark_chunk_count(32), 1);
+        assert_eq!(mark_chunk_count(33), 1);
+        assert_eq!(mark_chunk_count(1024), 1);
+        assert_eq!(mark_chunk_count(1025), 2);
+        assert_eq!(mark_chunk_count(8192), 8);
+        assert_eq!(mark_chunk_count(2_097_152), 2_048);
+        assert_eq!(mark_chunk_count(2_097_153), 2_049);
+
+        assert_eq!(mark_last_chunk_len(0), 0);
+        assert_eq!(mark_last_chunk_len(1), 1);
+        assert_eq!(mark_last_chunk_len(1024), 1024);
+        assert_eq!(mark_last_chunk_len(1025), 1);
+        assert_eq!(mark_last_chunk_len(2_097_152), 1024);
+        assert_eq!(mark_last_chunk_len(2_097_153), 1);
+
+        assert_eq!(mark_first_chunk_cap(0), 0);
+        assert_eq!(mark_first_chunk_cap(1), 32);
+        assert_eq!(mark_first_chunk_cap(32), 32);
+        assert_eq!(mark_first_chunk_cap(33), 1024);
+        assert_eq!(mark_first_chunk_cap(2_097_153), 1024);
+
+        assert_eq!(mark_reserved_capacity(0), Ok(0));
+        assert_eq!(mark_reserved_capacity(1), Ok(32));
+        assert_eq!(mark_reserved_capacity(32), Ok(32));
+        assert_eq!(mark_reserved_capacity(33), Ok(1024));
+        assert_eq!(mark_reserved_capacity(1024), Ok(1024));
+        assert_eq!(mark_reserved_capacity(1025), Ok(2048));
+        assert_eq!(mark_reserved_capacity(2_097_152), Ok(2_097_152));
+        assert_eq!(mark_reserved_capacity(2_097_153), Ok(2_098_176));
+        assert_eq!(mark_reserved_capacity(MARK_MAX_CAP), Ok(MARK_MAX_CAP));
+        assert_eq!(
+            mark_reserved_capacity(MARK_MAX_CAP.checked_add(1).unwrap()),
+            Err(Error::Temporary),
+        );
+        assert_eq!(mark_reserved_capacity(usize::MAX), Err(Error::Temporary));
+    }
+
+    #[test]
+    fn mark_store_starter_tier_and_chunk_boundary_seams() {
+        let mut store = MarkStore::new();
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.capacity(), 0);
+        assert_eq!(store.chunks.len(), 0);
+        assert!(store.get(0).is_none());
+        assert!(store.last().is_none());
+        assert!(store.pop().is_none());
+        assert!(store.is_well_formed());
+
+        let mut alloc = FaultChunks::new(100);
+        for h in 0u32..32 {
+            let seq = row_sequence(h);
+            store.try_reserve_with(1, &mut alloc).unwrap();
+            store.push_reserved(make_mark(h, seq, 0x11)).unwrap();
+        }
+        // Short 1..32-body tail table uses one starter allocation and never grows.
+        assert_eq!(store.len(), 32);
+        assert_eq!(store.chunks.len(), 1);
+        assert_eq!(store.chunks.capacity(), 1);
+        assert_eq!(store.capacity(), 32);
+        assert_eq!(alloc.index_allocs, 1);
+        assert_eq!(alloc.grow_allocs, 0);
+        assert_eq!(alloc.chunk_allocs, 1);
+
+        // Crossing 32 -> 33 promotes chunk 0 once to 1024 entries; 33..1024 do not reallocate.
+        for h in 32u32..1024 {
+            let seq = row_sequence(h);
+            store.try_reserve_with(1, &mut alloc).unwrap();
+            store.push_reserved(make_mark(h, seq, 0x11)).unwrap();
+        }
+        assert_eq!(store.len(), 1024);
+        assert_eq!(store.chunks.len(), 1);
+        assert_eq!(store.capacity(), 1024);
+        assert_eq!(alloc.index_allocs, 1);
+        assert_eq!(alloc.grow_allocs, 1);
+        assert_eq!(alloc.chunk_allocs, 1);
+
+        // Crossing 1024 -> 1025 and 2048 -> 2050 adds bounded chunks without growing chunk 0 again.
+        for h in 1024u32..2050 {
+            let seq = row_sequence(h);
+            store.try_reserve_with(1, &mut alloc).unwrap();
+            store.push_reserved(make_mark(h, seq, 0x11)).unwrap();
+        }
+        assert_eq!(store.len(), 2050);
+        assert_eq!(store.chunks.len(), 3);
+        assert_eq!(store.capacity(), 3072);
+        assert_eq!(alloc.grow_allocs, 1);
+        assert_eq!(alloc.chunk_allocs, 3);
+        verify_store_marks(&store, 2050, 0x11);
+        assert_mark_eq(*store.last().unwrap(), make_mark(2049, 2050, 0x11));
+    }
+
+    #[test]
+    fn mark_store_pop_across_seams_and_zero_alloc_chunk_reuse() {
+        let mut store = build_store(2050, 0x22);
+        assert_eq!(store.chunks.len(), 3);
+        assert_eq!(store.capacity(), 3072);
+
+        // Pop across chunk 2 -> chunk 1 seam (2049, 2048, 2047).
+        for step in 0u32..3 {
+            let h = 2049u32.checked_sub(step).unwrap();
+            let seq = row_sequence(h);
+            assert_mark_eq(store.pop().unwrap(), make_mark(h, seq, 0x22));
+        }
+        assert_eq!(store.len(), 2047);
+        assert_eq!(store.chunks.len(), 3);
+        assert_eq!(store.capacity(), 3072);
+        assert!(store.is_well_formed());
+        assert_mark_eq(*store.last().unwrap(), make_mark(2046, 2047, 0x22));
+        assert!(store.get(2047).is_none());
+
+        // Pop across chunk 1 -> chunk 0 seam down to 1024, emptying chunks 1 and 2.
+        for step in 0u32..1023 {
+            let h = 2046u32.checked_sub(step).unwrap();
+            let seq = row_sequence(h);
+            assert_mark_eq(store.pop().unwrap(), make_mark(h, seq, 0x22));
+        }
+        assert_eq!(store.len(), 1024);
+        assert_eq!(store.chunks.len(), 3);
+        assert_eq!(store.capacity(), 3072);
+        assert!(store.is_well_formed());
+        assert_mark_eq(*store.last().unwrap(), make_mark(1023, 1024, 0x22));
+        assert!(store.get(1024).is_none());
+
+        // Refill across both seams (1024..2055) with a zero-allocation budget.
+        let mut no_alloc = FaultChunks::new(0);
+        for h in 1024u32..2055 {
+            let seq = (h as u64).checked_add(5_000).unwrap();
+            store.try_reserve_with(1, &mut no_alloc).unwrap();
+            store.push_reserved(make_mark(h, seq, 0x33)).unwrap();
+        }
+        assert_eq!(store.len(), 2055);
+        assert_eq!(store.chunks.len(), 3);
+        assert_eq!(no_alloc.index_allocs, 0);
+        assert_eq!(no_alloc.grow_allocs, 0);
+        assert_eq!(no_alloc.chunk_allocs, 0);
+        assert!(store.is_well_formed());
+        for h in 0u32..1024 {
+            let seq = row_sequence(h);
+            assert_mark_eq(store.get(h as usize).unwrap(), make_mark(h, seq, 0x22));
+        }
+        for h in 1024u32..2055 {
+            let seq = (h as u64).checked_add(5_000).unwrap();
+            assert_mark_eq(store.get(h as usize).unwrap(), make_mark(h, seq, 0x33));
+        }
+
+        // Drain to empty while keeping chunks reusable, then refill with zero allocations.
+        for _ in 0u32..2055 {
+            assert!(store.pop().is_some());
+        }
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.chunks.len(), 3);
+        assert!(store.last().is_none());
+        assert!(store.pop().is_none());
+        assert!(store.get(0).is_none());
+        assert!(store.is_well_formed());
+
+        for h in 0u32..1030 {
+            let seq = (h as u64).checked_add(9_000).unwrap();
+            store.try_reserve_with(1, &mut no_alloc).unwrap();
+            store.push_reserved(make_mark(h, seq, 0x44)).unwrap();
+        }
+        assert_eq!(store.len(), 1030);
+        assert_eq!(no_alloc.index_allocs, 0);
+        assert_eq!(no_alloc.grow_allocs, 0);
+        assert_eq!(no_alloc.chunk_allocs, 0);
+        for h in 0u32..1030 {
+            let seq = (h as u64).checked_add(9_000).unwrap();
+            assert_mark_eq(store.get(h as usize).unwrap(), make_mark(h, seq, 0x44));
+        }
+    }
+
+    #[test]
+    fn mark_store_allocation_failures_preserve_logical_state() {
+        // 1. Empty store: index reserve failure, first-chunk failure, and mid-loop rollback.
+        let mut empty = MarkStore::new();
+        assert_eq!(empty.try_reserve_with(1, &mut FaultChunks::new(0)), Err(Error::Temporary));
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.chunks.len(), 0);
+        assert_eq!(empty.capacity(), 0);
+
+        let mut empty_first = MarkStore::new();
+        assert_eq!(empty_first.try_reserve_with(1, &mut FaultChunks::new(1)), Err(Error::Temporary));
+        assert_eq!(empty_first.len(), 0);
+        assert_eq!(empty_first.chunks.len(), 0);
+        assert_eq!(empty_first.capacity(), 0);
+
+        // Reserving 2050 marks needs 1 index alloc + 3 chunk allocs; failing on chunk 2 rolls back all.
+        let mut empty_mid = MarkStore::new();
+        assert_eq!(empty_mid.try_reserve_with(2050, &mut FaultChunks::new(3)), Err(Error::Temporary));
+        assert_eq!(empty_mid.len(), 0);
+        assert_eq!(empty_mid.chunks.len(), 0);
+        assert_eq!(empty_mid.capacity(), 0);
+        assert!(empty_mid.is_well_formed());
+
+        // 2. Starter store at 32: grow_first failure and multi-chunk failure preserve exact state.
+        let mut starter = build_store(32, 0x51);
+        assert_eq!(starter.try_reserve_with(1, &mut FaultChunks::new(0)), Err(Error::Temporary));
+        assert_eq!(starter.capacity(), 32);
+        assert_eq!(starter.chunks.len(), 1);
+        verify_store_marks(&starter, 32, 0x51);
+        // Unreserved push at starter boundary fails without mutating len or marks.
+        assert_eq!(starter.push_reserved(make_mark(32, 33, 0x51)), Err(Error::Temporary));
+        verify_store_marks(&starter, 32, 0x51);
+
+        // Starter store reserving 1000 more (needs index alloc + grow_first + chunk 1).
+        for budget in 0usize..3 {
+            let mut s = build_store(32, 0x52);
+            assert_eq!(s.try_reserve_with(1000, &mut FaultChunks::new(budget)), Err(Error::Temporary));
+            assert_eq!(s.chunks.len(), 1);
+            verify_store_marks(&s, 32, 0x52);
+        }
+
+        // 3. Full chunk store at 1024 reserving 2050 more (needs index alloc + 3 new chunks).
+        for budget in 0usize..4 {
+            let mut full = build_store(1024, 0x53);
+            assert_eq!(full.try_reserve_with(2050, &mut FaultChunks::new(budget)), Err(Error::Temporary));
+            assert_eq!(full.chunks.len(), 1);
+            assert_eq!(full.capacity(), 1024);
+            verify_store_marks(&full, 1024, 0x53);
+        }
+
+        // 4. Arithmetic overflow and unreserved push at chunk seam preserve logical state.
+        let mut full = build_store(1024, 0x54);
+        assert_eq!(full.try_reserve(usize::MAX), Err(Error::Temporary));
+        assert_eq!(full.push_reserved(make_mark(1024, 1025, 0x54)), Err(Error::Temporary));
+        assert_eq!(full.chunks.len(), 1);
+        assert_eq!(full.capacity(), 1024);
+        verify_store_marks(&full, 1024, 0x54);
+
+        let mut over = MarkStore::new();
+        assert_eq!(over.try_reserve(MARK_MAX_CAP.checked_add(1).unwrap()), Err(Error::Temporary));
+        assert_eq!(over.len(), 0);
+        assert_eq!(over.chunks.len(), 0);
+    }
+
+    #[test]
+    fn table_prepare_splice_replacement_across_seams_and_failure_preservation() {
+        let mut table = Table::new();
+        let mut rows = Vec::new();
+        for h in 0u32..1024 {
+            let seq = row_sequence(h);
+            let tip = hash32(seq, 0x60);
+            let (row, _) = push_table_row(&mut table, h, seq, 0x60, tip, h == 0 || h == 1020);
+            rows.push(row);
+        }
+        assert_eq!(table.len(), 1024);
+        assert_eq!(table.marks.chunks.len(), 1);
+        assert_eq!(table.marks.capacity(), 1024);
+
+        // 1. Pre-reserved extension across chunk seam 1024 -> 1028 keeps new entries invisible until splice.
+        let mut ext = Table::new();
+        let mut ext_rows = Vec::new();
+        for i in 0u32..4 {
+            let h = 1024u32.checked_add(i).unwrap();
+            let seq = row_sequence(h);
+            let tip = hash32(seq, 0x61);
+            let (row, _) = push_table_row(&mut ext, h, seq, 0x61, tip, i == 2);
+            ext_rows.push(row);
+        }
+        assert_eq!(ext.marks.capacity(), 32);
+
+        table.prepare(1024, &[], &ext).unwrap();
+        // Before splice: logical length, marks, heights and pools remain on the old generation.
+        assert_eq!(table.len(), 1024);
+        assert_eq!(table.marks.chunks.len(), 2);
+        assert_eq!(table.marks.capacity(), 2048);
+        assert!(matches!(table.mark(1024), Err(Error::Incomplete)));
+        for row in ext_rows.as_slice() {
+            assert_eq!(table.height(&row.tip), None);
+        }
+        assert_eq!(table.pools(1024), Some(make_pools(1020, 0x60)));
+
+        let cap_index_before = table.marks.chunks.capacity();
+        let cap_c0_before = table.marks.chunks.get(0).unwrap().capacity();
+        let cap_c1_before = table.marks.chunks.get(1).unwrap().capacity();
+        table.splice(1024, &[], &ext).unwrap();
+        assert_eq!(table.marks.chunks.capacity(), cap_index_before);
+        assert_eq!(table.marks.chunks.get(0).unwrap().capacity(), cap_c0_before);
+        assert_eq!(table.marks.chunks.get(1).unwrap().capacity(), cap_c1_before);
+        assert_eq!(table.len(), 1028);
+        for row in ext_rows.as_slice() {
+            assert_eq!(table.height(&row.tip), Some(row.height));
+            assert_mark_eq(table.mark(row.height as usize).unwrap(), make_mark(row.height, row.sequence, 0x61));
+        }
+        assert_eq!(table.pools(1026), Some(make_pools(1026, 0x61)));
+
+        // 2. Replacement across chunk seam (displace 1021..1028, install 1021..1031) with repeated hash.
+        let mut displaced = Vec::new();
+        for h in 1021u32..1024 {
+            displaced.push(*rows.get(h as usize).unwrap());
+        }
+        for i in 0usize..4 {
+            displaced.push(*ext_rows.get(i).unwrap());
+        }
+        let repeated_tip = displaced.get(0).unwrap().tip;
+        let retired_tip = displaced.get(3).unwrap().tip;
+
+        let mut repl = Table::new();
+        let mut repl_rows = Vec::new();
+        for i in 0u32..10 {
+            let h = 1021u32.checked_add(i).unwrap();
+            let seq = 2000u64.checked_add(i as u64).unwrap();
+            let tip = if i == 0 { repeated_tip } else { hash32(seq, 0x62) };
+            let (row, _) = push_table_row(&mut repl, h, seq, 0x62, tip, i == 4);
+            repl_rows.push(row);
+        }
+
+        table.prepare(1021, displaced.as_slice(), &repl).unwrap();
+        // Pre-publication: displaced hashes still resolve to old heights and new hashes stay hidden.
+        assert_eq!(table.len(), 1028);
+        assert_eq!(table.height(&repeated_tip), Some(1021));
+        assert_eq!(table.height(&retired_tip), Some(1024));
+        assert_eq!(table.height(&repl_rows.get(1).unwrap().tip), None);
+        assert_mark_eq(table.mark(1021).unwrap(), make_mark(1021, 1022, 0x60));
+
+        table.splice(1021, displaced.as_slice(), &repl).unwrap();
+        assert_eq!(table.len(), 1031);
+        assert_eq!(table.marks.chunks.len(), 2);
+        assert_eq!(table.marks.chunks.capacity(), cap_index_before);
+        assert_eq!(table.height(&retired_tip), None);
+        assert_eq!(table.height(&repeated_tip), Some(1021));
+        assert_mark_eq(table.mark(1020).unwrap(), make_mark(1020, 1021, 0x60));
+        for row in repl_rows.as_slice() {
+            assert_eq!(table.height(&row.tip), Some(row.height));
+            assert_mark_eq(table.mark(row.height as usize).unwrap(), make_mark(row.height, row.sequence, 0x62));
+        }
+        assert_eq!(table.pools(1025), Some(make_pools(1025, 0x62)));
+
+        // 3. Shorter replacement crossing seam backwards (1031 -> 1022), then growing back reusing chunk 1.
+        let mut short_tail = Table::new();
+        let (s0, _) = push_table_row(&mut short_tail, 1021, 3000, 0x63, hash32(3000, 0x63), false);
+        table.prepare(1021, repl_rows.as_slice(), &short_tail).unwrap();
+        table.splice(1021, repl_rows.as_slice(), &short_tail).unwrap();
+        assert_eq!(table.len(), 1022);
+        assert_eq!(table.marks.chunks.len(), 2);
+        assert_eq!(table.height(&s0.tip), Some(1021));
+        assert!(matches!(table.mark(1022), Err(Error::Incomplete)));
+
+        let mut regrow = Table::new();
+        for i in 0u32..5 {
+            let h = 1022u32.checked_add(i).unwrap();
+            let seq = 3100u64.checked_add(i as u64).unwrap();
+            let _ = push_table_row(&mut regrow, h, seq, 0x64, hash32(seq, 0x64), false);
+        }
+        table.prepare(1022, &[], &regrow).unwrap();
+        table.splice(1022, &[], &regrow).unwrap();
+        assert_eq!(table.len(), 1027);
+        assert_eq!(table.marks.chunks.len(), 2);
+        assert_mark_eq(table.mark(1026).unwrap(), make_mark(1026, 3104, 0x64));
+
+        // 4. Unreserved splice and corrupt prepare fail without mutating logical state.
+        let mut unreserved = Table::new();
+        let mut u_rows = Vec::new();
+        for h in 0u32..1024 {
+            let seq = row_sequence(h);
+            let (row, _) = push_table_row(&mut unreserved, h, seq, 0x65, hash32(seq, 0x65), h == 0);
+            u_rows.push(row);
+        }
+        let mut unprep_tail = Table::new();
+        let _ = push_table_row(&mut unprep_tail, 1024, 1025, 0x66, hash32(1025, 0x66), false);
+        assert_eq!(unreserved.splice(1024, &[], &unprep_tail), Err(Error::Temporary));
+        assert_eq!(unreserved.len(), 1024);
+        assert_eq!(unreserved.marks.chunks.len(), 1);
+        assert_mark_eq(unreserved.mark(1023).unwrap(), make_mark(1023, 1024, 0x65));
+
+        let disp2 = [*u_rows.get(1022).unwrap(), *u_rows.get(1023).unwrap()];
+        let mut over_tail = Table::new();
+        for i in 0u32..4 {
+            let h = 1022u32.checked_add(i).unwrap();
+            let seq = 4000u64.checked_add(i as u64).unwrap();
+            let _ = push_table_row(&mut over_tail, h, seq, 0x67, hash32(seq, 0x67), false);
+        }
+        assert_eq!(unreserved.splice(1022, &disp2, &over_tail), Err(Error::Temporary));
+        assert_eq!(unreserved.len(), 1024);
+        assert_eq!(unreserved.height(&disp2[0].tip), Some(1022));
+        assert_eq!(unreserved.height(&disp2[1].tip), Some(1023));
+        assert_mark_eq(unreserved.mark(1022).unwrap(), make_mark(1022, 1023, 0x65));
+        assert_mark_eq(unreserved.mark(1023).unwrap(), make_mark(1023, 1024, 0x65));
+
+        let mut bad_disp = disp2[1];
+        bad_disp.sequence = 999_999;
+        assert_eq!(unreserved.prepare(1023, &[bad_disp], &over_tail), Err(Error::Corrupt));
+        assert_eq!(unreserved.remove(&bad_disp, false), Err(Error::Corrupt));
+        assert_eq!(unreserved.len(), 1024);
+        assert_eq!(unreserved.marks.chunks.len(), 1);
+        assert_mark_eq(unreserved.mark(1023).unwrap(), make_mark(1023, 1024, 0x65));
+    }
+
+    #[test]
+    #[unconfined]
+    fn catalog_accessors_preserve_exact_fields_across_chunk_seam() {
+        let mut catalog = Catalog::new();
+        for h in 0u32..1026 {
+            let seq = row_sequence(h);
+            let tip = hash32(seq, 0x70);
+            let _ = push_table_row(&mut catalog.tail, h, seq, 0x70, tip, h == 0 || h == 1024);
+        }
+        for h in [0u32, 31, 32, 1023, 1024, 1025] {
+            let seq = row_sequence(h);
+            let expected = make_mark(h, seq, 0x70);
+            assert_eq!(catalog.timestamp(h), Ok(expected.time));
+            assert_eq!(catalog.median(h), Ok(expected.median));
+            assert_eq!(catalog.block_checksum(h), Ok(expected.block_checksum));
+            assert_eq!(catalog.height(&hash32(seq, 0x70)), Some(h));
+        }
+        assert_eq!(catalog.pools(1023), Ok(make_pools(0, 0x70)));
+        assert_eq!(catalog.pools(1024), Ok(make_pools(1024, 0x70)));
+        assert_eq!(catalog.pools(1025), Ok(make_pools(1024, 0x70)));
+        assert_eq!(catalog.timestamp(1026), Err(Error::Incomplete));
+        assert_eq!(catalog.pools(1026), Err(Error::Incomplete));
+    }
+}

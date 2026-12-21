@@ -1,0 +1,552 @@
+//! Pure Rattle offline chain replay and read-only archive verifier against the
+//! pinned public mainnet prefix fixture (`flux-0-5500`, heights `0..=5500`).
+//!
+//! Reference fixture contract (`.toolchain/reference/flux-0-5500/README.md`):
+//! - `blocks.dat`: 25,826,498 bytes, 5,501 records each prefixed by a 4-byte
+//!   little-endian length followed by exact wire block bytes.
+//! - `strict-state.tsv`: 53,631 bytes, 1 header line and 147 state rows across
+//!   heights `0..=120`, 250-block intervals through `5250`, and `5496..=5500`.
+//! - Block hashes use display order (reversed from raw wire order), cumulative
+//!   work uses big-endian hex (reversed from little-endian `Chain::work()`),
+//!   and UTXO commitments and Sprout/Sapling tree roots use raw API byte order.
+//!
+//! Security and validation boundary:
+//! - Never loads reference rows as trusted chain state or skips validation.
+//! - Always verifies exact input sizes and SHA-256 digests before use.
+//! - Replay mode creates a fresh disposable archive via `connect::origin` and
+//!   `archive::Archive::create`, appends real decoded blocks via
+//!   `block::decode` and `archive::Archive::append`, checks exact block
+//!   readback and every applicable TSV row, then drops and reopens via
+//!   `archive::Archive::recover` to recheck the final durable state.
+//! - Read-only mode opens an existing archive via `archive::Archive::read_only`
+//!   (shared lock, full committed replay from genesis, zero writes) to check
+//!   loopback-synced archives against the pinned reference.
+//! - Reports the failing stage, height and exact differing field. Historical
+//!   proofs take the same verification path as a newly received block.
+//! - A separate rollback exercise replaces four published blocks with the
+//!   same bytes followed by one more valid block. It tests branch mechanics,
+//!   without claiming a competing mainnet history.
+//! - Disk exercise mode runs the same rollback, recovery, and read-only checks
+//!   through `Archive::{create_disk, recover_disk, read_only_disk}` under a
+//!   fresh caller-specified private `0700` scratch parent with unique children.
+#![targets("x86_64-linux")]
+
+mod corpus;
+mod verify;
+
+pub use corpus::{
+    BlockIndex, CorpusSlices, ReadOnlyCorpus, StrictStateTable, check_fresh_dir_path,
+    index_blocks_dat, parse_bounded_u32, parse_canonical_money, parse_canonical_u64,
+    parse_cli_args, parse_cli_argv, parse_directory, parse_directory_str, parse_display_hash32,
+    parse_raw_hash32, parse_state_row, parse_strict_state_tsv, parse_target_height, paths_overlap,
+    verify_corpus_bytes, verify_readonly_corpus_bytes,
+};
+pub use verify::{
+    capture_snapshot, check_existing_archive_readonly, check_existing_archive_readonly_from_parts,
+    compare_snapshot_to_row, compare_snapshots, exercise_pinned_disk, exercise_pinned_reorg,
+    replay_archive_from_parts, replay_pinned_corpus,
+};
+
+use outcome::Error;
+
+pub const BLOCKS_DAT_BYTES: usize = 25_826_498;
+pub const BLOCKS_DAT_SHA256: &str =
+    "315be4be1fc6090ca2f701e5925a7bb07e5c0dd72e45040996f59511f1350e15";
+
+pub const STRICT_STATE_TSV_BYTES: usize = 53_631;
+pub const STRICT_STATE_TSV_SHA256: &str =
+    "0529b7bade580243e1cab9a57f4c9e4fe5331e43ce5bc9f9aefed27e7c85a38c";
+
+pub const TOTAL_CORPUS_BYTES: usize = 25_880_129;
+pub const CORPUS_BLOCK_COUNT: usize = 5_501;
+pub const MAX_CORPUS_HEIGHT: u32 = 5_500;
+pub const MIN_REORG_HEIGHT: u32 = 5;
+pub const STRICT_STATE_ROWS: usize = 147;
+pub const MAX_BLOCK_BYTES: usize = 2_000_000;
+pub const MAX_MONEY_U64: u64 = 44_000_000_000_000_000;
+
+pub const SCRATCH_CREATE_CHILD: &str = "create";
+pub const SCRATCH_RECOVER_CHILD: &str = "recover";
+pub const SCRATCH_READONLY_CHILD: &str = "readonly";
+
+pub const EXPECTED_TSV_HEADER: &str =
+    "height\tblockhash\tchainwork_be\tutxo_txs\tutxo_count\tutxo_amount\tutxo_commitment_v1\tsprout_amount\tsapling_amount\tsprout_root_raw\tsprout_leaves\tsapling_root_raw\tsapling_leaves";
+
+// ---- Pure proved scalar predicates
+
+#[total]
+pub fn is_full_blocks(bytes: usize) -> bool
+    ensures { result ≡ specs.full_blocks bytes }
+{
+    bytes == BLOCKS_DAT_BYTES
+}
+
+#[total]
+pub fn is_full_tsv(bytes: usize) -> bool
+    ensures { result ≡ specs.full_tsv bytes }
+{
+    bytes == STRICT_STATE_TSV_BYTES
+}
+
+#[total]
+pub fn is_full_corpus(bytes: usize) -> bool
+    ensures { result ≡ specs.full_corpus bytes }
+{
+    bytes == TOTAL_CORPUS_BYTES
+}
+
+#[total]
+pub fn is_readonly_corpus_len(bytes: usize) -> bool
+    ensures { result ≡ specs.readonly_corpus_len bytes }
+{
+    bytes == STRICT_STATE_TSV_BYTES || bytes == TOTAL_CORPUS_BYTES
+}
+
+#[total]
+pub fn is_valid_target_height(height: u32) -> bool
+    ensures { result ≡ specs.valid_target_height height }
+{
+    height <= MAX_CORPUS_HEIGHT
+}
+
+#[total]
+pub fn is_valid_reorg_height(height: u32) -> bool
+    ensures { result ≡ specs.valid_reorg_height height }
+{
+    MIN_REORG_HEIGHT <= height && height <= MAX_CORPUS_HEIGHT
+}
+
+#[total]
+pub fn is_valid_record_len(len: usize) -> bool
+    ensures { result ≡ specs.valid_record_len len }
+{
+    len > 0 && len <= MAX_BLOCK_BYTES
+}
+
+#[total]
+pub fn is_pinned_tsv_rows(rows: usize) -> bool
+    ensures { result ≡ specs.pinned_tsv_rows rows }
+{
+    rows == STRICT_STATE_ROWS
+}
+
+// ---- Core types and proved invariants
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    CliArgs,
+    StdinRead,
+    CorpusIdentity,
+    BlocksFrame,
+    TsvParse,
+    CreateScratch,
+    Origin,
+    CreateArchive,
+    DecodeBlock,
+    AppendBlock,
+    ReplaceSuffix,
+    Readback,
+    VerifyState,
+    RecoverArchive,
+    RecoverReadback,
+    RecoverState,
+    ReadOnlyOpen,
+    ReadOnlyReceipt,
+    ReadOnlyReadback,
+    ReadOnlyState,
+}
+
+impl Stage {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::CliArgs => "cli_args",
+            Stage::StdinRead => "stdin_read",
+            Stage::CorpusIdentity => "corpus_identity",
+            Stage::BlocksFrame => "blocks_frame",
+            Stage::TsvParse => "tsv_parse",
+            Stage::CreateScratch => "create_scratch",
+            Stage::Origin => "origin",
+            Stage::CreateArchive => "create_archive",
+            Stage::DecodeBlock => "decode_block",
+            Stage::AppendBlock => "append_block",
+            Stage::ReplaceSuffix => "replace_suffix",
+            Stage::Readback => "readback",
+            Stage::VerifyState => "verify_state",
+            Stage::RecoverArchive => "recover_archive",
+            Stage::RecoverReadback => "recover_readback",
+            Stage::RecoverState => "recover_state",
+            Stage::ReadOnlyOpen => "readonly_open",
+            Stage::ReadOnlyReceipt => "readonly_receipt",
+            Stage::ReadOnlyReadback => "readonly_readback",
+            Stage::ReadOnlyState => "readonly_state",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Height,
+    BlockHash,
+    ChainworkBe,
+    StateSeal,
+    UtxoTxs,
+    UtxoCount,
+    UtxoAmount,
+    UtxoCommitmentV1,
+    UtxoCommitmentLegacy,
+    SproutAmount,
+    SaplingAmount,
+    SproutRootRaw,
+    SproutLeaves,
+    SaplingRootRaw,
+    SaplingLeaves,
+    Receipt,
+    BlockBytes,
+}
+
+impl Field {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Height => "height",
+            Field::BlockHash => "blockhash",
+            Field::ChainworkBe => "chainwork_be",
+            Field::StateSeal => "state_seal",
+            Field::UtxoTxs => "utxo_txs",
+            Field::UtxoCount => "utxo_count",
+            Field::UtxoAmount => "utxo_amount",
+            Field::UtxoCommitmentV1 => "utxo_commitment_v1",
+            Field::UtxoCommitmentLegacy => "utxo_commitment_legacy",
+            Field::SproutAmount => "sprout_amount",
+            Field::SaplingAmount => "sapling_amount",
+            Field::SproutRootRaw => "sprout_root_raw",
+            Field::SproutLeaves => "sprout_leaves",
+            Field::SaplingRootRaw => "sapling_root_raw",
+            Field::SaplingLeaves => "sapling_leaves",
+            Field::Receipt => "receipt",
+            Field::BlockBytes => "block_bytes",
+        }
+    }
+}
+
+/// Typed expected vs actual difference reported on field mismatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldDiff {
+    U32 { expected: u32, actual: u32 },
+    U64 { expected: u64, actual: u64 },
+    I64 { expected: i64, actual: i64 },
+    Usize { expected: usize, actual: usize },
+    /// Raw internal `[u8; 32]` formatted in display / big-endian hex order.
+    HashDisplay { expected: [u8; 32], actual: [u8; 32] },
+    /// Raw internal `[u8; 32]` formatted in raw API hex order without reversal.
+    HashRaw { expected: [u8; 32], actual: [u8; 32] },
+}
+
+/// Structured failure identifying exact stage, optional height, differing field, and cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayFailure {
+    pub stage: Stage,
+    pub height: Option<u32>,
+    pub field: Option<Field>,
+    pub diff: Option<FieldDiff>,
+    pub error: Error,
+    pub detail: &'static str,
+}
+
+impl ReplayFailure {
+    #[total]
+    pub fn at_stage(stage: Stage, error: Error, detail: &'static str) -> ReplayFailure {
+        ReplayFailure {
+            stage,
+            height: None,
+            field: None,
+            diff: None,
+            error,
+            detail,
+        }
+    }
+
+    #[total]
+    pub fn at_stage_diff(
+        stage: Stage,
+        diff: FieldDiff,
+        error: Error,
+        detail: &'static str,
+    ) -> ReplayFailure {
+        ReplayFailure {
+            stage,
+            height: None,
+            field: None,
+            diff: Some(diff),
+            error,
+            detail,
+        }
+    }
+
+    #[total]
+    pub fn at_block(
+        stage: Stage,
+        height: u32,
+        error: Error,
+        detail: &'static str,
+    ) -> ReplayFailure {
+        ReplayFailure {
+            stage,
+            height: Some(height),
+            field: None,
+            diff: None,
+            error,
+            detail,
+        }
+    }
+
+    #[total]
+    pub fn at_field(
+        stage: Stage,
+        height: Option<u32>,
+        field: Field,
+        error: Error,
+        detail: &'static str,
+    ) -> ReplayFailure {
+        ReplayFailure {
+            stage,
+            height,
+            field: Some(field),
+            diff: None,
+            error,
+            detail,
+        }
+    }
+
+    #[total]
+    pub fn at_diff(
+        stage: Stage,
+        height: u32,
+        field: Field,
+        diff: FieldDiff,
+        error: Error,
+        detail: &'static str,
+    ) -> ReplayFailure {
+        ReplayFailure {
+            stage,
+            height: Some(height),
+            field: Some(field),
+            diff: Some(diff),
+            error,
+            detail,
+        }
+    }
+}
+
+/// Inclusive prefix target height bounded to `0..=5500`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetHeight {
+    height: u32,
+    ghost in_range: { height ≤ 5500 },
+}
+
+impl TargetHeight {
+    #[total]
+    pub fn new(height: u32) -> Result<TargetHeight, Error>
+        ensures {
+            elim result [
+                | Ok target ↦ target.height ≡ height
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if height > MAX_CORPUS_HEIGHT {
+            return Err(Error::Limit);
+        }
+        Ok(TargetHeight { height })
+    }
+
+    #[total]
+    pub fn value(self) -> u32
+        ensures { (result ≡ self.height) × (result ≤ 5500) }
+    {
+        self.height
+    }
+
+    #[total]
+    pub fn block_count(self) -> usize
+        ensures {
+            (result ≡ specs.prefix_block_count self.height) × (1 ≤ result) × (result ≤ 5501)
+        }
+    {
+        (self.height as usize) + 1
+    }
+}
+
+/// Verified byte span `[start, end)` for one raw block inside `blocks.dat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSpan {
+    start: usize,
+    end: usize,
+    ghost ordered: { start < end },
+    ghost bounded: { end - start ≤ 2000000 },
+}
+
+impl BlockSpan {
+    #[total]
+    pub fn new(start: usize, end: usize) -> Result<BlockSpan, Error>
+        ensures {
+            elim result [
+                | Ok span ↦ (span.start ≡ start) × (span.end ≡ end)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if end <= start {
+            return Err(Error::Malformed);
+        }
+        let len = end - start;
+        if len > MAX_BLOCK_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(BlockSpan { start, end })
+    }
+
+    #[total]
+    pub fn start(self) -> usize
+        ensures { result ≡ self.start }
+    {
+        self.start
+    }
+
+    #[total]
+    pub fn end(self) -> usize
+        ensures { result ≡ self.end }
+    {
+        self.end
+    }
+
+    #[total]
+    pub fn len(self) -> usize
+        ensures { (result ≡ self.end - self.start) × (1 ≤ result) × (result ≤ 2000000) }
+    {
+        self.end - self.start
+    }
+}
+
+/// One parsed row from `strict-state.tsv` with internal wire/API byte order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateRow {
+    pub height: u32,
+    /// Raw wire byte order (decoded from display-order `blockhash` column).
+    pub blockhash_raw: [u8; 32],
+    /// Little-endian 256-bit work (decoded from big-endian `chainwork_be` column).
+    pub chainwork_le: [u8; 32],
+    pub utxo_txs: u64,
+    pub utxo_count: u64,
+    pub utxo_amount: i64,
+    /// Raw API byte order (not reversed).
+    pub utxo_commitment_v1: [u8; 32],
+    pub sprout_amount: i64,
+    pub sapling_amount: i64,
+    /// Raw API byte order (not reversed).
+    pub sprout_root_raw: [u8; 32],
+    pub sprout_leaves: u64,
+    /// Raw API byte order (not reversed).
+    pub sapling_root_raw: [u8; 32],
+    pub sapling_leaves: u64,
+}
+
+/// Complete observed state snapshot of an `Archive` / `Chain` tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSnapshot {
+    pub height: u32,
+    pub tip_id: [u8; 32],
+    pub work: [u8; 32],
+    pub state_seal: [u8; 32],
+    pub utxo_txs: u64,
+    pub utxo_count: u64,
+    pub utxo_amount: i64,
+    pub utxo_commitment_v1: [u8; 32],
+    pub utxo_commitment_legacy: [u8; 32],
+    pub sprout_amount: i64,
+    pub sapling_amount: i64,
+    pub sprout_root: [u8; 32],
+    pub sprout_leaves: u64,
+    pub sapling_root: [u8; 32],
+    pub sapling_leaves: u64,
+}
+
+/// Summary returned after full fresh replay, drop, `Archive::recover`, and final checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaySummary {
+    pub target: TargetHeight,
+    pub blocks_sha256: [u8; 32],
+    pub tsv_sha256: [u8; 32],
+    pub blocks_replayed: usize,
+    pub replacement_checked: bool,
+    pub total_txs: u64,
+    pub total_block_bytes: u64,
+    pub tsv_rows_checked: usize,
+    pub tip_row_checked: bool,
+    pub replay_nanos: u128,
+    pub recover_nanos: u128,
+    pub final_snapshot: ArchiveSnapshot,
+}
+
+/// Summary returned after read-only verification of an existing archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOnlySummary {
+    pub target: TargetHeight,
+    pub blocks_sha256: Option<[u8; 32]>,
+    pub tsv_sha256: [u8; 32],
+    pub receipt_rows_checked: usize,
+    pub blocks_checked: usize,
+    pub raw_bytes_checked: u64,
+    pub tip_row_checked: bool,
+    pub check_nanos: u128,
+    pub tip_snapshot: ArchiveSnapshot,
+}
+
+/// Summary returned after disk-backed replay, reorg exercise, recovery, and read-only check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskExerciseSummary {
+    pub replay: ReplaySummary,
+    pub readonly: ReadOnlySummary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Help,
+    Replay {
+        exercise_reorg: bool,
+        dir: &'a str,
+        target: TargetHeight,
+    },
+    ExerciseDisk {
+        dir: &'a str,
+        scratch: &'a str,
+        target: TargetHeight,
+    },
+    CheckReadOnly {
+        dir: &'a str,
+        target: TargetHeight,
+    },
+}
+
+// ---- Formatting helpers (raw hex vs display/big-endian hex)
+
+/// Emit 64 lowercase hex characters in raw byte order (no reversal).
+pub fn hex_lower(digest: &[u8; 32]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest.as_slice() {
+        out.push(alphabet[(byte / 16) as usize] as char);
+        out.push(alphabet[(byte % 16) as usize] as char);
+    }
+    out
+}
+
+/// Emit 64 lowercase hex characters in conventional display / big-endian order (reversed).
+pub fn display_id(id: &[u8; 32]) -> String {
+    hexcodec::to_display(id)
+}
+
+#[cfg(test)]
+mod tests;

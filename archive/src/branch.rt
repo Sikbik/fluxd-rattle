@@ -1,0 +1,405 @@
+//! All-or-nothing extension or replacement of an active suffix. Old data is
+//! kept in physical append order. Only CURRENT selects the published head.
+use crate::{
+    Archive, file_len, now_secs, publish, read_record_span, replay, sync, undostore, write_error,
+};
+use manifest::Receipt;
+use outcome::Error;
+use std::os::unix::fs::FileExt;
+
+const BATCH_WRITE_FLUSH_BYTES: usize = 4_194_304;
+
+pub const MAX_BATCH_BLOCKS: usize = 8_192;
+
+/// Small contiguous downloads can share one set of durability barriers.
+/// The writer consumes body checks in the same order as the headers.
+pub const DOWNLOAD_BLOCKS: usize = authbatch::MAX_SMALL_BLOCKS;
+pub const DOWNLOAD_BYTES: usize = authbatch::MAX_SMALL_BYTES;
+
+#[total]
+fn coalesce(count: usize, bytes: usize) -> bool
+    ensures { result ≡ specs.coalesce count bytes }
+{
+    count >= 2 && count <= DOWNLOAD_BLOCKS && bytes <= DOWNLOAD_BYTES
+}
+
+/// Supply one untrusted raw block at a time, in parent-first order. A caller
+/// may spool the branch to disk instead of buffering the entire fork.
+pub trait BlockSource {
+    fn block(&mut self, index: usize) -> Result<Vec<u8>, Error>;
+}
+
+#[total]
+fn batch_size(n: usize) -> bool
+    ensures { result ≡ specs.batch_size n }
+{
+    n > 0 && n <= MAX_BATCH_BLOCKS
+}
+
+#[total]
+fn parallel_group(count: usize, bytes: usize) -> bool
+    ensures { result ≡ specs.parallel_group count bytes }
+{
+    count >= 2 && count <= authbatch::MAX_BLOCKS && bytes <= authbatch::MAX_BYTES
+}
+
+/// The serial source supplies raw bytes. Every other source supplies a
+/// sealed body-local result for this exact position, or an error.
+#[derive(Drop)]
+enum Checks<'w, 'a> {
+    Serial,
+    Batch(&'w [authbatch::Authorized<'a>]),
+    Stream(&'w authbatch::Pipeline<'w, 'a>),
+}
+
+#[derive(Clone, Copy)]
+enum Window<'b, 'a> {
+    Raw(&'b [&'a [u8]]),
+    Parsed(&'b [&'a block::OwnedBlock]),
+}
+
+impl<'b, 'a> Window<'b, 'a> {
+    fn len(&self) -> usize {
+        match self {
+            Window::Raw(raw) => raw.len(),
+            Window::Parsed(blocks) => blocks.len(),
+        }
+    }
+
+    fn raw(&self, index: usize) -> Result<&'a [u8], Error> {
+        match self {
+            Window::Raw(raw) => raw.get(index).copied().ok_or(Error::Corrupt),
+            Window::Parsed(blocks) => {
+                let body = blocks.get(index).copied().ok_or(Error::Corrupt)?;
+                Ok(body.raw())
+            }
+        }
+    }
+}
+
+impl BlockSource for Window<'_, '_> {
+    fn block(&mut self, index: usize) -> Result<Vec<u8>, Error> {
+        let body = self.raw(index)?;
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(body).map_err(|_| Error::Temporary)?;
+        Ok(copy)
+    }
+}
+
+impl Archive {
+    /// If the source ends early or a candidate fails verification, leave
+    /// CURRENT untouched and restore the old state. Any failure while
+    /// restoring, writing or publishing makes this handle unavailable.
+    #[unconfined]
+    pub fn activate<S: BlockSource>(
+        &mut self, parent_height: u32, count: usize, source: &mut S,
+    ) -> Result<Receipt, Error> {
+        let mut attempted = 0;
+        self.activate_inner(parent_height, count, source, Checks::Serial, &[], &mut attempted)
+    }
+
+    /// The downloader keeps its bodies until CURRENT is durable. Verify the
+    /// immutable inputs concurrently before the first state change. For an
+    /// invalid window the ordinary path identifies the first bad candidate in
+    /// consensus order, including earlier failures of a parent-dependent rule.
+    /// A local verifier or resource error always stops the batch immediately.
+    #[unconfined]
+    pub fn activate_window(
+        &mut self, parent_height: u32, bodies: &[&[u8]], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        self.activate_window_cached(parent_height, bodies, &[], attempted)
+    }
+
+    /// Supply optional full-header checks in body order. An absent or
+    /// mismatched entry gets the ordinary Equihash check. The connector
+    /// still checks all contextual rules and the complete body.
+    #[unconfined]
+    pub fn activate_window_cached(
+        &mut self, parent_height: u32, bodies: &[&[u8]],
+        pow: &[Option<&block::CheckedPow>], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        self.activate_bodies(parent_height, Window::Raw(bodies), pow, attempted)
+    }
+
+    /// The downloader lends its immutable parsed bodies until publication
+    /// succeeds or rollback completes. All parent and ledger checks still run.
+    #[unconfined]
+    pub fn activate_owned(
+        &mut self, parent_height: u32, bodies: &[&block::OwnedBlock],
+        pow: &[Option<&block::CheckedPow>], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        self.activate_bodies(parent_height, Window::Parsed(bodies), pow, attempted)
+    }
+
+    #[unconfined]
+    fn activate_bodies(
+        &mut self, parent_height: u32, mut input: Window<'_, '_>,
+        pow: &[Option<&block::CheckedPow>], attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        let count = input.len();
+        *attempted = 0;
+        self.writer()?;
+        if !pow.is_empty() && pow.len() != count { return Err(Error::Malformed); }
+        if !batch_size(count) { return Err(Error::Limit); }
+        if parent_height > self.head.height
+            || !params::parent_within_window(self.head.height, parent_height) {
+            return Err(Error::Stale);
+        }
+        let mut bytes = 0usize;
+        for i in 0..count {
+            bytes = bytes.checked_add(input.raw(i)?.len()).ok_or(Error::Limit)?;
+        }
+        let extra = parent_height == self.head.height
+            && matches!(input, Window::Parsed(_)) && coalesce(count, bytes);
+        if extra {
+            let Window::Parsed(blocks) = input else { return Err(Error::Corrupt); };
+            let first = parent_height.checked_add(1).ok_or(Error::Unsupported)?;
+            let verifier = self.chain.take_verifier()?;
+            let needs_pow = first < params::PON_HEIGHT
+                && (pow.is_empty() || pow.iter().any(|p| p.is_none()));
+            let pipe = if needs_pow {
+                authbatch::Pipeline::download_with_pow(&verifier, first, blocks)
+            } else {
+                authbatch::Pipeline::download(&verifier, first, blocks)
+            };
+            let result = match pipe {
+                Err(err) => Err(err),
+                Ok(work) => work.run(|| self.activate_inner(
+                    parent_height, count, &mut input, Checks::Stream(&work), pow, attempted,
+                )),
+            };
+            self.chain.return_verifier(verifier);
+            return result;
+        }
+        if parallel_group(count, bytes) {
+            let first = parent_height.checked_add(1).ok_or(Error::Unsupported)?;
+            let result = match input {
+                Window::Raw(raw) => self.chain.authorize_window(first, raw),
+                Window::Parsed(blocks) => self.chain.authorize_download(first, blocks),
+            };
+            match result {
+                Ok(checked) => {
+                    if checked.len() != count { return Err(Error::Corrupt); }
+                    return self.activate_inner(
+                        parent_height, count, &mut input, Checks::Batch(checked.as_slice()), pow, attempted,
+                    );
+                }
+                Err(Error::Invalid | Error::Malformed | Error::NonCanonical | Error::Incomplete) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.activate_inner(parent_height, count, &mut input, Checks::Serial, pow, attempted)
+    }
+
+    #[unconfined]
+    fn activate_inner<S: BlockSource>(
+        &mut self, parent_height: u32, count: usize, source: &mut S,
+        checked: Checks<'_, '_>, pow: &[Option<&block::CheckedPow>],
+        attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        let result = self.write_branch(parent_height, count, source, checked, pow, attempted);
+        self.finish_write(result)
+    }
+
+    #[unconfined]
+    fn write_branch<S: BlockSource>(
+        &mut self, parent_height: u32, count: usize, source: &mut S,
+        checked: Checks<'_, '_>, pow: &[Option<&block::CheckedPow>],
+        attempted: &mut usize,
+    ) -> Result<Receipt, Error> {
+        self.writer()?;
+        if !batch_size(count) { return Err(Error::Limit); }
+        if parent_height > self.head.height
+            || !params::parent_within_window(self.head.height, parent_height) {
+            return Err(Error::Stale);
+        }
+        let now = now_secs()?;
+        self.check_snapshot()?;
+        self.require_end(&self.head)?;
+        let mut displaced = Vec::new();
+        let depth = self.head.height.saturating_sub(parent_height) as usize;
+        displaced.try_reserve_exact(depth).map_err(|_| Error::Temporary)?;
+        for height in parent_height..self.head.height {
+            let h = height.checked_add(1).ok_or(Error::Corrupt)?;
+            displaced.push(self.at_height(h)?);
+        }
+
+        self.failed = true;
+        self.undo.flush_buffered()?;
+        let floor = replay::rewind_to(
+            self.path.as_path(), &self.index, &self.records, &mut self.chain, &mut self.catalog,
+            &self.head, parent_height, None, false,
+        )?;
+        let mut logical = floor;
+        let mut physical = self.head;
+        let mut records_buf: Vec<u8> = Vec::new();
+        let mut index_buf: Vec<u8> = Vec::new();
+        let mut records_buf_start = physical.end;
+        let mut index_buf_start = physical.index_end()?;
+        for i in 0..count {
+            *attempted = i.saturating_add(1);
+            let raw = if matches!(&checked, Checks::Serial) {
+                match source.block(i) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.flush_branch_buffers(
+                            &mut records_buf, &mut records_buf_start,
+                            &mut index_buf, &mut index_buf_start,
+                        )?;
+                        self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
+                        return Err(err);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let cached = pow.get(i).copied().flatten();
+            let staged = match &checked {
+                Checks::Serial => self.check_candidate(&raw, now, cached),
+                Checks::Batch(batch) => {
+                    let item = batch.get(i).ok_or(Error::Corrupt)?;
+                    self.chain.stage_authorized_with_pow(item, now, self.head.height, cached)
+                }
+                Checks::Stream(work) => match work.get(i) {
+                    Ok(item) => self.chain.stage_authorized_with_pow(item, now, self.head.height, cached),
+                    // Parallel checks can discover a transaction error before
+                    // a stale parent or a header error. Reproduce the serial
+                    // classification on this exact slot before assigning blame.
+                    Err(Error::Invalid | Error::Malformed | Error::NonCanonical | Error::Incomplete) => {
+                        let reason = match source.block(i) {
+                            Err(err) => err,
+                            Ok(bytes) => match self.check_candidate(&bytes, now, cached) {
+                                Err(err) => err,
+                                // Two complete checks must agree on rejection.
+                                Ok(_) => Error::Corrupt,
+                            },
+                        };
+                        Err(reason)
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+            let ready = match staged {
+                Ok(next) => next,
+                Err(err) => {
+                    self.flush_branch_buffers(
+                        &mut records_buf, &mut records_buf_start,
+                        &mut index_buf, &mut index_buf_start,
+                    )?;
+                    self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
+                    return Err(err);
+                }
+            };
+            let (row, block_rec, block_checksum) = replay::on_parent(&physical, &logical, &ready)?;
+            let row_bytes = row.encode()?;
+            self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
+            records_buf.try_extend_from_copies(block_rec.as_slice()).map_err(|_| Error::Temporary)?;
+            index_buf.try_extend_from_copies(row_bytes.as_slice()).map_err(|_| Error::Temporary)?;
+            if records_buf.len() >= BATCH_WRITE_FLUSH_BYTES {
+                self.flush_branch_buffers(
+                    &mut records_buf, &mut records_buf_start,
+                    &mut index_buf, &mut index_buf_start,
+                )?;
+            }
+            self.chain.apply(ready)?;
+            self.catalog.add(&row, &self.chain, block_checksum)?;
+            logical = row;
+            physical = row;
+        }
+
+        self.flush_branch_buffers(
+            &mut records_buf, &mut records_buf_start,
+            &mut index_buf, &mut index_buf_start,
+        )?;
+        if !chainwork::cmp_lt(&self.head.work, &logical.work) {
+            self.abort_suffix(&logical, &physical, &floor, &displaced, now)?;
+            return Err(Error::Stale);
+        }
+        self.undo.sync_active()?;
+        self.check_paths()?;
+        self.require_end(&physical)?;
+        self.prepare_publication(&physical, &displaced)?;
+        publish(self.path.as_path(), &self.directory, &self.records, &self.index, &physical,
+                self.catalog.reader.as_ref())?;
+        let published = self.finish_publication(physical, &displaced)?;
+        let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
+        self.undo.prune_before(self.path.as_path(), &self.directory, keep_epoch)?;
+        Ok(published)
+    }
+
+    #[unconfined]
+    fn flush_branch_buffers(
+        &mut self,
+        records_buf: &mut Vec<u8>,
+        records_start: &mut u64,
+        index_buf: &mut Vec<u8>,
+        index_start: &mut u64,
+    ) -> Result<(), Error> {
+        if !records_buf.is_empty() {
+            self.records.write_all_at(records_buf.as_slice(), *records_start).map_err(write_error)?;
+            *records_start = records_start
+                .checked_add(records_buf.len() as u64)
+                .ok_or(Error::Limit)?;
+            records_buf.clear();
+        }
+        if !index_buf.is_empty() {
+            self.index.write_all_at(index_buf.as_slice(), *index_start).map_err(write_error)?;
+            *index_start = index_start
+                .checked_add(index_buf.len() as u64)
+                .ok_or(Error::Limit)?;
+            index_buf.clear();
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn check_candidate<'a>(&self, raw: &'a [u8], now: u64, pow: Option<&block::CheckedPow>)
+        -> Result<connect::Extension<'a>, Error>
+    {
+        let view = block::decode(raw)?;
+        self.chain.stage_on_branch_with_pow(&view, now, self.head.height, pow)
+    }
+
+    #[unconfined]
+    pub(super) fn require_end(&self, tail: &Receipt) -> Result<(), Error> {
+        if file_len(&self.records)? != tail.end || file_len(&self.index)? != tail.index_end()? {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    /// Only remove a tail written by this batch, after re-checking the file
+    /// identities, committed generation, logical state and exact extents.
+    #[unconfined]
+    fn abort_suffix(
+        &mut self, logical: &Receipt, physical: &Receipt, floor: &Receipt,
+        displaced: &[Receipt], now: u64,
+    ) -> Result<(), Error> {
+        self.undo.flush_buffered()?;
+        let mut row = replay::rewind_to(
+            self.path.as_path(), &self.index, &self.records, &mut self.chain, &mut self.catalog,
+            logical, floor.height, None, false,
+        )?;
+        if row != *floor { return Err(Error::Corrupt); }
+        for old in displaced {
+            if old.parent != row.sequence { return Err(Error::Corrupt); }
+            let bytes = read_record_span(&self.records, old)?;
+            let checksum = replay::replay_next(&mut self.chain, old, &bytes, now, row.height, None)
+                .map_err(replay::replay_error)?;
+            self.catalog.add(old, &self.chain, checksum)?;
+            row = *old;
+        }
+        if row != self.head { return Err(Error::Corrupt); }
+        self.check_files()?;
+        self.require_end(physical)?;
+        self.undo.reset();
+        if *physical != self.head {
+            self.index.set_len(self.head.index_end()?).map_err(write_error)?;
+            sync(&self.index)?;
+            self.records.set_len(self.head.end).map_err(write_error)?;
+            sync(&self.records)?;
+        }
+        undostore::cleanup_uncommitted(self.path.as_path(), &self.directory, &self.head)?;
+        self.restore_publication()
+    }
+}

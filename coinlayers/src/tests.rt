@@ -1,0 +1,3726 @@
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, FileExt, symlink};
+use std::path::{PathBuf, RefPath};
+
+use coinfile::{DiskRun, DiskRunWriter, OpenExpectation, OwnedEntry, OwnedEntryKind, RunPaths};
+use coinpage::{
+    CHECKSUM_BYTES, CoinView, DEFAULT_MAX_PAGE_BYTES, ENTRY_TAG_COINBASE, INDEX_HEADER_BYTES,
+    MAX_INDEX_BYTES, MAX_MONEY_U64, MAX_PAGE_BYTES, MIN_INDEX_BYTES, MIN_PAGE_BYTES,
+    OUTPOINT_BYTES, PAGE_HEADER_BYTES, RunIdentity, RunLimits, compare_outpoint,
+};
+use coinrun::{
+    CompactionMerger as MemCompactionMerger, CompactionScope as MemCompactionScope,
+    CompactionStep as MemCompactionStep, RunInput as MemRunInput, RunSnapshot as MemRunSnapshot,
+    SnapshotLimits as MemSnapshotLimits, SnapshotLookup as MemSnapshotLookup,
+    SnapshotSpec as MemSnapshotSpec,
+};
+use outcome::Error;
+use utxo::{Coin, OutPoint, UtxoTable, UtxoTotals, UtxoView};
+
+use super::*;
+
+#[unconfined]
+fn scratch_dir(name: &str) -> PathBuf {
+    let base = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    dir
+}
+
+fn txid(tag: u8) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    if let Some(first) = id.as_mut_slice().get_mut(0) {
+        *first = tag;
+    }
+    if let Some(last) = id.as_mut_slice().get_mut(31) {
+        *last = tag;
+    }
+    id
+}
+
+fn branch(tag: u8) -> [u8; 32] {
+    [tag; 32]
+}
+
+fn p2pkh_script(tag: u8) -> Vec<u8> {
+    vec![0x76u8, 0xa9u8, 0x14u8, tag, 0x88u8, 0xacu8]
+}
+
+fn make_coin(value: i64, tag: u8, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, p2pkh_script(tag), height, coinbase)
+}
+
+fn small_page_limits(max_entries_per_page: usize) -> RunLimits {
+    let mut lim = RunLimits::default_bounds();
+    lim.max_entries_per_page = max_entries_per_page;
+    lim
+}
+
+fn overwrite_slice(bytes: &mut [u8], start: usize, src: &[u8]) {
+    let end = start.checked_add(src.len()).unwrap();
+    let dst = bytes.get_mut(start..end).unwrap();
+    for i in 0..src.len() {
+        let b = *src.get(i).unwrap();
+        *dst.get_mut(i).unwrap() = b;
+    }
+}
+
+fn rechecksum(bytes: &mut [u8]) {
+    let covered_len = bytes.len().checked_sub(CHECKSUM_BYTES).unwrap();
+    let checksum = {
+        let covered = bytes.get(0..covered_len).unwrap();
+        digest::sha256d(covered)
+    };
+    overwrite_slice(bytes, covered_len, checksum.as_slice());
+}
+
+#[unconfined]
+fn mutate_file_byte(path: RefPath<'_>, offset: u64, mask: u8) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = options.open(path).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    let cur = *byte.as_slice().get(0).unwrap();
+    *byte.as_mut_slice().get_mut(0).unwrap() = cur ^ mask;
+    file.write_all_at(&byte, offset).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn write_file_bytes(path: RefPath<'_>, data: &[u8]) {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    let file = options.open(path).unwrap();
+    file.write_all_at(data, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[unconfined]
+fn write_layer(
+    dir: RefPath<'_>,
+    identity: RunIdentity,
+    br: [u8; 32],
+    base_generation: u64,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> LayerDescriptor {
+    let paths = RunPaths::for_run(dir, identity.run_id).unwrap();
+    let mut writer = DiskRunWriter::create(paths.clone(), identity, limits).unwrap();
+    for entry in entries.iter() {
+        let _ = writer.push_entry(entry.as_view()).unwrap();
+    }
+    let receipt = writer.finish().unwrap();
+    LayerDescriptor::new(paths, receipt, br, base_generation)
+}
+
+#[unconfined]
+fn write_and_open_run(
+    dir: RefPath<'_>,
+    identity: RunIdentity,
+    limits: RunLimits,
+    entries: &[OwnedEntry],
+) -> (RunPaths, DiskRun) {
+    let paths = RunPaths::for_run(dir, identity.run_id).unwrap();
+    let mut writer = DiskRunWriter::create(paths.clone(), identity, limits).unwrap();
+    for entry in entries.iter() {
+        let _ = writer.push_entry(entry.as_view()).unwrap();
+    }
+    let receipt = writer.finish().unwrap();
+    let run = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    (paths, run)
+}
+
+#[unconfined]
+fn compact_and_open_range(
+    snap: &DiskSnapshot,
+    expected: &SnapshotIdentity,
+    dir: RefPath<'_>,
+    run_id: u64,
+    out_gen: u64,
+    start_layer: usize,
+    end_layer: usize,
+    scope: CompactionScope,
+    limits: RunLimits,
+) -> (RunPaths, DiskRun) {
+    let paths = RunPaths::for_run(dir, run_id).unwrap();
+    let mut writer =
+        DiskRunWriter::create(paths.clone(), RunIdentity::mainnet(run_id, out_gen), limits)
+            .unwrap();
+    let _ = snap
+        .compact_range_into(expected, start_layer, end_layer, scope, &mut writer)
+        .unwrap();
+    let receipt = writer.finish().unwrap();
+    let run = DiskRun::open_checked(
+        &paths,
+        receipt.expectation(),
+        limits.max_page_bytes,
+        limits.max_index_bytes,
+    )
+    .unwrap();
+    (paths, run)
+}
+
+#[unconfined]
+fn open_rechecksummed_single_page_mutation(
+    src_paths: &RunPaths,
+    dst_paths: &RunPaths,
+    identity: RunIdentity,
+    byte_offset: usize,
+    expected_old: u8,
+    new_val: u8,
+) -> DiskRun {
+    let mut pages = fs::read(src_paths.pages_path()).unwrap();
+    let mut index = fs::read(src_paths.index_path()).unwrap();
+    assert_eq!(*pages.as_slice().get(byte_offset).unwrap(), expected_old);
+    *pages.as_mut_slice().get_mut(byte_offset).unwrap() = new_val;
+    rechecksum(pages.as_mut_slice());
+    let page_sum_start = pages.len().checked_sub(CHECKSUM_BYTES).unwrap();
+    let page_sum = *pages
+        .as_slice()
+        .get(page_sum_start..pages.len())
+        .unwrap()
+        .as_array::<32>()
+        .unwrap();
+    let idx_page_sum_off = INDEX_HEADER_BYTES.checked_add(108).unwrap();
+    overwrite_slice(index.as_mut_slice(), idx_page_sum_off, page_sum.as_slice());
+    rechecksum(index.as_mut_slice());
+    write_file_bytes(dst_paths.pages_path(), pages.as_slice());
+    write_file_bytes(dst_paths.index_path(), index.as_slice());
+    DiskRun::open_checked(
+        dst_paths,
+        OpenExpectation::for_identity(identity),
+        DEFAULT_MAX_PAGE_BYTES,
+        MAX_INDEX_BYTES,
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+struct MemBackedRun {
+    identity: RunIdentity,
+    base_generation: u64,
+    branch: [u8; 32],
+    index_checksum: [u8; 32],
+    index_bytes: Vec<u8>,
+    pages_bytes: Vec<u8>,
+}
+
+impl MemBackedRun {
+    #[unconfined]
+    fn from_layer(layer: &LayerDescriptor) -> MemBackedRun {
+        MemBackedRun {
+            identity: layer.identity(),
+            base_generation: layer.base_generation,
+            branch: layer.branch,
+            index_checksum: layer.receipt.summary.index_checksum,
+            index_bytes: fs::read(layer.paths.index_path()).unwrap(),
+            pages_bytes: fs::read(layer.paths.pages_path()).unwrap(),
+        }
+    }
+
+    fn as_input(&self) -> MemRunInput<'_> {
+        MemRunInput::with_base_generation(
+            self.identity,
+            self.branch,
+            self.base_generation,
+            self.index_checksum,
+            self.index_bytes.as_slice(),
+            self.pages_bytes.as_slice(),
+        ).unwrap()
+    }
+}
+
+fn drive_mem_compaction(merger: &mut MemCompactionMerger<'_>) -> (Vec<u8>, Vec<u8>) {
+    let mut pages = Vec::new();
+    for _ in 0..10_000 {
+        match merger.next_step().unwrap() {
+            MemCompactionStep::Page(page) => {
+                pages.extend_from_copies(page.bytes.as_slice());
+            }
+            MemCompactionStep::Finished(result) => {
+                if let Some(last) = result.run.last_page.as_ref() {
+                    pages.extend_from_copies(last.bytes.as_slice());
+                }
+                return (pages, result.run.index_bytes);
+            }
+        }
+    }
+    panic!()
+}
+
+fn assert_lookup_parity(disk: &LayerLookup, mem: &MemSnapshotLookup<'_>) {
+    match (disk, mem) {
+        (LayerLookup::Coin(dc), MemSnapshotLookup::Coin(mc)) => {
+            assert_eq!(CoinView::from_coin(dc), *mc);
+        }
+        (LayerLookup::Tombstone, MemSnapshotLookup::Tombstone) => {}
+        (LayerLookup::Absent, MemSnapshotLookup::Absent) => {}
+        _ => panic!(),
+    }
+}
+
+fn build_ground_truth_table(live_coins: &[(OutPoint, Coin)], generation: u64) -> UtxoTable {
+    let mut table = UtxoTable::new();
+    let mut delta_entries = Vec::new();
+    for item in live_coins.iter() {
+        delta_entries.push(utxo::DeltaEntry {
+            outpoint: item.0,
+            before: None,
+            after: Some(item.1.clone()),
+        });
+    }
+    let mut cur_gen: u64 = 0;
+    if !delta_entries.is_empty() {
+        let delta = utxo::UtxoDelta {
+            base_generation: 0,
+            entries: delta_entries,
+        };
+        table.apply_delta(&delta).unwrap();
+        cur_gen = 1;
+    }
+    let rem_gens = generation.checked_sub(cur_gen).unwrap();
+    for _ in 0..rem_gens {
+        let empty = utxo::UtxoDelta {
+            base_generation: cur_gen,
+            entries: Vec::new(),
+        };
+        table.apply_delta(&empty).unwrap();
+        cur_gen = cur_gen.checked_add(1).unwrap();
+    }
+    table
+}
+
+#[unconfined]
+fn assert_full_parity(
+    disk: &DiskSnapshot,
+    mem: &MemRunSnapshot<'_>,
+    table: &UtxoTable,
+    txids: &[[u8; 32]],
+    vouts: &[u32],
+) {
+    let disk_id = disk.identity();
+    let mem_id = mem.identity();
+    assert_eq!(disk.generation(), table.generation());
+    assert_eq!(disk.generation(), mem.generation());
+    assert_eq!(disk.totals(), table.totals());
+    assert_eq!(disk.totals(), mem.totals());
+    assert_eq!(disk.check_backing_files(), Ok(()));
+    assert_eq!(disk.check_paths(), Ok(()));
+    assert_eq!(disk.verify_all_pages(), Ok(()));
+
+    let exact = disk.verify_exact_totals(&disk_id).unwrap();
+    assert_eq!(exact.live_totals, table.totals());
+    assert_eq!(exact.live_totals, mem.verify_exact_totals().unwrap());
+
+    for tx in txids.iter() {
+        for &v in vouts.iter() {
+            let op = OutPoint::new(*tx, v);
+            let dl = disk.get(&disk_id, &op).unwrap();
+            let ml = mem.get(&mem_id, &op).unwrap();
+            assert_lookup_parity(&dl, &ml);
+            assert_eq!(disk.get_live(&disk_id, &op), table.get_coin(&op));
+            assert_eq!(
+                disk.next_live_outpoint_for_txid(&disk_id, tx, v),
+                mem.next_live_outpoint_for_txid(&mem_id, tx, v)
+            );
+            assert_eq!(
+                disk.next_live_outpoint_for_txid(&disk_id, tx, v),
+                table.next_outpoint_for_txid(tx, v)
+            );
+        }
+    }
+
+    // Walk every live coin in strict canonical order via DiskSnapshotWalk and compare against UtxoTable.
+    let mut walk = disk.walk_live(&disk_id).unwrap();
+    let mut prev: Option<OutPoint> = None;
+    let mut walked_count: u64 = 0;
+    let mut walked_value: i64 = 0;
+    for _ in 0..1_024 {
+        let Some(live) = walk.next_live().unwrap() else {
+            break;
+        };
+        if let Some(p) = prev {
+            assert!(compare_outpoint(&p, &live.outpoint).is_lt());
+        }
+        assert_eq!(table.get(&live.outpoint), Some(&live.coin));
+        walked_count = walked_count.checked_add(1).unwrap();
+        walked_value = walked_value.checked_add(live.coin.value).unwrap();
+        prev = Some(live.outpoint);
+    }
+    assert!(walk.is_finished());
+    assert!(!walk.is_failed());
+    assert_eq!(walk.next_live(), Ok(None));
+    assert_eq!(walk.verified_pages(), disk.total_pages());
+    assert_eq!(walk.verified_page_bytes(), disk.total_page_bytes());
+    assert_eq!(walk.summary().live_totals.count, walked_count);
+    assert_eq!(walk.summary().live_totals.total_value, walked_value);
+    assert_eq!(walk.summary(), exact);
+
+    // Full-scan checked walk matches every live coin, page count, page bytes and exact totals.
+    let mut full = disk.walk_all_checked(&disk_id).unwrap();
+    let mut full_prev: Option<OutPoint> = None;
+    let mut full_count: u64 = 0;
+    let mut full_value: i64 = 0;
+    for _ in 0..1_024 {
+        let Some(live) = full.next_live().unwrap() else {
+            break;
+        };
+        if let Some(p) = full_prev {
+            assert!(compare_outpoint(&p, &live.outpoint).is_lt());
+        }
+        assert_eq!(table.get(&live.outpoint), Some(&live.coin));
+        full_count = full_count.checked_add(1).unwrap();
+        full_value = full_value.checked_add(live.coin.value).unwrap();
+        full_prev = Some(live.outpoint);
+    }
+    assert!(full.is_finished());
+    assert!(!full.is_failed());
+    assert_eq!(full.resident_page_bytes(), 0);
+    assert_eq!(full.verified_pages(), disk.total_pages());
+    assert_eq!(full.verified_page_bytes(), disk.total_page_bytes());
+    assert_eq!(full_count, walked_count);
+    assert_eq!(full_value, walked_value);
+    assert_eq!(full.finish_totals().unwrap(), exact);
+}
+
+#[test]
+fn pure_rules_limits_continuity_and_conservation() {
+    assert_eq!(
+        check_layer_limits(1, MIN_PAGE_BYTES, MIN_INDEX_BYTES, MIN_INDEX_BYTES, 1),
+        Ok(())
+    );
+    assert_eq!(
+        check_layer_limits(
+            MAX_RUNS,
+            MAX_PAGE_BYTES,
+            MAX_INDEX_BYTES,
+            MAX_TOTAL_INDEX_BYTES,
+            MAX_SCAN_STEPS,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_layer_limits(0, MIN_PAGE_BYTES, MIN_INDEX_BYTES, MIN_INDEX_BYTES, 1),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            MAX_RUNS.checked_add(1).unwrap(),
+            MIN_PAGE_BYTES,
+            MIN_INDEX_BYTES,
+            MIN_INDEX_BYTES,
+            1,
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            1,
+            MIN_PAGE_BYTES.checked_sub(1).unwrap(),
+            MIN_INDEX_BYTES,
+            MIN_INDEX_BYTES,
+            1,
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            1,
+            MIN_PAGE_BYTES,
+            MIN_INDEX_BYTES.checked_sub(1).unwrap(),
+            MIN_INDEX_BYTES,
+            1,
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            1,
+            MIN_PAGE_BYTES,
+            MIN_INDEX_BYTES,
+            MIN_INDEX_BYTES.checked_sub(1).unwrap(),
+            1,
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            1,
+            MIN_PAGE_BYTES,
+            MIN_INDEX_BYTES,
+            MAX_TOTAL_INDEX_BYTES.checked_add(1).unwrap(),
+            1,
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(1, MIN_PAGE_BYTES, MIN_INDEX_BYTES, MIN_INDEX_BYTES, 0),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_layer_limits(
+            1,
+            MIN_PAGE_BYTES,
+            MIN_INDEX_BYTES,
+            MIN_INDEX_BYTES,
+            MAX_SCAN_STEPS.checked_add(1).unwrap(),
+        ),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(check_aggregate_index_bytes(104, 104, MAX_INDEX_BYTES, 208), Ok(208));
+    assert_eq!(
+        check_aggregate_index_bytes(104, 105, MAX_INDEX_BYTES, 208),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_aggregate_index_bytes(0, 245, 244, MAX_TOTAL_INDEX_BYTES),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_aggregate_index_bytes(0, 103, MAX_INDEX_BYTES, MAX_TOTAL_INDEX_BYTES),
+        Err(Error::Corrupt)
+    );
+
+    assert_eq!(check_manifest_binding(true, true, true, true, true, 5, 5), Ok(()));
+    assert_eq!(check_manifest_binding(false, true, true, true, true, 5, 5), Err(Error::Corrupt));
+    assert_eq!(
+        check_manifest_binding(true, false, true, true, true, 5, 5),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(check_manifest_binding(true, true, true, false, true, 5, 5), Err(Error::Malformed));
+    assert_eq!(check_manifest_binding(true, true, false, true, false, 5, 5), Err(Error::Corrupt));
+    assert_eq!(check_manifest_binding(true, true, true, true, false, 5, 5), Err(Error::Stale));
+    assert_eq!(check_manifest_binding(true, true, true, true, true, 4, 5), Err(Error::Stale));
+
+    assert_eq!(check_layer_membership(true, true, true, true, 2, 5, 5), Ok(()));
+    assert_eq!(check_layer_membership(true, true, true, true, 6, 5, 5), Err(Error::Corrupt));
+    assert_eq!(check_layer_membership(true, true, true, true, 5, 6, 5), Err(Error::Stale));
+    assert_eq!(check_layer_membership(true, true, true, false, 2, 5, 5), Err(Error::Stale));
+    assert_eq!(check_layer_membership(true, true, false, true, 2, 5, 5), Err(Error::Malformed));
+    assert_eq!(check_layer_membership(false, true, true, true, 2, 5, 5), Err(Error::Unsupported));
+
+    assert_eq!(check_layer_order_pair(10, 3, 7, 4), Ok(()));
+    assert_eq!(check_layer_order_pair(5, 4, 5, 3), Ok(()));
+    assert_eq!(check_layer_order_pair(5, 3, 5, 4), Err(Error::Corrupt));
+    assert_eq!(check_layer_order_pair(6, 2, 5, 2), Err(Error::Corrupt));
+    assert_eq!(check_layer_order_pair(4, 9, 5, 1), Err(Error::Corrupt));
+
+    assert_eq!(check_layer_continuity(5, 5), Ok(()));
+    assert_eq!(check_layer_continuity(6, 5), Err(Error::Corrupt));
+    assert_eq!(check_layer_continuity(4, 5), Err(Error::Corrupt));
+
+    assert_eq!(check_stack_coverage(0, 0, 0, 0), Ok(()));
+    assert_eq!(check_stack_coverage(0, 1, 0, 0), Err(Error::Corrupt));
+    assert_eq!(check_stack_coverage(2, 10, 9, 0), Err(Error::Corrupt));
+    assert_eq!(check_stack_coverage(2, 10, 10, 1), Err(Error::Corrupt));
+    assert_eq!(check_stack_coverage(2, 10, 10, 0), Ok(()));
+
+    assert_eq!(check_compaction_scope(0, 0, 0, 0, true), Ok(()));
+    assert_eq!(check_compaction_scope(0, 1, 0, 0, false), Err(Error::Malformed));
+    assert_eq!(check_compaction_scope(1, 1, 3, 0, false), Err(Error::Malformed));
+    assert_eq!(check_compaction_scope(0, 2, 3, 0, false), Ok(()));
+    assert_eq!(check_compaction_scope(0, 2, 3, 0, true), Err(Error::Malformed));
+    assert_eq!(check_compaction_scope(1, 3, 3, 0, true), Ok(()));
+    assert_eq!(check_compaction_scope(1, 3, 3, 1, true), Err(Error::Malformed));
+    assert_eq!(check_compaction_scope(0, 3, 3, 0, true), Ok(()));
+
+    assert!(keep_compacted_entry(true, false));
+    assert!(keep_compacted_entry(true, true));
+    assert!(keep_compacted_entry(false, false));
+    assert!(!keep_compacted_entry(false, true));
+
+    assert_eq!(resolve_two_layers(LAYER_ABSENT, LAYER_COIN), LAYER_COIN);
+    assert_eq!(resolve_two_layers(LAYER_TOMBSTONE, LAYER_COIN), LAYER_TOMBSTONE);
+    assert_eq!(resolve_two_layers(LAYER_COIN, LAYER_TOMBSTONE), LAYER_COIN);
+
+    assert_eq!(check_entry_conservation(5, 2, 1, 2, 0), Ok(3));
+    assert_eq!(check_entry_conservation(5, 2, 0, 2, 1), Ok(2));
+    assert_eq!(check_entry_conservation(5, 2, 0, 1, 1), Err(Error::Corrupt));
+    assert_eq!(check_entry_conservation(1, u64::MAX, 1, 0, 0), Err(Error::Corrupt));
+
+    assert_eq!(check_totals_bounds(0, 0, 0, 0, 0, 0, 0), Ok(()));
+    assert_eq!(check_totals_bounds(0, 1, 0, 0, 0, 0, 0), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(0, 0, 0, 0, 1, 0, 0), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(1, 2, 100, 2, 2, 100, 100), Ok(()));
+    assert_eq!(check_totals_bounds(1, 2, 101, 2, 2, 100, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(1, 2, 100, 2, 3, 100, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 0, 1, 0, 2, 0, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 1, 10, 0, 2, 5, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 0, 0, 0, 0, 0, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 1, 100, 2, 1, 100, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 1, 100, 1, 2, 200, 100), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 1, 150, 1, 2, 100, 150), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(2, 2, 100, 1, 2, 100, 150), Err(Error::Corrupt));
+    assert_eq!(check_totals_bounds(3, 2, 499, 0, 3, 0, 600), Ok(()));
+    assert_eq!(
+        check_totals_bounds(2, 1, MAX_MONEY_U64.checked_add(1).unwrap(), 0, 2, 0, u64::MAX),
+        Err(Error::Corrupt)
+    );
+
+    // Public struct-literal LayerLimits construction and separate resident page RAM ceilings.
+    let explicit_limits = LayerLimits {
+        max_runs: MAX_RUNS,
+        max_page_bytes: MAX_PAGE_BYTES,
+        max_index_bytes: MAX_INDEX_BYTES,
+        max_total_index_bytes: MAX_TOTAL_INDEX_BYTES,
+        max_scan_steps: MAX_SCAN_STEPS,
+    };
+    assert_eq!(explicit_limits.validate(), Ok(()));
+
+    let worst_case_256_mib = MAX_RUNS.checked_mul(MAX_PAGE_BYTES).unwrap();
+    assert!(MAX_TOTAL_PAGE_BYTES < worst_case_256_mib);
+    assert_eq!(check_total_page_bytes_limit(MIN_PAGE_BYTES, MIN_PAGE_BYTES), Ok(()));
+    assert_eq!(
+        check_total_page_bytes_limit(DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_TOTAL_PAGE_BYTES),
+        Ok(())
+    );
+    assert_eq!(check_total_page_bytes_limit(MAX_PAGE_BYTES, MAX_TOTAL_PAGE_BYTES), Ok(()));
+    assert_eq!(
+        check_total_page_bytes_limit(MIN_PAGE_BYTES, MIN_PAGE_BYTES.checked_sub(1).unwrap()),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_total_page_bytes_limit(MAX_PAGE_BYTES, MAX_TOTAL_PAGE_BYTES.checked_add(1).unwrap()),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_total_page_bytes_limit(MAX_PAGE_BYTES, worst_case_256_mib),
+        Err(Error::Limit)
+    );
+    assert_eq!(check_total_page_bytes_limit(MAX_PAGE_BYTES, usize::MAX), Err(Error::Limit));
+
+    assert_eq!(check_aggregate_page_bytes(201, 201, MAX_PAGE_BYTES, 402), Ok(402));
+    assert_eq!(check_aggregate_page_bytes(201, 202, MAX_PAGE_BYTES, 402), Err(Error::Limit));
+    assert_eq!(
+        check_aggregate_page_bytes(0, 250, 249, MAX_TOTAL_PAGE_BYTES),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_aggregate_page_bytes(0, 200, MAX_PAGE_BYTES, MAX_TOTAL_PAGE_BYTES),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_aggregate_page_bytes(0, 201, MAX_PAGE_BYTES, worst_case_256_mib),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        check_aggregate_page_bytes(
+            MAX_TOTAL_PAGE_BYTES,
+            201,
+            MAX_PAGE_BYTES,
+            MAX_TOTAL_PAGE_BYTES,
+        ),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(check_full_scan_bound(0), Ok(1));
+    assert_eq!(check_full_scan_bound(20_000_000), Ok(20_000_001));
+    assert_eq!(
+        check_full_scan_bound(MAX_TOTAL_INPUT_ENTRIES),
+        Ok(usize::try_from(MAX_TOTAL_INPUT_ENTRIES).unwrap().checked_add(1).unwrap())
+    );
+    assert_eq!(
+        check_full_scan_bound(MAX_TOTAL_INPUT_ENTRIES.checked_add(1).unwrap()),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(check_full_scan_bound(u64::MAX), Err(Error::Corrupt));
+
+    assert_eq!(
+        check_walk_coverage(true, 0, 4_000, 4_000, 8_000_000, 8_000_000, 20_000_000, 20_000_000),
+        Ok(())
+    );
+    assert_eq!(check_walk_coverage(false, 0, 1, 4, 201, 804, 3, 12), Ok(()));
+    assert_eq!(check_walk_coverage(true, 1, 4, 4, 804, 804, 12, 12), Err(Error::Corrupt));
+    assert_eq!(check_walk_coverage(false, 1, 1, 4, 201, 804, 3, 12), Err(Error::Corrupt));
+    assert_eq!(check_walk_coverage(true, 0, 3, 4, 804, 804, 12, 12), Err(Error::Corrupt));
+    assert_eq!(check_walk_coverage(true, 0, 4, 4, 803, 804, 12, 12), Err(Error::Corrupt));
+    assert_eq!(check_walk_coverage(true, 0, 4, 4, 804, 804, 11, 12), Err(Error::Corrupt));
+    assert_eq!(walk_step_exhaust_error(true), Error::Corrupt);
+    assert_eq!(walk_step_exhaust_error(false), Error::Limit);
+}
+
+#[test]
+#[unconfined]
+fn empty_snapshot_and_empty_runs_disk_stack() {
+    let dir = scratch_dir("coinlayers-empty");
+    let br = branch(0x11);
+    let limits = LayerLimits::default_bounds();
+    let run_lim = RunLimits::default_bounds();
+
+    // 1. Zero-run snapshot at generation 0.
+    let id0 = SnapshotIdentity::mainnet(br, 0);
+    let manifest0 = LayerManifest::new(id0, UtxoTotals::empty(), Vec::new());
+    let snap0 = DiskSnapshot::open_checked(id0, &manifest0, limits).unwrap();
+    assert_eq!(snap0.run_count(), 0);
+    assert!(snap0.is_empty_stack());
+    assert_eq!(snap0.resident_index_bytes(), 0);
+    assert_eq!(snap0.run_id_at(0), None);
+    assert!(snap0.run_at(0).is_none());
+    assert_eq!(snap0.base_generation_at(0), None);
+    assert_eq!(snap0.receipt_at(0), None);
+    assert_eq!(snap0.get(&id0, &OutPoint::new(txid(1), 0)), Ok(LayerLookup::Absent));
+    assert_eq!(snap0.get_live(&id0, &OutPoint::new(txid(1), 0)), Ok(None));
+    assert_eq!(snap0.next_live_outpoint_for_txid(&id0, &txid(1), 0), Ok(None));
+    assert_eq!(snap0.lower_bound_live(&id0, &OutPoint::new(txid(1), 0)), Ok(None));
+    assert_eq!(snap0.recompute_totals(&id0), Ok(WalkSummary::empty()));
+    assert_eq!(snap0.verify_exact_totals(&id0), Ok(WalkSummary::empty()));
+    let mut w0_all = snap0.walk_all_checked(&id0).unwrap();
+    assert_eq!(w0_all.next_live(), Ok(None));
+    assert!(w0_all.is_finished());
+    assert_eq!(w0_all.verified_pages(), 0);
+    assert_eq!(w0_all.verified_page_bytes(), 0);
+    assert_eq!(w0_all.finish_totals(), Ok(WalkSummary::empty()));
+
+    let out0_paths = RunPaths::for_run(dir.as_path(), 100).unwrap();
+    let mut w0 = DiskRunWriter::create(out0_paths.clone(), RunIdentity::mainnet(100, 0), run_lim).unwrap();
+    let rep0 = snap0.compact_full_into(&id0, &mut w0).unwrap();
+    let rec0 = w0.finish().unwrap();
+    assert_eq!(rep0.stats.input_runs, 0);
+    assert_eq!(rep0.stats.output_entries, 0);
+    assert_eq!(rec0.pages_file_bytes, 0);
+    assert_eq!(rec0.index_file_bytes, MIN_INDEX_BYTES as u64);
+    assert!(rep0.layer_descriptor(out0_paths, rec0).is_ok());
+
+    // Zero-run snapshot at generation > 0 is a gap -> Corrupt.
+    let id_gap = SnapshotIdentity::mainnet(br, 1);
+    let gap_manifest = LayerManifest::new(id_gap, UtxoTotals::empty(), Vec::new());
+    assert!(matches!(
+        DiskSnapshot::open_checked(id_gap, &gap_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // Zero-run snapshot with non-zero totals -> Corrupt.
+    let bad_tot_manifest = LayerManifest::new(
+        id0,
+        UtxoTotals { count: 1, total_value: 0 },
+        Vec::new(),
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(id0, &bad_tot_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // 2. Two empty runs covering (0, 2] and (2, 5].
+    let l_old = write_layer(dir.as_path(), RunIdentity::mainnet(1, 2), br, 0, run_lim, &[]);
+    let l_new = write_layer(dir.as_path(), RunIdentity::mainnet(2, 5), br, 2, run_lim, &[]);
+    let id5 = SnapshotIdentity::mainnet(br, 5);
+    let layers5 = vec![l_new, l_old];
+    let computed = compute_layers_totals(id5, layers5.as_slice(), limits).unwrap();
+    assert_eq!(computed, WalkSummary::empty());
+
+    let manifest5 = LayerManifest::new(id5, computed.live_totals, layers5);
+    let snap5 = DiskSnapshot::open_checked(id5, &manifest5, limits).unwrap();
+    assert_eq!(snap5.run_count(), 2);
+    assert_eq!(snap5.resident_index_bytes(), MIN_INDEX_BYTES.checked_mul(2).unwrap());
+    assert_eq!(snap5.run_id_at(0), Some(2));
+    assert_eq!(snap5.run_id_at(1), Some(1));
+    assert_eq!(snap5.base_generation_at(0), Some(2));
+    assert_eq!(snap5.base_generation_at(1), Some(0));
+    assert_eq!(snap5.verify_all_pages(), Ok(()));
+    assert_eq!(snap5.verify_exact_totals(&id5), Ok(WalkSummary::empty()));
+    assert_eq!(snap5.walk_all_checked(&id5).unwrap().finish_totals(), Ok(WalkSummary::empty()));
+
+    // 3. Tombstone-only run: retained on partial compaction, dropped on full compaction.
+    let tombs = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(1), 0), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(2), 1), kind: OwnedEntryKind::Tombstone },
+    ];
+    let l_tomb = write_layer(dir.as_path(), RunIdentity::mainnet(10, 6), br, 0, run_lim, tombs.as_slice());
+    let id6 = SnapshotIdentity::mainnet(br, 6);
+    let tomb_manifest = LayerManifest::new(id6, UtxoTotals::empty(), vec![l_tomb]);
+    let tomb_snap = DiskSnapshot::open_checked(id6, &tomb_manifest, limits).unwrap();
+    let mut tomb_walk = tomb_snap.walk_all_checked(&id6).unwrap();
+    assert_eq!(tomb_walk.next_live(), Ok(None));
+    assert!(tomb_walk.is_finished());
+    assert_eq!(tomb_walk.verified_pages(), tomb_snap.total_pages());
+    assert_eq!(tomb_walk.verified_page_bytes(), tomb_snap.total_page_bytes());
+    let tomb_sum = tomb_walk.finish_totals().unwrap();
+    assert_eq!(tomb_sum.skipped_tombstones, 2);
+    assert_eq!(tomb_sum.consumed_entries, 2);
+    assert_eq!(tomb_sum.live_totals, UtxoTotals::empty());
+
+    let keep_paths = RunPaths::for_run(dir.as_path(), 11).unwrap();
+    let mut w_keep = DiskRunWriter::create(keep_paths.clone(), RunIdentity::mainnet(11, 6), run_lim).unwrap();
+    let rep_keep = tomb_snap
+        .compact_range_into(&id6, 0, 1, CompactionScope::PartialRetainTombstones, &mut w_keep)
+        .unwrap();
+    let rec_keep = w_keep.finish().unwrap();
+    assert_eq!(rep_keep.stats.output_entries, 2);
+    assert_eq!(rep_keep.stats.output_tombstones, 2);
+    assert_eq!(rep_keep.stats.dropped_tombstones, 0);
+    assert!(rec_keep.pages_file_bytes > 0);
+
+    let drop_paths = RunPaths::for_run(dir.as_path(), 12).unwrap();
+    let mut w_drop = DiskRunWriter::create(drop_paths.clone(), RunIdentity::mainnet(12, 6), run_lim).unwrap();
+    let rep_drop = tomb_snap.compact_full_into(&id6, &mut w_drop).unwrap();
+    let rec_drop = w_drop.finish().unwrap();
+    assert_eq!(rep_drop.stats.output_entries, 0);
+    assert_eq!(rep_drop.stats.output_tombstones, 0);
+    assert_eq!(rep_drop.stats.dropped_tombstones, 2);
+    assert_eq!(rec_drop.pages_file_bytes, 0);
+    assert_eq!(rec_drop.index_file_bytes, MIN_INDEX_BYTES as u64);
+}
+
+#[test]
+#[unconfined]
+fn multilayer_latest_wins_tombstones_bip30_walk_and_coinrun_table_parity() {
+    let dir = scratch_dir("coinlayers-parity");
+    let br = branch(0x22);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+    let mem_lim = MemSnapshotLimits::default_bounds();
+
+    let c_10_0 = make_coin(100, 1, 1, true);
+    let c_10_1 = make_coin(110, 2, 1, false);
+    let c_10_2 = make_coin(120, 3, 1, false);
+    let c_10_256 = make_coin(256, 4, 1, false);
+    let c_10_300 = make_coin(300, 5, 1, false);
+    let c_10_max = make_coin(399, 6, 1, false);
+    let c_20_0 = make_coin(200, 7, 1, false);
+    let c_20_1_v1 = make_coin(210, 8, 1, false);
+    let c_20_2 = make_coin(220, 9, 1, false);
+    let c_30_1 = make_coin(310, 10, 1, false);
+    let c_30_5 = make_coin(350, 11, 1, false);
+    let c_30_10 = make_coin(390, 12, 1, false);
+    let c_40_max = make_coin(400, 13, 1, false);
+
+    let l3_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 0), kind: OwnedEntryKind::Coin(c_10_0) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 1), kind: OwnedEntryKind::Coin(c_10_1) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 2), kind: OwnedEntryKind::Coin(c_10_2) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 256), kind: OwnedEntryKind::Coin(c_10_256) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 300), kind: OwnedEntryKind::Coin(c_10_300.clone()) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), u32::MAX), kind: OwnedEntryKind::Coin(c_10_max.clone()) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 0), kind: OwnedEntryKind::Coin(c_20_0) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 1), kind: OwnedEntryKind::Coin(c_20_1_v1) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 2), kind: OwnedEntryKind::Coin(c_20_2.clone()) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 1), kind: OwnedEntryKind::Coin(c_30_1) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 5), kind: OwnedEntryKind::Coin(c_30_5) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 10), kind: OwnedEntryKind::Coin(c_30_10) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x40), u32::MAX), kind: OwnedEntryKind::Coin(c_40_max) },
+    ];
+    let l3 = write_layer(dir.as_path(), RunIdentity::mainnet(1, 1), br, 0, run_lim, l3_entries.as_slice());
+
+    let c_20_1_v2 = make_coin(215, 14, 2, false);
+    let l2_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 0), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 1), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 2), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 1), kind: OwnedEntryKind::Coin(c_20_1_v2) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 1), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 5), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 10), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x40), u32::MAX), kind: OwnedEntryKind::Tombstone },
+    ];
+    let l2 = write_layer(dir.as_path(), RunIdentity::mainnet(2, 2), br, 1, run_lim, l2_entries.as_slice());
+
+    let c_10_1_re = make_coin(111, 15, 3, false);
+    let l1_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 1), kind: OwnedEntryKind::Coin(c_10_1_re) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 3), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 256), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 0), kind: OwnedEntryKind::Tombstone },
+    ];
+    let l1 = write_layer(dir.as_path(), RunIdentity::mainnet(3, 3), br, 2, run_lim, l1_entries.as_slice());
+
+    let c_20_1_v3 = make_coin(219, 16, 4, true);
+    let c_30_5_re = make_coin(355, 17, 4, false);
+    let c_50_0 = make_coin(500, 18, 4, false);
+    let l0_entries = vec![
+        OwnedEntry { outpoint: OutPoint::new(txid(0x10), 1), kind: OwnedEntryKind::Tombstone },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x20), 1), kind: OwnedEntryKind::Coin(c_20_1_v3.clone()) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x30), 5), kind: OwnedEntryKind::Coin(c_30_5_re.clone()) },
+        OwnedEntry { outpoint: OutPoint::new(txid(0x50), 0), kind: OwnedEntryKind::Coin(c_50_0.clone()) },
+    ];
+    let l0 = write_layer(dir.as_path(), RunIdentity::mainnet(4, 4), br, 3, run_lim, l0_entries.as_slice());
+
+    // Surviving live set: 6 coins totaling 1,993 zatoshis.
+    let live_truth = vec![
+        (OutPoint::new(txid(0x10), 300), c_10_300),
+        (OutPoint::new(txid(0x10), u32::MAX), c_10_max),
+        (OutPoint::new(txid(0x20), 1), c_20_1_v3.clone()),
+        (OutPoint::new(txid(0x20), 2), c_20_2),
+        (OutPoint::new(txid(0x30), 5), c_30_5_re),
+        (OutPoint::new(txid(0x50), 0), c_50_0.clone()),
+    ];
+    let table = build_ground_truth_table(live_truth.as_slice(), 4);
+    assert_eq!(table.totals(), UtxoTotals { count: 6, total_value: 1_993 });
+
+    let m0 = MemBackedRun::from_layer(&l0);
+    let m1 = MemBackedRun::from_layer(&l1);
+    let m2 = MemBackedRun::from_layer(&l2);
+    let m3 = MemBackedRun::from_layer(&l3);
+    let mem_inputs = [m0.as_input(), m1.as_input(), m2.as_input(), m3.as_input()];
+    let mem_snap = MemRunSnapshot::open_checked(
+        MemSnapshotSpec::mainnet(br, 4, table.totals()),
+        &mem_inputs,
+        mem_lim,
+    )
+    .unwrap();
+
+    let snap_id = SnapshotIdentity::mainnet(br, 4);
+    let layers = vec![l0, l1, l2, l3];
+    let computed = compute_layers_totals(snap_id, layers.as_slice(), disk_lim).unwrap();
+    assert_eq!(computed.live_totals, table.totals());
+    assert_eq!(computed.consumed_entries, 29);
+
+    let manifest = LayerManifest::new(snap_id, computed.live_totals, layers);
+    let disk_snap = DiskSnapshot::open_checked(snap_id, &manifest, disk_lim).unwrap();
+
+    let all_txids = [
+        txid(0x05),
+        txid(0x10),
+        txid(0x20),
+        txid(0x30),
+        txid(0x40),
+        txid(0x50),
+        txid(0x99),
+    ];
+    let all_vouts = [0u32, 1, 2, 3, 5, 10, 256, 300, 301, u32::MAX];
+    assert_full_parity(&disk_snap, &mem_snap, &table, &all_txids, &all_vouts);
+
+    // Partial streaming walk (next_live twice) followed by finish_totals() matches exact totals.
+    let mut partial_walk = disk_snap.walk_live(&snap_id).unwrap();
+    let first = partial_walk.next_live().unwrap().unwrap();
+    assert_eq!(first.outpoint, OutPoint::new(txid(0x10), 300));
+    let second = partial_walk.next_live().unwrap().unwrap();
+    assert_eq!(second.outpoint, OutPoint::new(txid(0x10), u32::MAX));
+    let drained = partial_walk.finish_totals().unwrap();
+    assert_eq!(drained, computed);
+
+    let mut partial_checked = disk_snap.walk_all_checked(&snap_id).unwrap();
+    assert_eq!(partial_checked.next_live().unwrap().unwrap().outpoint, OutPoint::new(txid(0x10), 300));
+    assert_eq!(partial_checked.next_live().unwrap().unwrap().outpoint, OutPoint::new(txid(0x10), u32::MAX));
+    assert_eq!(partial_checked.finish_totals().unwrap(), computed);
+
+    // Range walk starting inside a tombstoned txid skips tombstones across txid boundary.
+    assert_eq!(
+        disk_snap.lower_bound_live(&snap_id, &OutPoint::new(txid(0x40), 0)),
+        Ok(Some(LiveCoin {
+            outpoint: OutPoint::new(txid(0x50), 0),
+            coin: c_50_0,
+        }))
+    );
+    assert_eq!(
+        disk_snap.lower_bound_live(&snap_id, &OutPoint::new(txid(0x20), 0)),
+        Ok(Some(LiveCoin {
+            outpoint: OutPoint::new(txid(0x20), 1),
+            coin: c_20_1_v3,
+        }))
+    );
+    assert_eq!(
+        disk_snap.lower_bound_live(&snap_id, &OutPoint::new(txid(0x50), 1)),
+        Ok(None)
+    );
+}
+
+#[test]
+#[unconfined]
+fn membership_moves_only_with_identical_layers_and_keeps_tombstones() {
+    let dir = scratch_dir("coinlayers-membership");
+    let a = branch(0x13);
+    let b = branch(0x14);
+    let limits = LayerLimits::default_bounds();
+    let key = OutPoint::new([0x11; 32], u32::MAX);
+    let c = make_coin(12, 1, 1, false);
+    let mut first = write_layer(
+        dir.as_path(), RunIdentity::mainnet(1, 1), a, 0, small_page_limits(1),
+        &[OwnedEntry { outpoint: key, kind: OwnedEntryKind::Coin(c.clone()) }],
+    );
+    let middle = write_layer(
+        dir.as_path(), RunIdentity::mainnet(2, 2), b, 1, small_page_limits(1),
+        &[OwnedEntry { outpoint: key, kind: OwnedEntryKind::Tombstone }],
+    );
+    let e = LayerManifest::mainnet(a, 0, UtxoTotals::empty(), Vec::new());
+    let mut empty = DiskSnapshot::open_checked(e.identity, &e, limits).unwrap();
+    let one = LayerManifest::mainnet(
+        a, 1, UtxoTotals { count: 1, total_value: 12 }, vec![first.clone()],
+    );
+    // The cursor can hold two pages while crossing a page boundary. With
+    // only one page of headroom, use the exact unfiltered read instead.
+    let mut tight = DiskSnapshot::open_checked_with_page_budget(
+        one.identity, &one, limits, limits.max_page_bytes,
+    ).unwrap();
+    assert_eq!(tight.prepare_txid_filters(&mut empty), Ok(0));
+    assert_eq!(tight.retained_filter_bytes(), 0);
+    assert_eq!(tight.may_contain_txid(0, &[0x44; 32]), Ok(true));
+    assert_eq!(tight.get_live(&one.identity, &key), Ok(Some(c.clone())));
+    let mut prior = DiskSnapshot::open_checked(one.identity, &one, limits).unwrap();
+    assert_eq!(prior.may_contain_txid(0, &[0x44; 32]), Ok(true));
+    assert_eq!(prior.prepare_txid_filters(&mut empty), Ok(1));
+    let retained = prior.retained_filter_bytes();
+    assert!(retained > 0 && retained <= 524_288);
+    assert_eq!(prior.may_contain_txid(0, &[0x44; 32]), Ok(false));
+    assert_eq!(prior.may_contain_txid(0, &key.txid), Ok(true));
+    first.branch = b;
+    let two = LayerManifest::mainnet(b, 2, UtxoTotals::empty(), vec![middle, first]);
+    let mut after = DiskSnapshot::open_checked(two.identity, &two, limits).unwrap();
+    assert_eq!(after.prepare_txid_filters(&mut prior), Ok(1));
+    assert_eq!(prior.retained_filter_bytes(), 0);
+    assert_eq!(prior.may_contain_txid(0, &[0x44; 32]), Ok(true));
+    assert_eq!(prior.get_live(&one.identity, &key), Ok(Some(c)));
+    assert!(after.retained_filter_bytes() > retained);
+    for layer in 0..2 {
+        assert_eq!(after.may_contain_txid(layer, &key.txid), Ok(true));
+        assert_eq!(after.may_contain_txid(layer, &[0x44; 32]), Ok(false));
+    }
+    assert_eq!(after.may_contain_txid(2, &key.txid), Err(Error::Corrupt));
+    assert_eq!(after.get_live(&two.identity, &key), Ok(None));
+
+    // A file with the same run number and generation in a different
+    // workspace may carry completely different keys.
+    let other = scratch_dir("coinlayers-membership-other");
+    let foreign = write_layer(
+        other.as_path(), RunIdentity::mainnet(1, 1), a, 0, small_page_limits(1),
+        &[OwnedEntry { outpoint: OutPoint::new([0x44; 32], 0), kind: OwnedEntryKind::Tombstone }],
+    );
+    let alt = LayerManifest::mainnet(a, 1, UtxoTotals::empty(), vec![foreign]);
+    let mut different = DiskSnapshot::open_checked(alt.identity, &alt, limits).unwrap();
+    assert_eq!(different.prepare_txid_filters(&mut after), Ok(1));
+    assert!(after.retained_filter_bytes() > retained);
+    assert_eq!(different.may_contain_txid(0, &[0x44; 32]), Ok(true));
+
+    // A failed build never consumes a donor's membership state.
+    let mut broken = DiskSnapshot::open_checked(alt.identity, &alt, limits).unwrap();
+    mutate_file_byte(alt.layers.first().unwrap().paths.pages_path(), 0, 1);
+    assert_eq!(broken.prepare_txid_filters(&mut after), Err(Error::Corrupt));
+    assert!(after.retained_filter_bytes() > retained);
+    assert_eq!(broken.retained_filter_bytes(), 0);
+}
+
+#[test]
+#[unconfined]
+fn streaming_compaction_partial_bottom_and_full_into_disk_writer() {
+    let dir = scratch_dir("coinlayers-compact");
+    let br = branch(0x33);
+    let run_lim = small_page_limits(2);
+    let disk_lim = LayerLimits::default_bounds();
+    let mem_lim = MemSnapshotLimits::default_bounds();
+
+    let op_a = OutPoint::new(txid(1), 0);
+    let op_b = OutPoint::new(txid(1), 1);
+    let op_c = OutPoint::new(txid(1), 256);
+    let op_d = OutPoint::new(txid(2), 0);
+
+    let ca1 = make_coin(100, 1, 1, false);
+    let cb1 = make_coin(200, 2, 1, false);
+    let cc1 = make_coin(300, 3, 1, false);
+    let cd1 = make_coin(400, 4, 1, false);
+    let cb2 = make_coin(250, 5, 2, false);
+    let ca2 = make_coin(150, 6, 3, true);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Coin(ca1) },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Coin(cb1) },
+            OwnedEntry { outpoint: op_c, kind: OwnedEntryKind::Coin(cc1) },
+            OwnedEntry { outpoint: op_d, kind: OwnedEntryKind::Coin(cd1.clone()) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Coin(cb2) },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Coin(ca2.clone()) },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_c, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let totals = UtxoTotals { count: 2, total_value: 550 };
+    let table = build_ground_truth_table(&[(op_a, ca2.clone()), (op_d, cd1.clone())], 3);
+    let orig_manifest = LayerManifest::new(snap_id, totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+    let orig = DiskSnapshot::open_checked(snap_id, &orig_manifest, disk_lim).unwrap();
+    assert_eq!(orig.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+
+    // Negative preflight checks leave caller-owned DiskRunWriter untouched.
+    let bad_drop_paths = RunPaths::for_run(dir.as_path(), 90).unwrap();
+    let mut w_bad_drop =
+        DiskRunWriter::create(bad_drop_paths, RunIdentity::mainnet(90, 3), run_lim).unwrap();
+    assert_eq!(
+        orig.compact_range_into(&snap_id, 0, 2, CompactionScope::FullDropTombstones, &mut w_bad_drop),
+        Err(Error::Malformed)
+    );
+    assert_eq!(w_bad_drop.total_entries(), 0);
+    w_bad_drop.abort().unwrap();
+
+    // Colliding output run_id -> Malformed.
+    let dup_paths = RunPaths::for_run(dir.as_path(), 91).unwrap();
+    let mut w_dup = DiskRunWriter::create(dup_paths, RunIdentity::mainnet(1, 3), run_lim).unwrap();
+    assert_eq!(
+        orig.compact_range_into(&snap_id, 0, 2, CompactionScope::PartialRetainTombstones, &mut w_dup),
+        Err(Error::Malformed)
+    );
+    w_dup.abort().unwrap();
+
+    // Wrong output generation (4 != newest selected 3) -> Stale.
+    let bad_gen_paths = RunPaths::for_run(dir.as_path(), 92).unwrap();
+    let mut w_bad_gen =
+        DiskRunWriter::create(bad_gen_paths, RunIdentity::mainnet(92, 4), run_lim).unwrap();
+    assert_eq!(
+        orig.compact_full_into(&snap_id, &mut w_bad_gen),
+        Err(Error::Stale)
+    );
+    w_bad_gen.abort().unwrap();
+
+    // Non-empty caller writer -> Malformed.
+    let dirty_paths = RunPaths::for_run(dir.as_path(), 93).unwrap();
+    let mut w_dirty =
+        DiskRunWriter::create(dirty_paths, RunIdentity::mainnet(93, 3), run_lim).unwrap();
+    let _ = w_dirty.push_tombstone(op_a).unwrap();
+    assert_eq!(orig.compact_full_into(&snap_id, &mut w_dirty), Err(Error::Malformed));
+    w_dirty.abort().unwrap();
+
+    // 1. Partial compaction of top [L0, L1] retaining tombstones into run_id=10.
+    let p_paths = RunPaths::for_run(dir.as_path(), 10).unwrap();
+    let mut w_part = DiskRunWriter::create(p_paths.clone(), RunIdentity::mainnet(10, 3), run_lim).unwrap();
+    let p_rep = orig
+        .compact_range_into(&snap_id, 0, 2, CompactionScope::PartialRetainTombstones, &mut w_part)
+        .unwrap();
+    let p_rec = w_part.finish().unwrap();
+    assert_eq!(p_rep.base_generation, 1);
+    assert_eq!(p_rep.stats.input_runs, 2);
+    assert_eq!(p_rep.stats.input_entries, 5);
+    assert_eq!(p_rep.stats.output_entries, 3);
+    assert_eq!(p_rep.stats.output_live, 1);
+    assert_eq!(p_rep.stats.output_tombstones, 2);
+    assert_eq!(p_rep.stats.output_live_value, 150);
+    assert_eq!(p_rep.stats.shadowed_entries, 2);
+    assert_eq!(p_rep.stats.dropped_tombstones, 0);
+
+    // Mismatched receipt rejected by CompactionReport::layer_descriptor.
+    let mut bad_p_rec = p_rec;
+    bad_p_rec.summary.total_live = 0;
+    assert_eq!(p_rep.layer_descriptor(p_paths.clone(), bad_p_rec), Err(Error::Corrupt));
+
+    let l_partial = p_rep.layer_descriptor(p_paths.clone(), p_rec).unwrap();
+    let mid_manifest = LayerManifest::new(snap_id, totals, vec![l_partial.clone(), l2.clone()]);
+    let mid = DiskSnapshot::open_checked(snap_id, &mid_manifest, disk_lim).unwrap();
+    assert_eq!(mid.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+    assert_eq!(mid.get(&snap_id, &op_a), Ok(LayerLookup::Coin(ca2.clone())));
+    assert_eq!(mid.get(&snap_id, &op_b), Ok(LayerLookup::Tombstone));
+    assert_eq!(mid.get(&snap_id, &op_c), Ok(LayerLookup::Tombstone));
+    assert_eq!(mid.get(&snap_id, &op_d), Ok(LayerLookup::Coin(cd1.clone())));
+    assert_eq!(mid.next_live_outpoint_for_txid(&snap_id, &txid(1), 0), Ok(Some(op_a)));
+    assert_eq!(mid.next_live_outpoint_for_txid(&snap_id, &txid(1), 1), Ok(None));
+
+    // Cross-check partial compaction bytes against coinrun::CompactionMerger.
+    let m0 = MemBackedRun::from_layer(&l0);
+    let m1 = MemBackedRun::from_layer(&l1);
+    let m2 = MemBackedRun::from_layer(&l2);
+    let mut mem_part = MemCompactionMerger::open(
+        RunIdentity::mainnet(10, 3),
+        br,
+        &[m0.as_input(), m1.as_input()],
+        MemCompactionScope::PartialRetainTombstones,
+        mem_lim,
+        run_lim,
+    )
+    .unwrap();
+    let (mp_pages, mp_index) = drive_mem_compaction(&mut mem_part);
+    assert_eq!(fs::read(p_paths.pages_path()).unwrap(), mp_pages);
+    assert_eq!(fs::read(p_paths.index_path()).unwrap(), mp_index);
+
+    // 2. Bottom-reaching compaction of [L1, L2] (layers 1..3) with FullDropTombstones under L0.
+    let b_paths = RunPaths::for_run(dir.as_path(), 11).unwrap();
+    let mut w_bot = DiskRunWriter::create(b_paths.clone(), RunIdentity::mainnet(11, 2), run_lim).unwrap();
+    let b_rep = orig
+        .compact_range_into(&snap_id, 1, 3, CompactionScope::FullDropTombstones, &mut w_bot)
+        .unwrap();
+    let b_rec = w_bot.finish().unwrap();
+    assert_eq!(b_rep.base_generation, 0);
+    assert_eq!(b_rep.stats.output_tombstones, 0);
+    assert_eq!(b_rep.stats.dropped_tombstones, 1);
+    let l_bot = b_rep.layer_descriptor(b_paths, b_rec).unwrap();
+    let bot_manifest = LayerManifest::new(snap_id, totals, vec![l0.clone(), l_bot]);
+    let bot_snap = DiskSnapshot::open_checked(snap_id, &bot_manifest, disk_lim).unwrap();
+    assert_eq!(bot_snap.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+    assert_eq!(bot_snap.get_live(&snap_id, &op_a), Ok(Some(ca2.clone())));
+    assert_eq!(bot_snap.get_live(&snap_id, &op_b), Ok(None));
+    assert_eq!(bot_snap.get_live(&snap_id, &op_c), Ok(None));
+    assert_eq!(bot_snap.get_live(&snap_id, &op_d), Ok(Some(cd1.clone())));
+
+    // 3. Full compaction of [partial, L2] vs direct full compaction of [L0, L1, L2] -> byte-identical!
+    let f1_paths = RunPaths::for_run(dir.as_path(), 12).unwrap();
+    let mut w_f1 = DiskRunWriter::create(f1_paths.clone(), RunIdentity::mainnet(12, 3), run_lim).unwrap();
+    let f1_rep = mid.compact_full_into(&snap_id, &mut w_f1).unwrap();
+    let f1_rec = w_f1.finish().unwrap();
+    assert_eq!(f1_rep.stats.output_live, 2);
+    assert_eq!(f1_rep.stats.output_tombstones, 0);
+    assert_eq!(f1_rep.stats.dropped_tombstones, 2);
+    assert_eq!(f1_rep.stats.output_live_value, 550);
+
+    let f2_paths = RunPaths::for_run(dir.as_path(), 13).unwrap();
+    let mut w_f2 = DiskRunWriter::create(f2_paths.clone(), RunIdentity::mainnet(12, 3), run_lim).unwrap();
+    let f2_rep = orig.compact_full_into(&snap_id, &mut w_f2).unwrap();
+    let f2_rec = w_f2.finish().unwrap();
+    assert_eq!(f2_rep.stats.output_live, 2);
+    assert_eq!(f2_rep.stats.output_tombstones, 0);
+    assert_eq!(f2_rep.stats.dropped_tombstones, 2);
+    assert_eq!(f2_rec, f1_rec);
+    assert_eq!(fs::read(f1_paths.pages_path()).unwrap(), fs::read(f2_paths.pages_path()).unwrap());
+    assert_eq!(fs::read(f1_paths.index_path()).unwrap(), fs::read(f2_paths.index_path()).unwrap());
+
+    let mut mem_full = MemCompactionMerger::open(
+        RunIdentity::mainnet(12, 3),
+        br,
+        &[m0.as_input(), m1.as_input(), m2.as_input()],
+        MemCompactionScope::FullDropTombstones,
+        mem_lim,
+        run_lim,
+    )
+    .unwrap();
+    let (mf_pages, mf_index) = drive_mem_compaction(&mut mem_full);
+    assert_eq!(fs::read(f1_paths.pages_path()).unwrap(), mf_pages);
+    assert_eq!(fs::read(f1_paths.index_path()).unwrap(), mf_index);
+
+    let orig_mem_inputs = [m0.as_input(), m1.as_input(), m2.as_input()];
+    let orig_mem = MemRunSnapshot::open_checked(
+        MemSnapshotSpec::mainnet(br, 3, totals),
+        &orig_mem_inputs,
+        mem_lim,
+    )
+    .unwrap();
+    let check_txids = [txid(1), txid(2), txid(3)];
+    let check_vouts = [0u32, 1, 256];
+    assert_full_parity(&orig, &orig_mem, &table, &check_txids, &check_vouts);
+
+    let l_full = f1_rep.layer_descriptor(f1_paths, f1_rec).unwrap();
+    let full_manifest = LayerManifest::new(snap_id, totals, vec![l_full]);
+    let full_snap = DiskSnapshot::open_checked(snap_id, &full_manifest, disk_lim).unwrap();
+    assert_eq!(full_snap.generation(), table.generation());
+    assert_eq!(full_snap.totals(), table.totals());
+    assert_eq!(full_snap.check_backing_files(), Ok(()));
+    assert_eq!(full_snap.check_paths(), Ok(()));
+    assert_eq!(full_snap.verify_all_pages(), Ok(()));
+    let full_exact = full_snap.verify_exact_totals(&snap_id).unwrap();
+    assert_eq!(full_exact.live_totals, table.totals());
+    assert_eq!(full_exact.skipped_tombstones, 0);
+
+    for tx in check_txids.iter() {
+        for &v in check_vouts.iter() {
+            let op = OutPoint::new(*tx, v);
+            assert_eq!(full_snap.get_live(&snap_id, &op), table.get_coin(&op));
+            assert_eq!(full_snap.get_live(&snap_id, &op), orig_mem.get_coin(&op));
+            assert_eq!(
+                full_snap.next_live_outpoint_for_txid(&snap_id, tx, v),
+                table.next_outpoint_for_txid(tx, v)
+            );
+            assert_eq!(
+                full_snap.next_live_outpoint_for_txid(&snap_id, tx, v),
+                orig_mem.next_outpoint_for_txid(tx, v)
+            );
+        }
+    }
+    let mut full_walk = full_snap.walk_live(&snap_id).unwrap();
+    let mut full_walk_count: u64 = 0;
+    for _ in 0..16 {
+        let Some(live) = full_walk.next_live().unwrap() else {
+            break;
+        };
+        assert_eq!(table.get(&live.outpoint), Some(&live.coin));
+        full_walk_count = full_walk_count.checked_add(1).unwrap();
+    }
+    assert!(full_walk.is_finished());
+    assert_eq!(full_walk_count, table.totals().count);
+    assert_eq!(full_walk.summary(), full_exact);
+    assert_eq!(full_snap.get(&snap_id, &op_b), Ok(LayerLookup::Absent));
+    assert_eq!(full_snap.get(&snap_id, &op_c), Ok(LayerLookup::Absent));
+}
+
+#[test]
+#[unconfined]
+fn reject_stale_corrupt_manifests_gaps_tampered_files_and_on_demand_reads() {
+    let dir = scratch_dir("coinlayers-reject");
+    let br_a = branch(0x44);
+    let br_b = branch(0x55);
+    let run_lim = small_page_limits(1);
+    let limits = LayerLimits::default_bounds();
+
+    let op0 = OutPoint::new(txid(1), 0);
+    let op1 = OutPoint::new(txid(1), 1);
+    let op2 = OutPoint::new(txid(2), 0);
+    let c0 = make_coin(100, 1, 1, false);
+    let c1 = make_coin(200, 2, 1, false);
+    let c2 = make_coin(300, 3, 2, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br_a,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op0, kind: OwnedEntryKind::Coin(c0) },
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br_a,
+        1,
+        run_lim,
+        &[OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2) }],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br_a,
+        2,
+        run_lim,
+        &[OwnedEntry { outpoint: op0, kind: OwnedEntryKind::Tombstone }],
+    );
+
+    let good_id = SnapshotIdentity::mainnet(br_a, 3);
+    let good_totals = UtxoTotals { count: 2, total_value: 500 };
+    let good_manifest = LayerManifest::new(good_id, good_totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+
+    // 1. Stale manifest generation / branch, unsupported network, malformed caller branch.
+    assert!(matches!(
+        DiskSnapshot::open_checked(SnapshotIdentity::mainnet(br_a, 4), &good_manifest, limits),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        DiskSnapshot::open_checked(SnapshotIdentity::mainnet(br_b, 3), &good_manifest, limits),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        DiskSnapshot::open_checked(
+            SnapshotIdentity::new([0xfa, 0xbf, 0xb5, 0xda], br_a, 3),
+            &good_manifest,
+            limits,
+        ),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        DiskSnapshot::open_checked(SnapshotIdentity::mainnet([0u8; 32], 3), &good_manifest, limits),
+        Err(Error::Malformed)
+    ));
+
+    let bad_net_manifest = LayerManifest::new(
+        SnapshotIdentity::new([0xfa, 0xbf, 0xb5, 0xda], br_a, 3),
+        good_totals,
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &bad_net_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let zero_br_manifest = LayerManifest::new(
+        SnapshotIdentity::mainnet([0u8; 32], 3),
+        good_totals,
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &zero_br_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // 2. Cross-branch layer and future-generation layer -> Stale.
+    let mut wrong_br_l1 = l1.clone();
+    wrong_br_l1.branch = br_b;
+    let cross_br_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), wrong_br_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &cross_br_manifest, limits),
+        Err(Error::Stale)
+    ));
+
+    let l_future = write_layer(dir.as_path(), RunIdentity::mainnet(4, 4), br_a, 3, run_lim, &[]);
+    let future_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l_future, l0.clone(), l1.clone(), l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &future_manifest, limits),
+        Err(Error::Stale)
+    ));
+
+    // 3. Gap and overlap rejections: interior gap, overlap, head gap, base gap, inverted span.
+    let interior_gap = LayerManifest::new(good_id, good_totals, vec![l0.clone(), l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &interior_gap, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let mut overlap_l0 = l0.clone();
+    overlap_l0.base_generation = 1;
+    let overlap_manifest =
+        LayerManifest::new(good_id, good_totals, vec![overlap_l0, l1.clone(), l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &overlap_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let head_gap_id = SnapshotIdentity::mainnet(br_a, 4);
+    let head_gap_manifest =
+        LayerManifest::new(head_gap_id, good_totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(head_gap_id, &head_gap_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let base_gap_manifest = LayerManifest::new(good_id, good_totals, vec![l0.clone(), l1.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &base_gap_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let mut inv_span_l1 = l1.clone();
+    inv_span_l1.base_generation = 3;
+    let inv_span_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), inv_span_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &inv_span_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // 4. Inverted order, duplicate run_id, duplicate paths, corrupt receipt, bad totals.
+    let inverted_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l2.clone(), l1.clone(), l0.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &inverted_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let dup_run = write_layer(dir.as_path(), RunIdentity::mainnet(20, 2), br_a, 1, run_lim, &[]);
+    let mut dup_id_desc = dup_run.clone();
+    dup_id_desc.receipt.summary.identity.run_id = 3;
+    let dup_id_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), dup_id_desc, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &dup_id_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let mut alias_l1 = l1.clone();
+    alias_l1.paths = l0.paths.clone();
+    let alias_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), alias_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &alias_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let mut bad_receipt_l1 = l1.clone();
+    let mut bad_sum = bad_receipt_l1.receipt.summary.index_checksum;
+    if let Some(first) = bad_sum.as_mut_slice().get_mut(0) {
+        *first ^= 0xff;
+    }
+    bad_receipt_l1.receipt.summary.index_checksum = bad_sum;
+    let bad_rcpt_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), bad_receipt_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &bad_rcpt_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // Receipt with mismatched index_file_bytes vs page_count fails Phase 1 as Corrupt.
+    let mut bad_len_l1 = l1.clone();
+    bad_len_l1.receipt.index_file_bytes = MIN_INDEX_BYTES as u64;
+    assert_eq!(check_receipt_consistency(&bad_len_l1.receipt, MAX_INDEX_BYTES), Err(Error::Corrupt));
+    let bad_len_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), bad_len_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &bad_len_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // Receipt with self-consistent but wrong counters caught against verified DiskRun::receipt().
+    let mut bad_cnt_l1 = l1.clone();
+    bad_cnt_l1.receipt.summary.total_live = 0;
+    bad_cnt_l1.receipt.summary.total_tombstones = 1;
+    bad_cnt_l1.receipt.summary.total_live_value = 0;
+    assert_eq!(check_receipt_consistency(&bad_cnt_l1.receipt, MAX_INDEX_BYTES), Ok(()));
+    let bad_cnt_manifest =
+        LayerManifest::new(good_id, good_totals, vec![l0.clone(), bad_cnt_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &bad_cnt_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let oob_totals = LayerManifest::new(
+        good_id,
+        UtxoTotals { count: 99, total_value: 500 },
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &oob_totals, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // Bad aggregate zero-live / nonzero-value and boundary count-value mismatches -> Corrupt.
+    let zero_live_nonzero_val = LayerManifest::new(
+        good_id,
+        UtxoTotals { count: 0, total_value: 1 },
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &zero_live_nonzero_val, limits),
+        Err(Error::Corrupt)
+    ));
+
+    let max_count_bad_val = LayerManifest::new(
+        good_id,
+        UtxoTotals { count: 3, total_value: 599 },
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &max_count_bad_val, limits),
+        Err(Error::Corrupt)
+    ));
+
+    // Subtle wrong totals inside O(K) bounds caught by verify_exact_totals.
+    let subtle_manifest = LayerManifest::new(
+        good_id,
+        UtxoTotals { count: 2, total_value: 499 },
+        vec![l0.clone(), l1.clone(), l2.clone()],
+    );
+    let subtle_snap = DiskSnapshot::open_checked(good_id, &subtle_manifest, limits).unwrap();
+    assert_eq!(subtle_snap.verify_exact_totals(&good_id), Err(Error::Corrupt));
+    assert_eq!(subtle_snap.walk_all_checked(&good_id).unwrap().finish_totals(), Err(Error::Corrupt));
+    let mut subtle_walk = subtle_snap.walk_all_checked(&good_id).unwrap();
+    assert_eq!(subtle_walk.next_live().unwrap().unwrap().outpoint, op1);
+    assert_eq!(subtle_walk.next_live().unwrap().unwrap().outpoint, op2);
+    assert_eq!(subtle_walk.next_live(), Err(Error::Corrupt));
+    assert!(subtle_walk.is_failed());
+    assert!(!subtle_walk.is_finished());
+    assert_eq!(subtle_walk.next_live(), Err(Error::Stale));
+    assert_eq!(subtle_walk.finish_totals(), Err(Error::Stale));
+
+    // 5. Open healthy snapshot, check query-time staleness, malformed and unsupported rejections.
+    let snap = DiskSnapshot::open_checked(good_id, &good_manifest, limits).unwrap();
+    let stale_gen = SnapshotIdentity::mainnet(br_a, 4);
+    let stale_br = SnapshotIdentity::mainnet(br_b, 3);
+    assert_eq!(snap.get(&stale_gen, &op1), Err(Error::Stale));
+    assert_eq!(snap.get_live(&stale_br, &op1), Err(Error::Stale));
+    assert_eq!(snap.next_live_outpoint_for_txid(&stale_gen, &txid(1), 0), Err(Error::Stale));
+    assert!(matches!(snap.walk_live(&stale_br), Err(Error::Stale)));
+    assert!(matches!(snap.walk_live_from(&stale_gen, &op0), Err(Error::Stale)));
+    assert!(matches!(snap.walk_all_checked(&stale_gen), Err(Error::Stale)));
+    assert!(matches!(snap.walk_all_checked(&stale_br), Err(Error::Stale)));
+    assert!(matches!(
+        snap.walk_all_checked(&SnapshotIdentity::mainnet([0u8; 32], 3)),
+        Err(Error::Malformed)
+    ));
+    assert!(matches!(
+        snap.walk_all_checked(&SnapshotIdentity::new([0xfa, 0xbf, 0xb5, 0xda], br_a, 3)),
+        Err(Error::Unsupported)
+    ));
+    assert_eq!(snap.recompute_totals(&stale_gen), Err(Error::Stale));
+    assert_eq!(snap.verify_exact_totals(&stale_br), Err(Error::Stale));
+
+    // 6. On-demand read proof + live disk corruption propagation + walk failure latch.
+    let orig_l2_pages = fs::read(l2.paths.pages_path()).unwrap();
+    let p1_offset = snap.run_at(2).unwrap().entry_at(1).unwrap().offset;
+    mutate_file_byte(l2.paths.pages_path(), p1_offset.checked_add(12).unwrap(), 0x40);
+
+    // L0 tombstone hit stops before touching damaged L2; L1 hit also unaffected.
+    assert_eq!(snap.get(&good_id, &op0), Ok(LayerLookup::Tombstone));
+    assert_eq!(snap.get(&good_id, &op2), Ok(LayerLookup::Coin(make_coin(300, 3, 2, false))));
+    // Reading damaged L2 page fails closed as Corrupt everywhere.
+    assert_eq!(snap.get(&good_id, &op1), Err(Error::Corrupt));
+    assert_eq!(snap.next_live_outpoint_for_txid(&good_id, &txid(1), 0), Err(Error::Corrupt));
+    assert_eq!(snap.verify_all_pages(), Err(Error::Corrupt));
+    assert_eq!(snap.verify_exact_totals(&good_id), Err(Error::Corrupt));
+
+    let mut failing_walk = snap.walk_live(&good_id).unwrap();
+    assert_eq!(failing_walk.next_live(), Err(Error::Corrupt));
+    assert!(failing_walk.is_failed());
+    assert_eq!(failing_walk.next_live(), Err(Error::Stale));
+
+    let mut failing_all = snap.walk_all_checked(&good_id).unwrap();
+    assert_eq!(failing_all.next_live(), Err(Error::Corrupt));
+    assert!(failing_all.is_failed());
+    assert!(!failing_all.is_finished());
+    assert_eq!(failing_all.next_live(), Err(Error::Stale));
+    assert_eq!(failing_all.finish_totals(), Err(Error::Stale));
+
+    let bad_cmp_paths = RunPaths::for_run(dir.as_path(), 88).unwrap();
+    let mut w_bad_cmp =
+        DiskRunWriter::create(bad_cmp_paths, RunIdentity::mainnet(88, 3), run_lim).unwrap();
+    assert_eq!(snap.compact_full_into(&good_id, &mut w_bad_cmp), Err(Error::Corrupt));
+    w_bad_cmp.abort().unwrap();
+
+    // Restore L2, then replace L1 index via rename -> check_paths reports Stale.
+    write_file_bytes(l2.paths.pages_path(), orig_l2_pages.as_slice());
+    assert_eq!(snap.check_paths(), Ok(()));
+    let l1_idx = fs::read(l1.paths.index_path()).unwrap();
+    let repl_idx = dir.as_path().join("repl.index.flx");
+    write_file_bytes(repl_idx.as_path(), l1_idx.as_slice());
+    fs::rename(repl_idx.as_path(), l1.paths.index_path()).unwrap();
+    assert_eq!(snap.check_paths(), Err(Error::Stale));
+
+    // Future index version v2 (rechecksummed) -> Unsupported.
+    let mut v2_idx = l1_idx.clone();
+    overwrite_slice(v2_idx.as_mut_slice(), 4, 2u16.to_le_bytes().as_slice());
+    rechecksum(v2_idx.as_mut_slice());
+    let v2_sum = {
+        let len = v2_idx.len();
+        let start = len.checked_sub(CHECKSUM_BYTES).unwrap();
+        *v2_idx.as_slice().get(start..len).unwrap().as_array::<32>().unwrap()
+    };
+    write_file_bytes(l1.paths.index_path(), v2_idx.as_slice());
+    let mut v2_l1 = l1.clone();
+    v2_l1.receipt.summary.index_checksum = v2_sum;
+    let v2_manifest = LayerManifest::new(good_id, good_totals, vec![l0.clone(), v2_l1, l2.clone()]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &v2_manifest, limits),
+        Err(Error::Unsupported)
+    ));
+
+    // Symlinked pages file -> Corrupt.
+    write_file_bytes(l1.paths.index_path(), l1_idx.as_slice());
+    let sym_pages = dir.as_path().join("sym.pages.flx");
+    symlink(l1.paths.pages_path(), sym_pages.as_path()).unwrap();
+    let mut sym_l1 = l1.clone();
+    sym_l1.paths = RunPaths::custom(
+        dir.as_path(),
+        "sym.pages.flx",
+        coinfile::format_run_filename(2, coinfile::INDEX_FILE_SUFFIX).unwrap().as_str(),
+    )
+    .unwrap();
+    let sym_manifest = LayerManifest::new(good_id, good_totals, vec![l0, sym_l1, l2]);
+    assert!(matches!(
+        DiskSnapshot::open_checked(good_id, &sym_manifest, limits),
+        Err(Error::Corrupt)
+    ));
+}
+
+#[test]
+#[unconfined]
+fn explicit_limits_max_runs_aggregate_index_bytes_and_scan_budget() {
+    let dir = scratch_dir("coinlayers-limits");
+    let br = branch(0x77);
+    let run_lim = small_page_limits(2);
+    let t = txid(0x88);
+    let c = make_coin(50, 1, 1, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t, 0), kind: OwnedEntryKind::Coin(c.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(t, 1), kind: OwnedEntryKind::Coin(c.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(t, 2), kind: OwnedEntryKind::Coin(c.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(t, 3), kind: OwnedEntryKind::Coin(c.clone()) },
+            OwnedEntry { outpoint: OutPoint::new(t, 4), kind: OwnedEntryKind::Coin(c) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t, 0), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 1), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 2), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 3), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let l0 = write_layer(dir.as_path(), RunIdentity::mainnet(3, 3), br, 2, run_lim, &[]);
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let totals = UtxoTotals { count: 1, total_value: 50 };
+    let manifest = LayerManifest::new(snap_id, totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+
+    // 1. Explicit max_runs limit enforced.
+    let mut lim_runs = LayerLimits::default_bounds();
+    lim_runs.max_runs = 2;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, lim_runs),
+        Err(Error::Limit)
+    ));
+
+    // 2. Explicit aggregate max_total_index_bytes enforced down to the exact byte.
+    let exact_total_idx = usize::try_from(
+        l0.receipt
+            .index_file_bytes
+            .checked_add(l1.receipt.index_file_bytes)
+            .unwrap()
+            .checked_add(l2.receipt.index_file_bytes)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(exact_total_idx > usize::try_from(l2.receipt.index_file_bytes).unwrap());
+
+    let mut tight_agg = LayerLimits::default_bounds();
+    tight_agg.max_total_index_bytes = exact_total_idx.checked_sub(1).unwrap();
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, tight_agg),
+        Err(Error::Limit)
+    ));
+
+    let mut exact_agg = LayerLimits::default_bounds();
+    exact_agg.max_total_index_bytes = exact_total_idx;
+    let exact_snap = DiskSnapshot::open_checked(snap_id, &manifest, exact_agg).unwrap();
+    assert_eq!(exact_snap.resident_index_bytes(), exact_total_idx);
+
+    // 3. Per-run max_index_bytes and max_page_bytes enforced.
+    let mut tight_single = LayerLimits::default_bounds();
+    tight_single.max_index_bytes = MIN_INDEX_BYTES;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, tight_single),
+        Err(Error::Limit)
+    ));
+
+    let mut tight_page = LayerLimits::default_bounds();
+    tight_page.max_page_bytes = MIN_PAGE_BYTES;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, tight_page),
+        Err(Error::Limit)
+    ));
+
+    // 4. Explicit max_scan_steps strictly enforced on bounded seeks and walks
+    //    (never returns false Ok(None)), while full totals verification derives its
+    //    checked bound from immutable total_input_entries and succeeds cleanly.
+    let mut tight_scan = LayerLimits::default_bounds();
+    tight_scan.max_scan_steps = 3;
+    let scan_snap = DiskSnapshot::open_checked(snap_id, &manifest, tight_scan).unwrap();
+    assert_eq!(scan_snap.next_live_outpoint_for_txid(&snap_id, &t, 0), Err(Error::Limit));
+    assert_eq!(scan_snap.lower_bound_live(&snap_id, &OutPoint::new(t, 0)), Err(Error::Limit));
+    let mut lim_walk = scan_snap.walk_live(&snap_id).unwrap();
+    assert_eq!(lim_walk.next_live(), Err(Error::Limit));
+    assert!(lim_walk.is_failed());
+    assert!(!lim_walk.is_finished());
+    assert_eq!(lim_walk.next_live(), Err(Error::Stale));
+    assert_eq!(scan_snap.walk_live(&snap_id).unwrap().finish_totals(), Err(Error::Limit));
+
+    assert_eq!(scan_snap.recompute_totals(&snap_id).unwrap().live_totals, totals);
+    assert_eq!(scan_snap.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+    assert_eq!(
+        compute_layers_totals(snap_id, manifest.layers.as_slice(), tight_scan)
+            .unwrap()
+            .live_totals,
+        totals
+    );
+
+    // Exact scan budget of 5 steps (4 tombstones + 1 live coin) succeeds cleanly.
+    let mut exact_scan = LayerLimits::default_bounds();
+    exact_scan.max_scan_steps = 5;
+    let ok_scan = DiskSnapshot::open_checked(snap_id, &manifest, exact_scan).unwrap();
+    assert_eq!(
+        ok_scan.next_live_outpoint_for_txid(&snap_id, &t, 0),
+        Ok(Some(OutPoint::new(t, 4)))
+    );
+    assert_eq!(ok_scan.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+
+    // Exhausting all entries on the exact final step returns Ok(None), not Limit.
+    let tomb4 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(40, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t, 0), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 1), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 2), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t, 3), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let mut four_scan = LayerLimits::default_bounds();
+    four_scan.max_scan_steps = 4;
+    let id_t4 = SnapshotIdentity::mainnet(br, 1);
+    let t4_manifest = LayerManifest::new(id_t4, UtxoTotals::empty(), vec![tomb4]);
+    let t4_snap = DiskSnapshot::open_checked(id_t4, &t4_manifest, four_scan).unwrap();
+    assert_eq!(t4_snap.next_live_outpoint_for_txid(&id_t4, &t, 0), Ok(None));
+    assert_eq!(t4_snap.verify_exact_totals(&id_t4).unwrap().skipped_tombstones, 4);
+
+    // 5. Tight DiskRunWriter max_pages limit during compaction fails cleanly with Limit.
+    let mut one_page_out = RunLimits::default_bounds();
+    one_page_out.max_entries_per_page = 1;
+    one_page_out.max_pages = 1;
+    let lim_out_paths = RunPaths::for_run(dir.as_path(), 50).unwrap();
+    let mut w_lim =
+        DiskRunWriter::create(lim_out_paths.clone(), RunIdentity::mainnet(50, 1), one_page_out)
+            .unwrap();
+    let base_id = SnapshotIdentity::mainnet(br, 1);
+    let base_manifest = LayerManifest::new(
+        base_id,
+        UtxoTotals { count: 5, total_value: 250 },
+        vec![l2],
+    );
+    let base_snap = DiskSnapshot::open_checked(base_id, &base_manifest, exact_agg).unwrap();
+    assert_eq!(base_snap.compact_full_into(&base_id, &mut w_lim), Err(Error::Limit));
+    w_lim.abort().unwrap();
+    assert!(!fs::exists(lim_out_paths.pages_path()).unwrap());
+    assert!(!fs::exists(lim_out_paths.index_path()).unwrap());
+}
+
+#[test]
+#[unconfined]
+fn tight_page_ram_incomplete_walks_full_verify_older_tombstones_and_huge_limits() {
+    let dir = scratch_dir("coinlayers-tight-ram-scan");
+    let br = branch(0x91);
+    let run_lim = small_page_limits(2);
+    let default_lim = LayerLimits::default_bounds();
+
+    // Part A: Exact byte-level aggregate resident cursor page RAM enforcement on a
+    // small 3-layer stack (l0 has a small page 0 and a larger 600-byte-script page 1;
+    // l2 exhausts before l0 transitions to page 1 while l1 remains resident).
+    let op_10_0 = OutPoint::new(txid(0x10), 0);
+    let op_10_1 = OutPoint::new(txid(0x10), 1);
+    let op_20_0 = OutPoint::new(txid(0x20), 0);
+    let op_25_0 = OutPoint::new(txid(0x25), 0);
+    let op_30_0 = OutPoint::new(txid(0x30), 0);
+    let op_40_0 = OutPoint::new(txid(0x40), 0);
+
+    let c_10_0 = make_coin(100, 1, 3, false);
+    let c_10_1 = make_coin(110, 2, 2, false);
+    let c_20_0 = make_coin(200, 3, 1, false);
+    let c_25_0 = make_coin(250, 4, 3, false);
+    let c_30_0 = Coin::new(300, vec![0x51u8; 600], 3, false);
+    let c_40_0 = make_coin(400, 5, 2, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[OwnedEntry { outpoint: op_20_0, kind: OwnedEntryKind::Coin(c_20_0) }],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_10_1, kind: OwnedEntryKind::Coin(c_10_1) },
+            OwnedEntry { outpoint: op_40_0, kind: OwnedEntryKind::Coin(c_40_0) },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_10_0, kind: OwnedEntryKind::Coin(c_10_0.clone()) },
+            OwnedEntry { outpoint: op_25_0, kind: OwnedEntryKind::Coin(c_25_0) },
+            OwnedEntry { outpoint: op_30_0, kind: OwnedEntryKind::Coin(c_30_0) },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let totals = UtxoTotals { count: 6, total_value: 1_360 };
+    let layers = vec![l0.clone(), l1.clone(), l2.clone()];
+    let manifest = LayerManifest::new(snap_id, totals, layers.clone());
+    let ref_snap = DiskSnapshot::open_checked(snap_id, &manifest, default_lim).unwrap();
+    assert_eq!(ref_snap.max_total_page_bytes(), DEFAULT_MAX_TOTAL_PAGE_BYTES);
+    assert_eq!(ref_snap.run_at(0).unwrap().page_count(), 2);
+    assert_eq!(ref_snap.run_at(1).unwrap().page_count(), 1);
+    assert_eq!(ref_snap.run_at(2).unwrap().page_count(), 1);
+
+    let p0_0 = ref_snap.run_at(0).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let p0_1 = ref_snap.run_at(0).unwrap().entry_at(1).unwrap().byte_len as usize;
+    let p1_0 = ref_snap.run_at(1).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let p2_0 = ref_snap.run_at(2).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let init_sum = p0_0.checked_add(p1_0).unwrap().checked_add(p2_0).unwrap();
+    let mid_sum = p0_1.checked_add(p1_0).unwrap();
+    assert!(p0_0 > MIN_PAGE_BYTES);
+    assert!(p0_1 > p0_0);
+    assert!(mid_sum > init_sum);
+    assert!(p0_0.checked_add(p1_0).unwrap() < init_sum);
+
+    // 1. One byte below simultaneous initial cursor load: blocked before allocating 3rd page,
+    //    while single-page point lookup and 2-layer txid seek still succeed.
+    let init_fail = init_sum.checked_sub(1).unwrap();
+    let init_tight =
+        DiskSnapshot::open_checked_with_page_budget(snap_id, &manifest, default_lim, init_fail)
+            .unwrap();
+    assert_eq!(init_tight.max_total_page_bytes(), init_fail);
+    assert_eq!(init_tight.get(&snap_id, &op_10_0), Ok(LayerLookup::Coin(c_10_0.clone())));
+    assert_eq!(init_tight.next_live_outpoint_for_txid(&snap_id, &txid(0x10), 0), Ok(Some(op_10_0)));
+    assert!(matches!(init_tight.walk_live(&snap_id), Err(Error::Limit)));
+    assert!(matches!(init_tight.walk_all_checked(&snap_id), Err(Error::Limit)));
+    assert!(matches!(
+        init_tight.walk_live_from(&snap_id, &OutPoint::new(txid(0x01), 0)),
+        Err(Error::Limit)
+    ));
+    assert_eq!(init_tight.recompute_totals(&snap_id), Err(Error::Limit));
+    assert_eq!(init_tight.verify_exact_totals(&snap_id), Err(Error::Limit));
+    assert_eq!(
+        compute_layers_totals_with_page_budget(snap_id, layers.as_slice(), default_lim, init_fail),
+        Err(Error::Limit)
+    );
+    let cf_paths = RunPaths::for_run(dir.as_path(), 10).unwrap();
+    let mut w_cf =
+        DiskRunWriter::create(cf_paths, RunIdentity::mainnet(10, 3), run_lim).unwrap();
+    assert_eq!(init_tight.compact_full_into(&snap_id, &mut w_cf), Err(Error::Limit));
+    w_cf.abort().unwrap();
+
+    // 2. Mid-walk page transition boundary: opens at init_sum, yields 3 coins, reclaims
+    //    p2_0 when l2 exhausts, then fails closed 1 byte short before allocating l0 page 1.
+    let mid_fail = mid_sum.checked_sub(1).unwrap();
+    let mid_tight =
+        DiskSnapshot::open_checked_with_page_budget(snap_id, &manifest, default_lim, mid_fail)
+            .unwrap();
+    let mut mid_walk = mid_tight.walk_live(&snap_id).unwrap();
+    assert_eq!(mid_walk.max_total_page_bytes(), mid_fail);
+    assert_eq!(mid_walk.resident_page_bytes(), init_sum);
+    assert_eq!(mid_walk.next_live().unwrap().unwrap().outpoint, op_10_0);
+    assert_eq!(mid_walk.next_live().unwrap().unwrap().outpoint, op_10_1);
+    assert_eq!(mid_walk.next_live().unwrap().unwrap().outpoint, op_20_0);
+    assert_eq!(mid_walk.resident_page_bytes(), p0_0.checked_add(p1_0).unwrap());
+    assert_eq!(mid_walk.next_live(), Err(Error::Limit));
+    assert!(mid_walk.is_failed());
+    assert!(!mid_walk.is_finished());
+    assert_eq!(mid_walk.resident_page_bytes(), p1_0);
+    assert_eq!(mid_walk.next_live(), Err(Error::Stale));
+    assert_eq!(mid_tight.verify_exact_totals(&snap_id), Err(Error::Limit));
+
+    let mut mid_all = mid_tight.walk_all_checked(&snap_id).unwrap();
+    assert_eq!(mid_all.max_total_page_bytes(), mid_fail);
+    assert_eq!(mid_all.resident_page_bytes(), init_sum);
+    assert_eq!(mid_all.next_live().unwrap().unwrap().outpoint, op_10_0);
+    assert_eq!(mid_all.next_live().unwrap().unwrap().outpoint, op_10_1);
+    assert_eq!(mid_all.next_live().unwrap().unwrap().outpoint, op_20_0);
+    assert_eq!(mid_all.next_live(), Err(Error::Limit));
+    assert!(mid_all.is_failed());
+    assert!(!mid_all.is_finished());
+    assert_eq!(mid_all.next_live(), Err(Error::Stale));
+    assert_eq!(mid_all.finish_totals(), Err(Error::Stale));
+
+    // Exact peak budget mid_sum (strictly below p0_1 + p1_0 + p2_0) succeeds everywhere,
+    // and works independently of an exact-byte max_total_index_bytes ceiling.
+    let exact_idx = usize::try_from(
+        l0.receipt
+            .index_file_bytes
+            .checked_add(l1.receipt.index_file_bytes)
+            .unwrap()
+            .checked_add(l2.receipt.index_file_bytes)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut exact_idx_lim = default_lim;
+    exact_idx_lim.max_total_index_bytes = exact_idx;
+    let mid_ok =
+        DiskSnapshot::open_checked_with_page_budget(snap_id, &manifest, exact_idx_lim, mid_sum)
+            .unwrap();
+    assert_eq!(mid_ok.resident_index_bytes(), exact_idx);
+    assert_eq!(mid_ok.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+    assert_eq!(
+        compute_layers_totals_with_page_budget(snap_id, layers.as_slice(), exact_idx_lim, mid_sum)
+            .unwrap()
+            .live_totals,
+        totals
+    );
+    let mut ok_walk = mid_ok.walk_live(&snap_id).unwrap();
+    let mut ok_count: u64 = 0;
+    for _ in 0..16 {
+        let Some(_) = ok_walk.next_live().unwrap() else {
+            break;
+        };
+        ok_count = ok_count.checked_add(1).unwrap();
+    }
+    assert!(ok_walk.is_finished());
+    assert_eq!(ok_walk.resident_page_bytes(), 0);
+    assert_eq!(ok_count, 6);
+
+    let mut ok_all = mid_ok.walk_all_checked(&snap_id).unwrap();
+    let mut ok_all_count: u64 = 0;
+    for _ in 0..16 {
+        let Some(_) = ok_all.next_live().unwrap() else {
+            break;
+        };
+        ok_all_count = ok_all_count.checked_add(1).unwrap();
+    }
+    assert!(ok_all.is_finished());
+    assert_eq!(ok_all.resident_page_bytes(), 0);
+    assert_eq!(ok_all.verified_pages(), mid_ok.total_pages());
+    assert_eq!(ok_all.verified_page_bytes(), mid_ok.total_page_bytes());
+    assert_eq!(ok_all_count, 6);
+    assert_eq!(ok_all.finish_totals().unwrap().live_totals, totals);
+
+    let c_ok_paths = RunPaths::for_run(dir.as_path(), 11).unwrap();
+    let mut w_ok =
+        DiskRunWriter::create(c_ok_paths, RunIdentity::mainnet(11, 3), run_lim).unwrap();
+    let c_ok_rep = mid_ok.compact_full_into(&snap_id, &mut w_ok).unwrap();
+    assert_eq!(c_ok_rep.stats.output_live, 6);
+    assert_eq!(c_ok_rep.stats.output_live_value, 1_360);
+    w_ok.abort().unwrap();
+
+    // 3. Single-page budget below p0_0: index-proven absence returns Ok(Absent) with
+    //    zero page reads; present page lookup and verify_all_pages fail closed as Limit.
+    let sub_single = p0_0.checked_sub(1).unwrap();
+    let single_tight =
+        DiskSnapshot::open_checked_with_page_budget(snap_id, &manifest, default_lim, sub_single)
+            .unwrap();
+    assert_eq!(
+        single_tight.get(&snap_id, &OutPoint::new(txid(0x01), 0)),
+        Ok(LayerLookup::Absent)
+    );
+    assert_eq!(single_tight.get(&snap_id, &op_10_0), Err(Error::Limit));
+    assert_eq!(single_tight.verify_all_pages(), Err(Error::Limit));
+
+    // Part B: Tight max_scan_steps produces incomplete walks on walk_live / walk_live_from
+    // while full verify (recompute_totals, verify_exact_totals, compute_layers_totals) and
+    // full compaction derive checked bounds from immutable total_input_entries and succeed.
+    let mut scan_two = default_lim;
+    scan_two.max_scan_steps = 2;
+    let scan_snap = DiskSnapshot::open_checked(snap_id, &manifest, scan_two).unwrap();
+    let mut inc_walk = scan_snap.walk_live(&snap_id).unwrap();
+    assert_eq!(inc_walk.next_live().unwrap().unwrap().outpoint, op_10_0);
+    assert_eq!(inc_walk.remaining_steps(), 1);
+    assert_eq!(inc_walk.next_live().unwrap().unwrap().outpoint, op_10_1);
+    assert_eq!(inc_walk.remaining_steps(), 0);
+    assert!(!inc_walk.is_finished());
+    assert!(!inc_walk.is_failed());
+    assert_eq!(inc_walk.next_live(), Err(Error::Limit));
+    assert!(inc_walk.is_failed());
+    assert!(!inc_walk.is_finished());
+    assert_eq!(inc_walk.next_live(), Err(Error::Stale));
+
+    let mut inc_drain = scan_snap.walk_live(&snap_id).unwrap();
+    assert_eq!(inc_drain.next_live().unwrap().unwrap().outpoint, op_10_0);
+    assert_eq!(inc_drain.finish_totals(), Err(Error::Limit));
+    assert_eq!(
+        scan_snap.walk_live_from(&snap_id, &op_10_0).unwrap().finish_totals(),
+        Err(Error::Limit)
+    );
+
+    let full_verify = scan_snap.verify_exact_totals(&snap_id).unwrap();
+    assert_eq!(full_verify.live_totals, totals);
+    assert_eq!(full_verify.consumed_entries, 6);
+    assert_eq!(
+        compute_layers_totals(snap_id, layers.as_slice(), scan_two).unwrap(),
+        full_verify
+    );
+    // Tight interactive max_scan_steps = 2 does NOT cap walk_all_checked.
+    let mut scan_all = scan_snap.walk_all_checked(&snap_id).unwrap();
+    assert_eq!(scan_all.remaining_steps(), 7);
+    let mut scan_all_count: u64 = 0;
+    for _ in 0..16 {
+        let Some(_) = scan_all.next_live().unwrap() else {
+            break;
+        };
+        scan_all_count = scan_all_count.checked_add(1).unwrap();
+    }
+    assert!(scan_all.is_finished());
+    assert!(!scan_all.is_failed());
+    assert_eq!(scan_all.resident_page_bytes(), 0);
+    assert_eq!(scan_all.verified_pages(), scan_snap.total_pages());
+    assert_eq!(scan_all.verified_page_bytes(), scan_snap.total_page_bytes());
+    assert_eq!(scan_all_count, 6);
+    assert_eq!(scan_all.finish_totals().unwrap(), full_verify);
+    assert_eq!(scan_snap.walk_all_checked(&snap_id).unwrap().finish_totals().unwrap(), full_verify);
+    let sc_paths = RunPaths::for_run(dir.as_path(), 12).unwrap();
+    let mut w_sc =
+        DiskRunWriter::create(sc_paths, RunIdentity::mainnet(12, 3), run_lim).unwrap();
+    let sc_rep = scan_snap.compact_full_into(&snap_id, &mut w_sc).unwrap();
+    assert_eq!(sc_rep.stats.output_live, 6);
+    w_sc.abort().unwrap();
+
+    // Part C: Older tombstones across consecutive generations (shadowing older coins,
+    // standalone older tombstones, duplicate tombstones across layers, newer coin
+    // overriding an older tombstone, tight scan bounds, partial vs full compaction,
+    // and zero-live/nonzero-value rejection).
+    let br_ot = branch(0x92);
+    let t_ot = txid(0x66);
+    let ot_c0 = make_coin(100, 10, 1, false);
+    let ot_c3 = make_coin(300, 11, 3, false);
+    let ot_c4 = make_coin(400, 12, 1, false);
+
+    let ot_l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(61, 1),
+        br_ot,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 0), kind: OwnedEntryKind::Coin(ot_c0) },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 1), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 2), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 3), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 4), kind: OwnedEntryKind::Coin(ot_c4.clone()) },
+        ],
+    );
+    let ot_l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(62, 2),
+        br_ot,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 0), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 5), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let ot_l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(63, 3),
+        br_ot,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 2), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 3), kind: OwnedEntryKind::Coin(ot_c3.clone()) },
+        ],
+    );
+
+    let ot_id = SnapshotIdentity::mainnet(br_ot, 3);
+    let ot_totals = UtxoTotals { count: 2, total_value: 700 };
+    let ot_layers = vec![ot_l0.clone(), ot_l1.clone(), ot_l2.clone()];
+    let ot_manifest = LayerManifest::new(ot_id, ot_totals, ot_layers.clone());
+    let ot_table = build_ground_truth_table(
+        &[
+            (OutPoint::new(t_ot, 3), ot_c3.clone()),
+            (OutPoint::new(t_ot, 4), ot_c4.clone()),
+        ],
+        3,
+    );
+
+    // Consecutive one-step disk-vs-RAM parity on the older-tombstones stack.
+    let om0 = MemBackedRun::from_layer(&ot_l0);
+    let om1 = MemBackedRun::from_layer(&ot_l1);
+    let om2 = MemBackedRun::from_layer(&ot_l2);
+    let om_inputs = [om0.as_input(), om1.as_input(), om2.as_input()];
+    let om_snap = MemRunSnapshot::open_checked(
+        MemSnapshotSpec::mainnet(br_ot, 3, ot_totals),
+        &om_inputs,
+        MemSnapshotLimits::default_bounds(),
+    )
+    .unwrap();
+    let ot_full_snap = DiskSnapshot::open_checked(ot_id, &ot_manifest, default_lim).unwrap();
+    let ot_init_sum = (ot_full_snap.run_at(0).unwrap().entry_at(0).unwrap().byte_len as usize)
+        .checked_add(ot_full_snap.run_at(1).unwrap().entry_at(0).unwrap().byte_len as usize)
+        .unwrap()
+        .checked_add(ot_full_snap.run_at(2).unwrap().entry_at(0).unwrap().byte_len as usize)
+        .unwrap();
+    let ot_page_tight = DiskSnapshot::open_checked_with_page_budget(
+        ot_id,
+        &ot_manifest,
+        default_lim,
+        ot_init_sum.checked_sub(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ot_page_tight.next_live_outpoint_for_txid(&ot_id, &t_ot, 0), Err(Error::Limit));
+    assert_full_parity(&ot_full_snap, &om_snap, &ot_table, &[t_ot], &[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 0)), Ok(LayerLookup::Tombstone));
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 1)), Ok(LayerLookup::Tombstone));
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 2)), Ok(LayerLookup::Tombstone));
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 3)), Ok(LayerLookup::Coin(ot_c3.clone())));
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 4)), Ok(LayerLookup::Coin(ot_c4)));
+    assert_eq!(ot_full_snap.get(&ot_id, &OutPoint::new(t_ot, 5)), Ok(LayerLookup::Tombstone));
+
+    // Tight max_scan_steps = 3 across 3 leading tombstones (including older tombstones):
+    // single seeks & walk fail closed as Limit, while full verify succeeds cleanly.
+    let mut ot_s3_lim = default_lim;
+    ot_s3_lim.max_scan_steps = 3;
+    let ot_s3 = DiskSnapshot::open_checked(ot_id, &ot_manifest, ot_s3_lim).unwrap();
+    assert_eq!(ot_s3.next_live_outpoint_for_txid(&ot_id, &t_ot, 0), Err(Error::Limit));
+    assert_eq!(ot_s3.lower_bound_live(&ot_id, &OutPoint::new(t_ot, 0)), Err(Error::Limit));
+    assert_eq!(ot_s3.walk_live(&ot_id).unwrap().next_live(), Err(Error::Limit));
+    let ot_verified = ot_s3.verify_exact_totals(&ot_id).unwrap();
+    assert_eq!(ot_verified.scanned_keys, 6);
+    assert_eq!(ot_verified.consumed_entries, 9);
+    assert_eq!(ot_verified.shadowed_entries, 3);
+    assert_eq!(ot_verified.skipped_tombstones, 4);
+    assert_eq!(ot_verified.live_totals, ot_totals);
+    let mut ot_all = ot_s3.walk_all_checked(&ot_id).unwrap();
+    assert_eq!(ot_all.next_live().unwrap().unwrap().outpoint, OutPoint::new(t_ot, 3));
+    assert_eq!(ot_all.next_live().unwrap().unwrap().outpoint, OutPoint::new(t_ot, 4));
+    assert_eq!(ot_all.next_live(), Ok(None));
+    assert!(ot_all.is_finished());
+    assert_eq!(ot_all.verified_pages(), ot_s3.total_pages());
+    assert_eq!(ot_all.verified_page_bytes(), ot_s3.total_page_bytes());
+    assert_eq!(ot_all.finish_totals().unwrap(), ot_verified);
+
+    // Exact 4-step budget reaches vout 3 (proving duplicate tombstone on vout 2 counts as
+    // 1 merged key step, not 2), while walk_live still rejects on the remaining keys.
+    let mut ot_s4_lim = default_lim;
+    ot_s4_lim.max_scan_steps = 4;
+    let ot_s4 = DiskSnapshot::open_checked(ot_id, &ot_manifest, ot_s4_lim).unwrap();
+    assert_eq!(
+        ot_s4.next_live_outpoint_for_txid(&ot_id, &t_ot, 0),
+        Ok(Some(OutPoint::new(t_ot, 3)))
+    );
+    assert_eq!(
+        ot_s4.lower_bound_live(&ot_id, &OutPoint::new(t_ot, 0)),
+        Ok(Some(LiveCoin {
+            outpoint: OutPoint::new(t_ot, 3),
+            coin: ot_c3,
+        }))
+    );
+    let mut ot_w4 = ot_s4.walk_live(&ot_id).unwrap();
+    assert_eq!(ot_w4.next_live().unwrap().unwrap().outpoint, OutPoint::new(t_ot, 3));
+    assert_eq!(ot_w4.remaining_steps(), 0);
+    assert_eq!(ot_w4.next_live(), Err(Error::Limit));
+    assert!(ot_w4.is_failed());
+    assert!(!ot_w4.is_finished());
+
+    // Partial compaction [ot_l0, ot_l1] over older ot_l2 retains tombstones and rejects drop.
+    let otp_bad_paths = RunPaths::for_run(dir.as_path(), 64).unwrap();
+    let mut w_otp_bad =
+        DiskRunWriter::create(otp_bad_paths, RunIdentity::mainnet(64, 3), run_lim).unwrap();
+    assert_eq!(
+        ot_full_snap.compact_range_into(
+            &ot_id,
+            0,
+            2,
+            CompactionScope::FullDropTombstones,
+            &mut w_otp_bad,
+        ),
+        Err(Error::Malformed)
+    );
+    w_otp_bad.abort().unwrap();
+
+    let otp_paths = RunPaths::for_run(dir.as_path(), 65).unwrap();
+    let mut w_otp =
+        DiskRunWriter::create(otp_paths.clone(), RunIdentity::mainnet(65, 3), run_lim).unwrap();
+    let otp_rep = ot_full_snap
+        .compact_range_into(&ot_id, 0, 2, CompactionScope::PartialRetainTombstones, &mut w_otp)
+        .unwrap();
+    let otp_rec = w_otp.finish().unwrap();
+    assert_eq!(otp_rep.stats.output_live, 1);
+    assert_eq!(otp_rep.stats.output_tombstones, 3);
+    assert_eq!(otp_rep.stats.dropped_tombstones, 0);
+    let ot_part_layer = otp_rep.layer_descriptor(otp_paths, otp_rec).unwrap();
+    let ot_mid_manifest = LayerManifest::new(ot_id, ot_totals, vec![ot_part_layer, ot_l2.clone()]);
+    let ot_mid_snap = DiskSnapshot::open_checked(ot_id, &ot_mid_manifest, default_lim).unwrap();
+    assert_eq!(ot_mid_snap.get(&ot_id, &OutPoint::new(t_ot, 0)), Ok(LayerLookup::Tombstone));
+    assert_eq!(ot_mid_snap.get(&ot_id, &OutPoint::new(t_ot, 1)), Ok(LayerLookup::Tombstone));
+    assert_eq!(ot_mid_snap.verify_exact_totals(&ot_id).unwrap().live_totals, ot_totals);
+
+    // Tombstoning all remaining live coins leaves 0 live coins; declaring nonzero value -> Corrupt.
+    let ot_kill = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(66, 4),
+        br_ot,
+        3,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 3), kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: OutPoint::new(t_ot, 4), kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let ot_id4 = SnapshotIdentity::mainnet(br_ot, 4);
+    let bad_zero_live = LayerManifest::new(
+        ot_id4,
+        UtxoTotals { count: 0, total_value: 1 },
+        vec![ot_kill.clone(), ot_l0.clone(), ot_l1.clone(), ot_l2.clone()],
+    );
+    assert!(matches!(
+        DiskSnapshot::open_checked(ot_id4, &bad_zero_live, default_lim),
+        Err(Error::Corrupt)
+    ));
+    let ok_zero_live = LayerManifest::new(
+        ot_id4,
+        UtxoTotals::empty(),
+        vec![ot_kill, ot_l0, ot_l1, ot_l2],
+    );
+    let zero_snap = DiskSnapshot::open_checked(ot_id4, &ok_zero_live, default_lim).unwrap();
+    assert_eq!(zero_snap.verify_exact_totals(&ot_id4).unwrap().live_totals, UtxoTotals::empty());
+
+    // Part D: Huge proposed limits (including 256 * MAX_PAGE_BYTES = 256 MiB and usize::MAX)
+    // are rejected or capped cleanly, while preserved LayerLimits construction works.
+    let max_valid_limits = LayerLimits {
+        max_runs: MAX_RUNS,
+        max_page_bytes: MAX_PAGE_BYTES,
+        max_index_bytes: MAX_INDEX_BYTES,
+        max_total_index_bytes: MAX_TOTAL_INDEX_BYTES,
+        max_scan_steps: MAX_SCAN_STEPS,
+    };
+    let max_open = DiskSnapshot::open_checked(snap_id, &manifest, max_valid_limits).unwrap();
+    let worst_case_256_mib = MAX_RUNS.checked_mul(MAX_PAGE_BYTES).unwrap();
+    assert_eq!(max_open.max_total_page_bytes(), DEFAULT_MAX_TOTAL_PAGE_BYTES);
+    assert!(max_open.max_total_page_bytes() < worst_case_256_mib);
+
+    let bad_page_budgets = [
+        0usize,
+        MIN_PAGE_BYTES.checked_sub(1).unwrap(),
+        MAX_TOTAL_PAGE_BYTES.checked_add(1).unwrap(),
+        worst_case_256_mib,
+        usize::MAX,
+    ];
+    for &bad_budget in bad_page_budgets.iter() {
+        assert!(matches!(
+            DiskSnapshot::open_checked_with_page_budget(
+                snap_id,
+                &manifest,
+                max_valid_limits,
+                bad_budget,
+            ),
+            Err(Error::Limit)
+        ));
+        assert_eq!(
+            compute_layers_totals_with_page_budget(
+                snap_id,
+                layers.as_slice(),
+                max_valid_limits,
+                bad_budget,
+            ),
+            Err(Error::Limit)
+        );
+    }
+
+    let mut huge_runs = max_valid_limits;
+    huge_runs.max_runs = usize::MAX;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, huge_runs),
+        Err(Error::Limit)
+    ));
+    assert_eq!(compute_layers_totals(snap_id, layers.as_slice(), huge_runs), Err(Error::Limit));
+
+    let mut huge_page = max_valid_limits;
+    huge_page.max_page_bytes = usize::MAX;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, huge_page),
+        Err(Error::Limit)
+    ));
+
+    let mut huge_idx = max_valid_limits;
+    huge_idx.max_index_bytes = usize::MAX;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, huge_idx),
+        Err(Error::Limit)
+    ));
+
+    let mut huge_total_idx = max_valid_limits;
+    huge_total_idx.max_total_index_bytes = usize::MAX;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, huge_total_idx),
+        Err(Error::Limit)
+    ));
+
+    let mut huge_scan = max_valid_limits;
+    huge_scan.max_scan_steps = usize::MAX;
+    assert!(matches!(
+        DiskSnapshot::open_checked(snap_id, &manifest, huge_scan),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
+fn pure_compacted_output_totals_rules() {
+    assert_eq!(
+        rules::check_compacted_output_totals(5, 5, 2, 0, 1, 2, 150, 3, 1, 2, 150, false),
+        Ok(3)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(5, 5, 2, 1, 2, 0, 550, 2, 2, 0, 550, true),
+        Ok(2)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true),
+        Ok(0)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, true),
+        Ok(1)
+    );
+
+    assert_eq!(
+        rules::check_compacted_output_totals(5, 4, 2, 1, 2, 0, 550, 2, 2, 0, 550, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 0, 2, 1, 100, 3, 2, 1, 100, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 1, 2, 0, 100, 2, 2, 0, 100, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 0, 2, 1, 100, 3, 1, 1, 100, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 0, 2, 1, 100, 3, 2, 0, 100, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 0, 2, 1, 100, 3, 2, 1, 101, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(3, 3, 0, 0, 2, 1, 100, 4, 2, 1, 100, false),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(5, 5, 1, 1, 2, 0, 550, 2, 2, 0, 550, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, false),
+        Err(Error::Corrupt)
+    );
+    let over_money = MAX_MONEY_U64.checked_add(1).unwrap();
+    assert_eq!(
+        rules::check_compacted_output_totals(1, 1, 0, 0, 1, 0, over_money, 1, 1, 0, over_money, true),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        rules::check_compacted_output_totals(1, 1, 0, 0, u64::MAX, 1, 0, 0, u64::MAX, 1, 0, false),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+#[unconfined]
+fn verify_compacted_range_positive_partial_bottom_full_empty_and_tombstones() {
+    let dir = scratch_dir("coinlayers-verify-pos");
+    let br = branch(0xa1);
+    let run_lim = small_page_limits(2);
+    let default_lim = LayerLimits::default_bounds();
+
+    // 1. Empty gen-0 snapshot.
+    let id0 = SnapshotIdentity::mainnet(br, 0);
+    let manifest0 = LayerManifest::new(id0, UtxoTotals::empty(), Vec::new());
+    let snap0 = DiskSnapshot::open_checked(id0, &manifest0, default_lim).unwrap();
+    let (_, empty_out) = write_and_open_run(dir.as_path(), RunIdentity::mainnet(100, 0), run_lim, &[]);
+    assert_eq!(
+        snap0.verify_compacted_range(&id0, 0, 0, CompactionScope::FullDropTombstones, &empty_out),
+        Ok(0)
+    );
+    assert_eq!(
+        snap0.verify_compacted_range(
+            &id0,
+            0,
+            0,
+            CompactionScope::PartialRetainTombstones,
+            &empty_out,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        snap0.verify_compacted_range(
+            &id0,
+            0,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            &empty_out,
+        ),
+        Err(Error::Malformed)
+    );
+    let (_, nonempty_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(101, 0),
+        run_lim,
+        &[OwnedEntry {
+            outpoint: OutPoint::new(txid(1), 0),
+            kind: OwnedEntryKind::Coin(make_coin(10, 1, 1, false)),
+        }],
+    );
+    assert_eq!(
+        snap0.verify_compacted_range(&id0, 0, 0, CompactionScope::FullDropTombstones, &nonempty_out),
+        Err(Error::Corrupt)
+    );
+    let (_, wrong_gen0) =
+        write_and_open_run(dir.as_path(), RunIdentity::mainnet(102, 1), run_lim, &[]);
+    assert_eq!(
+        snap0.verify_compacted_range(&id0, 0, 0, CompactionScope::FullDropTombstones, &wrong_gen0),
+        Err(Error::Stale)
+    );
+
+    // 2. Multi-layer stack covering shadows, tombstones, zero-value coin, empty script and vout order.
+    let op_a = OutPoint::new(txid(1), 0);
+    let op_b = OutPoint::new(txid(1), 1);
+    let op_c = OutPoint::new(txid(1), 256);
+    let op_d = OutPoint::new(txid(1), u32::MAX);
+    let op_e = OutPoint::new(txid(2), 0);
+
+    let ca1 = Coin::new(100, vec![0x51u8; 4], 1, false);
+    let cb1 = Coin::new(200, vec![0x52u8; 5], 1, false);
+    let cc1 = Coin::new(300, vec![0x53u8; 6], 1, false);
+    let cd1 = Coin::new(0, vec![0x54u8; 7], 1, false);
+    let ce1 = Coin::new(400, Vec::new(), 1, false);
+    let cb2 = Coin::new(250, vec![0x55u8; 8], 2, false);
+    let ca2 = Coin::new(150, vec![0x56u8; 9], 3, true);
+    let cd2 = Coin::new(50, vec![0x57u8; 3], 3, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Coin(ca1) },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Coin(cb1) },
+            OwnedEntry { outpoint: op_c, kind: OwnedEntryKind::Coin(cc1) },
+            OwnedEntry { outpoint: op_d, kind: OwnedEntryKind::Coin(cd1) },
+            OwnedEntry { outpoint: op_e, kind: OwnedEntryKind::Coin(ce1) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Coin(cb2) },
+            OwnedEntry { outpoint: op_c, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Coin(ca2) },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_c, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_d, kind: OwnedEntryKind::Coin(cd2) },
+        ],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let totals = UtxoTotals { count: 3, total_value: 600 };
+    let manifest = LayerManifest::new(snap_id, totals, vec![l0, l1, l2]);
+    let snap = DiskSnapshot::open_checked(snap_id, &manifest, default_lim).unwrap();
+    assert_eq!(snap.verify_exact_totals(&snap_id).unwrap().live_totals, totals);
+
+    let (_, part_run) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        10,
+        3,
+        0,
+        2,
+        CompactionScope::PartialRetainTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_run,
+        ),
+        Ok(12)
+    );
+
+    // Different output page splitting (1 entry per page) still verifies identically.
+    let (_, part_run_1per) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        11,
+        3,
+        0,
+        2,
+        CompactionScope::PartialRetainTombstones,
+        small_page_limits(1),
+    );
+    assert_eq!(part_run_1per.page_count(), 4);
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_run_1per,
+        ),
+        Ok(12)
+    );
+
+    let (_, bot_drop_run) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        12,
+        2,
+        1,
+        3,
+        CompactionScope::FullDropTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::FullDropTombstones,
+            &bot_drop_run,
+        ),
+        Ok(15)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::PartialRetainTombstones,
+            &bot_drop_run,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, bot_keep_run) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        13,
+        2,
+        1,
+        3,
+        CompactionScope::PartialRetainTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::PartialRetainTombstones,
+            &bot_keep_run,
+        ),
+        Ok(15)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::FullDropTombstones,
+            &bot_keep_run,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, full_run) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        14,
+        3,
+        0,
+        3,
+        CompactionScope::FullDropTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 0, 3, CompactionScope::FullDropTombstones, &full_run),
+        Ok(12)
+    );
+
+    let (_, single_run) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        15,
+        2,
+        1,
+        2,
+        CompactionScope::PartialRetainTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &single_run,
+        ),
+        Ok(8)
+    );
+
+    // Interactive max_scan_steps = 1 does not cap range verification (bounded by input entries).
+    let mut scan1_lim = default_lim;
+    scan1_lim.max_scan_steps = 1;
+    let scan1_snap = DiskSnapshot::open_checked(snap_id, &manifest, scan1_lim).unwrap();
+    assert_eq!(
+        scan1_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            3,
+            CompactionScope::FullDropTombstones,
+            &full_run,
+        ),
+        Ok(12)
+    );
+    assert_eq!(
+        scan1_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_run,
+        ),
+        Ok(12)
+    );
+
+    // 3. Tombstone-only stack: partial retains tombstones, full drops them to an empty run.
+    let l_tomb = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(20, 4),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op_a, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op_b, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let tomb_id = SnapshotIdentity::mainnet(br, 4);
+    let tomb_manifest = LayerManifest::new(tomb_id, UtxoTotals::empty(), vec![l_tomb]);
+    let tomb_snap = DiskSnapshot::open_checked(tomb_id, &tomb_manifest, default_lim).unwrap();
+    let (_, tomb_keep) = compact_and_open_range(
+        &tomb_snap,
+        &tomb_id,
+        dir.as_path(),
+        21,
+        4,
+        0,
+        1,
+        CompactionScope::PartialRetainTombstones,
+        run_lim,
+    );
+    let (_, tomb_drop) = compact_and_open_range(
+        &tomb_snap,
+        &tomb_id,
+        dir.as_path(),
+        22,
+        4,
+        0,
+        1,
+        CompactionScope::FullDropTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        tomb_snap.verify_compacted_range(
+            &tomb_id,
+            0,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            &tomb_keep,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        tomb_snap.verify_compacted_range(
+            &tomb_id,
+            0,
+            1,
+            CompactionScope::FullDropTombstones,
+            &tomb_keep,
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        tomb_snap.verify_compacted_range(
+            &tomb_id,
+            0,
+            1,
+            CompactionScope::FullDropTombstones,
+            &tomb_drop,
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        tomb_snap.verify_compacted_range(
+            &tomb_id,
+            0,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            &tomb_drop,
+        ),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+#[unconfined]
+fn verify_compacted_range_rejects_shifted_scripts_mutations_extra_missing_and_tombstones() {
+    let dir = scratch_dir("coinlayers-verify-neg");
+    let br = branch(0xa2);
+    let run_lim = small_page_limits(2);
+    let default_lim = LayerLimits::default_bounds();
+
+    let op0 = OutPoint::new(txid(0x05), 0);
+    let op1 = OutPoint::new(txid(0x10), 0);
+    let op2 = OutPoint::new(txid(0x10), 1);
+    let op2_mid = OutPoint::new(txid(0x15), 0);
+    let op3 = OutPoint::new(txid(0x20), 0);
+    let op4 = OutPoint::new(txid(0x30), 0);
+
+    let c1 = Coin::new(100, vec![0x76u8, 0xa9u8, 0x14u8, 0x01u8, 0x88u8, 0xacu8], 3, true);
+    let c2 = Coin::new(
+        200,
+        vec![0x76u8, 0xa9u8, 0x14u8, 0x02u8, 0x02u8, 0x02u8, 0x88u8, 0xacu8],
+        2,
+        false,
+    );
+    let c4 = make_coin(400, 4, 1, false);
+    let c1_old = make_coin(50, 9, 1, false);
+    let c3_old = make_coin(300, 3, 1, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_old.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Coin(c3_old.clone()) },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Coin(c4.clone()) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br,
+        1,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br,
+        2,
+        run_lim,
+        &[OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) }],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br, 3);
+    let totals = UtxoTotals { count: 3, total_value: 700 };
+    let manifest = LayerManifest::new(snap_id, totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+    let snap = DiskSnapshot::open_checked(snap_id, &manifest, default_lim).unwrap();
+
+    // Baseline valid partial range 0..2: [op1: c1 (len 6), op2: c2 (len 8), op3: Tombstone].
+    let (_, good_part) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(10, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &good_part,
+        ),
+        Ok(14)
+    );
+
+    // 1. Shifted same-total script lengths (6 + 8 -> 7 + 7 = 14) with identical counts/values.
+    let c1_len7 = Coin::new(
+        100,
+        vec![0x76u8, 0xa9u8, 0x14u8, 0x01u8, 0x02u8, 0x88u8, 0xacu8],
+        3,
+        true,
+    );
+    let c2_len7 = Coin::new(
+        200,
+        vec![0x76u8, 0xa9u8, 0x14u8, 0x02u8, 0x02u8, 0x88u8, 0xacu8],
+        2,
+        false,
+    );
+    let (_, shifted_len_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(11, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_len7) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2_len7) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &shifted_len_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 2. Shifted same-length script bytes (6 + 8 = 14, swapped script tag byte).
+    let c1_swapped = Coin::new(100, vec![0x76u8, 0xa9u8, 0x14u8, 0x02u8, 0x88u8, 0xacu8], 3, true);
+    let c2_swapped = Coin::new(
+        200,
+        vec![0x76u8, 0xa9u8, 0x14u8, 0x01u8, 0x02u8, 0x02u8, 0x88u8, 0xacu8],
+        2,
+        false,
+    );
+    let (_, shifted_byte_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(12, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_swapped) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2_swapped) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &shifted_byte_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 3. Same-total value shift (100 + 200 -> 150 + 150), height mutation, coinbase flag mutation.
+    let mut c1_val = c1.clone();
+    c1_val.value = 150;
+    let mut c2_val = c2.clone();
+    c2_val.value = 150;
+    let (_, shifted_val_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(13, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_val) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2_val) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &shifted_val_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let mut c1_height = c1.clone();
+    c1_height.height = 2;
+    let (_, bad_height_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(14, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_height) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &bad_height_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let mut c1_cb = c1.clone();
+    c1_cb.coinbase = false;
+    let (_, bad_cb_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(15, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_cb) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &bad_cb_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 4. Kind flips: resurrected coin for tombstone, tombstone for live coin.
+    let (_, resurrect_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(16, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Coin(c3_old) },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &resurrect_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, tomb_for_coin_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(17, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &tomb_for_coin_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 5. Extra entries (leading, middle, trailing, extra tombstone).
+    let extra_coin = make_coin(1, 0xaa, 1, false);
+    let (_, extra_lead) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(18, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op0, kind: OwnedEntryKind::Coin(extra_coin.clone()) },
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &extra_lead,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, extra_mid) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(19, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op2_mid, kind: OwnedEntryKind::Coin(extra_coin) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &extra_mid,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, extra_tail) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(20, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Coin(c4.clone()) },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &extra_tail,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, extra_tomb) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(21, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &extra_tomb,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 6. Missing entries (leading, middle, trailing / missing tombstone) and invalid FullDrop on partial range.
+    let (_, miss_lead) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(22, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &miss_lead,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, miss_mid) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(23, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &miss_mid,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let (_, miss_tomb) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(24, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &miss_tomb,
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 0, 2, CompactionScope::FullDropTombstones, &miss_tomb),
+        Err(Error::Malformed)
+    );
+
+    // 7. Retained tombstone in bottom range rejected under FullDropTombstones, accepted under PartialRetainTombstones.
+    let (_, bot_with_tomb) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(25, 2),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1_old) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2.clone()) },
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Tombstone },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Coin(c4.clone()) },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::FullDropTombstones,
+            &bot_with_tomb,
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            3,
+            CompactionScope::PartialRetainTombstones,
+            &bot_with_tomb,
+        ),
+        Ok(20)
+    );
+
+    // 8. Subtle corrupt manifest totals caught on full-stack verification, not on strict subrange.
+    let (_, full_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(26, 3),
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2) },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Coin(c4) },
+        ],
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 0, 3, CompactionScope::FullDropTombstones, &full_out),
+        Ok(20)
+    );
+    let subtle_manifest = LayerManifest::new(
+        snap_id,
+        UtxoTotals { count: 3, total_value: 699 },
+        vec![l0, l1, l2],
+    );
+    let subtle_snap = DiskSnapshot::open_checked(snap_id, &subtle_manifest, default_lim).unwrap();
+    assert_eq!(
+        subtle_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            3,
+            CompactionScope::FullDropTombstones,
+            &full_out,
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        subtle_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &good_part,
+        ),
+        Ok(14)
+    );
+}
+
+#[test]
+#[unconfined]
+fn verify_compacted_range_malformed_entries_context_untouched_corrupt_layer_and_page_budget() {
+    let dir = scratch_dir("coinlayers-verify-malformed-budget");
+    let br_a = branch(0xb1);
+    let br_b = branch(0xb2);
+    let run_lim = small_page_limits(2);
+    let default_lim = LayerLimits::default_bounds();
+
+    let op1 = OutPoint::new(txid(0x10), 0);
+    let op2 = OutPoint::new(txid(0x20), 0);
+    let op3 = OutPoint::new(txid(0x30), 0);
+    let op4 = OutPoint::new(txid(0x40), 0);
+
+    let c1 = make_coin(150, 1, 3, true);
+    let c2 = make_coin(200, 2, 2, false);
+    let c3 = make_coin(300, 3, 1, false);
+    let c4 = make_coin(400, 4, 1, false);
+
+    let l2 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(1, 1),
+        br_a,
+        0,
+        run_lim,
+        &[
+            OwnedEntry { outpoint: op3, kind: OwnedEntryKind::Coin(c3) },
+            OwnedEntry { outpoint: op4, kind: OwnedEntryKind::Coin(c4) },
+        ],
+    );
+    let l1 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(2, 2),
+        br_a,
+        1,
+        run_lim,
+        &[OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(c2) }],
+    );
+    let l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(3, 3),
+        br_a,
+        2,
+        run_lim,
+        &[OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) }],
+    );
+
+    let snap_id = SnapshotIdentity::mainnet(br_a, 3);
+    let totals = UtxoTotals { count: 4, total_value: 1_050 };
+    let manifest = LayerManifest::new(snap_id, totals, vec![l0.clone(), l1.clone(), l2.clone()]);
+    let snap = DiskSnapshot::open_checked(snap_id, &manifest, default_lim).unwrap();
+
+    let (part_paths, part_out) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        10,
+        3,
+        0,
+        2,
+        CompactionScope::PartialRetainTombstones,
+        run_lim,
+    );
+    assert_eq!(part_out.page_count(), 1);
+    let (_, bot_out) = compact_and_open_range(
+        &snap,
+        &snap_id,
+        dir.as_path(),
+        11,
+        2,
+        1,
+        3,
+        CompactionScope::FullDropTombstones,
+        run_lim,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Ok(12)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 1, 3, CompactionScope::FullDropTombstones, &bot_out),
+        Ok(18)
+    );
+
+    // 1. Malformed committed entries inside cleanly-opened DiskRun (checksummed + raw page damage).
+    let part_id = RunIdentity::mainnet(10, 3);
+    let tag_off = PAGE_HEADER_BYTES.checked_add(OUTPOINT_BYTES).unwrap();
+    let height_off = tag_off.checked_add(2).unwrap();
+    let script0_off = tag_off.checked_add(4).unwrap();
+
+    let h0_paths = RunPaths::custom(dir.as_path(), "mal-h0.pages.flx", "mal-h0.index.flx").unwrap();
+    let h0_run = open_rechecksummed_single_page_mutation(
+        &part_paths,
+        &h0_paths,
+        part_id,
+        height_off,
+        3u8,
+        0u8,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &h0_run,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let opret_paths =
+        RunPaths::custom(dir.as_path(), "mal-opret.pages.flx", "mal-opret.index.flx").unwrap();
+    let opret_run = open_rechecksummed_single_page_mutation(
+        &part_paths,
+        &opret_paths,
+        part_id,
+        script0_off,
+        0x76u8,
+        0x6au8,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &opret_run,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    let tag3_paths =
+        RunPaths::custom(dir.as_path(), "mal-tag3.pages.flx", "mal-tag3.index.flx").unwrap();
+    let tag3_run = open_rechecksummed_single_page_mutation(
+        &part_paths,
+        &tag3_paths,
+        part_id,
+        tag_off,
+        ENTRY_TAG_COINBASE,
+        3u8,
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &tag3_run,
+        ),
+        Err(Error::Unsupported)
+    );
+
+    let raw_paths =
+        RunPaths::custom(dir.as_path(), "mal-raw.pages.flx", "mal-raw.index.flx").unwrap();
+    write_file_bytes(raw_paths.pages_path(), fs::read(part_paths.pages_path()).unwrap().as_slice());
+    write_file_bytes(raw_paths.index_path(), fs::read(part_paths.index_path()).unwrap().as_slice());
+    let raw_run = DiskRun::open_checked(
+        &raw_paths,
+        OpenExpectation::for_identity(part_id),
+        DEFAULT_MAX_PAGE_BYTES,
+        MAX_INDEX_BYTES,
+    )
+    .unwrap();
+    mutate_file_byte(raw_paths.pages_path(), tag_off as u64, 0x01);
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &raw_run,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 2. Untouched nonselected corrupt page (both older L2 and newer L0).
+    let orig_l2_pages = fs::read(l2.paths.pages_path()).unwrap();
+    mutate_file_byte(l2.paths.pages_path(), 140, 0x80);
+    assert_eq!(snap.verify_all_pages(), Err(Error::Corrupt));
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Ok(12)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 1, 3, CompactionScope::FullDropTombstones, &bot_out),
+        Err(Error::Corrupt)
+    );
+    write_file_bytes(l2.paths.pages_path(), orig_l2_pages.as_slice());
+
+    let orig_l0_pages = fs::read(l0.paths.pages_path()).unwrap();
+    mutate_file_byte(l0.paths.pages_path(), 140, 0x80);
+    assert_eq!(snap.verify_all_pages(), Err(Error::Corrupt));
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 1, 3, CompactionScope::FullDropTombstones, &bot_out),
+        Ok(18)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Corrupt)
+    );
+    write_file_bytes(l0.paths.pages_path(), orig_l0_pages.as_slice());
+    assert_eq!(snap.verify_all_pages(), Ok(()));
+
+    // 3. Branch, generation, network, run_id collision, range and neighbor order rejections.
+    assert_eq!(
+        snap.verify_compacted_range(
+            &SnapshotIdentity::mainnet(br_b, 3),
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &SnapshotIdentity::mainnet(br_a, 4),
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &SnapshotIdentity::mainnet([0u8; 32], 3),
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &SnapshotIdentity::new([0xfa, 0xbf, 0xb5, 0xda], br_a, 3),
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &bot_out,
+        ),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(&snap_id, 1, 3, CompactionScope::FullDropTombstones, &part_out),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            snap.run_at(0).unwrap(),
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            1,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            2,
+            1,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        snap.verify_compacted_range(
+            &snap_id,
+            0,
+            4,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Malformed)
+    );
+
+    // Same-generation neighbor order violation (above run_id 30 <= output run_id 31 at gen 2).
+    let sg_bot = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(29, 2),
+        br_a,
+        0,
+        run_lim,
+        &[OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1.clone()) }],
+    );
+    let sg_top = write_layer(dir.as_path(), RunIdentity::mainnet(30, 2), br_a, 2, run_lim, &[]);
+    let sg_id = SnapshotIdentity::mainnet(br_a, 2);
+    let sg_manifest = LayerManifest::new(
+        sg_id,
+        UtxoTotals { count: 1, total_value: 150 },
+        vec![sg_top, sg_bot],
+    );
+    let sg_snap = DiskSnapshot::open_checked(sg_id, &sg_manifest, default_lim).unwrap();
+    let (_, sg_bad_out) = write_and_open_run(
+        dir.as_path(),
+        RunIdentity::mainnet(31, 2),
+        run_lim,
+        &[OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(c1) }],
+    );
+    assert_eq!(
+        sg_snap.verify_compacted_range(
+            &sg_id,
+            1,
+            2,
+            CompactionScope::FullDropTombstones,
+            &sg_bad_out,
+        ),
+        Err(Error::Corrupt)
+    );
+
+    // 4. Input cursor aggregate page budget + separate single bounded output page budget.
+    let p0 = snap.run_at(0).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let p1 = snap.run_at(1).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let p_out = part_out.entry_at(0).unwrap().byte_len as usize;
+    let in_peak = p0.checked_add(p1).unwrap();
+    assert!(p_out <= in_peak);
+    assert!(in_peak < in_peak.checked_add(p_out).unwrap());
+
+    let exact_in_snap =
+        DiskSnapshot::open_checked_with_page_budget(snap_id, &manifest, default_lim, in_peak)
+            .unwrap();
+    assert_eq!(
+        exact_in_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Ok(12)
+    );
+
+    let tight_in_snap = DiskSnapshot::open_checked_with_page_budget(
+        snap_id,
+        &manifest,
+        default_lim,
+        in_peak.checked_sub(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tight_in_snap.verify_compacted_range(
+            &snap_id,
+            0,
+            2,
+            CompactionScope::PartialRetainTombstones,
+            &part_out,
+        ),
+        Err(Error::Limit)
+    );
+
+    // Single output page larger than snapshot's page budget fails closed as Limit.
+    let big_c1 = Coin::new(100, vec![0x51u8; 150], 1, false);
+    let big_c2 = Coin::new(200, vec![0x52u8; 150], 1, false);
+    let big_l0 = write_layer(
+        dir.as_path(),
+        RunIdentity::mainnet(40, 1),
+        br_a,
+        0,
+        small_page_limits(1),
+        &[
+            OwnedEntry { outpoint: op1, kind: OwnedEntryKind::Coin(big_c1) },
+            OwnedEntry { outpoint: op2, kind: OwnedEntryKind::Coin(big_c2) },
+        ],
+    );
+    let big_id = SnapshotIdentity::mainnet(br_a, 1);
+    let big_manifest = LayerManifest::new(
+        big_id,
+        UtxoTotals { count: 2, total_value: 300 },
+        vec![big_l0],
+    );
+    let big_ref = DiskSnapshot::open_checked(big_id, &big_manifest, default_lim).unwrap();
+    let (_, big_out) = compact_and_open_range(
+        &big_ref,
+        &big_id,
+        dir.as_path(),
+        41,
+        1,
+        0,
+        1,
+        CompactionScope::FullDropTombstones,
+        RunLimits::default_bounds(),
+    );
+    assert_eq!(big_out.page_count(), 1);
+    let big_in_page = big_ref.run_at(0).unwrap().entry_at(0).unwrap().byte_len as usize;
+    let big_out_page = big_out.entry_at(0).unwrap().byte_len as usize;
+    assert!(big_out_page > big_in_page);
+
+    let big_tight_out = DiskSnapshot::open_checked_with_page_budget(
+        big_id,
+        &big_manifest,
+        default_lim,
+        big_in_page,
+    )
+    .unwrap();
+    assert_eq!(
+        big_tight_out.verify_compacted_range(
+            &big_id,
+            0,
+            1,
+            CompactionScope::FullDropTombstones,
+            &big_out,
+        ),
+        Err(Error::Limit)
+    );
+    let big_exact_out = DiskSnapshot::open_checked_with_page_budget(
+        big_id,
+        &big_manifest,
+        default_lim,
+        big_out_page,
+    )
+    .unwrap();
+    assert_eq!(
+        big_exact_out.verify_compacted_range(
+            &big_id,
+            0,
+            1,
+            CompactionScope::FullDropTombstones,
+            &big_out,
+        ),
+        Ok(300)
+    );
+}

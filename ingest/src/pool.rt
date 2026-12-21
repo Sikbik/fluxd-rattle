@@ -1,0 +1,1704 @@
+//! Fair polling of outbound peers. Only durable publication or a new
+//! contiguous replacement prefix in bounded scratch space renews progress.
+use crate::{Download, Link, Progress, archive_config};
+use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
+                    epoch, local_link, progress_deadline};
+use crate::outbound::{Dialer, PeerSource};
+use crate::replacement::{Replacement, Step, replacement_required};
+use archive::Archive;
+use manifest::Receipt;
+use outcome::Error;
+use std::path::{PathBuf, RefPath};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_LINKS: usize = 16;
+const PUBLICATION_BLOCKS: usize = 32;
+pub(super) const PUBLICATION_BYTES: usize = archive::DOWNLOAD_BYTES;
+const POLL_MS: u32 = 5;
+pub(super) const READ_SLICE_MS: u64 = 40;
+const HEADER_WAIT_MS: u64 = 5_000;
+const HEADER_PIPELINE_TARGET: usize = 1_536;
+pub(super) const MAX_FRAMES_PER_PEER_ROUND: usize = 64;
+const CHECKPOINT_INTERVAL_BLOCKS: u32 = 65_536;
+const CHECKPOINT_INTERVAL_MS: u64 = 120_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncReport {
+    pub tip: Receipt,
+    pub peers: usize,
+    pub disconnected: usize,
+    pub header_requests: u64,
+    pub block_requests: u64,
+    pub requested_blocks: u64,
+    pub publications: u64,
+    pub max_publication: usize,
+    pub requeued: u64,
+    pub hedges: u64,
+    pub hedges_won: u64,
+    pub peak_reserved_bytes: usize,
+    pub compact_requested: u64,
+    pub compact_prefilled: u64,
+    pub compact_followups: u64,
+    pub compact_fallbacks: u64,
+}
+
+impl SyncReport {
+    fn new(tip: Receipt, peers: usize) -> SyncReport {
+        SyncReport {
+            tip, peers, disconnected: 0, header_requests: 0, block_requests: 0,
+            requested_blocks: 0, publications: 0, max_publication: 0,
+            requeued: 0, hedges: 0, hedges_won: 0, peak_reserved_bytes: 0,
+            compact_requested: 0, compact_prefilled: 0, compact_followups: 0, compact_fallbacks: 0,
+        }
+    }
+}
+
+#[total]
+fn pool_size(count: usize) -> bool
+    ensures { result ≡ specs.pool_size count }
+{
+    count > 0 && count <= MAX_LINKS
+}
+
+#[total]
+fn group_full(blocks: usize, bytes: usize) -> bool
+    ensures { result ≡ specs.group_full blocks bytes }
+{
+    blocks >= PUBLICATION_BLOCKS || bytes >= PUBLICATION_BYTES
+}
+
+#[total]
+fn wide_pow_window(replace: bool, routing: bool, next: u32) -> bool
+    ensures { result ≡ specs.wide_pow_window replace routing next }
+    ensures { result ≡ true → next + 511 < 2020000 }
+{
+    !replace && !routing && next < params::PON_HEIGHT - (archive::DOWNLOAD_BLOCKS - 1) as u32
+}
+
+/// Keep at least 1,536 verified headers queued ahead on a straight IBD path
+/// while reserving room for a full 2,000-entry PoN `cmpheaders` reply.
+#[total]
+fn pipeline_headers(
+    tracked: usize, stored: usize, ahead: u32, target: u32, waiting: bool, replace: bool,
+) -> bool
+    ensures { result ≡ specs.pipeline_headers tracked stored ahead target waiting replace }
+    ensures { result ≡ true → ahead < target }
+    ensures { result ≡ true → stored + 2000 ≤ 8192 }
+{
+    !waiting && !replace && ahead < target && tracked < HEADER_PIPELINE_TARGET
+        && stored <= fork::MAX_CANDIDATES - peer::MAX_CMPHEADERS_ITEMS
+}
+
+/// Straight PoN extensions strictly past `PON_HEIGHT` can batch up to one
+/// full 160-block / 16 MiB / 250 ms publication window while keeping the
+/// PoW-to-PoN seam (`2,019,841..=2,020,000`), branch replacements, and
+/// speculative non-tip PoN forks on the short 32-block cadence.
+#[total]
+fn wide_pon_window(replace: bool, routing: bool, extends_tip: bool, next: u32) -> bool
+    ensures { result ≡ specs.wide_pon_window replace routing extends_tip next }
+    ensures { result ≡ true → 2020000 < next }
+{
+    !replace && (!routing || extends_tip) && next > params::PON_HEIGHT
+}
+
+#[total]
+fn wide_publish_window(replace: bool, routing: bool, extends_tip: bool, next: u32) -> bool
+    ensures { result ≡ specs.wide_publish_window replace routing extends_tip next }
+{
+    wide_pow_window(replace, routing, next) || wide_pon_window(replace, routing, extends_tip, next)
+}
+
+/// At most one full PoW header reply per publication. Stop waiting
+/// for a larger prefix after 250 ms of peer time. In particular, a
+/// branch replacement always keeps the short staging window.
+#[total]
+fn collect_more(
+    replace: bool, ready: usize, bytes: usize, age: u64,
+) -> bool
+    ensures { result ≡ specs.collect_more replace ready bytes age }
+{
+    !replace && ready < archive::DOWNLOAD_BLOCKS && bytes < PUBLICATION_BYTES && age < 250
+}
+
+/// On a single PoW branch the number of complete header candidates
+/// matches both the pending height span and the number of queued bodies.
+#[total]
+fn straight_window(
+    tip: u32, best: u32, target: u32, queued: usize, candidates: usize,
+) -> bool
+    ensures { result ≡ specs.straight_window tip best target queued candidates }
+    ensures { result ≡ true → tip < best }
+    ensures { result ≡ true → best ≤ target }
+{
+    tip < best && best <= target && best < params::PON_HEIGHT
+        && best.saturating_sub(tip) as usize == queued && queued == candidates
+}
+
+#[total]
+fn straight_pon_window(
+    tip: u32, best: u32, target: u32, queued: usize, path_len: usize,
+) -> bool
+    ensures { result ≡ specs.straight_pon_window tip best target queued path_len }
+    ensures { result ≡ true → tip < best }
+    ensures { result ≡ true → best ≤ target }
+    ensures { result ≡ true → 2020000 ≤ best }
+{
+    tip < best && best <= target && best >= params::PON_HEIGHT
+        && best.saturating_sub(tip) as usize == queued && queued == path_len
+}
+
+#[total]
+fn complete_window(ready: usize, queued: usize, bytes: usize, best: u32, target: u32) -> bool
+    ensures { result ≡ specs.complete_window ready queued bytes best target }
+{
+    ready > 0 && ready == queued && ready <= archive::DOWNLOAD_BLOCKS
+        && bytes <= PUBLICATION_BYTES && best < target
+}
+
+#[total]
+pub(super) fn refill_window(outstanding: usize, window: usize, idle: bool) -> bool
+    ensures { result ≡ specs.refill_window outstanding window idle }
+{
+    idle || outstanding <= window / 2
+}
+
+/// With one responsive supplier and small, ordered bodies, let most of
+/// the outstanding group arrive before requesting more. Leave some work
+/// in flight. A delayed first missing body restores normal refill on the
+/// next poll. This only defers a request the scheduler already permits.
+#[total]
+fn wait_for_burst(
+    outstanding: usize, window: usize, age: u64, span: usize, buffered: usize, bytes: usize,
+) -> bool
+    ensures { result ≡ specs.wait_for_burst outstanding window age span buffered bytes }
+    ensures { result ≡ true → age < 100 }
+    ensures { result ≡ true → outstanding > 0 }
+    ensures { result ≡ true → span ≡ buffered }
+{
+    window >= 8 && outstanding > window / 8 && age < 100
+        && span == buffered && bytes / 65_536 < buffered
+}
+
+/// Wait for a useful request instead of sending a single hash each time
+/// another frame lands. Never delay a missing parent or an available hedge.
+#[total]
+pub(super) fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bool) -> bool
+    ensures { result ≡ specs.chunk_ready slots pending idle frontier }
+{
+    idle || frontier || pending <= slots || slots >= 8
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Pool {
+    path: PathBuf,
+    replacement: Option<Replacement>,
+    saved_through: Option<u32>,
+    pub(super) peers: Vec<Link>,
+    pub(super) dialer: Option<Dialer>,
+    pub(super) waiting: Option<(u64, u64)>,
+    pub(super) cursor: usize,
+    started: Instant,
+    local_ms: u64,
+    last_progress: u64,
+    pub(super) report: SyncReport,
+    pub(super) last_error: Error,
+}
+
+impl Pool {
+    #[unconfined]
+    pub(super) fn ticks(&self) -> Result<u64, Error> {
+        Ok(active_elapsed(elapsed_ms(self.started)?, self.local_ms))
+    }
+
+    #[unconfined]
+    fn account_local(&mut self, start: Instant) -> Result<(), Error> {
+        self.local_ms = self.local_ms.saturating_add(elapsed_ms(start)?);
+        Ok(())
+    }
+
+    #[unconfined]
+    pub(super) fn remove(&mut self, download: &mut Download, index: usize, error: Error) -> Result<(), Error> {
+        let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+        if matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
+            self.waiting = None;
+        }
+        let before = download.stats().pending_blocks;
+        let _ = download.detach(link);
+        if let Some(dialer) = self.dialer.as_mut() {
+            dialer.disconnected(link, epoch()?)?;
+        }
+        self.count_returns(download, before);
+        let _ = self.peers.swap_remove(index);
+        self.report.disconnected = self.report.disconnected.saturating_add(1);
+        self.last_error = error;
+        Ok(())
+    }
+
+    /// Only seed mode exchanges addresses. Register ready streams before
+    /// the first getaddr so every failing write is detached normally.
+    #[unconfined]
+    fn attach_from(&mut self, download: &mut Download, from: usize) -> Result<(), Error> {
+        let discover = self.dialer.as_mut().and_then(|d| d.registry()).is_some();
+        for index in (from..self.peers.len()).rev() {
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            download.attach(link)?;
+            if discover {
+                let end = transport::deadline(Duration::from_millis(1_000))?;
+                if let Err(err) = link.request_addresses(end) {
+                    self.remove(download, index, err)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Connect in pairs when idle or when the peer pool drops below 6 links.
+    /// Dial time is excluded from local peer timeout accounting.
+    #[unconfined]
+    fn refresh(&mut self, download: &mut Download) -> Result<bool, Error> {
+        let low_peers = self.peers.len() < 6;
+        if self.waiting.is_some() || (!low_peers && download.stats().in_flight_blocks != 0) {
+            return Ok(false);
+        }
+        let Some(dialer) = self.dialer.as_mut() else { return Ok(false); };
+        let before = self.peers.len();
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let dialed = dialer.dial_pair(&mut self.peers, self.report.tip.height);
+        self.account_local(start)?;
+        if !dialed? { return Ok(false); }
+        let added = self.peers.len().saturating_sub(before);
+        self.report.peers = self.report.peers.saturating_add(added);
+        self.attach_from(download, before)?;
+        Ok(true)
+    }
+
+    pub(super) fn count_returns(&mut self, download: &Download, before: usize) {
+        let returned = download.stats().pending_blocks.saturating_sub(before);
+        self.report.requeued = self.report.requeued.saturating_add(returned as u64);
+    }
+
+    #[unconfined]
+    fn ask_headers(&mut self, download: &mut Download, store: &Archive, now: u64)
+        -> Result<(), Error>
+    {
+        if let Some((peer, when)) = self.waiting {
+            if now.saturating_sub(when) < HEADER_WAIT_MS { return Ok(()); }
+            self.waiting = None;
+            for i in 0..self.peers.len() {
+                if self.peers.get(i).ok_or(Error::Corrupt)?.id() == peer {
+                    self.remove(download, i, Error::Temporary)?;
+                    break;
+                }
+            }
+        }
+        if self.peers.is_empty() { return Ok(()); }
+        let mut selected = None;
+        if download.stats().tracked_blocks > 0 {
+            let frontier = match &download.routing {
+                Some(path) if path.still_current(&download.graph)
+                    && path.parent().header.id == download.connected().header.id => path.tip().id,
+                _ => download.best_header().header.id,
+            };
+            let mut best_rtt = u64::MAX;
+            for i in 0..self.peers.len() {
+                let link = self.peers.get(i).ok_or(Error::Corrupt)?;
+                if link.header_after > now || link.header_misses != 0 { continue; }
+                let at_frontier = match link.header_cursor {
+                    None => true,
+                    Some(id) => id == frontier || download.graph.is_committed(&id)
+                        || (download.graph.lookup(&id).is_none()
+                            && download.routed_height(&id).is_none()),
+                };
+                if !at_frontier { continue; }
+                let rtt = match download.queue.peer_snapshot(link.id()) {
+                    Some(snap) if snap.ewma_rtt_ticks > 0 => snap.ewma_rtt_ticks,
+                    _ => u64::MAX - 1,
+                };
+                if rtt < best_rtt {
+                    best_rtt = rtt;
+                    selected = Some(i);
+                }
+            }
+        }
+        if selected.is_none() {
+            for _ in 0..self.peers.len() {
+                let index = self.cursor.checked_rem(self.peers.len()).ok_or(Error::Corrupt)?;
+                if self.peers.get(index).ok_or(Error::Corrupt)?.header_after <= now {
+                    selected = Some(index);
+                    break;
+                }
+                self.cursor = self.cursor.wrapping_add(1);
+            }
+        }
+        let Some(index) = selected else { return Ok(()); };
+        let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+        let id = link.id();
+        let end = transport::deadline(Duration::from_millis(HEADER_WAIT_MS))?;
+        match download.request_headers(store, link, end) {
+            Ok(()) => {
+                self.waiting = Some((id, now));
+                self.report.header_requests = self.report.header_requests.saturating_add(1);
+            }
+            Err(err) => {
+                if !link.failed() { return Err(err); }
+                self.remove(download, index, err)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A valid large frame may be waiting for space. Prefer publishing a
+    /// ready prefix, then return distant lookahead to the request queue.
+    fn pressure(&self, download: &Download, now: u64) -> bool {
+        let stats = download.stats();
+        let free = download.queue.config().max_total_bytes.saturating_sub(stats.total_reserved_bytes);
+        if free < params::MAX_BLOCK_BYTES && download.queue.frontier_hedge_due(now) {
+            return true;
+        }
+        for link in self.peers.as_slice() {
+            if link.retained_bytes() != 0 && !download.frame_fits(link) { return true; }
+        }
+        false
+    }
+
+    fn relieve(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+        let count = download.stats().buffered_blocks;
+        for _ in 0..count {
+            if !self.pressure(download, now) || !download.release_lookahead()? { break; }
+            self.report.requeued = self.report.requeued.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// If no supplier can fetch a competing root, temporarily set its
+    /// uncommitted subtree aside. Never suppress an active-chain ancestor.
+    fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
+        let gap = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
+        let hash = download.queue.block_snapshot(gap).ok_or(Error::Corrupt)?.hash;
+        if matches!(&download.routing, Some(path) if path.lookup(&hash).is_some())
+            && download.graph.lookup(&hash).is_none() {
+            download.graph.defer_absent(&hash, now, HEADER_WAIT_MS)?;
+        } else if let Some(root) = download.graph.best_branch_root()? {
+            let _ = download.graph.abandon_branch(&root.header.id, now, HEADER_WAIT_MS)?;
+        } else {
+            return Ok(false);
+        }
+        self.replacement = None;
+        download.retry_from_checked_headers()?;
+        self.waiting = None;
+        self.cursor = self.cursor.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// Order up to `MAX_LINKS` peer indices by lowest EWMA RTT first (with
+    /// round-robin tie-breaking via `self.cursor`) so fast peers receive
+    /// frontier blocks while slower peers fill lookahead behind them.
+    fn ordered_peer_indices(&self, download: &Download) -> ([usize; MAX_LINKS], usize) {
+        let count = self.peers.len().min(MAX_LINKS);
+        let mut order = [0usize; MAX_LINKS];
+        let mut rtts = [u64::MAX; MAX_LINKS];
+        for offset in 0..count {
+            let index = self.cursor.wrapping_add(offset) % count;
+            order[offset] = index;
+            let rtt = match self.peers.get(index)
+                .and_then(|l| download.queue.peer_snapshot(l.id()))
+            {
+                Some(snap) if snap.ewma_rtt_ticks > 0 => snap.ewma_rtt_ticks,
+                _ => u64::MAX - 1,
+            };
+            rtts[offset] = rtt;
+        }
+        for i in 1..count {
+            let mut j = i;
+            while j > 0 && j < count {
+                if rtts[j - 1] <= rtts[j] { break; }
+                let tmp_i = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = tmp_i;
+                let tmp_r = rtts[j - 1];
+                rtts[j - 1] = rtts[j];
+                rtts[j] = tmp_r;
+                j -= 1;
+            }
+        }
+        (order, count)
+    }
+
+    #[unconfined]
+    fn maybe_pipeline_headers(&mut self, download: &mut Download, store: &Archive, target: u32)
+        -> Result<(), Error>
+    {
+        if self.peers.is_empty() || download.stats().tracked_blocks == 0 {
+            return Ok(());
+        }
+        let (ahead_height, ahead_stored, linear_ahead) = match &download.routing {
+            None => (download.best_header().header.height, download.graph.candidates(), true),
+            Some(path) if path.still_current(&download.graph)
+                && path.parent().header.id == download.connected().header.id =>
+            {
+                (path.tip().height, path.path().len(), true)
+            }
+            Some(_) => (target, fork::MAX_CANDIDATES, false),
+        };
+        if linear_ahead && !download.refill
+            && pipeline_headers(
+                download.stats().tracked_blocks, ahead_stored, ahead_height,
+                target, self.waiting.is_some(), self.replacement.is_some(),
+            )
+        {
+            self.ask_headers(download, store, self.ticks()?)?;
+        }
+        Ok(())
+    }
+
+    /// Request useful chunks instead of topping up a nearly full window on
+    /// every reply. When the tail stalls an idle peer can take a timed hedge.
+    #[unconfined]
+    fn schedule(&mut self, download: &mut Download, now: u64, collect: bool) -> Result<(), Error> {
+        let (order, raw_count) = self.ordered_peer_indices(download);
+        let count = raw_count.min(MAX_LINKS);
+        let mut peer_ids = [0u64; MAX_LINKS];
+        for i in 0..count {
+            peer_ids[i] = self.peers.get(order[i]).ok_or(Error::Corrupt)?.id();
+        }
+        for pos in 0..count {
+            if self.peers.is_empty() { break; }
+            let target_id = peer_ids[pos];
+            let Some(index) = self.find_peer_index(target_id) else { continue; };
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            let peer = download.queue.peer_snapshot(link.id()).ok_or(Error::Stale)?;
+            let stats = download.stats();
+            let idle = stats.in_flight_blocks == 0;
+            let cfg = download.queue.config();
+            let window = peer.window_blocks.min(cfg.max_in_flight_per_peer_bytes / params::MAX_BLOCK_BYTES);
+            let hedge = download.queue.frontier_hedge_due(now);
+            if !hedge && !refill_window(peer.in_flight_blocks, window, idle) { continue; }
+            let slots = cfg.max_total_bytes.saturating_sub(stats.total_reserved_bytes)
+                / params::MAX_BLOCK_BYTES;
+            let frontier = matches!(download.queue.block_snapshot(stats.next_connect_height),
+                Some(ticket) if ticket.state == scheduler::BlockState::Pending);
+            if !hedge && !chunk_ready(slots, stats.pending_blocks, idle, frontier) { continue; }
+            if collect && count == 1 && !idle && !hedge && !frontier
+                && peer.timeouts == 0 && peer.notfound_count == 0 && !link.compact_ready()
+                && !stats.writer_saturated && stats.pending_blocks > 0
+                && wide_pow_window(
+                    replacement_required(stats.next_connect_height, self.report.tip.height,
+                        download.queue.staged_blocks()),
+                    download.routing.is_some(), stats.next_connect_height,
+                ) {
+                if let Some(first) = download.queue.earliest_missing_height() {
+                    let entry = download.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
+                    if entry.state == scheduler::BlockState::InFlight
+                        && entry.assigned_peer == Some(link.id()) && entry.reassignments == 0
+                        && wait_for_burst(peer.in_flight_blocks, window,
+                            now.saturating_sub(entry.assigned_at),
+                            first.saturating_sub(stats.next_connect_height) as usize,
+                            stats.buffered_blocks, stats.buffered_bytes) {
+                        continue;
+                    }
+                }
+            }
+            if hedge {
+                let first = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
+                let entry = download.queue.block_snapshot(first).ok_or(Error::Corrupt)?;
+                if entry.assigned_peer == Some(link.id()) { continue; }
+            }
+            let end = transport::deadline(Duration::from_millis(1_000))?;
+            match download.request_blocks(link, now, peer.window_blocks, end) {
+                Ok(0) => {}
+                Ok(items) => {
+                    self.report.block_requests = self.report.block_requests.saturating_add(1);
+                    self.report.requested_blocks = self.report.requested_blocks.saturating_add(items as u64);
+                }
+                Err(err) => {
+                    if !link.failed() && download.queue.peer_snapshot(link.id()).is_some() {
+                        return Err(err);
+                    }
+                    self.remove(download, index, err)?;
+                }
+            }
+        }
+        self.cursor = self.cursor.wrapping_add(1);
+        let stats = download.stats();
+        self.report.peak_reserved_bytes = self.report.peak_reserved_bytes.max(stats.total_reserved_bytes);
+        Ok(())
+    }
+
+    /// Accept at most one complete frame per ready link per round. Attempt
+    /// removals in descending order so a swapped-in link was already served.
+    #[unconfined]
+    fn read_round(&mut self, download: &mut Download) -> Result<usize, Error> {
+        let ready = {
+            let first = self.peers.first().ok_or(self.last_error)?;
+            let mut streams = [first.stream(); MAX_LINKS];
+            let mut indices = [0usize; MAX_LINKS];
+            let mut n = 0usize;
+            for (i, link) in self.peers.iter().enumerate() {
+                if !download.frame_fits(link) { continue; }
+                *streams.get_mut(n).ok_or(Error::Corrupt)? = link.stream();
+                *indices.get_mut(n).ok_or(Error::Corrupt)? = i;
+                n = n.checked_add(1).ok_or(Error::Corrupt)?;
+            }
+            if n == 0 { return Err(Error::Limit); }
+            let active = streams.get(..n).ok_or(Error::Corrupt)?;
+            let mask = transport::readable_mask(active, POLL_MS)?;
+            let mut ready = 0u32;
+            for slot in 0..n {
+                if mask & transport::poll_slot_bit(slot) != 0 {
+                    ready |= transport::poll_slot_bit(*indices.get(slot).ok_or(Error::Corrupt)?);
+                }
+            }
+            ready
+        };
+        if ready == 0 { return Ok(0); }
+        let mut frames = 0usize;
+        for index in (0..self.peers.len()).rev() {
+            if ready & transport::poll_slot_bit(index) == 0 { continue; }
+            let slice_start = Instant::try_now().map_err(|_| Error::Temporary)?;
+            for step in 0..MAX_FRAMES_PER_PEER_ROUND {
+                if index >= self.peers.len() { break; }
+                if step > 0 {
+                    if elapsed_ms(slice_start)? >= READ_SLICE_MS { break; }
+                    let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+                    if !download.frame_fits(link) || !link.readable(0).unwrap_or(false) { break; }
+                }
+                let now = self.ticks()?;
+                let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+                let id = link.id();
+                let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+                let end = transport::deadline(Duration::from_millis(READ_SLICE_MS))?;
+                let pending = download.stats().pending_blocks;
+                let sink = self.dialer.as_mut().and_then(|d| d.registry());
+                let before = link.header_cursor;
+                let event = download.receive_at(link, now, epoch()?, end, Some(start), sink, true);
+                let mut stop_peer = false;
+                match event {
+                    Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
+                        stop_peer = true;
+                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                            self.waiting = None;
+                            if n == 0 && download.stats().tracked_blocks == 0
+                                && link.header_cursor == before {
+                                // Tolerate one delayed overlap. Old replies cannot
+                                // alternate cursors indefinitely or monopolize requests.
+                                link.header_misses = link.header_misses.saturating_add(1);
+                                self.cursor = self.cursor.wrapping_add(1);
+                                if link.header_misses >= 2 {
+                                    self.remove(download, index, Error::Incomplete)?;
+                                }
+                            } else if n == 0 {
+                                // Peer had no new headers while blocks are already queued;
+                                // cool it down briefly so another peer advances headers.
+                                link.header_after = now.saturating_add(2_000);
+                                link.header_misses = link.header_misses.saturating_add(1);
+                                self.cursor = self.cursor.wrapping_add(1);
+                            } else {
+                                link.header_misses = 0;
+                            }
+                        }
+                    }
+                    Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
+                        stop_peer = true;
+                        // An unsolicited header can arrive ahead of its parent.
+                        // Ask again from a checked locator, keeping the link.
+                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
+                            self.waiting = None;
+                            link.header_after = now.saturating_add(250);
+                            self.cursor = self.cursor.wrapping_add(1);
+                        }
+                    }
+                    Ok(Progress::Requeued(n)) => {
+                        self.report.requeued = self.report.requeued.saturating_add(n as u64);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        stop_peer = true;
+                        let gone = link.failed() || download.queue.peer_snapshot(id).is_none();
+                        if !gone && matches!(err, Error::Stale | Error::Temporary) {
+                            break;
+                        }
+                        if err == Error::Limit && !gone && !download.frame_fits(link) {
+                            break;
+                        }
+                        if err == Error::Corrupt || (err == Error::Limit && !gone) {
+                            return Err(err);
+                        }
+                        self.count_returns(download, pending);
+                        self.remove(download, index, err)?;
+                    }
+                }
+                frames = frames.saturating_add(1);
+                if stop_peer { break; }
+            }
+        }
+        Ok(frames)
+    }
+
+    #[unconfined]
+    fn replace(
+        &mut self, d: &mut Download, store: &mut Archive,
+    ) -> Result<Step, Error> {
+        if self.replacement.is_none() {
+            let Some(new) = Replacement::begin(self.path.as_path(), store, d)? else {
+                return Ok(Step::Idle);
+            };
+            self.replacement = Some(new);
+        }
+        let pending = self.replacement.as_mut().ok_or(Error::Corrupt)?;
+        let saved = pending.save(d, store, PUBLICATION_BLOCKS, PUBLICATION_BYTES)?;
+        if !pending.complete() { return Ok(saved); }
+        let full = self.replacement.take().ok_or(Error::Corrupt)?;
+        full.switch(d, store)
+    }
+
+    #[unconfined]
+    fn send_ahead(&mut self, download: &mut Download, store: &Archive, ready: usize)
+        -> Result<(), Error>
+    {
+        // Let peers work while the one writer verifies and syncs this group.
+        // Do not read a reply, release a reservation or advance a locator
+        // cursor until the ordered publication attempt has returned.
+        let linear_pon = download.routing_extends_tip();
+        if self.peers.is_empty() || self.waiting.is_some() || self.replacement.is_some()
+            || (download.routing.is_some() && !linear_pon) || download.refill {
+            return Ok(());
+        }
+        let stats = download.stats();
+        if stats.writer_saturated || ready == 0
+            || self.report.tip.height.checked_add(1) != Some(stats.next_connect_height)
+            || download.queue.staged_blocks() != 0 {
+            return Ok(());
+        }
+        for link in self.peers.as_slice() {
+            if link.compact_ready() { return Ok(()); }
+        }
+        let now = self.ticks()?;
+        if self.pressure(download, now) { return Ok(()); }
+        let can_expand = matches!(&self.dialer, Some(d) if d.can_expand(self.peers.len()));
+        if stats.pending_blocks != 0 {
+            // Works for full headers, cmpheaders hints, and straight PoN routes:
+            // top up peer getdata pipelines before the writer starts verifying/fsyncing.
+            self.schedule(download, now, false)?;
+            if !can_expand && !self.peers.is_empty() && self.waiting.is_none()
+                && (linear_pon || download.graph.candidates() == stats.tracked_blocks) {
+                let (ahead_height, ahead_stored) = match &download.routing {
+                    Some(path) if linear_pon => (path.tip().height, path.path().len()),
+                    _ => (download.best_header().header.height, download.graph.candidates()),
+                };
+                if pipeline_headers(
+                    download.stats().tracked_blocks, ahead_stored, ahead_height,
+                    download.target, false, false,
+                ) {
+                    self.ask_headers(download, store, now)?;
+                }
+            }
+            return Ok(());
+        }
+        // Refresh before choosing another header source whenever the
+        // dialer has room. An outstanding request would suppress refresh.
+        if can_expand {
+            return Ok(());
+        }
+        let best = if let Some(path) = &download.routing {
+            if !linear_pon { return Ok(()); }
+            let tip = path.tip();
+            if !straight_pon_window(self.report.tip.height, tip.height, download.target,
+                    stats.tracked_blocks, path.path().len())
+                || !matches!(download.queue.block_snapshot(tip.height), Some(b) if b.hash == tip.id) {
+                return Ok(());
+            }
+            tip
+        } else {
+            let best = download.best_header().header;
+            if !straight_window(self.report.tip.height, best.height, download.target,
+                    stats.tracked_blocks, download.graph.candidates())
+                || !matches!(download.queue.block_snapshot(best.height), Some(b) if b.hash == best.id) {
+                return Ok(());
+            }
+            best
+        };
+        if !complete_window(ready, stats.tracked_blocks, stats.buffered_bytes,
+                best.height, download.target) {
+            return Ok(());
+        }
+        for link in self.peers.as_slice() {
+            if let Some(id) = link.header_cursor {
+                if id != best.id && !download.graph.is_committed(&id)
+                    && (download.graph.lookup(&id).is_some()
+                        || download.routed_height(&id).is_some()) {
+                    return Ok(());
+                }
+            }
+        }
+        self.ask_headers(download, store, now)
+    }
+
+    #[unconfined]
+    fn flush(&mut self, download: &mut Download, store: &mut Archive, force: bool)
+        -> Result<bool, Error>
+    {
+        let stats = download.stats();
+        let ready = match download.queue.earliest_missing_height() {
+            Some(height) => height.saturating_sub(stats.next_connect_height) as usize,
+            None => stats.buffered_blocks,
+        };
+        if ready == 0 || (!force && !group_full(ready, stats.buffered_bytes)) {
+            return Ok(false);
+        }
+        let next = stats.next_connect_height;
+        let replace = replacement_required(next, self.report.tip.height, download.queue.staged_blocks());
+        // Never defer the PoW-to-PoN activation boundary or a competing fork.
+        // Straight PoN extensions strictly past activation share the same
+        // 160-block / 16 MiB / 250 ms durable publication window as PoW IBD.
+        let routing_extends_tip = download.routing_extends_tip();
+        let wide = wide_publish_window(
+            replace, download.routing.is_some(), routing_extends_tip, next,
+        );
+        if !force && collect_more(!wide, ready, stats.buffered_bytes,
+                self.ticks()?.saturating_sub(self.last_progress)) {
+            return Ok(false);
+        }
+        if !replace { self.send_ahead(download, store, ready)?; }
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let result = if replace {
+            self.replace(download, store)
+        } else {
+            let count = if wide { archive::DOWNLOAD_BLOCKS } else { PUBLICATION_BLOCKS };
+            self.commit_overlapped(download, store, count, PUBLICATION_BYTES)
+        };
+        self.account_local(start)?;
+        match result {
+            Ok(Step::Published(tip, n)) => {
+                self.report.max_publication = self.report.max_publication.max(n);
+                self.report.tip = tip;
+                self.report.publications = self.report.publications.saturating_add(1);
+                self.saved_through = None;
+                self.last_progress = self.ticks()?;
+                Ok(true)
+            }
+            Ok(Step::Saved(height)) => {
+                // A successful copy may extend the network timeout only
+                // once per height until publication. Never notify readers.
+                if !matches!(self.saved_through, Some(old) if old >= height) {
+                    self.saved_through = Some(height);
+                    self.last_progress = self.ticks()?;
+                }
+                Ok(true)
+            }
+            Ok(Step::Idle) => Ok(false),
+            Ok(Step::Rejected { sender, hash, reason }) => {
+                if reason == Error::Invalid {
+                    download.graph.defer_absent(&hash, self.ticks()?, HEADER_WAIT_MS)?;
+                }
+                self.cursor = self.cursor.wrapping_add(1);
+                self.last_error = reason;
+                self.report.requeued = self.report.requeued.saturating_add(1);
+                for index in 0..self.peers.len() {
+                    let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+                    if link.id() == sender {
+                        self.remove(download, index, reason)?;
+                        break;
+                    }
+                }
+                Ok(false)
+            }
+            // Local storage errors never identify a remote supplier.
+            Err(err) => Err(err),
+        }
+    }
+
+    #[unconfined]
+    fn drive<O: Observer>(
+        &mut self, store: &mut Archive, target: u32, observer: &O, cancelled: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        let mut download = Download::resume(store, archive_config())?;
+        download.target = target;
+        self.attach_from(&mut download, 0)?;
+        let mut frames = 0usize;
+        let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
+            .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT)
+            .saturating_add(fork::MAX_CANDIDATES.saturating_mul(4));
+        self.last_progress = self.ticks()?;
+        let mut last_checkpoint_height = self.report.tip.height;
+        let mut last_checkpoint_ms = self.last_progress;
+        let mut observed = None;
+        for _ in 0..steps {
+            // Only a durable change or a different set of peers requires a
+            // fresh snapshot. Exclude local work from peer timeout accounting.
+            let current = (self.report.tip.sequence, self.peers.len(), self.report.disconnected);
+            if observed != Some(current) {
+                let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+                observer.committed(store, connections(&self.peers));
+                self.account_local(start)?;
+                observed = Some(current);
+            }
+            if self.report.tip.height > last_checkpoint_height {
+                let tick = self.ticks()?;
+                if self.report.tip.height.saturating_sub(last_checkpoint_height) >= CHECKPOINT_INTERVAL_BLOCKS
+                    || tick.saturating_sub(last_checkpoint_ms) >= CHECKPOINT_INTERVAL_MS
+                {
+                    let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+                    store.checkpoint()?;
+                    self.account_local(start)?;
+                    last_checkpoint_height = self.report.tip.height;
+                    last_checkpoint_ms = self.ticks()?;
+                }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                store.check_snapshot()?;
+                return Err(Error::Temporary);
+            }
+            if self.report.tip.height == target {
+                store.check_snapshot()?;
+                download.require_anchor(store)?;
+                let hedge = download.hedge_stats();
+                self.report.hedges = hedge.hedges_scheduled;
+                self.report.hedges_won = hedge.hedges_won;
+                let compact = download.compact.stats();
+                self.report.compact_requested = download.compact_requested;
+                self.report.compact_prefilled = compact.completed_all_prefilled;
+                self.report.compact_followups = compact.completed_with_blocktxn;
+                self.report.compact_fallbacks = compact.fallback_count;
+                return Ok(self.report);
+            }
+            if self.report.tip.height > target { return Err(Error::Corrupt); }
+            let now = self.ticks()?;
+            let expired = download.expire(now);
+            self.report.requeued = self.report.requeued.saturating_add(expired as u64);
+            let stats = download.stats();
+            let idle = stats.in_flight_blocks == 0 && stats.pending_blocks == 0;
+            let pressure = self.pressure(&download, now);
+            if self.flush(&mut download, store, idle || pressure || self.peers.is_empty())? {
+                frames = 0;
+                // Keep header pipelining active immediately after each commit so
+                // back-to-back overlapped batches never drain the header queue to 0.
+                self.maybe_pipeline_headers(&mut download, store, target)?;
+                continue;
+            }
+            if now.saturating_sub(self.last_progress) >= PROGRESS_MS { return Err(Error::Temporary); }
+            if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
+            if pressure { self.relieve(&mut download, now)?; }
+            if self.peers.is_empty() {
+                if self.refresh(&mut download)? { continue; }
+                return Err(self.last_error);
+            }
+            if download.stats().tracked_blocks == 0 {
+                let _ = self.refresh(&mut download)?;
+                self.ask_headers(&mut download, store, self.ticks()?)?;
+            } else {
+                if self.peers.len() < 6 {
+                    let _ = self.refresh(&mut download)?;
+                }
+                self.maybe_pipeline_headers(&mut download, store, target)?;
+                self.schedule(&mut download, now, !pressure)?;
+                if download.stats().in_flight_blocks == 0 {
+                    if self.flush(&mut download, store, true)? {
+                        frames = 0;
+                        continue;
+                    }
+                    if download.stats().tracked_blocks == 0 { continue; }
+                    // A timeout is retryable. While all eligible suppliers
+                    // cool down, continue polling and enforce progress time.
+                    if download.queue.frontier_retry_at(now).is_none() {
+                        if self.refresh(&mut download)? { continue; }
+                        if self.try_alternate(&mut download, now)? { continue; }
+                        return Err(self.last_error);
+                    }
+                }
+            }
+            if !self.peers.is_empty() {
+                frames = frames.saturating_add(self.read_round(&mut download)?);
+            }
+        }
+        Err(Error::Limit)
+    }
+}
+
+/// A progress sink can inspect only the committed archive. It cannot
+/// authorize a transition or veto a durable publication.
+pub trait Observer {
+    fn committed(&self, store: &Archive, network: Connections);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Connections {
+    pub count: u32,
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+fn connections(peers: &[Link]) -> Connections {
+    let mut result = Connections { count: 0, ipv4: false, ipv6: false };
+    for peer in peers {
+        result.count = result.count.saturating_add(1);
+        match peer.endpoint {
+            Some(endpoint) if endpoint.ipv4_octets().is_none() => result.ipv6 = true,
+            _ => result.ipv4 = true,
+        }
+    }
+    result
+}
+
+#[derive(Clone, Copy)]
+struct Headless;
+
+impl Observer for Headless {
+    fn committed(&self, _store: &Archive, _network: Connections) {}
+}
+
+/// Preparing a session completes genesis verification or recovery before
+/// making the writer available for installing an in-process archive reader.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct SyncSession {
+    pub(super) store: Archive,
+    pub(super) pool: Pool,
+    target: u32,
+}
+
+impl SyncSession {
+    pub fn archive_mut(&mut self) -> &mut Archive { &mut self.store }
+    pub fn connections(&self) -> Connections { connections(&self.pool.peers) }
+
+    #[unconfined]
+    pub fn run_headless(self) -> Result<SyncReport, Error> {
+        self.run(&Headless)
+    }
+
+    #[unconfined]
+    pub fn run<O: Observer>(mut self, observer: &O) -> Result<SyncReport, Error> {
+        self.run_controlled(observer, &AtomicBool::new(false))
+    }
+
+    /// Cancellation is observed between publication attempts only. Retain
+    /// the archive for the caller's final integrity check after readers exit.
+    #[unconfined]
+    pub fn run_controlled<O: Observer>(
+        &mut self, observer: &O, cancelled: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        if self.store.head()? != self.pool.report.tip { return Err(Error::Stale); }
+        if cancelled.load(Ordering::Acquire) { return Err(Error::Temporary); }
+        let result = if self.pool.report.tip.height == self.target {
+            self.store.check_snapshot()?;
+            self.store.checkpoint()?;
+            Ok(self.pool.report)
+        } else {
+            match self.pool.drive(&mut self.store, self.target, observer, cancelled) {
+                Ok(report) => {
+                    self.store.checkpoint()?;
+                    Ok(report)
+                }
+                Err(err) => {
+                    let _ = self.store.checkpoint();
+                    Err(err)
+                }
+            }
+        };
+        self.pool.replacement = None;
+        self.pool.peers.clear();
+        observer.committed(&self.store, self.connections());
+        result
+    }
+}
+
+/// Durable derived-state workspace configuration for sync sessions.
+#[derive(Clone, Copy)]
+pub enum WorkspaceChoice<'a> {
+    None,
+    Disk { dir: RefPath<'a>, rebuild: bool },
+    RamState { dir: RefPath<'a>, rebuild: bool },
+}
+
+impl<'a> WorkspaceChoice<'a> {
+    pub(crate) fn path(self) -> Option<RefPath<'a>> {
+        match self {
+            WorkspaceChoice::None => None,
+            WorkspaceChoice::Disk { dir, .. } | WorkspaceChoice::RamState { dir, .. } => Some(dir),
+        }
+    }
+
+    pub(crate) fn rebuild(self) -> bool {
+        match self {
+            WorkspaceChoice::None => false,
+            WorkspaceChoice::Disk { rebuild, .. } | WorkspaceChoice::RamState { rebuild, .. } => rebuild,
+        }
+    }
+
+    #[unconfined]
+    pub(crate) fn create(self, path: RefPath<'_>, ready: &connect::Transition<'_>) -> Result<Archive, Error> {
+        match self {
+            WorkspaceChoice::None => Archive::create(path, ready),
+            WorkspaceChoice::Disk { dir, .. } => Archive::create_disk(path, ready, dir),
+            WorkspaceChoice::RamState { dir, .. } => Archive::create_ram_state(path, ready, dir),
+        }
+    }
+
+    #[unconfined]
+    pub(crate) fn recover(self, path: RefPath<'_>) -> Result<Archive, Error> {
+        match self {
+            WorkspaceChoice::None => Archive::recover(path),
+            WorkspaceChoice::Disk { dir, rebuild } => {
+                if rebuild {
+                    Archive::recover_disk_rebuild(path, dir)
+                } else {
+                    Archive::recover_disk(path, dir)
+                }
+            }
+            WorkspaceChoice::RamState { dir, rebuild } => {
+                if rebuild {
+                    Archive::recover_ram_state_rebuild(path, dir)
+                } else {
+                    Archive::recover_ram_state(path, dir)
+                }
+            }
+        }
+    }
+}
+
+/// Connect only to explicitly listed 127.0.0.1 ports. No peer message can
+/// initiate a dial. An empty or duplicate entry fails before any connection.
+#[unconfined]
+pub fn sync_peers_loopback(
+    path: RefPath<'_>, ports: &[u16], target: u32,
+) -> Result<SyncReport, Error> {
+    open_loopback(path, ports, target, false)?.run(&Headless)
+}
+
+/// Opt in to low-bandwidth v1 compact requests on explicitly configured
+/// loopback peers. Genesis and unnegotiated peers use ordinary block bodies.
+#[unconfined]
+pub fn sync_compact_loopback(
+    path: RefPath<'_>, ports: &[u16], target: u32,
+) -> Result<SyncReport, Error> {
+    open_loopback(path, ports, target, true)?.run(&Headless)
+}
+
+#[unconfined]
+fn recover_if_present(path: RefPath<'_>, ws: WorkspaceChoice<'_>, target: u32)
+    -> Result<(u32, Option<Archive>), Error>
+{
+    if !Archive::preflight_workspace(path, ws.path(), ws.rebuild())? { return Ok((0, None)); }
+    let store = ws.recover(path)?;
+    let height = store.head()?.height;
+    if height > target { return Err(Error::Stale); }
+    Ok((height, Some(store)))
+}
+
+#[unconfined]
+pub fn open_loopback(
+    path: RefPath<'_>, ports: &[u16], target: u32, compact: bool,
+) -> Result<SyncSession, Error> {
+    open_loopback_workspace(path, WorkspaceChoice::None, ports, target, compact)
+}
+
+#[unconfined]
+pub fn open_loopback_disk(
+    path: RefPath<'_>, scratch: RefPath<'_>, ports: &[u16], target: u32, compact: bool,
+) -> Result<SyncSession, Error> {
+    open_loopback_workspace(
+        path,
+        WorkspaceChoice::Disk { dir: scratch, rebuild: false },
+        ports,
+        target,
+        compact,
+    )
+}
+
+#[unconfined]
+pub fn open_loopback_workspace(
+    path: RefPath<'_>, ws: WorkspaceChoice<'_>, ports: &[u16], target: u32, compact: bool,
+) -> Result<SyncSession, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    if !pool_size(ports.len()) { return Err(Error::Limit); }
+    for (i, port) in ports.iter().enumerate() {
+        if *port == 0 || ports.get(..i).ok_or(Error::Corrupt)?.contains(port) {
+            return Err(Error::Malformed);
+        }
+    }
+    let (height, existing) = recover_if_present(path, ws, target)?;
+    if height == target && existing.is_some() {
+        return prepare(path, ws, target, existing, Vec::new(), None);
+    }
+    let mut peers = Vec::new();
+    peers.try_reserve_exact(ports.len()).map_err(|_| Error::Temporary)?;
+    let mut last_error = Error::Incomplete;
+    for (i, &port) in ports.iter().enumerate() {
+        match local_link((i as u64).saturating_add(1), port, height) {
+            Ok(mut link) => {
+                if compact {
+                    let end = transport::deadline(Duration::from_millis(1_000))?;
+                    if let Err(err) = link.offer_compact(end) {
+                        last_error = err;
+                        continue;
+                    }
+                }
+                peers.push(link);
+            }
+            Err(err) => last_error = err,
+        }
+    }
+    if peers.is_empty() { return Err(last_error); }
+    prepare(path, ws, target, existing, peers, None)
+}
+
+/// Only explicitly selected public modes construct a dialer. An existing
+/// verified archive at the requested height requires no DNS or connections.
+#[unconfined]
+pub fn sync_mainnet(
+    path: RefPath<'_>, source: PeerSource, target: u32,
+) -> Result<SyncReport, Error> {
+    open_mainnet(path, source, target)?.run(&Headless)
+}
+
+#[unconfined]
+pub fn open_mainnet(
+    path: RefPath<'_>, source: PeerSource, target: u32,
+) -> Result<SyncSession, Error> {
+    open_mainnet_workspace(path, WorkspaceChoice::None, source, target)
+}
+
+#[unconfined]
+pub fn open_mainnet_disk(
+    path: RefPath<'_>, scratch: RefPath<'_>, source: PeerSource, target: u32,
+) -> Result<SyncSession, Error> {
+    open_mainnet_workspace(
+        path,
+        WorkspaceChoice::Disk { dir: scratch, rebuild: false },
+        source,
+        target,
+    )
+}
+
+#[unconfined]
+pub fn open_mainnet_workspace(
+    path: RefPath<'_>, ws: WorkspaceChoice<'_>, source: PeerSource, target: u32,
+) -> Result<SyncSession, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    let (height, existing) = recover_if_present(path, ws, target)?;
+    if height == target && existing.is_some() {
+        return prepare(path, ws, target, existing, Vec::new(), None);
+    }
+    let mut dialer = source.open()?;
+    let peers = dialer.initial_peers(height)?;
+    prepare(path, ws, target, existing, peers, Some(dialer))
+}
+
+#[cfg(test)]
+#[unconfined]
+pub(super) fn prepare_test_session(
+    path: RefPath<'_>, target: u32, existing: Archive, peers: Vec<Link>,
+) -> SyncSession {
+    prepare(path, WorkspaceChoice::None, target, Some(existing), peers, None).unwrap()
+}
+
+#[cfg(test)]
+#[unconfined]
+pub(super) fn drive_from(
+    path: RefPath<'_>, target: u32, existing: Option<Archive>,
+    peers: Vec<Link>, dialer: Option<Dialer>,
+) -> Result<SyncReport, Error> {
+    prepare(path, WorkspaceChoice::None, target, existing, peers, dialer)?.run(&Headless)
+}
+
+#[unconfined]
+fn prepare(
+    path: RefPath<'_>, ws: WorkspaceChoice<'_>, target: u32, mut existing: Option<Archive>,
+    mut peers: Vec<Link>, mut dialer: Option<Dialer>,
+) -> Result<SyncSession, Error> {
+    let mut last_error = Error::Incomplete;
+    let mut count = peers.len();
+    // Never create an archive before independently validating genesis.
+    if existing.is_none() {
+        for _ in 0..32 {
+            if peers.is_empty() {
+                let Some(source) = dialer.as_mut() else { break; };
+                peers = match source.initial_peers(0) {
+                    Ok(links) => links,
+                    Err(_) => break,
+                };
+                count = count.saturating_add(peers.len());
+            }
+            let link = peers.first_mut().ok_or(last_error)?;
+            let result = link.fetch_genesis_bytes(progress_deadline()?);
+            match result {
+                Err(err) => last_error = err,
+                Ok(raw) => match connect::origin(&raw) {
+                    Ok(ready) => {
+                        existing = Some(ws.create(path, &ready)?);
+                        break;
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+            if let Some(source) = dialer.as_mut() { source.disconnected(link, epoch()?)?; }
+            let _ = peers.swap_remove(0);
+        }
+    }
+    let store = existing.ok_or(last_error)?;
+    let mut report = SyncReport::new(store.head()?, count);
+    report.disconnected = count.saturating_sub(peers.len());
+    let pool = Pool {
+        path: path.to_path_buf(), replacement: None, saved_through: None,
+        peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
+        last_progress: 0, local_ms: 0, last_error: Error::Incomplete,
+    };
+    Ok(SyncSession { store, pool, target })
+}
+
+#[test]
+fn single_source_refill_never_waits_on_a_gap_large_body_or_late_reply() {
+    for n in 0usize..=16 {
+        assert_eq!(wait_for_burst(n, 16, 99, 8, 8, 524_287), n > 2);
+        assert!(!wait_for_burst(n, 16, 100, 8, 8, 12_000));
+        assert!(!wait_for_burst(n, 16, 0, 8, 8, 524_288));
+        assert!(!wait_for_burst(n, 16, 0, 7, 8, 12_000));
+        assert!(!wait_for_burst(n, 16, 0, 0, 0, 0));
+        assert!(!wait_for_burst(n, 7, 0, 8, 8, 12_000));
+    }
+    assert!(!wait_for_burst(0, 8, 0, 8, 8, 12_000));
+    assert!(wait_for_burst(4, 8, 25, 4, 4, 8_192));
+}
+
+#[test]
+fn refill_waits_for_room_except_at_a_gap_or_tail() {
+    assert!(straight_window(0, 2, 2, 2, 2));
+    assert!(!straight_window(1, 2, 1, 1, 1));
+    assert!(!straight_window(1, 2, 3, 1, 0));
+    assert!(!straight_window(1, 2, 3, 1, 2));
+    assert!(!straight_window(1, 2, 3, 2, 2));
+    assert!(!straight_window(5, 4, 6, 0, 0));
+    assert!(!straight_window(2_019_999, 2_020_000, 2_020_001, 1, 1));
+    assert!(complete_window(1, 1, 1424, 1, 2));
+    assert!(!complete_window(1, 2, 1424, 1, 2));
+    assert!(!complete_window(32, 32, 16_777_217, 32, 34));
+    assert!(complete_window(33, 33, 1024, 33, 65));
+    assert!(complete_window(512, 512, 1024, 512, 600));
+    assert!(!complete_window(513, 513, 1024, 513, 600));
+    assert!(wide_pow_window(false, false, 2_019_488));
+    assert!(!wide_pow_window(false, false, 2_019_489));
+    assert!(!wide_pow_window(false, true, 1));
+    assert!(!wide_pow_window(true, false, 1));
+    assert!(!wide_pow_window(false, false, u32::MAX));
+    // Straight PoN extensions past activation share the wide 512-block window,
+    // while the activation seam (2,019,489..=2,020,000), replacements, and
+    // non-tip speculative forks remain narrow.
+    assert!(wide_publish_window(false, false, false, 2_019_488));
+    assert!(!wide_publish_window(false, false, false, 2_019_489));
+    assert!(!wide_publish_window(false, false, false, 2_020_000));
+    assert!(!wide_publish_window(false, true, true, 2_020_000));
+    assert!(wide_publish_window(false, false, false, 2_020_001));
+    assert!(wide_publish_window(false, true, true, 2_020_001));
+    assert!(!wide_publish_window(false, true, false, 2_020_001));
+    assert!(!wide_publish_window(true, false, false, 2_020_001));
+    assert!(!wide_publish_window(true, true, true, 2_020_001));
+    assert!(wide_publish_window(false, true, true, u32::MAX));
+    assert!(straight_pon_window(2_020_100, 2_020_612, 2_025_000, 512, 512));
+    assert!(!straight_pon_window(128, 160, 500, 32, 32));
+    assert!(!straight_pon_window(2_020_100, 2_020_612, 2_020_611, 512, 512));
+    assert!(!straight_pon_window(2_020_100, 2_020_612, 2_025_000, 511, 512));
+    assert!(pipeline_headers(1_535, 1_535, 1_535, 5_000, false, false));
+    assert!(!pipeline_headers(1_536, 1_536, 1_536, 5_000, false, false));
+    assert!(!pipeline_headers(160, 6_193, 160, 1_000, false, false));
+    assert!(pipeline_headers(160, 6_192, 160, 1_000, false, false));
+    assert!(!pipeline_headers(160, 160, 1_000, 1_000, false, false));
+    assert!(!pipeline_headers(160, 160, 160, 1_000, true, false));
+    assert!(!pipeline_headers(160, 160, 160, 1_000, false, true));
+    assert!(collect_more(false, 511, 16_777_215, 249));
+    assert!(!collect_more(true, 32, 1, 0));
+    assert!(!collect_more(false, 512, 0, 0));
+    assert!(!collect_more(false, 32, 16_777_216, 0));
+    assert!(!collect_more(false, 32, 0, 250));
+    assert!(!complete_window(1, 1, 1424, 2, 2));
+    assert!(!complete_window(0, 0, 0, 1, 2));
+    assert!(!chunk_ready(7, 32, false, false));
+    assert!(chunk_ready(8, 32, false, false));
+    assert!(chunk_ready(3, 3, false, false));
+    assert!(chunk_ready(0, 0, false, false));
+    assert!(chunk_ready(0, 9, false, true));
+    assert!(chunk_ready(0, 9, true, false));
+    assert!(refill_window(8, 16, false));
+    assert!(!refill_window(9, 16, false));
+    assert!(refill_window(9, 16, true));
+    assert!(!group_full(31, 16_777_215));
+    assert!(group_full(32, 0));
+    assert!(group_full(1, 16_777_216));
+}
+
+#[cfg(test)]
+#[unconfined]
+fn linear_session(name: &str, both: bool) -> (SyncSession, Download, transport::Stream) {
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = tmp.as_path().join(name);
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let store = Archive::create(path.as_path(), &origin).unwrap();
+    let mut d = Download::resume(&store, archive_config()).unwrap();
+    d.target = 2;
+    let first = samples::first_block().unwrap();
+    assert_eq!(d.graph.admit_pow(first.get(..1_487).unwrap(), 2_000_000_000), Ok(true));
+    if both {
+        let second = samples::second_block().unwrap();
+        assert_eq!(d.graph.admit_pow(second.get(..1_487).unwrap(), 2_000_000_000), Ok(true));
+    }
+    d.follow_best().unwrap();
+    let (link, server) = crate::tests::pair(811);
+    d.attach(&link).unwrap();
+    assert_eq!(d.queue.plan_for_peer(811, 0, 1).unwrap().len(), 1);
+    assert_eq!(d.deliver(811, first, 1), Ok(Progress::Buffered(1)));
+    let session = prepare(path.as_path(), WorkspaceChoice::None, 2, Some(store), vec![link], None).unwrap();
+    (session, d, server)
+}
+
+#[test]
+#[unconfined]
+fn a_single_prompt_supplier_coalesces_without_extending_the_oldest_deadline() {
+    for before_commit in [false, true] {
+        let name = if before_commit { "direct-refill" } else { "deferred-refill" };
+        let (mut session, mut d, mut server) = linear_session(name, true);
+        d.target = 12;
+        let mut prev = d.best_header().header.id;
+        for i in 3u8..=12 {
+            let id = [i; 32];
+            assert_eq!(d.enqueue(i as u32, prev, id), Ok(true));
+            prev = id;
+        }
+        let sent = d.queue.plan_for_peer(811, 10, 4).unwrap();
+        assert_eq!(sent.len(), 4);
+        let gap = d.queue.block_snapshot(2).unwrap();
+        let first = d.stats();
+        assert_eq!(first.in_flight_blocks, 4);
+        assert_eq!(first.buffered_blocks, 1);
+        // A normal poll can wait. The last chance to send before the
+        // writer starts, or a late frame, must use the original refill.
+        session.pool.schedule(&mut d, 35, true).unwrap();
+        assert_eq!(session.pool.report.block_requests, 0);
+        assert_eq!(d.stats().total_reserved_bytes, first.total_reserved_bytes);
+        if before_commit {
+            session.pool.schedule(&mut d, 36, false).unwrap();
+        } else {
+            session.pool.schedule(&mut d, 110, true).unwrap();
+        }
+        assert_eq!(session.pool.report.block_requests, 1);
+        let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+        let pkt = server.receive(1_024, end).unwrap();
+        assert_eq!(pkt.command(), framing::Command::GetData);
+        let ids = peer::decode_getdata_blocks(pkt.payload()).unwrap();
+        assert_eq!(ids, vec![[6; 32], [7; 32], [8; 32], [9; 32], [10; 32]]);
+        assert_eq!(d.queue.block_snapshot(2).unwrap(), gap);
+        assert_eq!(d.stats().in_flight_blocks, 9);
+        assert!(d.stats().total_reserved_bytes <= d.queue.config().max_total_bytes);
+        assert!(d.queue.verify_accounting());
+        assert_eq!(session.store.head().unwrap().height, 0);
+    }
+}
+
+#[test]
+#[unconfined]
+fn next_body_request_keeps_the_ready_prefix_charged_until_publication() {
+    let (mut session, mut d, mut server) = linear_session("overlap-bodies", true);
+    let tip = d.best_header().header;
+    let original = d.stats();
+    assert_eq!(original.pending_blocks, 1);
+    d.writer_backlog(64, 33_554_432);
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    assert_eq!(session.pool.report.block_requests, 0);
+    d.writer_backlog(0, 0);
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+    let pkt = server.receive(1_024, end).unwrap();
+    assert_eq!(pkt.command(), framing::Command::GetData);
+    assert_eq!(peer::decode_getdata_blocks(pkt.payload()).unwrap(), vec![tip.id]);
+    assert_eq!(session.store.head().unwrap().height, 0);
+    assert_eq!(d.stats().buffered_blocks, 1);
+    assert_eq!(d.stats().buffered_bytes, original.buffered_bytes);
+    assert_eq!(d.stats().in_flight_blocks, 1);
+    assert!(d.stats().total_reserved_bytes <= d.queue.config().max_total_bytes);
+    assert!(d.queue.verify_accounting());
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert_eq!(session.pool.report.block_requests, 1);
+    assert_eq!(session.pool.report.header_requests, 0);
+    assert_eq!(session.store.head().unwrap().height, 1);
+    assert_eq!(d.stats().in_flight_blocks, 1);
+    assert_eq!(d.deliver(811, samples::second_block().unwrap(), 2), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert_eq!(session.store.head().unwrap().tip, tip.id);
+    assert_eq!(session.pool.report.header_requests, 0);
+    assert!(d.queue.verify_accounting());
+}
+
+#[test]
+#[unconfined]
+fn last_body_can_request_one_checked_locator_before_publication() {
+    let (mut session, mut d, mut server) = linear_session("overlap-locator", false);
+    let old = session.store.head().unwrap();
+    let tip = d.best_header().header;
+    let stats = d.stats();
+    // The full peer set has priority when there is still room to expand.
+    let a = discovery::Endpoint::ipv4([127, 0, 0, 1], 16125);
+    let b = discovery::Endpoint::ipv4([127, 0, 0, 1], 16126);
+    session.pool.dialer = Some(crate::outbound::local_test_dialer(&[a, b]));
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    assert_eq!(session.pool.report.header_requests, 0);
+    session.pool.dialer = None;
+    d.refill = true;
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    assert_eq!(session.pool.report.header_requests, 0);
+    d.refill = false;
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+    let pkt = server.receive(1_024, end).unwrap();
+    assert_eq!(pkt.command(), framing::Command::GetHeaders);
+    let request = peer::decode_getheaders_payload(pkt.payload()).unwrap();
+    assert_eq!(request.locator, vec![tip.id, old.tip]);
+    assert_eq!(session.store.head(), Ok(old));
+    assert_eq!(d.stats(), stats);
+    assert!(d.queue.verify_accounting());
+    assert!(session.pool.waiting.is_some());
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert_eq!(session.pool.report.header_requests, 1);
+    assert_eq!(session.pool.report.block_requests, 0);
+    assert_eq!(session.store.head().unwrap().tip, tip.id);
+    assert!(d.queue.verify_accounting());
+}
+
+#[test]
+#[unconfined]
+fn failed_early_request_keeps_the_ready_body_publishable() {
+    for both in [true, false] {
+        let name = if both { "closed-early-body" } else { "closed-early-headers" };
+        let (mut session, mut d, server) = linear_session(name, both);
+        let original = d.stats();
+        // Make the stream terminal before the send, without a timing race
+        // between a TCP close and the first write to the closed peer.
+        std::mem::drop(server);
+        let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+        let link = session.pool.peers.get_mut(0).unwrap();
+        assert!(matches!(link.next(1_024, end), Err(Error::Incomplete)));
+        assert!(link.failed());
+        assert_eq!(session.pool.send_ahead(&mut d, &session.store, 1), Ok(()));
+        assert!(session.pool.peers.is_empty());
+        assert!(session.pool.waiting.is_none());
+        assert_eq!(session.pool.report.disconnected, 1);
+        assert_eq!(session.pool.report.header_requests, 0);
+        assert_eq!(session.pool.report.block_requests, 0);
+        assert_eq!(d.stats().in_flight_blocks, 0);
+        assert_eq!(d.stats().pending_blocks, original.pending_blocks);
+        assert_eq!(d.stats().total_reserved_bytes, original.total_reserved_bytes);
+        assert_eq!(d.stats().buffered_blocks, 1);
+        assert!(d.queue.verify_accounting());
+        assert_eq!(session.store.head().unwrap().height, 0);
+        assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+        assert_eq!(session.store.head().unwrap().height, 1);
+        assert_eq!(d.stats().total_reserved_bytes, 0);
+        assert_eq!(d.stats().pending_blocks, original.pending_blocks);
+        assert!(d.queue.verify_accounting());
+    }
+}
+
+#[test]
+#[unconfined]
+fn late_body_after_generation_change_cannot_repopulate_the_queue() {
+    let (mut session, mut d, _server) = linear_session("overlap-abandoned", true);
+    let old = session.store.head().unwrap();
+    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
+    assert_eq!(d.stats().in_flight_blocks, 1);
+    let generation = d.stats().generation;
+    d.clear_requests().unwrap();
+    assert!(d.stats().generation > generation);
+    let empty = d.stats();
+    assert_eq!(d.deliver(811, samples::second_block().unwrap(), 2), Err(Error::Stale));
+    assert_eq!(d.stats(), empty);
+    assert_eq!(empty.total_reserved_bytes, 0);
+    assert_eq!(d.retained_metadata_bytes(), 0);
+    assert_eq!(session.store.head(), Ok(old));
+    assert!(d.queue.verify_accounting());
+}
+
+// Exercise the actual downloader, temporary file and writer together. These
+// samples have no orphaned mainnet sibling. Replaying block 1 before adding
+// block 2 forces a rewind without inventing a second valid PoW solution.
+#[cfg(test)]
+#[unconfined]
+fn replacement_test_session(name: &str) -> (SyncSession, Download) {
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = tmp.as_path().join(name);
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let mut store = Archive::create(path.as_path(), &origin).unwrap();
+    let first = samples::first_block().unwrap();
+    let second = samples::second_block().unwrap();
+    let published = store.append(&block::decode(&first).unwrap()).unwrap();
+    let following = second.get(..1_487).unwrap();
+    let next = header::decode_exact(following).unwrap();
+    let mut d = Download::resume(&store, archive_config()).unwrap();
+    assert_eq!(d.graph.admit_pow(following, 2_000_000_000), Ok(true));
+    d.target = 2;
+    d.reset_to(1).unwrap();
+    assert_eq!(d.enqueue(1, origin.ancestor().id, published.tip), Ok(true));
+    assert_eq!(d.enqueue(2, published.tip, next.id), Ok(true));
+    d.queue.register_peer(44, 2).unwrap();
+    assert_eq!(d.queue.plan_for_peer(44, 0, 2).unwrap().len(), 2);
+    assert_eq!(d.deliver(44, first, 1), Ok(Progress::Buffered(1)));
+    let session = prepare(path.as_path(), WorkspaceChoice::None, 2, Some(store), Vec::new(), None).unwrap();
+    (session, d)
+}
+
+#[test]
+#[unconfined]
+fn invalid_hinted_child_releases_the_supplier_and_accepts_an_alternate() {
+    let (mut session, mut d) = replacement_test_session("bad-hint");
+    let head = session.store.head().unwrap();
+    let good = d.graph.best().header.id;
+    d.discard_invalid(&good).unwrap();
+    let _ = d.queue.remove_peer(44);
+    let (bad_link, _bad_wire) = crate::tests::pair(501);
+    let (other_link, _other_wire) = crate::tests::pair(502);
+    d.attach(&bad_link).unwrap();
+    d.attach(&other_link).unwrap();
+    session.pool.peers.push(bad_link);
+    session.pool.peers.push(other_link);
+
+    // Compact PoW hints do not check the solution. Keep the body and
+    // Merkle root intact so the ordered writer must issue the rejection.
+    let mut bytes = samples::second_block().unwrap();
+    *bytes.get_mut(1_486).unwrap() ^= 1;
+    let id = block::decode(&bytes).unwrap().header().id;
+    assert_ne!(good, id);
+    assert_eq!(d.enqueue(2, head.tip, id), Ok(true));
+    assert_eq!(d.queue.plan_for_peer(501, 0, 1).unwrap().len(), 1);
+    assert_eq!(d.deliver(501, bytes, 1), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(false));
+    assert_eq!(session.store.head(), Ok(head));
+    assert_eq!(session.pool.report.publications, 0);
+    assert_eq!(session.pool.report.disconnected, 1);
+    assert_eq!(session.pool.peers.first().unwrap().id(), 502);
+    assert!(d.queue.peer_snapshot(501).is_none());
+    assert!(d.graph.admission_deferred(&id));
+    assert!(!d.graph.admission_deferred(&good));
+    assert_eq!(d.stats().tracked_blocks, 0);
+    assert!(d.queue.verify_accounting());
+
+    let alternate = samples::second_block().unwrap();
+    let msg = peer::headers_message(&[alternate.get(..1_487).unwrap().to_vec()]).unwrap();
+    let batch = peer::decode_headers_payload(&msg.payload).unwrap();
+    assert_eq!(d.headers(&msg.payload, &batch, 2_000_000_000), Ok(Progress::Headers(1)));
+    assert_eq!(d.queue.plan_for_peer(502, 10, 1).unwrap().len(), 1);
+    assert_eq!(d.deliver(502, alternate, 11), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert_eq!(session.pool.report.publications, 1);
+    assert_eq!(session.store.head().unwrap().tip, good);
+    assert!(d.queue.verify_accounting());
+}
+
+#[test]
+#[unconfined]
+fn spooled_replacement_releases_memory_without_exposing_the_partial_branch() {
+    let (mut session, mut d) = replacement_test_session("swap-stage");
+    let initial = session.store.head().unwrap();
+    let old_bytes = session.store.committed_bytes().unwrap();
+    let reader = session.store.reader().unwrap();
+    let old = reader.pin(&[archive::Target::Height(1), archive::Target::Height(2)]).unwrap();
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert!(session.pool.replacement.is_some());
+    assert_eq!(session.pool.report.publications, 0);
+    assert_eq!(session.pool.report.tip, initial);
+    assert_eq!(session.store.head(), Ok(initial));
+    assert_eq!(session.store.committed_bytes(), Ok(old_bytes));
+    assert_eq!(reader.summary().unwrap().head, initial);
+    assert_eq!(d.connected().header.id, initial.tip);
+    assert!(d.bodies.is_empty());
+    assert_eq!(d.stats().buffered_bytes, 0);
+    assert_eq!(d.queue.staged_blocks(), 1);
+    assert_eq!(d.queue.staged_bytes(), samples::first_block().unwrap().len());
+    assert_eq!(d.stats().next_connect_height, 2);
+    assert!(d.queue.verify_accounting());
+    // Even above the original tip we must use the same scratch generation.
+    let second = samples::second_block().unwrap();
+    assert_eq!(d.deliver(44, second, 2), Ok(Progress::Buffered(2)));
+    assert_eq!(session.pool.flush(&mut d, &mut session.store, true), Ok(true));
+    assert!(session.pool.replacement.is_none());
+    assert_eq!(session.pool.report.max_publication, 2);
+    assert_eq!(session.pool.report.publications, 1);
+    let tip = session.store.head().unwrap();
+    assert_eq!(tip.height, 2);
+    assert_eq!(tip.sequence, 4);
+    assert_eq!(tip.tip, hexcodec::from_display(samples::SECOND_ID).unwrap());
+    assert_eq!(reader.summary().unwrap().head, tip);
+    assert_eq!(old.at_height(1), Ok(initial));
+    assert_eq!(old.at_height(2), Err(Error::Incomplete));
+    assert_eq!(old.published_block(1).unwrap().raw().unwrap(), samples::first_block().unwrap().as_slice());
+    assert_eq!(d.stats().next_connect_height, 3);
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert_eq!(d.queue.staged_bytes(), 0);
+    assert_eq!(d.stats().tracked_blocks, 0);
+    assert_eq!(d.connected().header.id, tip.tip);
+    assert!(d.queue.verify_accounting());
+    drop(old);
+    drop(reader);
+    let path = session.pool.path.as_path().to_path_buf();
+    drop(session);
+    let recovered = Archive::recover(path.as_path()).unwrap();
+    assert_eq!(recovered.head(), Ok(tip));
+    assert_eq!(recovered.read_block(2).unwrap(), samples::second_block().unwrap());
+}
+
+#[test]
+#[unconfined]
+fn stale_or_interrupted_scratch_does_not_advance_the_archive() {
+    let (mut session, mut d) = replacement_test_session("swap-interrupted");
+    let before = session.store.head().unwrap();
+    let path = session.pool.path.as_path().to_path_buf();
+    let mut pending = Replacement::begin(path.as_path(), &session.store, &d).unwrap().unwrap();
+    assert_eq!(pending.save(&mut d, &session.store, 1, 1), Err(Error::Limit));
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert_eq!(d.stats().buffered_blocks, 1);
+    assert_eq!(pending.save(&mut d, &session.store, 1, params::MAX_BLOCK_BYTES), Ok(Step::Saved(1)));
+    assert!(!pending.complete());
+    d.reset_to(2).unwrap();
+    assert_eq!(pending.switch(&mut d, &mut session.store), Err(Error::Stale));
+    assert_eq!(session.store.head(), Ok(before));
+    assert_eq!(d.queue.staged_blocks(), 0);
+    assert!(d.queue.verify_accounting());
+    drop(session);
+    let reopened = Archive::recover(path.as_path()).unwrap();
+    assert_eq!(reopened.head(), Ok(before));
+    assert_eq!(reopened.read_block(1).unwrap(), samples::first_block().unwrap());
+    assert_eq!(reopened.at_height(2), Err(Error::Incomplete));
+}
+
+#[test]
+#[unconfined]
+fn competing_work_is_required_before_scratch_and_invalid_children_can_be_replaced() {
+    let (session, mut d) = replacement_test_session("swap-work");
+    let old = session.store.head().unwrap();
+    let good = d.graph.best().header.id;
+    let path = session.pool.path.as_path();
+    assert_eq!(d.discard_invalid(&old.tip), Err(Error::Corrupt));
+    assert_eq!(d.graph.best().header.id, good);
+    // Detached candidate work can be reacquired. A malformed response
+    // must not permanently poison a header id.
+    d.discard_invalid(&good).unwrap();
+    assert!(d.graph.lookup(&good).is_none());
+    assert_eq!(d.graph.defer_absent(&old.tip, 2, 7), Err(Error::Stale));
+    d.graph.defer_absent(&good, 2, 7).unwrap();
+    assert!(d.graph.admission_deferred(&good));
+    assert_eq!(d.graph.expire_abandoned(8), 0);
+    assert_eq!(d.graph.expire_abandoned(9), 1);
+    assert!(!d.graph.admission_deferred(&good));
+    assert_eq!(d.connected().header.id, old.tip);
+    assert_eq!(d.stats().tracked_blocks, 0);
+    d.reset_to(1).unwrap();
+    let parent = session.store.at_height(0).unwrap();
+    d.enqueue(1, parent.tip, old.tip).unwrap();
+    assert!(Replacement::begin(path, &session.store, &d).unwrap().is_none());
+    let raw = samples::second_block().unwrap();
+    let header = raw.get(..1_487).unwrap();
+    assert_eq!(d.graph.admit_pow(header, 2_000_000_000), Ok(true));
+    assert_eq!(d.graph.best().header.id, good);
+    assert_eq!(session.store.head(), Ok(old));
+    assert!(d.queue.verify_accounting());
+}

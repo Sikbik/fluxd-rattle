@@ -1,0 +1,739 @@
+//! Strict, bounded RFC 1035 / RFC 3596 DNS A and AAAA wire codec and validator.
+//!
+//! Enforces a 512-byte UDP packet ceiling, rejects truncated responses (`TC=1`),
+//! validates transaction ID, QR/OPCODE/QDCOUNT/RCODE, case-insensitive QNAME
+//! echo, backward-only compression pointers (<= 8 hops, never into the 12-byte
+//! header), bounded CNAME chains (<= 4 hops), exact A/AAAA RDLENGTH (4/16),
+//! structural validity of authority/additional sections, exact packet end,
+//! duplicate elimination, and an explicit answer count cap.
+
+use discovery::Endpoint;
+use outcome::Error;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use super::parse::{ascii_lower, validate_dns_hostname_bytes};
+use super::{
+    DNS_HEADER_BYTES, DnsRcode, DnsResponse, MAX_DNS_ANSWERS_LIMIT, MAX_DNS_LABEL_BYTES,
+    MAX_DNS_PACKET_BYTES, MAX_DNS_POINTER_HOPS, MAX_DNS_RR_COUNT, MAX_DNS_TOTAL_ANSWERS_LIMIT,
+    MAX_DNS_TOTAL_RR_COUNT, MAX_DNS_WIRE_NAME_BYTES, RecordType, check_dns_packet_len,
+    check_dns_response_flags, endpoint_from_ip, rdata_len_valid, valid_pointer_target,
+};
+
+/// RFC 1035 Internet class (`IN = 1`).
+pub const DNS_CLASS_IN: u16 = 1;
+/// RFC 1035 IPv4 host address RR type (`A = 1`).
+pub const DNS_TYPE_A: u16 = 1;
+/// RFC 1035 canonical name alias RR type (`CNAME = 5`).
+pub const DNS_TYPE_CNAME: u16 = 5;
+/// RFC 3596 IPv6 host address RR type (`AAAA = 28`).
+pub const DNS_TYPE_AAAA: u16 = 28;
+/// Maximum CNAME alias hops followed inside one DNS answer section.
+pub const MAX_DNS_CNAME_HOPS: usize = 4;
+
+/// Standard query flags: QR=0, OPCODE=0, RD=1 (`0x0100`).
+const DNS_FLAG_RD: u16 = 0x0100;
+/// Minimum valid single-question DNS packet: 12-byte header + 1-byte name + 4-byte qtype/qclass.
+const MIN_DNS_QUERY_BYTES: usize = 17;
+
+/// Stack-allocated canonical lowercase DNS wire name (<= 255 bytes, zero heap allocation).
+#[derive(Clone, Copy)]
+struct WireName {
+    bytes: [u8; MAX_DNS_WIRE_NAME_BYTES],
+    len: usize,
+}
+
+impl WireName {
+    #[total]
+    fn empty() -> WireName {
+        WireName {
+            bytes: [0u8; MAX_DNS_WIRE_NAME_BYTES],
+            len: 0,
+        }
+    }
+
+    #[total]
+    fn push(&mut self, byte: u8) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_seed_error err ≡ true
+            ]
+        }
+    {
+        if self.len >= MAX_DNS_WIRE_NAME_BYTES {
+            return Err(Error::Limit);
+        }
+        let Some(slot) = self.bytes.as_mut_slice().get_mut(self.len) else {
+            return Err(Error::Limit);
+        };
+        *slot = byte;
+        let Some(next) = self.len.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        self.len = next;
+        Ok(())
+    }
+
+    #[total]
+    fn equals(&self, other: &WireName) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        for i in 0..self.len {
+            if self.bytes.as_slice().get(i) != other.bytes.as_slice().get(i) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[total]
+fn read_be_u16(bytes: &[u8], pos: usize) -> Result<u16, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    let Some(next) = pos.checked_add(1) else {
+        return Err(Error::Incomplete);
+    };
+    let (Some(&hi), Some(&lo)) = (bytes.get(pos), bytes.get(next)) else {
+        return Err(Error::Incomplete);
+    };
+    Ok(u16::from_be_bytes([hi, lo]))
+}
+
+#[total]
+fn read_wire_name(
+    packet: &[u8],
+    start: usize,
+    allow_compression: bool,
+) -> Result<(WireName, usize), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    let mut out = WireName::empty();
+    let mut cur = start;
+    let mut wire_end = start;
+    let mut jumped = false;
+    let mut jumps: usize = 0;
+
+    for _ in 0..256 {
+        let Some(&tag) = packet.get(cur) else {
+            return Err(Error::Incomplete);
+        };
+        if tag == 0 {
+            out.push(0)?;
+            if !jumped {
+                let Some(next) = cur.checked_add(1) else {
+                    return Err(Error::Limit);
+                };
+                wire_end = next;
+            }
+            return Ok((out, wire_end));
+        }
+        if tag <= 63 {
+            let label_len = tag as usize;
+            let Some(content_start) = cur.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            let Some(content_end) = content_start.checked_add(label_len) else {
+                return Err(Error::Incomplete);
+            };
+            let Some(label) = packet.get(content_start..content_end) else {
+                return Err(Error::Incomplete);
+            };
+            out.push(tag)?;
+            for &ch in label {
+                out.push(ascii_lower(ch))?;
+            }
+            cur = content_end;
+            if !jumped {
+                wire_end = cur;
+            }
+            continue;
+        }
+        if tag >= 0xc0 {
+            if !allow_compression {
+                return Err(Error::Malformed);
+            }
+            let Some(second_pos) = cur.checked_add(1) else {
+                return Err(Error::Incomplete);
+            };
+            let Some(&second) = packet.get(second_pos) else {
+                return Err(Error::Incomplete);
+            };
+            if jumps >= MAX_DNS_POINTER_HOPS {
+                return Err(Error::Limit);
+            }
+            let hi = (tag - 0xc0) as usize;
+            let target = hi * 256 + (second as usize);
+            if !valid_pointer_target(target, cur) {
+                return Err(Error::Malformed);
+            }
+            if !jumped {
+                let Some(after_ptr) = second_pos.checked_add(1) else {
+                    return Err(Error::Limit);
+                };
+                wire_end = after_ptr;
+                jumped = true;
+            }
+            let Some(next_jumps) = jumps.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            jumps = next_jumps;
+            cur = target;
+            continue;
+        }
+        // Reserved RFC 1035 label type bits (01 or 10).
+        return Err(Error::Malformed);
+    }
+
+    Err(Error::Limit)
+}
+
+#[total]
+fn push_dns_qname(out: &mut Vec<u8>, host_bytes: &[u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    validate_dns_hostname_bytes(host_bytes)?;
+    let effective = if host_bytes.len() > 0 && host_bytes.get(host_bytes.len() - 1) == Some(&b'.') {
+        match host_bytes.get(..host_bytes.len() - 1) {
+            Some(s) => s,
+            None => return Err(Error::Malformed),
+        }
+    } else {
+        host_bytes
+    };
+
+    let mut start: usize = 0;
+    let mut written: usize = 0;
+    let len = effective.len();
+
+    for i in 0..len {
+        let is_dot = effective.get(i) == Some(&b'.');
+        if is_dot {
+            let Some(label_len) = i.checked_sub(start) else {
+                return Err(Error::Malformed);
+            };
+            if label_len == 0 || label_len > MAX_DNS_LABEL_BYTES {
+                return Err(Error::Limit);
+            }
+            let Some(step) = label_len.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            let Some(next_written) = written.checked_add(step) else {
+                return Err(Error::Limit);
+            };
+            if next_written >= MAX_DNS_WIRE_NAME_BYTES {
+                return Err(Error::Limit);
+            }
+            if out.try_push(label_len as u8).is_err() {
+                return Err(Error::Temporary);
+            }
+            let Some(label) = effective.get(start..i) else {
+                return Err(Error::Malformed);
+            };
+            for &ch in label {
+                if out.try_push(ascii_lower(ch)).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            written = next_written;
+            let Some(next_start) = i.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            start = next_start;
+        }
+    }
+
+    let Some(last_len) = len.checked_sub(start) else {
+        return Err(Error::Malformed);
+    };
+    if last_len == 0 || last_len > MAX_DNS_LABEL_BYTES {
+        return Err(Error::Limit);
+    }
+    let Some(last_step) = last_len.checked_add(1) else {
+        return Err(Error::Limit);
+    };
+    let Some(before_root) = written.checked_add(last_step) else {
+        return Err(Error::Limit);
+    };
+    if before_root >= MAX_DNS_WIRE_NAME_BYTES {
+        return Err(Error::Limit);
+    }
+    if out.try_push(last_len as u8).is_err() {
+        return Err(Error::Temporary);
+    }
+    let Some(last_label) = effective.get(start..len) else {
+        return Err(Error::Malformed);
+    };
+    for &ch in last_label {
+        if out.try_push(ascii_lower(ch)).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    if out.try_push(0u8).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+/// Encodes one standard recursive RFC 1035 UDP DNS query (`QDCOUNT=1`, `IN`)
+/// for `host` and `record_type` (`A` or `AAAA`).
+/// Rejects `.onion` hosts with `Error::Unsupported`, oversized names/labels with
+/// `Error::Limit`, and malformed hostnames with `Error::Malformed`.
+#[total]
+pub fn encode_query(id: u16, host: &str, record_type: RecordType) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok pkt ↦ (17 ≤ length pkt) × (length pkt ≤ 512)
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    let host_bytes = host.as_bytes();
+    validate_dns_hostname_bytes(host_bytes)?;
+
+    let mut packet: Vec<u8> = Vec::new();
+    let reserve_est = host_bytes.len().saturating_add(DNS_HEADER_BYTES + 6);
+    if reserve_est > MAX_DNS_PACKET_BYTES {
+        return Err(Error::Limit);
+    }
+    if packet.try_reserve_exact(reserve_est).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    let id_be = id.to_be_bytes();
+    let flags_be = DNS_FLAG_RD.to_be_bytes();
+    let header: [u8; DNS_HEADER_BYTES] = [
+        id_be[0], id_be[1], flags_be[0], flags_be[1], 0, 1, 0, 0, 0, 0, 0, 0,
+    ];
+    if packet.try_extend_from_copies(header.as_slice()).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    push_dns_qname(&mut packet, host_bytes)?;
+
+    let qtype_be = record_type.wire_type().to_be_bytes();
+    let qclass_be = DNS_CLASS_IN.to_be_bytes();
+    let trailer: [u8; 4] = [qtype_be[0], qtype_be[1], qclass_be[0], qclass_be[1]];
+    if packet.try_extend_from_copies(trailer.as_slice()).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    if packet.len() < MIN_DNS_QUERY_BYTES || packet.len() > MAX_DNS_PACKET_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(packet)
+}
+
+/// Fast transaction-ID check used by the bounded UDP receive loop to discard
+/// unsolicited/stale datagrams before failing closed.
+#[total]
+pub fn response_matches_query_id(query: &[u8], response: &[u8]) -> bool {
+    if query.len() < 2 || response.len() < 2 {
+        return false;
+    }
+    query.get(0) == response.get(0) && query.get(1) == response.get(1)
+}
+
+#[total]
+fn parse_query_question(query: &[u8]) -> Result<(u16, WireName, RecordType), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    check_dns_packet_len(query.len())?;
+    if query.len() < MIN_DNS_QUERY_BYTES {
+        return Err(Error::Malformed);
+    }
+    let query_id = read_be_u16(query, 0)?;
+    let query_flags = read_be_u16(query, 2)?;
+    if query_flags / 32_768 != 0 {
+        return Err(Error::Malformed);
+    }
+    if (query_flags / 2_048) % 16 != 0 {
+        return Err(Error::Unsupported);
+    }
+    let qdcount = read_be_u16(query, 4)?;
+    let ancount = read_be_u16(query, 6)?;
+    let nscount = read_be_u16(query, 8)?;
+    let arcount = read_be_u16(query, 10)?;
+    if qdcount != 1 || ancount != 0 || nscount != 0 || arcount != 0 {
+        return Err(Error::Malformed);
+    }
+
+    let (qname, qname_end) = read_wire_name(query, DNS_HEADER_BYTES, false)?;
+    let qtype = read_be_u16(query, qname_end)?;
+    let Some(qclass_pos) = qname_end.checked_add(2) else {
+        return Err(Error::Malformed);
+    };
+    let qclass = read_be_u16(query, qclass_pos)?;
+    let Some(end) = qclass_pos.checked_add(2) else {
+        return Err(Error::Malformed);
+    };
+    if end != query.len() || qclass != DNS_CLASS_IN {
+        return Err(Error::Malformed);
+    }
+    let Some(record_type) = RecordType::from_wire_type(qtype) else {
+        return Err(Error::Unsupported);
+    };
+    Ok((query_id, qname, record_type))
+}
+
+#[total]
+fn decode_rdata_ip(record_type: RecordType, rdata: &[u8]) -> Result<IpAddr, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    match record_type {
+        RecordType::A => {
+            if rdata.len() != 4 {
+                return Err(Error::Malformed);
+            }
+            let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+                (rdata.get(0), rdata.get(1), rdata.get(2), rdata.get(3))
+            else {
+                return Err(Error::Malformed);
+            };
+            Ok(IpAddr::V4(Ipv4Addr::from_octets([b0, b1, b2, b3])))
+        }
+        RecordType::AAAA => {
+            if rdata.len() != 16 {
+                return Err(Error::Malformed);
+            }
+            let mut octets = [0u8; 16];
+            for i in 0..16 {
+                let Some(&byte) = rdata.get(i) else {
+                    return Err(Error::Malformed);
+                };
+                if let Some(slot) = octets.as_mut_slice().get_mut(i) {
+                    *slot = byte;
+                }
+            }
+            Ok(IpAddr::V6(Ipv6Addr::from_octets(octets)))
+        }
+    }
+}
+
+#[total]
+fn skip_rr(packet: &[u8], pos: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    let (_, hdr_start) = read_wire_name(packet, pos, true)?;
+    let Some(rdlen_pos) = hdr_start.checked_add(8) else {
+        return Err(Error::Incomplete);
+    };
+    let rdlength = read_be_u16(packet, rdlen_pos)? as usize;
+    let Some(rdata_start) = hdr_start.checked_add(10) else {
+        return Err(Error::Incomplete);
+    };
+    let Some(rdata_end) = rdata_start.checked_add(rdlength) else {
+        return Err(Error::Incomplete);
+    };
+    if rdata_end > packet.len() {
+        return Err(Error::Incomplete);
+    }
+    Ok(rdata_end)
+}
+
+#[total]
+fn ip_in_slice(ips: &[IpAddr], target: IpAddr) -> bool {
+    for &existing in ips {
+        if existing == target {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly validates and decodes a UDP DNS response against its exact `query`
+/// packet, deduplicating returned IP addresses and bounding kept answers to at
+/// most `max_answers` (`1..=64`).
+#[total]
+pub fn decode_response(
+    query: &[u8],
+    response: &[u8],
+    max_answers: usize,
+) -> Result<DnsResponse, Error>
+    ensures {
+        elim result [
+          | Ok resp ↦ length resp.addresses ≤ max_answers
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    if max_answers == 0 || max_answers > MAX_DNS_ANSWERS_LIMIT {
+        return Err(Error::Limit);
+    }
+    let (query_id, query_name, record_type) = parse_query_question(query)?;
+    check_dns_packet_len(response.len())?;
+
+    let resp_id = read_be_u16(response, 0)?;
+    if resp_id != query_id {
+        return Err(Error::Malformed);
+    }
+    let flags = read_be_u16(response, 2)?;
+    let rcode_raw = check_dns_response_flags(flags)?;
+    let rcode = DnsRcode::from_u8(rcode_raw);
+
+    let qdcount = read_be_u16(response, 4)?;
+    let ancount = read_be_u16(response, 6)? as usize;
+    let nscount = read_be_u16(response, 8)? as usize;
+    let arcount = read_be_u16(response, 10)? as usize;
+
+    match rcode {
+        DnsRcode::NoError | DnsRcode::NameError => {}
+        DnsRcode::ServerFailure | DnsRcode::Refused => return Err(Error::Temporary),
+        DnsRcode::NotImplemented => return Err(Error::Unsupported),
+        DnsRcode::FormatError | DnsRcode::Other(_) => return Err(Error::Malformed),
+    }
+
+    if qdcount != 1 {
+        return Err(Error::Malformed);
+    }
+    if ancount > MAX_DNS_RR_COUNT {
+        return Err(Error::Limit);
+    }
+    let Some(ans_plus_ns) = ancount.checked_add(nscount) else {
+        return Err(Error::Limit);
+    };
+    let Some(total_rrs) = ans_plus_ns.checked_add(arcount) else {
+        return Err(Error::Limit);
+    };
+    if total_rrs > MAX_DNS_TOTAL_RR_COUNT {
+        return Err(Error::Limit);
+    }
+
+    let (resp_qname, q_end) = read_wire_name(response, DNS_HEADER_BYTES, true)?;
+    let resp_qtype = read_be_u16(response, q_end)?;
+    let Some(qclass_pos) = q_end.checked_add(2) else {
+        return Err(Error::Incomplete);
+    };
+    let resp_qclass = read_be_u16(response, qclass_pos)?;
+    let Some(mut pos) = qclass_pos.checked_add(2) else {
+        return Err(Error::Incomplete);
+    };
+    if !resp_qname.equals(&query_name)
+        || resp_qtype != record_type.wire_type()
+        || resp_qclass != DNS_CLASS_IN
+    {
+        return Err(Error::Malformed);
+    }
+
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    let reserve_cap = if ancount < max_answers {
+        ancount
+    } else {
+        max_answers
+    };
+    if reserve_cap > 0 && addresses.try_reserve_exact(reserve_cap).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    let mut target_name = query_name;
+    let mut cname_hops: usize = 0;
+    let mut matching_records: usize = 0;
+    let mut skipped_other_records: usize = 0;
+    let mut duplicates_dropped: usize = 0;
+    let mut truncated_by_limit = false;
+
+    for _ in 0..ancount {
+        let (rr_name, hdr_start) = read_wire_name(response, pos, true)?;
+        let rr_type = read_be_u16(response, hdr_start)?;
+        let Some(class_pos) = hdr_start.checked_add(2) else {
+            return Err(Error::Incomplete);
+        };
+        let rr_class = read_be_u16(response, class_pos)?;
+        let Some(rdlen_pos) = hdr_start.checked_add(8) else {
+            return Err(Error::Incomplete);
+        };
+        let rdlength = read_be_u16(response, rdlen_pos)? as usize;
+        let Some(rdata_start) = hdr_start.checked_add(10) else {
+            return Err(Error::Incomplete);
+        };
+        let Some(rdata_end) = rdata_start.checked_add(rdlength) else {
+            return Err(Error::Incomplete);
+        };
+        let Some(rdata) = response.get(rdata_start..rdata_end) else {
+            return Err(Error::Incomplete);
+        };
+
+        if rcode == DnsRcode::NoError && rr_class == DNS_CLASS_IN && rr_name.equals(&target_name) {
+            if rr_type == DNS_TYPE_CNAME {
+                if cname_hops >= MAX_DNS_CNAME_HOPS {
+                    return Err(Error::Limit);
+                }
+                let (cname_target, cname_end) = read_wire_name(response, rdata_start, true)?;
+                if cname_end != rdata_end {
+                    return Err(Error::Malformed);
+                }
+                target_name = cname_target;
+                cname_hops = cname_hops.saturating_add(1);
+            } else if rr_type == record_type.wire_type() {
+                if !rdata_len_valid(record_type, rdlength) {
+                    return Err(Error::Malformed);
+                }
+                matching_records = matching_records.saturating_add(1);
+                let ip = decode_rdata_ip(record_type, rdata)?;
+                if ip_in_slice(addresses.as_slice(), ip) {
+                    duplicates_dropped = duplicates_dropped.saturating_add(1);
+                } else if addresses.len() >= max_answers {
+                    truncated_by_limit = true;
+                } else if addresses.try_push(ip).is_err() {
+                    return Err(Error::Temporary);
+                }
+            } else {
+                skipped_other_records = skipped_other_records.saturating_add(1);
+            }
+        } else {
+            skipped_other_records = skipped_other_records.saturating_add(1);
+        }
+
+        pos = rdata_end;
+    }
+
+    let Some(trailing_rrs) = nscount.checked_add(arcount) else {
+        return Err(Error::Limit);
+    };
+    for _ in 0..trailing_rrs {
+        pos = skip_rr(response, pos)?;
+    }
+
+    if pos != response.len() {
+        return Err(Error::Malformed);
+    }
+    if addresses.len() > max_answers {
+        return Err(Error::Limit);
+    }
+
+    Ok(DnsResponse {
+        id: resp_id,
+        record_type,
+        rcode,
+        addresses,
+        raw_answer_records: ancount,
+        matching_records,
+        skipped_other_records,
+        duplicates_dropped,
+        truncated_by_limit,
+    })
+}
+
+/// Converts decoded IP addresses into canonical deduplicated `discovery::Endpoint`
+/// entries on `port`, bounded to at most `max_out` entries.
+#[total]
+pub fn endpoints_from_ips(
+    ips: &[IpAddr],
+    port: u16,
+    max_out: usize,
+) -> Result<Vec<Endpoint>, Error>
+    ensures {
+        elim result [
+          | Ok eps ↦ length eps ≤ max_out
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    if port == 0 || max_out > MAX_DNS_TOTAL_ANSWERS_LIMIT {
+        return Err(Error::Limit);
+    }
+    let cap = if ips.len() < max_out { ips.len() } else { max_out };
+    let mut out: Vec<Endpoint> = Vec::new();
+    if cap > 0 && out.try_reserve(cap).is_err() {
+        return Err(Error::Temporary);
+    }
+    for &ip in ips {
+        let ep = endpoint_from_ip(ip, port);
+        let mut seen = false;
+        for &existing in out.as_slice() {
+            if existing == ep {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            if out.len() >= max_out {
+                break;
+            }
+            if out.try_push(ep).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+    if out.len() > max_out {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+/// Deduplicates canonical `discovery::Endpoint` entries preserving encounter order,
+/// capped at `max_out` (`<= MAX_DNS_TOTAL_ANSWERS_LIMIT`).
+#[total]
+pub fn dedup_endpoints(items: &[Endpoint], max_out: usize) -> Result<Vec<Endpoint>, Error>
+    ensures {
+        elim result [
+          | Ok eps ↦ length eps ≤ max_out
+          | Err err ↦ specs.is_seed_error err ≡ true
+        ]
+    }
+{
+    if max_out > MAX_DNS_TOTAL_ANSWERS_LIMIT {
+        return Err(Error::Limit);
+    }
+    let cap = if items.len() < max_out {
+        items.len()
+    } else {
+        max_out
+    };
+    let mut out: Vec<Endpoint> = Vec::new();
+    if cap > 0 && out.try_reserve(cap).is_err() {
+        return Err(Error::Temporary);
+    }
+    for &ep in items {
+        let mut seen = false;
+        for &existing in out.as_slice() {
+            if existing == ep {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            if out.len() >= max_out {
+                break;
+            }
+            if out.try_push(ep).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+    if out.len() > max_out {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}

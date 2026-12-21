@@ -1,0 +1,1357 @@
+//! Block-local cryptographic pre-authorization over bounded slices of already
+//! available block bodies prior to ordered chain connection.
+//!
+//! Reference baseline:
+//! - Primary engineering baseline: pinned `fluxd-rust` `d8c2e40`
+//!   (`crates/chainstate/src/state/connect_windows.rs`,
+//!   `crates/shielded/src/verify.rs`, and `crates/node/src/main.rs`
+//!   `verify_shielded_block` and preverify pipeline).
+//! - Independent consensus cross-check: Flux C++ v9.1.0 (`src/main.cpp`:
+//!   `CheckBlock`, `ContextualCheckBlock`, `ContextualCheckTransaction`,
+//!   `IsFinalTx`).
+//! - Historical PHGR parity: both modern references skip pre-Acadia PHGR
+//!   proofs (`fluxd-rust` `verify.rs:316-319`, C++ `transaction.cpp:100-111`),
+//!   while this crate strictly verifies every `tx.has_shielded()` transaction
+//!   including historical PHGR via `shieldedverify::Verifier::verify_bound_serial`
+//!   (matching historical Flux `d49ad6279f`).
+//!
+//! What `Authorized<'a>` certifies:
+//! - Batch count (`1..=MAX_BLOCKS`), aggregate raw bytes (`<= MAX_BYTES`),
+//!   non-zero `first_height`, and checked end-height (`<= u32::MAX`) passed
+//!   before spawning any job.
+//! - Each block passed `block::decode` over exact borrowed bytes (header,
+//!   canonical CompactSize, exact byte consumption, transaction decoding,
+//!   structure, Merkle root and mutation check, intra-block uniqueness),
+//!   `view.check_transaction_context(height)` (BIP 34 coinbase height,
+//!   contextual version, expiry, locktime finality), and
+//!   `verifier.verify_bound_serial(bound, height)` on every transaction
+//!   with `tx.has_shielded()` (including historical PHGR), with no nested
+//!   proof worker fanout.
+//! - A `block::OwnedBlock` body passed that same `block::decode` at its only
+//!   constructor. `prepare_owned` charges its exact `raw()` length, opens it
+//!   through `OwnedBlock::view` (the retained exact parsed table, or a full
+//!   re-decode of the same immutable bytes), then runs the identical
+//!   height-bound contextual and shielded checks. No earlier contextual or
+//!   cryptographic result is reused, whatever metadata was retained.
+//! - One private batch type carries all three payload shapes, so the pre-job
+//!   bounds, range splitting, per-block checks and helper counting exist once.
+//! - Parallel preparation uses `std::thread::join` at binary split depth <= 2
+//!   (at most 4 total threads), fallible allocations, ordered outputs, and
+//!   deterministic first-in-block-order error reporting identical to
+//!   `prepare_serial`.
+//! - `prepare_balanced`, `prepare_slices_balanced` and `prepare_owned_balanced`
+//!   are opt-in equivalents of `prepare`, `prepare_slices` and `prepare_owned`
+//!   with the same pre-job bounds, checks, ordered views and first error.
+//!   They open and context-check every block once on the same block split,
+//!   then schedule each shielded transaction as its own unit over at most
+//!   four contiguous non-empty jobs of similar public work, as `fluxd-rust`
+//!   `verify_shielded_block` (`crates/node/src/main.rs:10397`) runs one task
+//!   per shielded transaction. Each unit is exactly one
+//!   `verify_bound_serial` call, PHGR included. The staging helpers are
+//!   joined before the first verification helper starts, so at most four
+//!   threads run at any time. The default entry points are unchanged.
+//!
+//! - `prepare_download` and `prepare_replay` may use a separate
+//!   160-block, 16 MiB limit for groups larger than 32. Their pre-job
+//!   height bounds, thread count, checks and error order are identical.
+//! - `prepare_replay` additionally verifies each historical Equihash
+//!   solution on the staging workers. The sealed result stays on its
+//!   original block view and remains subject to all ordered header checks.
+//!
+//! - The ordered writer can use `Pipeline` to consume the same checks one
+//!   block at a time, with up to seven helpers according to CPU affinity.
+//!
+//! Explicit scope limits (holding `Authorized<'a>` NEVER confers full block
+//! validity, chain admission, or publication):
+//! - Does NOT certify PoW (target, retarget, chainwork) or PoN
+//!   (eligibility, signatures, slots).
+//! - Does NOT certify parent linkage, timestamps, UTXOs, transparent scripts,
+//!   sighashes, commitment trees, anchors, nullifier uniqueness, value pools,
+//!   FluxNode signatures or registry state, or coinbase rewards/payouts.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use block::{Block, OwnedBlock};
+use nodeauth::PrecheckedFluxnode;
+use outcome::Error;
+use shieldedverify::Verifier;
+
+mod pipeline;
+pub use pipeline::Pipeline;
+
+/// Maximum blocks accepted in one pre-authorization batch.
+pub const MAX_BLOCKS: usize = 32;
+
+/// Bounded window of small bodies, within half the normal byte
+/// budget. Only available for immutable downloads and archive replay.
+pub const MAX_SMALL_BLOCKS: usize = 512;
+pub const MAX_SMALL_BYTES: usize = 16_777_216;
+
+/// Maximum aggregate raw block bytes accepted across one batch (32 MiB).
+pub const MAX_BYTES: usize = 33_554_432;
+
+const MAX_U32: u32 = 4_294_967_295;
+const PARALLEL_THRESHOLD: usize = 2;
+const MAX_SPLIT_DEPTH: u8 = 2;
+const MAX_TOTAL_THREADS: usize = 4;
+
+/// Opaque, move-only record proving one borrowed block body passed block-local
+/// decoding, transaction contextual checks, and strict serial shielded
+/// verification at `height`.
+///
+/// No public constructor or unchecked construction path exists. Does not
+/// certify PoW, PoN, parents, UTXOs, scripts, commitment trees, nullifiers,
+/// rewards, or publication.
+#[derive(Drop)]
+pub struct Authorized<'a> {
+    view: Block<'a>,
+    height: u32,
+    fluxnode_prechecks: Vec<(usize, PrecheckedFluxnode)>,
+    ghost positive_height: { 0 < height },
+}
+
+impl<'a> Authorized<'a> {
+    /// Borrow the decoded block view backed by the exact input bytes.
+    #[inline]
+    #[total]
+    pub fn view(&self) -> &Block<'a> {
+        &self.view
+    }
+
+    /// Return the checked non-zero height bound to this block view.
+    #[inline]
+    #[total]
+    pub fn height(&self) -> u32
+        ensures { (result ≡ self.now.height) × (0 < result) }
+    {
+        self.height
+    }
+
+    /// Return body-local pre-recovered FluxNode compact-signature witnesses ordered by
+    /// transaction index within `view`. Empty pre-Kamata or when no FluxNode tx recovered.
+    #[inline]
+    #[total]
+    pub fn fluxnode_prechecks(&self) -> &[(usize, PrecheckedFluxnode)] {
+        self.fluxnode_prechecks.as_slice()
+    }
+}
+
+/// Pre-recover body-local FluxNode START/CONFIRM compact ECDSA signatures for `view`
+/// on a worker thread. Never fails consensus on malformed signatures (omits them so
+/// ordered connection reproduces exact error classification and ordering).
+fn precheck_block_fluxnodes(
+    view: &Block<'_>,
+    height: u32,
+) -> Result<Vec<(usize, PrecheckedFluxnode)>, Error> {
+    if height < nodeauth::KAMATA_HEIGHT {
+        return Ok(Vec::new());
+    }
+    let raw = view.raw();
+    let mut out: Vec<(usize, PrecheckedFluxnode)> = Vec::new();
+    for (tx_index, tx) in view.transactions().iter().enumerate() {
+        if tx.is_fluxnode() {
+            if let Some(pre) = nodeauth::precheck_fluxnode_tx(raw, tx, height) {
+                if out.try_push((tx_index, pre)).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+struct BatchOutcome<'a> {
+    result: Result<Vec<Authorized<'a>>, Error>,
+    spawned: usize,
+}
+
+// ---- Pure proved batch bounds, split depth, and error ordering helpers
+
+#[inline]
+#[total]
+fn add_batch_bytes(total: usize, next_len: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.add_batch_bytes total next_len }
+    ensures bounded {
+        elim result [
+            | Ok next ↦ (next ≡ total + next_len) × (next ≤ specs.max_bytes)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if total > MAX_BYTES {
+        return Err(Error::Limit);
+    }
+    if next_len > MAX_BYTES - total {
+        return Err(Error::Limit);
+    }
+    Ok(total + next_len)
+}
+
+#[total]
+fn check_group_bounds(
+    small: bool,
+    first_height: u32,
+    count: usize,
+    total_bytes: usize,
+) -> Result<u32, Error>
+    ensures exact { result ≡ specs.check_group_bounds small first_height count total_bytes }
+    ensures accepted {
+        elim result [
+            | Ok end_height ↦
+                (0 < first_height)
+                × (1 ≤ count)
+                × (count ≤ specs.count_limit small)
+                × (total_bytes ≤ specs.byte_limit small)
+                × (end_height ≡ first_height + (count - 1))
+                × (end_height ≤ specs.max_u32)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let max_count = if small { MAX_SMALL_BLOCKS } else { MAX_BLOCKS };
+    let max_bytes = if small { MAX_SMALL_BYTES } else { MAX_BYTES };
+    if count == 0 || count > max_count {
+        return Err(Error::Limit);
+    }
+    if first_height == 0 {
+        return Err(Error::Unsupported);
+    }
+    let last_offset = (count - 1) as u32;
+    let room = MAX_U32 - first_height;
+    if last_offset > room {
+        return Err(Error::Unsupported);
+    }
+    if total_bytes > max_bytes {
+        return Err(Error::Limit);
+    }
+    Ok(first_height + last_offset)
+}
+
+#[total]
+fn check_batch_bounds(
+    first_height: u32,
+    count: usize,
+    total_bytes: usize,
+) -> Result<u32, Error>
+    ensures exact { result ≡ specs.check_batch_bounds first_height count total_bytes }
+    ensures accepted {
+        elim result [
+            | Ok end_height ↦
+                (0 < first_height)
+                × (1 ≤ count)
+                × (count ≤ specs.max_blocks)
+                × (total_bytes ≤ specs.max_bytes)
+                × (end_height ≡ first_height + (count - 1))
+                × (end_height ≤ specs.max_u32)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    check_group_bounds(false, first_height, count, total_bytes)
+}
+
+#[inline]
+#[total]
+fn effective_split_depth(requested: u8) -> u8
+    ensures {
+        (result ≡ specs.effective_split_depth requested)
+        × (result ≤ specs.max_split_depth)
+    }
+{
+    if requested > MAX_SPLIT_DEPTH {
+        MAX_SPLIT_DEPTH
+    } else {
+        requested
+    }
+}
+
+#[inline]
+#[total]
+fn can_split(len: usize, depth: u8) -> bool
+    ensures { result ≡ specs.can_split len depth }
+{
+    depth > 0 && len >= PARALLEL_THRESHOLD
+}
+
+#[inline]
+#[total]
+fn split_mid(len: usize) -> Option<usize>
+    ensures {
+        elim result [
+            | Some mid ↦ (0 < mid) × (mid < len) × (mid ≡ specs.split_mid len)
+            | None ↦ len ≤ 1
+        ]
+    }
+{
+    if len <= 1 {
+        return None;
+    }
+    Some(len / 2)
+}
+
+#[inline]
+#[total]
+fn max_total_threads_for_depth(depth: u8) -> usize
+    ensures {
+        (result ≡ specs.max_total_threads depth)
+        × (1 ≤ result)
+        × (result ≤ specs.max_total_threads_cap)
+    }
+{
+    let capped = effective_split_depth(depth);
+    if capped == 0 {
+        return 1;
+    }
+    if capped == 1 {
+        return 2;
+    }
+    MAX_TOTAL_THREADS
+}
+
+#[inline]
+#[total]
+fn combine_ordered_status(left: Result<(), Error>, right: Result<(), Error>) -> Result<(), Error>
+    ensures { result ≡ specs.combine_ordered left right }
+{
+    match left {
+        Err(err) => Err(err),
+        Ok(()) => right,
+    }
+}
+
+// ---- One borrowed batch type behind every public entry point
+
+/// Private borrowed batch of block bodies shared by every public entry point.
+/// The pre-job bounds, range splitting, per-block authorization and helper
+/// counting below are written once against this type.
+///
+/// `'a` is the lifetime of the payload bytes and of every returned view. `'s`
+/// only lends the caller's index of those payloads to the workers.
+#[derive(Clone, Copy)]
+enum Bodies<'s, 'a> {
+    /// Exact wire bytes in caller vectors. Every job runs a full decode.
+    Vectors(&'a [Vec<u8>]),
+    /// Exact wire bytes in borrowed slices. Every job runs a full decode.
+    Slices(&'s [&'a [u8]]),
+    /// A contiguous archive group with no previously checked graph headers.
+    Replay(&'s [&'a [u8]]),
+    /// Immutable owned blocks admitted once by `block::OwnedBlock::decode`.
+    /// Every job opens the retained exact parsed table or re-decodes in full.
+    Owned(&'s [&'a OwnedBlock]),
+    /// Same as `Owned`, plus worker-side Equihash solution verification for
+    /// PoW blocks delivered via compact header hints without cached PoW checks.
+    OwnedWithPow(&'s [&'a OwnedBlock]),
+}
+
+impl<'s, 'a> Bodies<'s, 'a> {
+    /// Number of block bodies in this batch or sub-range.
+    fn count(self) -> usize {
+        match self {
+            Bodies::Vectors(bodies) => bodies.len(),
+            Bodies::Slices(bodies) | Bodies::Replay(bodies) => bodies.len(),
+            Bodies::Owned(bodies) | Bodies::OwnedWithPow(bodies) => bodies.len(),
+        }
+    }
+
+    /// Exact serialized wire length of the body at `index`. An owned block
+    /// reports its immutable `raw()` length and never its retained metadata.
+    fn wire_len(self, index: usize) -> Option<usize> {
+        match self {
+            Bodies::Vectors(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return None;
+                };
+                Some(body.len())
+            }
+            Bodies::Slices(bodies) | Bodies::Replay(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return None;
+                };
+                let raw: &'a [u8] = *body;
+                Some(raw.len())
+            }
+            Bodies::Owned(bodies) | Bodies::OwnedWithPow(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return None;
+                };
+                let owned: &'a OwnedBlock = *body;
+                Some(owned.raw().len())
+            }
+        }
+    }
+
+    /// Split into the first `mid` bodies and the rest, copying no payload.
+    fn split_at_checked(self, mid: usize) -> Option<(Bodies<'s, 'a>, Bodies<'s, 'a>)> {
+        match self {
+            Bodies::Vectors(bodies) => {
+                let Some((left, right)) = bodies.split_at_checked(mid) else {
+                    return None;
+                };
+                Some((Bodies::Vectors(left), Bodies::Vectors(right)))
+            }
+            Bodies::Slices(bodies) | Bodies::Replay(bodies) => {
+                let Some((left, right)) = bodies.split_at_checked(mid) else {
+                    return None;
+                };
+                if matches!(self, Bodies::Replay(_)) {
+                    Some((Bodies::Replay(left), Bodies::Replay(right)))
+                } else {
+                    Some((Bodies::Slices(left), Bodies::Slices(right)))
+                }
+            }
+            Bodies::Owned(bodies) | Bodies::OwnedWithPow(bodies) => {
+                let Some((left, right)) = bodies.split_at_checked(mid) else {
+                    return None;
+                };
+                if matches!(self, Bodies::OwnedWithPow(_)) {
+                    Some((Bodies::OwnedWithPow(left), Bodies::OwnedWithPow(right)))
+                } else {
+                    Some((Bodies::Owned(left), Bodies::Owned(right)))
+                }
+            }
+        }
+    }
+
+    fn stage(self, index: usize, height: u32) -> Result<Block<'a>, Error> {
+        let view = self.open(index)?.with_transaction_context(height)?;
+        if matches!(self, Bodies::Replay(_) | Bodies::OwnedWithPow(_)) {
+            view.with_replay_solution(height)
+        } else {
+            Ok(view)
+        }
+    }
+
+    /// Open the block-local view of the body at `index`, with no height
+    /// context attached. Wire bytes run `block::decode` in full. An owned
+    /// block lends the exact table retained from that same decode, or decodes
+    /// its immutable bytes again when no metadata was retained.
+    fn open(self, index: usize) -> Result<Block<'a>, Error> {
+        match self {
+            Bodies::Vectors(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return Err(Error::Corrupt);
+                };
+                block::decode(body.as_slice())
+            }
+            Bodies::Slices(bodies) | Bodies::Replay(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return Err(Error::Corrupt);
+                };
+                let raw: &'a [u8] = *body;
+                block::decode(raw)
+            }
+            Bodies::Owned(bodies) | Bodies::OwnedWithPow(bodies) => {
+                let Some(body) = bodies.get(index) else {
+                    return Err(Error::Corrupt);
+                };
+                let owned: &'a OwnedBlock = *body;
+                owned.view()
+            }
+        }
+    }
+}
+
+// ---- Pre-job batch checks, per-block authorization, and bounded parallel join
+
+fn sum_wire_bytes<'s, 'a>(bodies: Bodies<'s, 'a>) -> Result<usize, Error> {
+    let mut total: usize = 0;
+    for index in 0usize..bodies.count() {
+        let Some(next_len) = bodies.wire_len(index) else {
+            return Err(Error::Corrupt);
+        };
+        total = add_batch_bytes(total, next_len)?;
+    }
+    Ok(total)
+}
+
+fn check_bodies<'s, 'a>(first_height: u32, bodies: Bodies<'s, 'a>) -> Result<u32, Error> {
+    let count = bodies.count();
+    let _ = check_batch_bounds(first_height, count, 0)?;
+    let total_bytes = sum_wire_bytes(bodies)?;
+    check_batch_bounds(first_height, count, total_bytes)
+}
+
+fn authorize_one<'s, 'a>(
+    verifier: &Verifier,
+    bodies: Bodies<'s, 'a>,
+    body_index: usize,
+    height: u32,
+) -> Result<Authorized<'a>, Error> {
+    if height == 0 {
+        return Err(Error::Unsupported);
+    }
+    let view = bodies.stage(body_index, height)?;
+    let mut shielded_count: usize = 0;
+    let mut first_index: usize = 0;
+    for (index, tx) in view.transactions().iter().enumerate() {
+        if tx.has_shielded() {
+            if shielded_count == 0 {
+                first_index = index;
+            }
+            shielded_count = shielded_count.saturating_add(1);
+        }
+    }
+    if shielded_count == 1 {
+        let bound = view.bound_transaction(first_index).ok_or(Error::Corrupt)?;
+        verifier.verify_bound_serial(bound, height)?;
+    } else if shielded_count > 1 {
+        let mut bounds: Vec<(block::BoundTx<'_>, u32)> = Vec::new();
+        if bounds.try_reserve_exact(shielded_count).is_err() {
+            return Err(Error::Temporary);
+        }
+        for (index, tx) in view.transactions().iter().enumerate() {
+            if tx.has_shielded() {
+                let bound = view.bound_transaction(index).ok_or(Error::Corrupt)?;
+                if bounds.try_push((bound, height)).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        verifier.verify_bounds_batch_serial(bounds.as_slice())?;
+    }
+    let fluxnode_prechecks = precheck_block_fluxnodes(&view, height)?;
+    Ok(Authorized { view, height, fluxnode_prechecks })
+}
+
+fn authorize_serial<'s, 'a>(
+    verifier: &Verifier,
+    bodies: Bodies<'s, 'a>,
+    first_height: u32,
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let count = bodies.count();
+    let mut out: Vec<Authorized<'a>> = Vec::new();
+    if out.try_reserve_exact(count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for idx in 0usize..count {
+        let Ok(offset) = u32::try_from(idx) else {
+            return Err(Error::Limit);
+        };
+        let Some(height) = first_height.checked_add(offset) else {
+            return Err(Error::Unsupported);
+        };
+        let item = authorize_one(verifier, bodies, idx, height)?;
+        if out.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(out)
+}
+
+fn merge_ordered<'a>(
+    left: Result<Vec<Authorized<'a>>, Error>,
+    right: Result<Vec<Authorized<'a>>, Error>,
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let mut left_items = match left {
+        Ok(items) => items,
+        Err(err) => return Err(err),
+    };
+    let right_items = match right {
+        Ok(items) => items,
+        Err(err) => return Err(err),
+    };
+    if left_items.try_reserve_exact(right_items.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for item in right_items {
+        if left_items.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(left_items)
+}
+
+fn authorize_range<'s, 'a>(
+    verifier: &Verifier,
+    bodies: Bodies<'s, 'a>,
+    first_height: u32,
+    depth: u8,
+) -> BatchOutcome<'a> {
+    let capped = effective_split_depth(depth);
+    let count = bodies.count();
+    if !can_split(count, capped) {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    }
+    let Some(next_depth) = capped.checked_sub(1) else {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    };
+    let Some(mid) = split_mid(count) else {
+        return BatchOutcome {
+            result: authorize_serial(verifier, bodies, first_height),
+            spawned: 0,
+        };
+    };
+    let Ok(mid_u32) = u32::try_from(mid) else {
+        return BatchOutcome {
+            result: Err(Error::Limit),
+            spawned: 0,
+        };
+    };
+    let Some(right_height) = first_height.checked_add(mid_u32) else {
+        return BatchOutcome {
+            result: Err(Error::Unsupported),
+            spawned: 0,
+        };
+    };
+    let Some((left_bodies, right_bodies)) = bodies.split_at_checked(mid) else {
+        return BatchOutcome {
+            result: Err(Error::Corrupt),
+            spawned: 0,
+        };
+    };
+    let (left_out, right_out) = std::thread::join(
+        || authorize_range(verifier, left_bodies, first_height, next_depth),
+        || authorize_range(verifier, right_bodies, right_height, next_depth),
+    );
+    let BatchOutcome {
+        result: left_res,
+        spawned: left_spawned,
+    } = left_out;
+    let BatchOutcome {
+        result: right_res,
+        spawned: right_spawned,
+    } = right_out;
+    let spawned = 1usize
+        .saturating_add(left_spawned)
+        .saturating_add(right_spawned);
+    BatchOutcome {
+        result: merge_ordered(left_res, right_res),
+        spawned,
+    }
+}
+
+/// Shared core of every public entry point. Count, height range and aggregate
+/// wire bytes are all checked before the first job, and a rejected batch
+/// spawns no helper.
+fn prepare_bodies<'s, 'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: Bodies<'s, 'a>,
+    depth: u8,
+) -> BatchOutcome<'a> {
+    if let Err(err) = check_bodies(first_height, bodies) {
+        return BatchOutcome {
+            result: Err(err),
+            spawned: 0,
+        };
+    }
+    authorize_range(verifier, bodies, first_height, depth)
+}
+
+fn prepare_with_depth<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    depth: u8,
+) -> BatchOutcome<'a> {
+    let batch: Bodies<'a, 'a> = Bodies::Vectors(bodies);
+    prepare_bodies(verifier, first_height, batch, depth)
+}
+
+/// Authorize a set of immutable queue entries without copying block payloads.
+/// Each returned view borrows the original bytes, independent of the index.
+pub fn prepare_slices<'a>(
+    verifier: &Verifier, first_height: u32, bodies: &[&'a [u8]],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_bodies(verifier, first_height, Bodies::Slices(bodies), MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Authorize a bounded window of immutable owned blocks without copying or
+/// moving any payload, using the same bounds, bounded binary-split
+/// parallelism (up to 4 total threads), ordering and error priority as
+/// `prepare_slices`.
+///
+/// Each block is charged its exact `OwnedBlock::raw()` length against
+/// `MAX_BYTES` before any job starts. Retained metadata is never charged
+/// against either bound. Each job opens `OwnedBlock::view`, which lends the
+/// exact parsed table retained at admission or re-decodes the same immutable
+/// bytes in full, then checks transaction context and every shielded proof
+/// and signature at the exact height. Retention changes only how the view is
+/// obtained. It never skips a contextual or cryptographic check, and a view
+/// error is returned unchanged.
+///
+/// Each returned `Authorized<'a>` borrows its `OwnedBlock` for `'a`,
+/// independent of the index slice. Does not certify PoW, PoN, parents, UTXOs,
+/// scripts, commitment trees, nullifiers, rewards, or publication.
+pub fn prepare_owned<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &[&'a OwnedBlock],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_bodies(verifier, first_height, Bodies::Owned(bodies), MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Authorize a bounded slice of already available block bodies using bounded
+/// binary-split parallelism (`std::thread::join` at depth <= 2, up to 4 total
+/// threads) with strictly serial per-transaction shielded verification.
+///
+/// Rejects empty slices, block count over `MAX_BLOCKS`, aggregate bytes over
+/// `MAX_BYTES` (or addition overflow), `first_height == 0`, and end-height
+/// overflow before spawning any job. Returns ordered `Authorized<'a>` views
+/// borrowing the exact input slices, or the deterministic first-in-block-order
+/// error. Does not certify PoW, PoN, parents, UTXOs, scripts, commitment
+/// trees, nullifiers, rewards, or publication.
+pub fn prepare<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_with_depth(verifier, first_height, bodies, MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Strictly single-threaded equivalent of `prepare` (spawns zero helper
+/// threads), enforcing identical bounds, checks, ordering, and error priority
+/// for differential verification and constrained execution.
+pub fn prepare_serial<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BatchOutcome { result, spawned: _ } =
+        prepare_with_depth(verifier, first_height, bodies, 0);
+    result
+}
+
+// ---- Opt-in load-balanced authorization
+//
+// The default path gives each thread a fixed run of blocks, so a cluster of
+// shielded transactions is verified by the one thread that owns those blocks
+// while the others finish early. This path stages every block once, turns
+// each shielded transaction of the staged blocks into one unit of public
+// work, and cuts the ordered units into at most four contiguous non-empty
+// jobs of similar work. Staging and verification never overlap, so the four
+// threads of the default path are the most that ever run.
+
+/// One block that passed decoding and the transaction context checks at
+/// `height`, with its shielded transactions still unverified.
+///
+/// Private to the balanced path and never returned. It is not an
+/// `Authorized`. Only `seal_one` derives one from it, and only after every
+/// block of the batch staged and every scheduled verification passed.
+#[derive(Drop)]
+struct Staged<'a> {
+    view: Block<'a>,
+    height: u32,
+    fluxnode_prechecks: Vec<(usize, PrecheckedFluxnode)>,
+}
+
+/// Views of the longest block prefix that staged, in order, with the status
+/// of the first block after it. `Ok(())` means the whole range staged.
+#[derive(Drop)]
+struct StageOutcome<'a> {
+    staged: Vec<Staged<'a>>,
+    status: Result<(), Error>,
+    spawned: usize,
+}
+
+/// One shielded transaction awaiting its `Verifier::verify_bound_serial`
+/// call: the staged block, the transaction in it, and its public work count.
+/// Units are kept in block then transaction order.
+#[derive(Clone, Copy)]
+struct TxWork {
+    block: usize,
+    tx: usize,
+    work: usize,
+}
+
+/// First error of a run of units in unit order, the units that passed, and
+/// the helper threads used.
+#[derive(Clone, Copy)]
+struct WorkOutcome {
+    status: Result<(), Error>,
+    checked: usize,
+    spawned: usize,
+}
+
+#[derive(Drop)]
+struct BalancedOutcome<'a> {
+    result: Result<Vec<Authorized<'a>>, Error>,
+    stage_helpers: usize,
+    verify_helpers: usize,
+}
+
+// ---- Pure proved work count, cut and phase ordering rules
+
+/// Public work count of one shielded transaction: one share for its binding
+/// and authorization checks plus one per Spend, Output and JoinSplit proof.
+/// It only steers where the jobs are cut and never decides what is verified.
+#[inline]
+#[total]
+fn unit_work(spends: usize, outputs: usize, joinsplits: usize) -> usize
+    ensures { (1 ≤ result) × (result ≤ 1 + spends + outputs + joinsplits) }
+{
+    1usize
+        .saturating_add(spends)
+        .saturating_add(outputs)
+        .saturating_add(joinsplits)
+}
+
+/// Work of the heavier side when `left` of `total` work is cut to the left.
+#[inline]
+#[total]
+fn bottleneck(left: usize, total: usize) -> usize
+    ensures { result ≡ specs.bottleneck left total }
+{
+    let right = total.saturating_sub(left);
+    if left > right {
+        left
+    } else {
+        right
+    }
+}
+
+/// Keep a proposed cut strictly inside `len` ordered units, so that both
+/// sides of every split hold at least one unit and no job is ever empty.
+#[inline]
+#[total]
+fn clamp_mid(mid: usize, len: usize) -> Option<usize>
+    ensures {
+        elim result [
+            | Some cut ↦ (0 < cut) × (cut < len) × (cut ≡ specs.clamp_mid mid len)
+            | None ↦ len ≤ 1
+        ]
+    }
+{
+    if len <= 1 {
+        return None;
+    }
+    if mid == 0 {
+        return Some(1);
+    }
+    if mid >= len {
+        return Some(len - 1);
+    }
+    Some(mid)
+}
+
+/// Order the two phases of the balanced path. Only blocks before the first
+/// block that failed to stage are ever verified, so a verifier error always
+/// precedes that staging error in block order and is reported first.
+#[inline]
+#[total]
+fn settle_balanced(verified: Result<(), Error>, staged: Result<(), Error>) -> Result<(), Error>
+    ensures { result ≡ specs.settle_balanced verified staged }
+{
+    combine_ordered_status(verified, staged)
+}
+
+// ---- Balanced contiguous cut over ordered work units
+
+fn total_work(units: &[TxWork]) -> usize {
+    let mut total: usize = 0;
+    for unit in units.iter() {
+        total = total.saturating_add(unit.work);
+    }
+    total
+}
+
+/// Number of leading units kept left of the cut. Units are taken in order
+/// while moving the cut past the next one does not raise the heavier side.
+fn left_share(units: &[TxWork]) -> usize {
+    let total = total_work(units);
+    let mut taken: usize = 0;
+    let mut left: usize = 0;
+    for unit in units.iter() {
+        let next = left.saturating_add(unit.work);
+        if bottleneck(next, total) > bottleneck(left, total) {
+            break;
+        }
+        left = next;
+        taken = taken.saturating_add(1);
+    }
+    taken
+}
+
+/// Cut that best balances the work of the two sides, always strictly inside.
+fn balanced_mid(units: &[TxWork]) -> Option<usize> {
+    clamp_mid(left_share(units), units.len())
+}
+
+/// Both non-empty sides of `units` at the balanced cut with the split depth
+/// left for each, or `None` when these units run as one serial job.
+fn split_work<'u>(
+    units: &'u [TxWork],
+    depth: u8,
+) -> Option<(&'u [TxWork], &'u [TxWork], u8)> {
+    let capped = effective_split_depth(depth);
+    if !can_split(units.len(), capped) {
+        return None;
+    }
+    let next_depth = capped.checked_sub(1)?;
+    let mid = balanced_mid(units)?;
+    let (left, right) = units.split_at_checked(mid)?;
+    Some((left, right, next_depth))
+}
+
+// ---- Staging: open and context-check every block once, in order
+
+fn stage_one<'s, 'a>(
+    bodies: Bodies<'s, 'a>,
+    body_index: usize,
+    height: u32,
+) -> Result<Staged<'a>, Error> {
+    if height == 0 {
+        return Err(Error::Unsupported);
+    }
+    let view = bodies.stage(body_index, height)?;
+    let fluxnode_prechecks = precheck_block_fluxnodes(&view, height)?;
+    Ok(Staged { view, height, fluxnode_prechecks })
+}
+
+/// Stage every body in order into `staged`, stopping at the first failure.
+fn stage_into<'s, 'a>(
+    bodies: Bodies<'s, 'a>,
+    first_height: u32,
+    staged: &mut Vec<Staged<'a>>,
+) -> Result<(), Error> {
+    let count = bodies.count();
+    if staged.try_reserve_exact(count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for idx in 0usize..count {
+        let Ok(offset) = u32::try_from(idx) else {
+            return Err(Error::Limit);
+        };
+        let Some(height) = first_height.checked_add(offset) else {
+            return Err(Error::Unsupported);
+        };
+        let item = stage_one(bodies, idx, height)?;
+        if staged.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(())
+}
+
+fn stage_serial<'s, 'a>(bodies: Bodies<'s, 'a>, first_height: u32) -> StageOutcome<'a> {
+    let mut staged: Vec<Staged<'a>> = Vec::new();
+    let status = stage_into(bodies, first_height, &mut staged);
+    StageOutcome {
+        staged,
+        status,
+        spawned: 0,
+    }
+}
+
+/// The two halves of the default block split with the height of the right
+/// half and the depth left for each, or `None` when the range stages serially.
+fn split_bodies<'s, 'a>(
+    bodies: Bodies<'s, 'a>,
+    first_height: u32,
+    depth: u8,
+) -> Option<(Bodies<'s, 'a>, Bodies<'s, 'a>, u32, u8)> {
+    let capped = effective_split_depth(depth);
+    let count = bodies.count();
+    if !can_split(count, capped) {
+        return None;
+    }
+    let next_depth = capped.checked_sub(1)?;
+    let mid = split_mid(count)?;
+    let Ok(mid_u32) = u32::try_from(mid) else {
+        return None;
+    };
+    let right_height = first_height.checked_add(mid_u32)?;
+    let (left, right) = bodies.split_at_checked(mid)?;
+    Some((left, right, right_height, next_depth))
+}
+
+/// Append `more` to `staged` in block order.
+fn append_staged<'a>(
+    staged: &mut Vec<Staged<'a>>,
+    more: Vec<Staged<'a>>,
+) -> Result<(), Error> {
+    if staged.try_reserve_exact(more.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for item in more {
+        if staged.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(())
+}
+
+/// Join two adjacent staged ranges in block order. Views after the first
+/// failed block are never used, so a failure on the left drops the right.
+fn merge_staged<'a>(left: StageOutcome<'a>, right: StageOutcome<'a>) -> StageOutcome<'a> {
+    let StageOutcome {
+        staged: left_staged,
+        status: left_status,
+        spawned: left_spawned,
+    } = left;
+    let StageOutcome {
+        staged: right_staged,
+        status: right_status,
+        spawned: right_spawned,
+    } = right;
+    let spawned = 1usize
+        .saturating_add(left_spawned)
+        .saturating_add(right_spawned);
+    let mut staged = left_staged;
+    let status = match left_status {
+        Err(err) => Err(err),
+        Ok(()) => {
+            let appended = append_staged(&mut staged, right_staged);
+            combine_ordered_status(appended, right_status)
+        }
+    };
+    StageOutcome {
+        staged,
+        status,
+        spawned,
+    }
+}
+
+fn stage_range<'s, 'a>(
+    bodies: Bodies<'s, 'a>,
+    first_height: u32,
+    depth: u8,
+) -> StageOutcome<'a> {
+    let Some((left, right, right_height, next_depth)) =
+        split_bodies(bodies, first_height, depth)
+    else {
+        return stage_serial(bodies, first_height);
+    };
+    let (left_out, right_out) = std::thread::join(
+        || stage_range(left, first_height, next_depth),
+        || stage_range(right, right_height, next_depth),
+    );
+    merge_staged(left_out, right_out)
+}
+
+// ---- Verification: one serial verifier call per shielded transaction
+
+/// Every shielded transaction of the staged blocks, in block then
+/// transaction order.
+fn collect_work<'a>(staged: &[Staged<'a>]) -> Result<Vec<TxWork>, Error> {
+    let mut units: Vec<TxWork> = Vec::new();
+    for (block, item) in staged.iter().enumerate() {
+        for (tx, entry) in item.view.transactions().iter().enumerate() {
+            if entry.has_shielded() {
+                let work = unit_work(
+                    entry.shielded.spends.count,
+                    entry.shielded.outputs.count,
+                    entry.shielded.joinsplits.count,
+                );
+                if units.try_push(TxWork { block, tx, work }).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(units)
+}
+
+/// The same bound view and strict serial verifier call as the default path,
+/// at the exact height this block was staged for.
+fn verify_unit<'a>(
+    verifier: &Verifier,
+    staged: &[Staged<'a>],
+    unit: &TxWork,
+) -> Result<(), Error> {
+    let item = staged.get(unit.block).ok_or(Error::Corrupt)?;
+    let bound = item.view.bound_transaction(unit.tx).ok_or(Error::Corrupt)?;
+    verifier.verify_bound_serial(bound, item.height)
+}
+
+fn verify_work_serial<'a>(
+    verifier: &Verifier,
+    staged: &[Staged<'a>],
+    units: &[TxWork],
+) -> WorkOutcome {
+    if units.is_empty() {
+        return WorkOutcome {
+            status: Ok(()),
+            checked: 0,
+            spawned: 0,
+        };
+    }
+    if units.len() == 1 {
+        let status = verify_unit(verifier, staged, &units[0]);
+        let checked = if status.is_ok() { 1 } else { 0 };
+        return WorkOutcome {
+            status,
+            checked,
+            spawned: 0,
+        };
+    }
+    let mut bounds: Vec<(block::BoundTx<'_>, u32)> = Vec::new();
+    if bounds.try_reserve_exact(units.len()).is_err() {
+        return WorkOutcome {
+            status: Err(Error::Temporary),
+            checked: 0,
+            spawned: 0,
+        };
+    }
+    for unit in units.iter() {
+        let Some(item) = staged.get(unit.block) else {
+            return WorkOutcome {
+                status: Err(Error::Corrupt),
+                checked: 0,
+                spawned: 0,
+            };
+        };
+        let Some(bound) = item.view.bound_transaction(unit.tx) else {
+            return WorkOutcome {
+                status: Err(Error::Corrupt),
+                checked: 0,
+                spawned: 0,
+            };
+        };
+        if bounds.try_push((bound, item.height)).is_err() {
+            return WorkOutcome {
+                status: Err(Error::Temporary),
+                checked: 0,
+                spawned: 0,
+            };
+        }
+    }
+    match verifier.verify_bounds_batch_serial(bounds.as_slice()) {
+        Ok(()) => WorkOutcome {
+            status: Ok(()),
+            checked: units.len(),
+            spawned: 0,
+        },
+        Err(err) => WorkOutcome {
+            status: Err(err),
+            checked: 0,
+            spawned: 0,
+        },
+    }
+}
+
+fn verify_work<'a>(
+    verifier: &Verifier,
+    staged: &[Staged<'a>],
+    units: &[TxWork],
+    depth: u8,
+) -> WorkOutcome {
+    let Some((left, right, next_depth)) = split_work(units, depth) else {
+        return verify_work_serial(verifier, staged, units);
+    };
+    let (left_out, right_out) = std::thread::join(
+        || verify_work(verifier, staged, left, next_depth),
+        || verify_work(verifier, staged, right, next_depth),
+    );
+    WorkOutcome {
+        status: combine_ordered_status(left_out.status, right_out.status),
+        checked: left_out.checked.saturating_add(right_out.checked),
+        spawned: 1usize
+            .saturating_add(left_out.spawned)
+            .saturating_add(right_out.spawned),
+    }
+}
+
+/// Verify every shielded transaction of the staged blocks exactly once and
+/// report the first error in block then transaction order. A clean status
+/// that does not account for every scheduled unit is refused.
+fn verify_staged<'a>(verifier: &Verifier, staged: &[Staged<'a>], depth: u8) -> WorkOutcome {
+    let units = match collect_work(staged) {
+        Ok(units) => units,
+        Err(err) => {
+            return WorkOutcome {
+                status: Err(err),
+                checked: 0,
+                spawned: 0,
+            };
+        }
+    };
+    let out = verify_work(verifier, staged, units.as_slice(), depth);
+    if out.status.is_ok() && out.checked != units.len() {
+        return WorkOutcome {
+            status: Err(Error::Corrupt),
+            checked: out.checked,
+            spawned: out.spawned,
+        };
+    }
+    out
+}
+
+// ---- Sealing: the only place the balanced path constructs `Authorized`
+
+fn seal_one<'a>(item: Staged<'a>) -> Result<Authorized<'a>, Error> {
+    let Staged { view, height, fluxnode_prechecks } = item;
+    if height == 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(Authorized { view, height, fluxnode_prechecks })
+}
+
+/// Turn a completely staged and verified batch of `count` blocks into its
+/// ordered `Authorized` views. A short batch is refused.
+fn seal<'a>(staged: Vec<Staged<'a>>, count: usize) -> Result<Vec<Authorized<'a>>, Error> {
+    if staged.len() != count {
+        return Err(Error::Corrupt);
+    }
+    let mut out: Vec<Authorized<'a>> = Vec::new();
+    if out.try_reserve_exact(count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for item in staged {
+        let sealed = seal_one(item)?;
+        if out.try_push(sealed).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(out)
+}
+
+/// Shared core of the balanced entry points. The pre-job bounds are those of
+/// `prepare_bodies`, and a rejected batch spawns no helper.
+fn prepare_bodies_balanced<'s, 'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: Bodies<'s, 'a>,
+    depth: u8,
+) -> BalancedOutcome<'a> {
+    prepare_group_balanced(verifier, first_height, bodies, depth, false)
+}
+
+fn check_small_group<'s, 'a>(first_height: u32, bodies: Bodies<'s, 'a>) -> Result<u32, Error> {
+    let count = bodies.count();
+    let _ = check_group_bounds(true, first_height, count, 0)?;
+    check_group_bounds(true, first_height, count, sum_wire_bytes(bodies)?)
+}
+
+fn prepare_group_balanced<'s, 'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: Bodies<'s, 'a>,
+    depth: u8,
+    allow_small_group: bool,
+) -> BalancedOutcome<'a> {
+    let check = if allow_small_group && bodies.count() > MAX_BLOCKS {
+        check_small_group(first_height, bodies)
+    } else {
+        check_bodies(first_height, bodies)
+    };
+    if let Err(err) = check {
+        return BalancedOutcome {
+            result: Err(err),
+            stage_helpers: 0,
+            verify_helpers: 0,
+        };
+    }
+    let StageOutcome {
+        staged,
+        status: staging,
+        spawned: stage_helpers,
+    } = stage_range(bodies, first_height, depth);
+    let checks = verify_staged(verifier, staged.as_slice(), depth);
+    let result = match settle_balanced(checks.status, staging) {
+        Ok(()) => seal(staged, bodies.count()),
+        Err(err) => Err(err),
+    };
+    BalancedOutcome {
+        result,
+        stage_helpers,
+        verify_helpers: checks.spawned,
+    }
+}
+
+fn prepare_balanced_with_depth<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    depth: u8,
+) -> BalancedOutcome<'a> {
+    let batch: Bodies<'a, 'a> = Bodies::Vectors(bodies);
+    prepare_bodies_balanced(verifier, first_height, batch, depth)
+}
+
+/// Opt-in load-balanced equivalent of `prepare`, with the same bounds,
+/// checks, ordered `Authorized<'a>` views and deterministic first error in
+/// block then transaction order as `prepare_serial`.
+///
+/// Each block is decoded and context-checked once. Every transaction with
+/// `tx.has_shielded()` then gets exactly one `verify_bound_serial` call at
+/// its block height (historical PHGR included), scheduled individually over
+/// at most four contiguous non-empty jobs of similar public work. A verifier
+/// error in an earlier block is reported before a decoding or context error
+/// in a later one. Does not certify PoW, PoN, parents, UTXOs, scripts,
+/// commitment trees, nullifiers, rewards, or publication.
+pub fn prepare_balanced<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BalancedOutcome {
+        result,
+        stage_helpers: _,
+        verify_helpers: _,
+    } = prepare_balanced_with_depth(verifier, first_height, bodies, MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Opt-in load-balanced equivalent of `prepare_slices`. See
+/// `prepare_balanced`. Each returned view borrows the original bytes,
+/// independent of the index.
+pub fn prepare_slices_balanced<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &[&'a [u8]],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BalancedOutcome {
+        result,
+        stage_helpers: _,
+        verify_helpers: _,
+    } = prepare_bodies_balanced(verifier, first_height, Bodies::Slices(bodies), MAX_SPLIT_DEPTH);
+    result
+}
+
+/// Prepare a contiguous historical extension with no graph solution cache.
+/// Only the owning archive writer can validate it against the actual parent.
+/// A failure yields no authorized views. The caller can replay in order for
+/// the exact first failing receipt.
+pub fn prepare_replay<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &[&'a [u8]],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    prepare_group_balanced(verifier, first_height, Bodies::Replay(bodies), MAX_SPLIT_DEPTH, true).result
+}
+
+/// As for `prepare_owned_balanced`, with the extended count allowed only
+/// under the smaller aggregate byte cap. Only the scheduler changes.
+pub fn prepare_download<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &[&'a OwnedBlock],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    prepare_group_balanced(verifier, first_height, Bodies::Owned(bodies), MAX_SPLIT_DEPTH, true).result
+}
+
+/// Opt-in load-balanced equivalent of `prepare_owned`. See
+/// `prepare_balanced`. Each block is charged its exact `OwnedBlock::raw()`
+/// length before any job, and is opened once through `OwnedBlock::view`.
+/// Retention changes only how the view is obtained and never skips a
+/// contextual or cryptographic check.
+pub fn prepare_owned_balanced<'a>(
+    verifier: &Verifier,
+    first_height: u32,
+    bodies: &[&'a OwnedBlock],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    let BalancedOutcome {
+        result,
+        stage_helpers: _,
+        verify_helpers: _,
+    } = prepare_bodies_balanced(verifier, first_height, Bodies::Owned(bodies), MAX_SPLIT_DEPTH);
+    result
+}
+
+#[cfg(test)]
+mod tests;

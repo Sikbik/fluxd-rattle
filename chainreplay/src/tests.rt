@@ -1,0 +1,553 @@
+use super::*;
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
+use std::path::{PathBuf, RefPath};
+
+// First two strict-state.tsv rows, produced by the pinned Rust chainstate.
+// Hash and chainwork columns are displayed big-endian. Tree roots use raw bytes.
+const FIRST_TWO: &str = "height\tblockhash\tchainwork_be\tutxo_txs\tutxo_count\tutxo_amount\tutxo_commitment_v1\tsprout_amount\tsapling_amount\tsprout_root_raw\tsprout_leaves\tsapling_root_raw\tsapling_leaves\n0\t00052461a5006c2e3b74ce48992a08695607912d5604c3eb8da25749b0900444\t0000000000000000000000000000000000000000000000000000000000002000\t0\t0\t0\tf097dc35b2dea44f40f182b3379dd138a11f5f6b1bda25618b4421bf36645b9a\t0\t0\td7c612c817793191a1e68652121876d6b3bde40f4fa52bc314145ce6e5cdd259\t0\tfbc2f4300c01f0b7820d00e3347c8da4ee614674376cbc45359daa54f9b5493e\t0\n1\t0003eb875fc001da4a57de8465f68a2730c24ca086f37c6f14780ac9ee3ea3d5\t0000000000000000000000000000000000000000000000000000000000004000\t1\t1\t0\tf07833d59945c81c1c60d89ed0bfb710b51dba43fc600829b784c5d4f6ec0b71\t0\t0\td7c612c817793191a1e68652121876d6b3bde40f4fa52bc314145ce6e5cdd259\t0\tfbc2f4300c01f0b7820d00e3347c8da4ee614674376cbc45359daa54f9b5493e\t0\n";
+
+fn two_blocks() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let first = samples::first_block().unwrap();
+    for raw in [genesis::block().unwrap(), first] {
+        let len = u32::try_from(raw.len()).unwrap();
+        bytes.extend_from_copies(&len.to_le_bytes());
+        bytes.extend_from_copies(raw.as_slice());
+    }
+    bytes
+}
+
+#[test]
+fn cli_and_frame_limits() {
+    assert_eq!(parse_target_height(b"0").unwrap().block_count(), 1);
+    assert_eq!(parse_target_height(b"5500").unwrap().block_count(), 5501);
+    assert_eq!(parse_target_height(b"5501"), Err(Error::Limit));
+    assert_eq!(parse_target_height(b"01"), Err(Error::NonCanonical));
+    assert!(parse_directory_str(b"relative").is_err());
+    assert!(parse_directory_str(b"/tmp/nul\0path").is_err());
+    assert!(parse_directory_str(b"/").is_err());
+    assert!(matches!(parse_cli_args(Some(b"--help"), None, None, false), Ok(CliAction::Help)));
+    assert!(parse_cli_args(Some(b"/tmp/fresh"), Some(b"109"), None, true).is_err());
+    assert!(parse_cli_args(Some(b"--check-readonly"), Some(b"/tmp/existing"), Some(b"1"), false).is_ok());
+
+    assert!(matches!(
+        parse_cli_args(Some(b"--exercise-reorg"), Some(b"/tmp/fresh"), Some(b"5"), false),
+        Ok(CliAction::Replay { exercise_reorg: true, .. })
+    ));
+    assert_eq!(parse_cli_args(Some(b"--exercise-reorg"), Some(b"/tmp/fresh"), Some(b"4"), false), Err(Error::Limit));
+    assert!(parse_cli_args(Some(b"--exercise-reorg"), Some(b"/tmp/fresh"), Some(b"114"), true).is_err());
+    let mut bytes = two_blocks();
+    assert!(verify_corpus_bytes(bytes.as_slice()).is_err());
+    assert!(verify_readonly_corpus_bytes(bytes.as_slice()).is_err());
+    let index = index_blocks_dat(bytes.as_slice(), 2).unwrap();
+    assert_eq!(index.len(), 2);
+    assert_eq!(index.slice(bytes.as_slice(), 0).unwrap(), genesis::block().unwrap().as_slice());
+    assert!(index.slice(bytes.as_slice(), 2).is_err());
+    for n in [0usize, 1, 3, 4, 10, bytes.len().checked_sub(1).unwrap()] {
+        assert!(index_blocks_dat(bytes.get(..n).unwrap(), 2).is_err());
+    }
+    bytes.push(0);
+    assert!(index_blocks_dat(bytes.as_slice(), 2).is_err());
+    assert!(index_blocks_dat(&[0; 4], 1).is_err());
+    assert!(index_blocks_dat(&2_000_001u32.to_le_bytes(), 1).is_err());
+}
+
+#[test]
+fn state_rows_are_strict_and_preserve_mixed_byte_orders() {
+    let rows = parse_strict_state_tsv(FIRST_TWO, false).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(parse_strict_state_tsv(FIRST_TWO, true).is_err());
+    let row = rows.find_height(1).unwrap();
+    assert_eq!(row.blockhash_raw, hexcodec::from_display(samples::FIRST_ID).unwrap());
+    assert_eq!(row.chainwork_le[1], 0x40);
+    assert_eq!(row.sprout_root_raw, sprout::empty_tree_root());
+    assert_eq!(row.sapling_root_raw, saplingtree::empty_tree_root());
+    assert!(parse_state_row("1\t00\t4000").is_err());
+    assert!(parse_canonical_money(b"-1").is_err());
+    assert!(parse_canonical_u64(b"18446744073709551616").is_err());
+}
+
+#[test]
+#[unconfined]
+fn replay_recover_and_reopen_check_the_same_prefix() {
+    let tmp = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = tmp.as_path().join("replay-01");
+    let bytes = two_blocks();
+    let rows = parse_strict_state_tsv(FIRST_TWO, false).unwrap();
+    let index = index_blocks_dat(bytes.as_slice(), 2).unwrap();
+    let target = TargetHeight::new(1).unwrap();
+    let dat = digest::sha256(bytes.as_slice());
+    let tsv = digest::sha256(FIRST_TWO.as_bytes());
+    let r = replay_archive_from_parts(
+        dir.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv,
+    ).unwrap();
+    assert_eq!(r.blocks_replayed, 2);
+    assert!(!r.replacement_checked);
+    assert_eq!(r.tsv_rows_checked, 2);
+    assert_eq!(r.total_txs, 2);
+    assert!(r.tip_row_checked);
+    let checked = check_existing_archive_readonly_from_parts(
+        dir.as_path(), target, Some((bytes.as_slice(), &index, dat)), &rows, tsv,
+    ).unwrap();
+    assert_eq!(checked.tip_snapshot, r.final_snapshot);
+    assert_eq!(checked.blocks_checked, 2);
+    let reader = archive::Archive::read_only(dir.as_path()).unwrap();
+    let expected = rows.find_height(0).unwrap();
+    let pools = reader.pools_at(0).unwrap();
+    assert_eq!(reader.pools_at(1).unwrap(), pools);
+    assert!(reader.pools_at(2).is_err());
+    let mut changed = pools;
+    changed.anchor[0] ^= 1;
+    assert!(verify::compare_pools(changed, &expected, Stage::ReadOnlyReceipt).is_err());
+    changed = pools;
+    changed.sprout = 1;
+    assert!(verify::compare_pools(changed, &expected, Stage::ReadOnlyReceipt).is_err());
+    changed = pools;
+    changed.sapling = 1;
+    assert!(verify::compare_pools(changed, &expected, Stage::ReadOnlyReceipt).is_err());
+    let mut mismatch = rows.find_height(1).unwrap();
+    mismatch.utxo_count = 2;
+    assert!(compare_snapshot_to_row(&r.final_snapshot, &mismatch, Stage::VerifyState).is_err());
+}
+
+#[unconfined]
+fn assert_absent(path: RefPath<'_>) {
+    match fs::symlink_metadata(path) {
+        Ok(_) => assert!(false),
+        Err(err) => assert_eq!(err.kind(), ErrorKind::NotFound),
+    }
+}
+
+#[test]
+fn disk_cli_and_path_rules() {
+    assert!(!is_valid_reorg_height(0));
+    assert!(!is_valid_reorg_height(4));
+    assert!(is_valid_reorg_height(5));
+    assert!(is_valid_reorg_height(5500));
+    assert!(!is_valid_reorg_height(5501));
+
+    assert_ne!(SCRATCH_CREATE_CHILD, SCRATCH_RECOVER_CHILD);
+    assert_ne!(SCRATCH_CREATE_CHILD, SCRATCH_READONLY_CHILD);
+    assert_ne!(SCRATCH_RECOVER_CHILD, SCRATCH_READONLY_CHILD);
+
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/fresh")).is_ok());
+    assert!(check_fresh_dir_path(RefPath::new("relative/dir")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/fresh/")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/a/../b")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/./b")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/a/.")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/a/..")).is_err());
+    assert!(check_fresh_dir_path(RefPath::new("/tmp/nul\0x")).is_err());
+
+    assert!(paths_overlap(RefPath::new("/tmp/a"), RefPath::new("/tmp/a")));
+    assert!(paths_overlap(RefPath::new("/tmp/a"), RefPath::new("/tmp/a/sub")));
+    assert!(paths_overlap(RefPath::new("/tmp/a/sub"), RefPath::new("/tmp/a")));
+    assert!(!paths_overlap(RefPath::new("/tmp/a"), RefPath::new("/tmp/b")));
+    assert!(!paths_overlap(RefPath::new("/tmp/a"), RefPath::new("/tmp/ab")));
+
+    assert_eq!(
+        parse_cli_argv([b"--help".as_slice()].as_slice()),
+        Ok(CliAction::Help)
+    );
+    assert_eq!(
+        parse_cli_argv([b"-h".as_slice()].as_slice()),
+        Ok(CliAction::Help)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Ok(CliAction::ExerciseDisk {
+            dir: "/tmp/arch",
+            scratch: "/tmp/scratch",
+            target: TargetHeight::new(5).unwrap(),
+        })
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5500".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Ok(CliAction::ExerciseDisk {
+            dir: "/tmp/arch",
+            scratch: "/tmp/scratch",
+            target: TargetHeight::new(5500).unwrap(),
+        })
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"4".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5501".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"05".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::NonCanonical)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5".as_slice(),
+                b"extra".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-reorg".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/same".as_slice(),
+                b"/tmp/same".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/arch/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/scratch/arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"relative/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/arch".as_slice(),
+                b"/tmp/scratch/".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_argv(
+            [
+                b"--exercise-disk".as_slice(),
+                b"/tmp/a/../arch".as_slice(),
+                b"/tmp/scratch".as_slice(),
+                b"5".as_slice(),
+            ]
+            .as_slice()
+        ),
+        Err(Error::Malformed)
+    );
+}
+
+#[test]
+#[unconfined]
+fn disk_replay_recover_and_readonly_match_ram_prefix() {
+    let tmp = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let ram_dir = tmp.as_path().join("disk-ram-01");
+    let disk_dir = tmp.as_path().join("disk-arch-01");
+    let scratch_parent = tmp.as_path().join("disk-scratch-01");
+    let bytes = two_blocks();
+    let rows = parse_strict_state_tsv(FIRST_TWO, false).unwrap();
+    let index = index_blocks_dat(bytes.as_slice(), 2).unwrap();
+    let target = TargetHeight::new(1).unwrap();
+    let dat = digest::sha256(bytes.as_slice());
+    let tsv = digest::sha256(FIRST_TWO.as_bytes());
+
+    let ram = replay_archive_from_parts(
+        ram_dir.as_path(),
+        target,
+        bytes.as_slice(),
+        &index,
+        &rows,
+        dat,
+        tsv,
+    )
+    .unwrap();
+    let disk = verify::exercise_disk_from_parts(
+        disk_dir.as_path(),
+        scratch_parent.as_path(),
+        target,
+        bytes.as_slice(),
+        &index,
+        &rows,
+        dat,
+        tsv,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(disk.replay.blocks_replayed, 2);
+    assert!(!disk.replay.replacement_checked);
+    assert_eq!(disk.replay.tsv_rows_checked, 2);
+    assert_eq!(disk.replay.total_txs, 2);
+    assert!(disk.replay.tip_row_checked);
+    assert_eq!(disk.replay.final_snapshot, ram.final_snapshot);
+    assert_eq!(disk.readonly.tip_snapshot, ram.final_snapshot);
+    assert_eq!(disk.readonly.blocks_checked, 2);
+    assert_eq!(disk.readonly.receipt_rows_checked, 2);
+
+    let root_meta = fs::symlink_metadata(scratch_parent.as_path()).unwrap();
+    assert!(root_meta.is_dir());
+    assert_eq!(root_meta.mode() & 0o777, 0o700);
+    for child in [SCRATCH_CREATE_CHILD, SCRATCH_RECOVER_CHILD, SCRATCH_READONLY_CHILD] {
+        let child_path = scratch_parent.as_path().join(child);
+        let child_meta = fs::symlink_metadata(child_path.as_path()).unwrap();
+        assert!(child_meta.is_dir());
+    }
+
+    let low_arch = tmp.as_path().join("disk-low-arch");
+    let low_scratch = tmp.as_path().join("disk-low-scratch");
+    let low_err = verify::exercise_disk_from_parts(
+        low_arch.as_path(),
+        low_scratch.as_path(),
+        target,
+        bytes.as_slice(),
+        &index,
+        &rows,
+        dat,
+        tsv,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(low_err.stage, Stage::ReplaceSuffix);
+    assert_eq!(low_err.error, Error::Limit);
+    assert_absent(low_arch.as_path());
+    assert_absent(low_scratch.as_path());
+}
+
+#[test]
+#[unconfined]
+fn disk_scratch_guards_reject_existing_overlap_symlinks_and_archive_nesting() {
+    let tmp = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let bytes = two_blocks();
+    let rows = parse_strict_state_tsv(FIRST_TWO, false).unwrap();
+    let index = index_blocks_dat(bytes.as_slice(), 2).unwrap();
+    let target = TargetHeight::new(1).unwrap();
+    let dat = digest::sha256(bytes.as_slice());
+    let tsv = digest::sha256(FIRST_TWO.as_bytes());
+
+    let existing_dir = tmp.as_path().join("disk-guard-existing-dir");
+    DirBuilder::new().mode(0o700).create(existing_dir.as_path()).unwrap();
+    let existing_file = tmp.as_path().join("disk-guard-existing-file");
+    let mut fopts = OpenOptions::new();
+    fopts.write(true).create_new(true);
+    let file = fopts.open(existing_file.as_path()).unwrap();
+    let _ = file.close();
+    let sym_parent = tmp.as_path().join("disk-guard-sym-parent");
+    symlink(existing_dir.as_path(), sym_parent.as_path()).unwrap();
+    let dangling = tmp.as_path().join("disk-guard-dangling");
+    let missing_target = tmp.as_path().join("disk-guard-missing-target");
+    symlink(missing_target.as_path(), dangling.as_path()).unwrap();
+    let existing_archive = tmp.as_path().join("disk-guard-archive");
+    let _ = replay_archive_from_parts(
+        existing_archive.as_path(),
+        target,
+        bytes.as_slice(),
+        &index,
+        &rows,
+        dat,
+        tsv,
+    )
+    .unwrap();
+
+    let arch1 = tmp.as_path().join("disk-guard-arch-1");
+    let e1 = verify::exercise_disk_from_parts(
+        arch1.as_path(), existing_dir.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e1.stage, Stage::CreateScratch);
+    assert_eq!(e1.error, Error::Stale);
+    assert!(fs::symlink_metadata(existing_dir.as_path()).unwrap().is_dir());
+    assert_absent(arch1.as_path());
+
+    let arch2 = tmp.as_path().join("disk-guard-arch-2");
+    let e2 = verify::exercise_disk_from_parts(
+        arch2.as_path(), existing_file.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e2.stage, Stage::CreateScratch);
+    assert_eq!(e2.error, Error::Stale);
+    assert!(fs::symlink_metadata(existing_file.as_path()).unwrap().is_file());
+    assert_absent(arch2.as_path());
+
+    let arch3 = tmp.as_path().join("disk-guard-arch-3");
+    let e3 = verify::exercise_disk_from_parts(
+        arch3.as_path(), dangling.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e3.stage, Stage::CreateScratch);
+    assert_eq!(e3.error, Error::Stale);
+    assert!(fs::symlink_metadata(dangling.as_path()).is_ok());
+    assert_absent(arch3.as_path());
+
+    let arch4 = tmp.as_path().join("disk-guard-arch-4");
+    let under_sym = sym_parent.as_path().join("child");
+    let e4 = verify::exercise_disk_from_parts(
+        arch4.as_path(), under_sym.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e4.stage, Stage::CreateScratch);
+    assert_eq!(e4.error, Error::Corrupt);
+    assert_absent(under_sym.as_path());
+    assert_absent(arch4.as_path());
+
+    let arch5 = tmp.as_path().join("disk-guard-arch-5");
+    let missing_parent = tmp.as_path().join("disk-guard-missing-parent");
+    let missing_parent_child = missing_parent.as_path().join("child");
+    let e5 = verify::exercise_disk_from_parts(
+        arch5.as_path(), missing_parent_child.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e5.stage, Stage::CreateScratch);
+    assert_absent(arch5.as_path());
+
+    let overlap = tmp.as_path().join("disk-guard-overlap");
+    let e6 = verify::exercise_disk_from_parts(
+        overlap.as_path(), overlap.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e6.stage, Stage::CreateScratch);
+    assert_eq!(e6.error, Error::Malformed);
+    assert_absent(overlap.as_path());
+
+    let arch7 = tmp.as_path().join("disk-guard-arch-7");
+    let nested_in_archive = existing_archive.as_path().join("scratch-inside-archive");
+    let e7 = verify::exercise_disk_from_parts(
+        arch7.as_path(), nested_in_archive.as_path(), target, bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(e7.stage, Stage::CreateScratch);
+    assert_eq!(e7.error, Error::Malformed);
+    assert_absent(nested_in_archive.as_path());
+    assert_absent(arch7.as_path());
+
+    let fresh_for_existing_arch = tmp.as_path().join("disk-guard-fresh-scratch");
+    let e8 = verify::exercise_disk_from_parts(
+        existing_archive.as_path(),
+        fresh_for_existing_arch.as_path(),
+        target,
+        bytes.as_slice(),
+        &index,
+        &rows,
+        dat,
+        tsv,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(e8.stage, Stage::CreateScratch);
+    assert_eq!(e8.error, Error::Stale);
+    assert_absent(fresh_for_existing_arch.as_path());
+
+    let nested_archive = existing_archive.as_path().join("nested-archive");
+    let nested = verify::exercise_disk_from_parts(
+        nested_archive.as_path(), fresh_for_existing_arch.as_path(), target,
+        bytes.as_slice(), &index, &rows, dat, tsv, false,
+    ).unwrap_err();
+    assert_eq!(nested.stage, Stage::CreateScratch);
+    assert_eq!(nested.error, Error::Malformed);
+    assert_absent(nested_archive.as_path());
+    assert_absent(fresh_for_existing_arch.as_path());
+
+    let pinned_arch = tmp.as_path().join("disk-guard-pinned-arch");
+    let pinned_scratch = tmp.as_path().join("disk-guard-pinned-scratch");
+    let e9 = exercise_pinned_disk(
+        pinned_arch.as_path(),
+        pinned_scratch.as_path(),
+        TargetHeight::new(5).unwrap(),
+        bytes.as_slice(),
+    )
+    .unwrap_err();
+    assert_eq!(e9.stage, Stage::CorpusIdentity);
+    assert_eq!(e9.error, Error::Incomplete);
+    assert_absent(pinned_arch.as_path());
+    assert_absent(pinned_scratch.as_path());
+}

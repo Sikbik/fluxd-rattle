@@ -1,0 +1,1891 @@
+//! Pure Rattle offline paired pre-authorization benchmark comparing
+//! `//authbatch::prepare_serial` against `//authbatch::prepare` over comparable
+//! adjacent block groups from the pinned `flux-0-5500/blocks.dat` prefix.
+//!
+//! Reference baseline:
+//! - Primary engineering baseline: pinned `fluxd-rust` commit `d8c2e40`
+//!   (`crates/chainstate/src/state/connect_windows.rs`,
+//!   `crates/shielded/src/verify.rs`, and `crates/node/src/main.rs`
+//!   preverification pipeline).
+//! - Independent consensus cross-check: Flux C++ v9.1.0 (`src/main.cpp`), with
+//!   strict historical PHGR enforcement matching Flux `d49ad6279f` via
+//!   `shieldedverify::Verifier::verify_serial` inside `//authbatch`.
+//!
+//! Execution phases:
+//! 1. Validate pinned `blocks.dat` length and SHA-256 once, index all 5,501
+//!    records via `//chainreplay::index_blocks_dat`, verify record count, check
+//!    `1 <= START_HEIGHT <= END_HEIGHT <= 5500`, and partition into comparable
+//!    adjacent groups up to 32 blocks or 32 MiB (`authbatch::MAX_BLOCKS`,
+//!    `authbatch::MAX_BYTES`).
+//! 2. Separately time `shieldedverify::Verifier::new()` once.
+//! 3. Run an untimed parity gate comparing `prepare_serial` vs `prepare` on
+//!    every group for exact equality of heights, block IDs, exact borrowed byte
+//!    spans (raw blocks, headers, and transactions), txids, action/count
+//!    metrics, and consumed SHA-256 output digests.
+//! 4. Run `1..=10` alternating timed rounds (`serial_first` on even rounds,
+//!    `parallel_first` on odd rounds), consuming output digests and erroring on
+//!    any count, span, or digest mismatch.
+//!
+//! Opt-in pairing (`--balanced`, `Pairing::ParallelBalanced`): the same groups,
+//! parity gate, round alternation, counts and digests, with four-worker
+//! `//authbatch::prepare` as the baseline and `//authbatch::prepare_balanced`
+//! as the candidate (`parallel_first` on even rounds, `balanced_first` on odd
+//! rounds). One engine serves both pairings. Only the two measured entry points
+//! and their labels differ.
+//!
+//! Explicit scope limits (no full sync claims):
+//! - Measures block-local cryptographic pre-authorization only (`block::decode`,
+//!   `check_transaction_context`, and strict serial shielded verification).
+//! - Excludes PoW, PoN, parent linkage, timestamps, UTXOs, transparent scripts,
+//!   commitment trees, anchors, nullifiers, value pools, FluxNode state,
+//!   storage writes, networking, and end-to-end sync speed.
+#![targets("x86_64-linux")]
+
+use authbatch::{Authorized, prepare, prepare_balanced, prepare_serial};
+use chainreplay::{
+    BlockIndex, hex_lower, index_blocks_dat, parse_bounded_u32, parse_raw_hash32,
+};
+use digest::Sha256;
+use outcome::Error;
+use shieldedverify::Verifier;
+use std::hint::black_box;
+use std::time::Instant;
+
+pub const BLOCKS_DAT_BYTES: usize = 25_826_498;
+pub const BLOCKS_DAT_SHA256: &str =
+    "315be4be1fc6090ca2f701e5925a7bb07e5c0dd72e45040996f59511f1350e15";
+pub const CORPUS_BLOCK_COUNT: usize = 5_501;
+pub const MIN_HEIGHT: u32 = 1;
+pub const MAX_CORPUS_HEIGHT: u32 = 5_500;
+
+pub const MIN_ROUNDS: u32 = 1;
+pub const MAX_ROUNDS: u32 = 10;
+
+pub const MAX_GROUP_BLOCKS: usize = 32;
+pub const MAX_GROUP_BYTES: usize = 33_554_432;
+
+pub const PREPARED_GROTH_KEYS: usize = 3;
+pub const PREPARED_PHGR_KEYS: usize = 1;
+
+// ---- Pure proved scalar predicates
+
+#[total]
+pub fn is_full_blocks(bytes: usize) -> bool
+    ensures { result ≡ specs.full_blocks bytes }
+{
+    bytes == BLOCKS_DAT_BYTES
+}
+
+#[total]
+pub fn is_valid_selection(start_height: u32, end_height: u32) -> bool
+    ensures { result ≡ specs.valid_selection start_height end_height }
+{
+    if start_height < MIN_HEIGHT { return false; }
+    if end_height < start_height { return false; }
+    end_height <= MAX_CORPUS_HEIGHT
+}
+
+#[total]
+pub fn is_valid_rounds(rounds: u32) -> bool
+    ensures { result ≡ specs.valid_rounds rounds }
+{
+    if rounds < MIN_ROUNDS { return false; }
+    rounds <= MAX_ROUNDS
+}
+
+#[total]
+pub fn can_append_group(group_blocks: usize, group_bytes: usize, next_bytes: usize) -> bool
+    ensures { result ≡ specs.can_append_group group_blocks group_bytes next_bytes }
+{
+    if group_blocks >= MAX_GROUP_BLOCKS { return false; }
+    if group_bytes > MAX_GROUP_BYTES { return false; }
+    next_bytes <= MAX_GROUP_BYTES - group_bytes
+}
+
+#[total]
+fn can_append_with_limits(
+    group_blocks: usize,
+    group_bytes: usize,
+    next_bytes: usize,
+    max_blocks: usize,
+    max_bytes: usize,
+) -> bool {
+    if group_blocks >= max_blocks { return false; }
+    if group_bytes > max_bytes { return false; }
+    next_bytes <= max_bytes - group_bytes
+}
+
+#[total]
+pub fn first_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.first_mode round }
+{
+    if round % 2 == 0 { 0 } else { 1 }
+}
+
+#[total]
+pub fn second_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.second_mode round }
+{
+    if round % 2 == 0 { 1 } else { 0 }
+}
+
+// ---- Core types and proved invariants
+
+/// One measured `//authbatch` entry point: `Serial` is `prepare_serial`,
+/// `Parallel` is `prepare` (four workers split by blocks) and `Balanced` is
+/// `prepare_balanced` (work distributed by transactions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Serial,
+    Parallel,
+    Balanced,
+}
+
+impl Mode {
+    #[total]
+    pub fn code(self) -> u8
+        ensures { result ≡ specs.mode_code self }
+    {
+        match self { Mode::Serial => 0, Mode::Parallel => 1, Mode::Balanced => 2 }
+    }
+
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Serial => "serial",
+            Mode::Parallel => "parallel",
+            Mode::Balanced => "balanced",
+        }
+    }
+
+    #[total]
+    pub fn order_label(self) -> &'static str {
+        match self {
+            Mode::Serial => "serial_first",
+            Mode::Parallel => "parallel_first",
+            Mode::Balanced => "balanced_first",
+        }
+    }
+
+    /// The `//authbatch` function this mode measures.
+    #[total]
+    pub fn entry_point(self) -> &'static str {
+        match self {
+            Mode::Serial => "authbatch::prepare_serial",
+            Mode::Parallel => "authbatch::prepare",
+            Mode::Balanced => "authbatch::prepare_balanced",
+        }
+    }
+
+    #[total]
+    fn gate_failure_detail(self) -> &'static str {
+        match self {
+            Mode::Serial => "authbatch::prepare_serial failed during parity gate",
+            Mode::Parallel => "authbatch::prepare failed during parity gate",
+            Mode::Balanced => "authbatch::prepare_balanced failed during parity gate",
+        }
+    }
+}
+
+/// Two modes timed against each other over the same groups: a baseline and a
+/// candidate. Both pairings share one gate, one pass runner and one round
+/// schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    /// Default: `authbatch::prepare_serial` against `authbatch::prepare`.
+    SerialParallel,
+    /// Opt-in `--balanced`: four-worker `authbatch::prepare` against
+    /// `authbatch::prepare_balanced`.
+    ParallelBalanced,
+}
+
+impl Pairing {
+    /// Marker that follows the record name on every opt-in record. The default
+    /// pairing keeps its original untagged records.
+    #[total]
+    pub fn record_tag(self) -> &'static str {
+        match self {
+            Pairing::SerialParallel => "",
+            Pairing::ParallelBalanced => {
+                " pairing=parallel_vs_balanced baseline=parallel candidate=balanced"
+            }
+        }
+    }
+
+    #[total]
+    pub fn baseline(self) -> Mode
+        ensures { result ≡ specs.baseline_mode self }
+    {
+        match self {
+            Pairing::SerialParallel => Mode::Serial,
+            Pairing::ParallelBalanced => Mode::Parallel,
+        }
+    }
+
+    #[total]
+    pub fn candidate(self) -> Mode
+        ensures { result ≡ specs.candidate_mode self }
+    {
+        match self {
+            Pairing::SerialParallel => Mode::Parallel,
+            Pairing::ParallelBalanced => Mode::Balanced,
+        }
+    }
+
+    /// Mode timed in a round slot: slot code 0 runs the baseline and any other
+    /// code the candidate, so `RoundPlan` alternates the two modes of either
+    /// pairing.
+    #[total]
+    pub fn slot_mode(self, slot_code: u8) -> Mode
+        ensures { result ≡ specs.slot_mode self slot_code }
+    {
+        let baseline = self.baseline();
+        let candidate = self.candidate();
+        if slot_code == 0 { baseline } else { candidate }
+    }
+
+    /// Argument count of this pairing's invocation: `START_HEIGHT END_HEIGHT
+    /// ROUNDS`, with a leading `--balanced` for the opt-in pairing.
+    #[total]
+    pub fn cli_argc(self) -> usize
+        ensures { result ≡ specs.cli_argc self }
+    {
+        match self {
+            Pairing::SerialParallel => 3,
+            Pairing::ParallelBalanced => 4,
+        }
+    }
+
+    /// Picks the failure text that names this pairing's own two modes.
+    #[total]
+    fn detail(
+        self,
+        serial_parallel: &'static str,
+        parallel_balanced: &'static str,
+    ) -> &'static str {
+        match self {
+            Pairing::SerialParallel => serial_parallel,
+            Pairing::ParallelBalanced => parallel_balanced,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    CliArgs,
+    StdinRead,
+    CorpusIdentity,
+    BlocksFrame,
+    Selection,
+    VerifierInit,
+    PreGate,
+    TimedRound,
+}
+
+impl Stage {
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::CliArgs => "cli_args",
+            Stage::StdinRead => "stdin_read",
+            Stage::CorpusIdentity => "corpus_identity",
+            Stage::BlocksFrame => "blocks_frame",
+            Stage::Selection => "selection",
+            Stage::VerifierInit => "verifier_init",
+            Stage::PreGate => "pre_gate",
+            Stage::TimedRound => "timed_round",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchFailure {
+    pub stage: Stage,
+    pub round: Option<u32>,
+    pub mode: Option<Mode>,
+    pub group: Option<usize>,
+    pub height: Option<u32>,
+    pub tx_index: Option<usize>,
+    pub error: Error,
+    pub detail: &'static str,
+}
+
+impl BenchFailure {
+    #[total]
+    pub fn at_stage(stage: Stage, error: Error, detail: &'static str) -> BenchFailure {
+        BenchFailure {
+            stage, round: None, mode: None, group: None, height: None, tx_index: None, error, detail,
+        }
+    }
+
+    #[total]
+    pub fn at_mode(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure {
+            stage, round, mode, group: None, height: None, tx_index: None, error, detail,
+        }
+    }
+
+    #[total]
+    pub fn at_group(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, group: usize,
+        error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure {
+            stage, round, mode, group: Some(group), height: None, tx_index: None, error, detail,
+        }
+    }
+
+    #[total]
+    pub fn at_block(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, group: Option<usize>,
+        height: u32, error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure {
+            stage, round, mode, group, height: Some(height), tx_index: None, error, detail,
+        }
+    }
+
+    #[total]
+    pub fn at_tx(
+        stage: Stage, round: Option<u32>, mode: Option<Mode>, group: usize,
+        height: u32, tx_index: usize, error: Error, detail: &'static str,
+    ) -> BenchFailure {
+        BenchFailure {
+            stage, round, mode, group: Some(group), height: Some(height),
+            tx_index: Some(tx_index), error, detail,
+        }
+    }
+}
+
+/// Bounded CLI configuration: `1 <= start_height <= end_height <= 5500` and `1 <= rounds <= 10`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchConfig {
+    start_height: u32,
+    end_height: u32,
+    rounds: u32,
+    ghost range_valid: { (1 ≤ start_height) × (start_height ≤ end_height) × (end_height ≤ 5500) },
+    ghost rounds_valid: { (1 ≤ rounds) × (rounds ≤ 10) },
+}
+
+impl BenchConfig {
+    #[total]
+    pub fn new(start_height: u32, end_height: u32, rounds: u32) -> Result<BenchConfig, Error>
+        ensures {
+            elim result [
+                | Ok cfg ↦
+                    (cfg.start_height ≡ start_height)
+                    × (cfg.end_height ≡ end_height)
+                    × (cfg.rounds ≡ rounds)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        if start_height < MIN_HEIGHT { return Err(Error::Invalid); }
+        if start_height > MAX_CORPUS_HEIGHT { return Err(Error::Limit); }
+        if end_height < MIN_HEIGHT { return Err(Error::Invalid); }
+        if end_height > MAX_CORPUS_HEIGHT { return Err(Error::Limit); }
+        if end_height < start_height { return Err(Error::Invalid); }
+        if rounds < MIN_ROUNDS { return Err(Error::Invalid); }
+        if rounds > MAX_ROUNDS { return Err(Error::Limit); }
+        Ok(BenchConfig { start_height, end_height, rounds })
+    }
+
+    #[total]
+    pub fn start_height(self) -> u32
+        ensures { (result ≡ self.start_height) × (1 ≤ result) × (result ≤ 5500) }
+    {
+        self.start_height
+    }
+
+    #[total]
+    pub fn end_height(self) -> u32
+        ensures { (result ≡ self.end_height) × (self.start_height ≤ result) × (result ≤ 5500) }
+    {
+        self.end_height
+    }
+
+    #[total]
+    pub fn rounds(self) -> u32
+        ensures { (result ≡ self.rounds) × (1 ≤ result) × (result ≤ 10) }
+    {
+        self.rounds
+    }
+
+    #[total]
+    pub fn block_count(self) -> usize
+        ensures {
+            (result ≡ specs.selection_count self.start_height self.end_height)
+                × (1 ≤ result)
+                × (result ≤ 5500)
+        }
+    {
+        ((self.end_height - self.start_height) as usize) + 1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction {
+    Help,
+    /// Default pairing (`Pairing::SerialParallel`).
+    Run(BenchConfig),
+    /// Opt-in `--balanced` pairing (`Pairing::ParallelBalanced`).
+    RunBalanced(BenchConfig),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundPlan {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost modes_complete: { first_code + second_code ≡ 1 },
+}
+
+impl RoundPlan {
+    #[total]
+    pub fn for_round(round: u32) -> RoundPlan
+        ensures {
+            (result.round ≡ round)
+                × (result.first_code ≡ specs.first_mode round)
+                × (result.second_code ≡ specs.second_mode round)
+        }
+    {
+        let first_code = first_mode_code(round);
+        let second_code = second_mode_code(round);
+        RoundPlan { round, first_code, second_code }
+    }
+
+    #[total] pub fn round(self) -> u32 ensures { result ≡ self.round } { self.round }
+    #[total] pub fn first_code(self) -> u8 ensures { result ≡ specs.first_mode self.round } { self.first_code }
+    #[total] pub fn second_code(self) -> u8 ensures { result ≡ specs.second_mode self.round } { self.second_code }
+    // The two mode getters below name the default pairing's modes. Any pairing
+    // maps a slot code through `Pairing::slot_mode`.
+    #[total] pub fn first_mode(self) -> Mode { if self.first_code == 0 { Mode::Serial } else { Mode::Parallel } }
+    #[total] pub fn second_mode(self) -> Mode { if self.second_code == 0 { Mode::Serial } else { Mode::Parallel } }
+}
+
+/// Consumed batch, block, transaction, and shielded action metrics
+/// (`actions == spends + outputs + joinsplits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassMetrics {
+    groups: u64,
+    blocks: u64,
+    raw_bytes: u64,
+    txs: u64,
+    shielded_txs: u64,
+    spends: u64,
+    outputs: u64,
+    joinsplits: u64,
+    actions: u64,
+    ghost actions_sum: { actions ≡ spends + outputs + joinsplits },
+}
+
+impl PassMetrics {
+    #[total]
+    pub fn zero() -> PassMetrics {
+        PassMetrics {
+            groups: 0, blocks: 0, raw_bytes: 0, txs: 0, shielded_txs: 0,
+            spends: 0, outputs: 0, joinsplits: 0, actions: 0,
+        }
+    }
+
+    #[total]
+    pub fn new(
+        groups: u64, blocks: u64, raw_bytes: u64, txs: u64,
+        shielded_txs: u64, spends: u64, outputs: u64, joinsplits: u64,
+    ) -> Result<PassMetrics, Error>
+        ensures {
+            elim result [
+                | Ok m ↦
+                    (m.groups ≡ groups) × (m.blocks ≡ blocks) × (m.raw_bytes ≡ raw_bytes)
+                    × (m.txs ≡ txs) × (m.shielded_txs ≡ shielded_txs) × (m.spends ≡ spends)
+                    × (m.outputs ≡ outputs) × (m.joinsplits ≡ joinsplits)
+                    × (m.actions ≡ spends + outputs + joinsplits)
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let Some(so) = spends.checked_add(outputs) else { return Err(Error::Limit); };
+        let Some(actions) = so.checked_add(joinsplits) else { return Err(Error::Limit); };
+        Ok(PassMetrics {
+            groups, blocks, raw_bytes, txs, shielded_txs, spends, outputs, joinsplits, actions,
+        })
+    }
+
+    #[total]
+    pub fn checked_add_group(self) -> Result<PassMetrics, Error> {
+        let Some(next_groups) = self.groups.checked_add(1) else { return Err(Error::Limit); };
+        PassMetrics::new(
+            next_groups, self.blocks, self.raw_bytes, self.txs,
+            self.shielded_txs, self.spends, self.outputs, self.joinsplits,
+        )
+    }
+
+    #[total]
+    pub fn checked_add_block(self, raw_bytes: usize, txs: usize) -> Result<PassMetrics, Error> {
+        let Some(next_blocks) = self.blocks.checked_add(1) else { return Err(Error::Limit); };
+        let Some(next_raw) = self.raw_bytes.checked_add(raw_bytes as u64) else { return Err(Error::Limit); };
+        let Some(next_txs) = self.txs.checked_add(txs as u64) else { return Err(Error::Limit); };
+        PassMetrics::new(
+            self.groups, next_blocks, next_raw, next_txs,
+            self.shielded_txs, self.spends, self.outputs, self.joinsplits,
+        )
+    }
+
+    #[total]
+    pub fn checked_add_shielded_tx(
+        self, spends: usize, outputs: usize, joinsplits: usize,
+    ) -> Result<PassMetrics, Error> {
+        let Some(next_stxs) = self.shielded_txs.checked_add(1) else { return Err(Error::Limit); };
+        let Some(next_sp) = self.spends.checked_add(spends as u64) else { return Err(Error::Limit); };
+        let Some(next_out) = self.outputs.checked_add(outputs as u64) else { return Err(Error::Limit); };
+        let Some(next_js) = self.joinsplits.checked_add(joinsplits as u64) else { return Err(Error::Limit); };
+        PassMetrics::new(
+            self.groups, self.blocks, self.raw_bytes, self.txs,
+            next_stxs, next_sp, next_out, next_js,
+        )
+    }
+
+    #[total] pub fn groups(self) -> u64 ensures { result ≡ self.groups } { self.groups }
+    #[total] pub fn blocks(self) -> u64 ensures { result ≡ self.blocks } { self.blocks }
+    #[total] pub fn raw_bytes(self) -> u64 ensures { result ≡ self.raw_bytes } { self.raw_bytes }
+    #[total] pub fn txs(self) -> u64 ensures { result ≡ self.txs } { self.txs }
+    #[total] pub fn shielded_txs(self) -> u64 ensures { result ≡ self.shielded_txs } { self.shielded_txs }
+    #[total] pub fn spends(self) -> u64 ensures { result ≡ self.spends } { self.spends }
+    #[total] pub fn outputs(self) -> u64 ensures { result ≡ self.outputs } { self.outputs }
+    #[total] pub fn joinsplits(self) -> u64 ensures { result ≡ self.joinsplits } { self.joinsplits }
+    #[total]
+    pub fn actions(self) -> u64
+        ensures { (result ≡ self.actions) × (result ≡ self.spends + self.outputs + self.joinsplits) }
+    {
+        self.actions
+    }
+}
+
+#[total]
+fn metrics_equal(a: PassMetrics, b: PassMetrics) -> bool {
+    if a.groups() != b.groups() { return false; }
+    if a.blocks() != b.blocks() { return false; }
+    if a.raw_bytes() != b.raw_bytes() { return false; }
+    if a.txs() != b.txs() { return false; }
+    if a.shielded_txs() != b.shielded_txs() { return false; }
+    if a.spends() != b.spends() { return false; }
+    if a.outputs() != b.outputs() { return false; }
+    if a.joinsplits() != b.joinsplits() { return false; }
+    a.actions() == b.actions()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassResult {
+    pub metrics: PassMetrics,
+    pub digest: [u8; 32],
+}
+
+/// Untimed parity gate summary proving identical counts, action sums, and
+/// consumed output digests across `authbatch::prepare_serial` and `::prepare`.
+///
+/// The record holds two slots, a baseline and a candidate, which the default
+/// pairing names serial and parallel. Another pairing reuses the same proved
+/// record only inside `PairingGate`, which names the slots by role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateSummary {
+    start_height: u32,
+    end_height: u32,
+    groups: u64,
+    blocks: u64,
+    raw_bytes: u64,
+    txs: u64,
+    shielded_txs: u64,
+    spends: u64,
+    outputs: u64,
+    joinsplits: u64,
+    actions: u64,
+    serial_digest: [u8; 32],
+    parallel_digest: [u8; 32],
+    ghost range_valid: { (1 ≤ start_height) × (start_height ≤ end_height) },
+    ghost has_groups: { 1 ≤ groups },
+    ghost has_blocks: { 1 ≤ blocks },
+    ghost has_txs: { 1 ≤ txs },
+    ghost actions_sum: { actions ≡ spends + outputs + joinsplits },
+    ghost digests_match: { serial_digest ≡ parallel_digest },
+}
+
+impl GateSummary {
+    #[total]
+    pub fn build(
+        start_height: u32,
+        end_height: u32,
+        expected_groups: usize,
+        expected_blocks: usize,
+        expected_bytes: usize,
+        serial: PassResult,
+        parallel: PassResult,
+    ) -> Result<GateSummary, Error> {
+        if start_height < MIN_HEIGHT { return Err(Error::Invalid); }
+        if end_height < start_height { return Err(Error::Invalid); }
+        if !metrics_equal(serial.metrics, parallel.metrics) { return Err(Error::Corrupt); }
+        let m = serial.metrics;
+        let groups = m.groups();
+        let blocks = m.blocks();
+        let raw_bytes = m.raw_bytes();
+        let txs = m.txs();
+        let spends = m.spends();
+        let outputs = m.outputs();
+        let joinsplits = m.joinsplits();
+        let actions = m.actions();
+        if groups == 0 { return Err(Error::Corrupt); }
+        if groups != expected_groups as u64 { return Err(Error::Corrupt); }
+        if blocks == 0 { return Err(Error::Corrupt); }
+        if blocks != expected_blocks as u64 { return Err(Error::Corrupt); }
+        if raw_bytes != expected_bytes as u64 { return Err(Error::Corrupt); }
+        if txs == 0 { return Err(Error::Corrupt); }
+        if serial.digest == parallel.digest {
+            Ok(GateSummary {
+                start_height, end_height, groups, blocks, raw_bytes, txs,
+                shielded_txs: m.shielded_txs(), spends, outputs, joinsplits, actions,
+                serial_digest: serial.digest, parallel_digest: parallel.digest,
+            })
+        } else {
+            Err(Error::Corrupt)
+        }
+    }
+
+    #[total]
+    pub fn metrics(self) -> PassMetrics {
+        PassMetrics {
+            groups: self.groups, blocks: self.blocks, raw_bytes: self.raw_bytes,
+            txs: self.txs, shielded_txs: self.shielded_txs, spends: self.spends,
+            outputs: self.outputs, joinsplits: self.joinsplits, actions: self.actions,
+        }
+    }
+
+    #[total] pub fn start_height(self) -> u32 { self.start_height }
+    #[total] pub fn end_height(self) -> u32 { self.end_height }
+    #[total] pub fn groups(self) -> u64 { self.groups }
+    #[total] pub fn blocks(self) -> u64 { self.blocks }
+    #[total] pub fn raw_bytes(self) -> u64 { self.raw_bytes }
+    #[total] pub fn txs(self) -> u64 { self.txs }
+    #[total] pub fn shielded_txs(self) -> u64 { self.shielded_txs }
+    #[total] pub fn spends(self) -> u64 { self.spends }
+    #[total] pub fn outputs(self) -> u64 { self.outputs }
+    #[total] pub fn joinsplits(self) -> u64 { self.joinsplits }
+    #[total] pub fn actions(self) -> u64 { self.actions }
+    #[total] pub fn serial_digest(self) -> [u8; 32] { self.serial_digest }
+    #[total] pub fn parallel_digest(self) -> [u8; 32] { self.parallel_digest }
+}
+
+/// Measured paired round with alternating mode order, proved consumed counts,
+/// and exact digest equality between gate, serial, and parallel passes.
+///
+/// As in `GateSummary`, serial and parallel are the default pairing's names
+/// for the baseline and candidate slots. Another pairing reuses the record
+/// only inside `PairingRound`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundSample {
+    round: u32,
+    first_code: u8,
+    groups: u64,
+    blocks: u64,
+    raw_bytes: u64,
+    txs: u64,
+    shielded_txs: u64,
+    spends: u64,
+    outputs: u64,
+    joinsplits: u64,
+    actions: u64,
+    serial_nanos: u128,
+    parallel_nanos: u128,
+    gate_digest: [u8; 32],
+    serial_digest: [u8; 32],
+    parallel_digest: [u8; 32],
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost has_groups: { 1 ≤ groups },
+    ghost has_blocks: { 1 ≤ blocks },
+    ghost has_txs: { 1 ≤ txs },
+    ghost actions_sum: { actions ≡ spends + outputs + joinsplits },
+    ghost serial_matches_gate: { serial_digest ≡ gate_digest },
+    ghost parallel_matches_gate: { parallel_digest ≡ gate_digest },
+    ghost digests_match: { serial_digest ≡ parallel_digest },
+}
+
+impl RoundSample {
+    #[total]
+    pub fn build(
+        plan: RoundPlan,
+        gate: GateSummary,
+        serial: PassResult,
+        parallel: PassResult,
+        serial_nanos: u128,
+        parallel_nanos: u128,
+    ) -> Result<RoundSample, Error> {
+        let expected = gate.metrics();
+        if !metrics_equal(serial.metrics, expected) { return Err(Error::Corrupt); }
+        if !metrics_equal(parallel.metrics, expected) { return Err(Error::Corrupt); }
+        let gate_digest = gate.serial_digest;
+        if serial.digest == gate_digest {
+            if parallel.digest == gate_digest {
+                if serial.digest == parallel.digest {
+                    Ok(RoundSample {
+                        round: plan.round, first_code: plan.first_code,
+                        groups: gate.groups, blocks: gate.blocks, raw_bytes: gate.raw_bytes,
+                        txs: gate.txs, shielded_txs: gate.shielded_txs,
+                        spends: gate.spends, outputs: gate.outputs,
+                        joinsplits: gate.joinsplits, actions: gate.actions,
+                        serial_nanos, parallel_nanos, gate_digest,
+                        serial_digest: serial.digest, parallel_digest: parallel.digest,
+                    })
+                } else { Err(Error::Corrupt) }
+            } else { Err(Error::Corrupt) }
+        } else { Err(Error::Corrupt) }
+    }
+
+    #[total] pub fn round(self) -> u32 { self.round }
+    #[total] pub fn first_code(self) -> u8 { self.first_code }
+    #[total] pub fn first_mode(self) -> Mode { if self.first_code == 0 { Mode::Serial } else { Mode::Parallel } }
+    #[total] pub fn groups(self) -> u64 { self.groups }
+    #[total] pub fn blocks(self) -> u64 { self.blocks }
+    #[total] pub fn raw_bytes(self) -> u64 { self.raw_bytes }
+    #[total] pub fn txs(self) -> u64 { self.txs }
+    #[total] pub fn shielded_txs(self) -> u64 { self.shielded_txs }
+    #[total] pub fn spends(self) -> u64 { self.spends }
+    #[total] pub fn outputs(self) -> u64 { self.outputs }
+    #[total] pub fn joinsplits(self) -> u64 { self.joinsplits }
+    #[total] pub fn actions(self) -> u64 { self.actions }
+    #[total] pub fn serial_nanos(self) -> u128 { self.serial_nanos }
+    #[total] pub fn parallel_nanos(self) -> u128 { self.parallel_nanos }
+    #[total] pub fn gate_digest(self) -> [u8; 32] { self.gate_digest }
+    #[total] pub fn serial_digest(self) -> [u8; 32] { self.serial_digest }
+    #[total] pub fn parallel_digest(self) -> [u8; 32] { self.parallel_digest }
+
+    #[total]
+    pub fn metrics(self) -> PassMetrics {
+        PassMetrics {
+            groups: self.groups, blocks: self.blocks, raw_bytes: self.raw_bytes,
+            txs: self.txs, shielded_txs: self.shielded_txs, spends: self.spends,
+            outputs: self.outputs, joinsplits: self.joinsplits, actions: self.actions,
+        }
+    }
+}
+
+/// Parity gate summary labeled with the pairing it ran under. The accessors
+/// name the two slots by role, so one printer and one driver serve every
+/// pairing. `pairing().baseline()` and `pairing().candidate()` name the modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairingGate {
+    pairing: Pairing,
+    slots: GateSummary,
+}
+
+impl PairingGate {
+    #[total] pub fn pairing(self) -> Pairing { self.pairing }
+    #[total] pub fn start_height(self) -> u32 { self.slots.start_height() }
+    #[total] pub fn end_height(self) -> u32 { self.slots.end_height() }
+    #[total] pub fn metrics(self) -> PassMetrics { self.slots.metrics() }
+    #[total] pub fn baseline_digest(self) -> [u8; 32] { self.slots.serial_digest() }
+    #[total] pub fn candidate_digest(self) -> [u8; 32] { self.slots.parallel_digest() }
+}
+
+/// Timed round labeled with the pairing it was measured under, with the same
+/// role-named accessors as `PairingGate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairingRound {
+    pairing: Pairing,
+    slots: RoundSample,
+}
+
+impl PairingRound {
+    #[total] pub fn pairing(self) -> Pairing { self.pairing }
+    #[total] pub fn round(self) -> u32 { self.slots.round() }
+    /// Mode that ran first in this round.
+    #[total] pub fn first_mode(self) -> Mode { self.pairing.slot_mode(self.slots.first_code()) }
+    #[total] pub fn metrics(self) -> PassMetrics { self.slots.metrics() }
+    #[total] pub fn baseline_nanos(self) -> u128 { self.slots.serial_nanos() }
+    #[total] pub fn candidate_nanos(self) -> u128 { self.slots.parallel_nanos() }
+    #[total] pub fn gate_digest(self) -> [u8; 32] { self.slots.gate_digest() }
+    #[total] pub fn baseline_digest(self) -> [u8; 32] { self.slots.serial_digest() }
+    #[total] pub fn candidate_digest(self) -> [u8; 32] { self.slots.parallel_digest() }
+}
+
+/// One contiguous group of raw block bodies bounded by `authbatch::MAX_BLOCKS`
+/// (32 blocks) and `authbatch::MAX_BYTES` (32 MiB).
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct BatchGroup {
+    pub first_height: u32,
+    pub bodies: Vec<Vec<u8>>,
+    pub total_bytes: usize,
+}
+
+/// Parse-once immutable selection from `blocks.dat`, partitioned into comparable
+/// adjacent `authbatch` groups covering `start_height..=end_height`.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct PreparedSelection {
+    pub corpus_bytes: usize,
+    pub corpus_blocks: usize,
+    pub blocks_sha256: [u8; 32],
+    pub start_height: u32,
+    pub end_height: u32,
+    pub selected_blocks: usize,
+    pub selected_bytes: usize,
+    pub groups: Vec<BatchGroup>,
+}
+
+#[derive(Drop)]
+pub struct VerifierInit {
+    pub verifier: Verifier,
+    pub init_nanos: u128,
+}
+
+// ---- Formatting and strict CLI parsing
+
+pub fn format_raw_hex(digest: &[u8; 32]) -> String {
+    hex_lower(digest)
+}
+
+/// Parses `authbench_runner [--help | START_HEIGHT END_HEIGHT ROUNDS]`:
+/// `1 <= START_HEIGHT <= END_HEIGHT <= 5500` and `1 <= ROUNDS <= 10`.
+pub fn parse_cli_args(
+    first: Option<&[u8]>,
+    second: Option<&[u8]>,
+    third: Option<&[u8]>,
+    has_fourth: bool,
+) -> Result<CliAction, Error> {
+    if has_fourth { return Err(Error::Malformed); }
+    match (first, second, third) {
+        (Some(a1), None, None) => {
+            if a1 == b"--help".as_slice() || a1 == b"-h".as_slice() {
+                return Ok(CliAction::Help);
+            }
+            Err(Error::Malformed)
+        }
+        (Some(a1), Some(a2), Some(a3)) => Ok(CliAction::Run(parse_bench_config(a1, a2, a3)?)),
+        _ => Err(Error::Malformed),
+    }
+}
+
+fn parse_bench_config(
+    start_arg: &[u8],
+    end_arg: &[u8],
+    rounds_arg: &[u8],
+) -> Result<BenchConfig, Error> {
+    let start_height = parse_bounded_u32(start_arg, MIN_HEIGHT, MAX_CORPUS_HEIGHT)?;
+    let end_height = parse_bounded_u32(end_arg, MIN_HEIGHT, MAX_CORPUS_HEIGHT)?;
+    let rounds = parse_bounded_u32(rounds_arg, MIN_ROUNDS, MAX_ROUNDS)?;
+    BenchConfig::new(start_height, end_height, rounds)
+}
+
+#[total]
+fn is_balanced_flag(arg: &[u8]) -> bool {
+    arg == b"--balanced".as_slice()
+}
+
+/// Parses the full argument list of `authbench_runner`:
+/// `--help` | `-h` | `START_HEIGHT END_HEIGHT ROUNDS` |
+/// `--balanced START_HEIGHT END_HEIGHT ROUNDS`.
+///
+/// Every list that does not start with `--balanced` goes to `parse_cli_args`
+/// unchanged. The flag must come first, takes exactly the three bounded
+/// arguments of the default form and selects `Pairing::ParallelBalanced`.
+pub fn parse_cli_argv(args: &[&[u8]]) -> Result<CliAction, Error> {
+    let Some(&first) = args.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if is_balanced_flag(first) {
+        if args.len() != Pairing::ParallelBalanced.cli_argc() {
+            return Err(Error::Malformed);
+        }
+        let (Some(&start_arg), Some(&end_arg), Some(&rounds_arg)) =
+            (args.get(1), args.get(2), args.get(3))
+        else {
+            return Err(Error::Malformed);
+        };
+        return Ok(CliAction::RunBalanced(parse_bench_config(start_arg, end_arg, rounds_arg)?));
+    }
+    let second = match args.get(1) {
+        Some(&arg) => Some(arg),
+        None => None,
+    };
+    let third = match args.get(2) {
+        Some(&arg) => Some(arg),
+        None => None,
+    };
+    parse_cli_args(Some(first), second, third, args.len() > Pairing::SerialParallel.cli_argc())
+}
+
+// ---- Pinned blocks.dat validation, indexing, selection, and adjacent grouping
+
+/// Verifies exact pinned `flux-0-5500/blocks.dat` byte length and SHA-256 digest.
+pub fn validate_pinned_blocks_dat(input: &[u8]) -> Result<[u8; 32], Error> {
+    if !is_full_blocks(input.len()) {
+        return Err(if input.len() < BLOCKS_DAT_BYTES { Error::Incomplete } else { Error::Limit });
+    }
+    let expected = parse_raw_hash32(BLOCKS_DAT_SHA256.as_bytes())?;
+    let actual = digest::sha256(input);
+    if actual != expected { return Err(Error::Corrupt); }
+    Ok(actual)
+}
+
+fn push_group(
+    groups: &mut Vec<BatchGroup>,
+    first_height: u32,
+    bodies: Vec<Vec<u8>>,
+    total_bytes: usize,
+    max_blocks: usize,
+    max_bytes: usize,
+) -> Result<(), BenchFailure> {
+    if bodies.is_empty() || bodies.len() > max_blocks || total_bytes > max_bytes {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, first_height,
+            Error::Corrupt, "constructed batch group violated item or byte bounds",
+        ));
+    }
+    let group = BatchGroup { first_height, bodies, total_bytes };
+    if groups.try_push(group).is_err() {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, first_height,
+            Error::Temporary, "allocation failed appending batch group",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_selected_block(
+    input: &[u8],
+    index: &BlockIndex,
+    height: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BenchFailure> {
+    let Some(span) = index.span(height) else {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, height,
+            Error::Incomplete, "selected height missing from blocks.dat index",
+        ));
+    };
+    let slice = match index.slice(input, height) {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(BenchFailure::at_block(
+                Stage::BlocksFrame, None, None, None, height, err.error, err.detail,
+            ));
+        }
+    };
+    let body_len = slice.len();
+    if body_len == 0 || body_len != span.len() {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, height,
+            Error::Corrupt, "selected block slice disagreed with indexed span",
+        ));
+    }
+    if body_len > params::MAX_BLOCK_BYTES || body_len > max_bytes {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, height,
+            Error::Limit, "selected block length exceeded group or consensus bound",
+        ));
+    }
+    let mut body = Vec::new();
+    if body.try_reserve_exact(body_len).is_err() || body.try_extend_from_copies(slice).is_err() {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, height,
+            Error::Temporary, "allocation failed copying selected block",
+        ));
+    }
+    Ok(body)
+}
+
+fn build_selection_from_index(
+    input: &[u8],
+    index: &BlockIndex,
+    blocks_sha256: [u8; 32],
+    expected_blocks: usize,
+    start_height: u32,
+    end_height: u32,
+    max_blocks: usize,
+    max_bytes: usize,
+) -> Result<PreparedSelection, BenchFailure> {
+    if max_blocks == 0 || max_blocks > MAX_GROUP_BLOCKS || max_bytes == 0 || max_bytes > MAX_GROUP_BYTES {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Limit, "group limits outside authbatch bounds"));
+    }
+    if index.len() != expected_blocks {
+        return Err(BenchFailure::at_stage(Stage::BlocksFrame, Error::Corrupt, "indexed block count mismatch"));
+    }
+    if start_height < MIN_HEIGHT || end_height < start_height {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Invalid, "selection requires 1 <= start <= end"));
+    }
+    let Some(diff) = end_height.checked_sub(start_height) else {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Invalid, "selection range underflow"));
+    };
+    let Some(selected_blocks) = (diff as usize).checked_add(1) else {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Limit, "selected block count overflow"));
+    };
+    if (end_height as usize) >= index.len() {
+        return Err(BenchFailure::at_block(
+            Stage::Selection, None, None, None, end_height,
+            Error::Incomplete, "selected end_height exceeded indexed blocks.dat count",
+        ));
+    }
+
+    let mut groups: Vec<BatchGroup> = Vec::new();
+    let mut cur_first: u32 = start_height;
+    let mut cur_bodies: Vec<Vec<u8>> = Vec::new();
+    let mut cur_bytes: usize = 0;
+    let mut selected_bytes: usize = 0;
+
+    for offset in 0usize..selected_blocks {
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            return Err(BenchFailure::at_stage(Stage::Selection, Error::Limit, "selection offset overflow"));
+        };
+        let Some(height) = start_height.checked_add(offset_u32) else {
+            return Err(BenchFailure::at_stage(Stage::Selection, Error::Limit, "selected height overflow"));
+        };
+        let body = extract_selected_block(input, index, height, max_bytes)?;
+        let body_len = body.len();
+        let Some(next_sel_bytes) = selected_bytes.checked_add(body_len) else {
+            return Err(BenchFailure::at_block(
+                Stage::Selection, None, None, None, height, Error::Limit, "selected byte total overflow",
+            ));
+        };
+        selected_bytes = next_sel_bytes;
+
+        let fits = !cur_bodies.is_empty()
+            && can_append_with_limits(cur_bodies.len(), cur_bytes, body_len, max_blocks, max_bytes);
+        if !cur_bodies.is_empty() && !fits {
+            let flushed = std::mem::replace(&mut cur_bodies, Vec::new());
+            push_group(&mut groups, cur_first, flushed, cur_bytes, max_blocks, max_bytes)?;
+            cur_first = height;
+            cur_bytes = 0;
+        } else if cur_bodies.is_empty() {
+            cur_first = height;
+        }
+
+        let Some(next_group_bytes) = cur_bytes.checked_add(body_len) else {
+            return Err(BenchFailure::at_block(
+                Stage::Selection, None, None, None, height, Error::Limit, "group byte total overflow",
+            ));
+        };
+        if cur_bodies.try_push(body).is_err() {
+            return Err(BenchFailure::at_block(
+                Stage::Selection, None, None, None, height, Error::Temporary, "group body push failed",
+            ));
+        }
+        cur_bytes = next_group_bytes;
+    }
+
+    if !cur_bodies.is_empty() {
+        push_group(&mut groups, cur_first, cur_bodies, cur_bytes, max_blocks, max_bytes)?;
+    }
+
+    let selection = PreparedSelection {
+        corpus_bytes: input.len(),
+        corpus_blocks: index.len(),
+        blocks_sha256,
+        start_height,
+        end_height,
+        selected_blocks,
+        selected_bytes,
+        groups,
+    };
+    validate_selection_groups(&selection)?;
+    Ok(selection)
+}
+
+fn validate_one_group(
+    group: &BatchGroup,
+    group_index: usize,
+    expected_height: u32,
+) -> Result<usize, BenchFailure> {
+    if group.bodies.is_empty() || group.bodies.len() > MAX_GROUP_BLOCKS || group.total_bytes > MAX_GROUP_BYTES {
+        return Err(BenchFailure::at_group(
+            Stage::Selection, None, None, group_index, Error::Corrupt, "group exceeded authbatch item or byte caps",
+        ));
+    }
+    if group.first_height != expected_height {
+        return Err(BenchFailure::at_group(
+            Stage::Selection, None, None, group_index, Error::Corrupt, "adjacent groups were not contiguous by height",
+        ));
+    }
+    let mut group_bytes: usize = 0;
+    for body in group.bodies.as_slice() {
+        let Some(next) = group_bytes.checked_add(body.len()) else {
+            return Err(BenchFailure::at_group(
+                Stage::Selection, None, None, group_index, Error::Limit, "group byte sum overflow",
+            ));
+        };
+        group_bytes = next;
+    }
+    if group_bytes != group.total_bytes || group_bytes > MAX_GROUP_BYTES {
+        return Err(BenchFailure::at_group(
+            Stage::Selection, None, None, group_index, Error::Corrupt, "group total_bytes disagreed with body lengths",
+        ));
+    }
+    Ok(group_bytes)
+}
+
+/// Validates exact group contiguity, count, and byte limits on a `PreparedSelection`.
+pub fn validate_selection_groups(selection: &PreparedSelection) -> Result<(), BenchFailure> {
+    if selection.start_height < MIN_HEIGHT || selection.end_height < selection.start_height {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Invalid, "selection heights out of bounds"));
+    }
+    let Some(diff) = selection.end_height.checked_sub(selection.start_height) else {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Invalid, "selection range underflow"));
+    };
+    let Some(expected_blocks) = (diff as usize).checked_add(1) else {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Limit, "selection block count overflow"));
+    };
+    if selection.selected_blocks != expected_blocks || selection.groups.is_empty() {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Corrupt, "selection group table mismatch"));
+    }
+
+    let mut next_height = selection.start_height;
+    let mut total_blocks: usize = 0;
+    let mut total_bytes: usize = 0;
+
+    for group_index in 0usize..selection.groups.len() {
+        let Some(group) = selection.groups.as_slice().get(group_index) else {
+            return Err(BenchFailure::at_group(Stage::Selection, None, None, group_index, Error::Corrupt, "group oob"));
+        };
+        let group_bytes = validate_one_group(group, group_index, next_height)?;
+        let Some(next_blocks) = total_blocks.checked_add(group.bodies.len()) else {
+            return Err(BenchFailure::at_group(Stage::Selection, None, None, group_index, Error::Limit, "block sum overflow"));
+        };
+        let Some(next_bytes) = total_bytes.checked_add(group_bytes) else {
+            return Err(BenchFailure::at_group(Stage::Selection, None, None, group_index, Error::Limit, "byte sum overflow"));
+        };
+        total_blocks = next_blocks;
+        total_bytes = next_bytes;
+
+        if total_blocks < expected_blocks {
+            let Ok(step) = u32::try_from(group.bodies.len()) else {
+                return Err(BenchFailure::at_group(Stage::Selection, None, None, group_index, Error::Limit, "step u32 overflow"));
+            };
+            let Some(advanced) = next_height.checked_add(step) else {
+                return Err(BenchFailure::at_group(Stage::Selection, None, None, group_index, Error::Limit, "height overflow"));
+            };
+            next_height = advanced;
+        }
+    }
+
+    if total_blocks != selection.selected_blocks || total_bytes != selection.selected_bytes {
+        return Err(BenchFailure::at_stage(Stage::Selection, Error::Corrupt, "selection totals disagreed with groups"));
+    }
+    Ok(())
+}
+
+/// Validates pinned `flux-0-5500/blocks.dat`, indexes all 5,501 records once
+/// via `//chainreplay::index_blocks_dat`, and partitions `start_height..=end_height`
+/// into comparable adjacent groups (up to 32 items or 32 MiB per group).
+pub fn prepare_pinned_blocks_dat(
+    input: &[u8],
+    start_height: u32,
+    end_height: u32,
+) -> Result<PreparedSelection, BenchFailure> {
+    if !is_valid_selection(start_height, end_height) {
+        let err = if start_height > MAX_CORPUS_HEIGHT || end_height > MAX_CORPUS_HEIGHT {
+            Error::Limit
+        } else {
+            Error::Invalid
+        };
+        return Err(BenchFailure::at_stage(Stage::Selection, err, "selection outside pinned 1..=5500 height range"));
+    }
+    let blocks_sha256 = match validate_pinned_blocks_dat(input) {
+        Ok(h) => h,
+        Err(err) => {
+            return Err(BenchFailure::at_stage(
+                Stage::CorpusIdentity, err, "stdin did not match pinned blocks.dat length or sha256",
+            ));
+        }
+    };
+    let index = match index_blocks_dat(input, CORPUS_BLOCK_COUNT) {
+        Ok(idx) => idx,
+        Err(err) => {
+            return Err(BenchFailure {
+                stage: Stage::BlocksFrame, round: None, mode: None, group: None,
+                height: err.height, tx_index: None, error: err.error, detail: err.detail,
+            });
+        }
+    };
+    build_selection_from_index(
+        input, &index, blocks_sha256, CORPUS_BLOCK_COUNT,
+        start_height, end_height, MAX_GROUP_BLOCKS, MAX_GROUP_BYTES,
+    )
+}
+
+/// Indexes an unpinned length-prefixed `blocks.dat` fixture via
+/// `//chainreplay::index_blocks_dat` for local disposable unit tests.
+pub fn prepare_unpinned_blocks_dat(
+    input: &[u8],
+    expected_blocks: usize,
+    start_height: u32,
+    end_height: u32,
+) -> Result<PreparedSelection, BenchFailure> {
+    prepare_unpinned_with_limits(
+        input, expected_blocks, start_height, end_height, MAX_GROUP_BLOCKS, MAX_GROUP_BYTES,
+    )
+}
+
+fn prepare_unpinned_with_limits(
+    input: &[u8],
+    expected_blocks: usize,
+    start_height: u32,
+    end_height: u32,
+    max_blocks: usize,
+    max_bytes: usize,
+) -> Result<PreparedSelection, BenchFailure> {
+    let blocks_sha256 = digest::sha256(input);
+    let index = match index_blocks_dat(input, expected_blocks) {
+        Ok(idx) => idx,
+        Err(err) => {
+            return Err(BenchFailure {
+                stage: Stage::BlocksFrame, round: None, mode: None, group: None,
+                height: err.height, tx_index: None, error: err.error, detail: err.detail,
+            });
+        }
+    };
+    build_selection_from_index(
+        input, &index, blocks_sha256, expected_blocks, start_height, end_height, max_blocks, max_bytes,
+    )
+}
+
+// ---- Separate Verifier setup, parity gate, digest consumption, and paired rounds
+
+#[unconfined]
+fn read_clock(stage: Stage, round: Option<u32>, mode: Option<Mode>) -> Result<Instant, BenchFailure> {
+    match Instant::try_now() {
+        Ok(t) => Ok(t),
+        Err(_) => Err(BenchFailure::at_mode(stage, round, mode, Error::Temporary, "monotonic clock read failed")),
+    }
+}
+
+fn elapsed_nanos(
+    start: Instant, end: Instant, stage: Stage, round: Option<u32>, mode: Option<Mode>,
+) -> Result<u128, BenchFailure> {
+    match end.checked_duration_since(start) {
+        Some(d) => Ok(d.as_nanos()),
+        None => Err(BenchFailure::at_mode(stage, round, mode, Error::Temporary, "monotonic clock went backwards")),
+    }
+}
+
+/// Runs `shieldedverify::Verifier::new()` once and measures setup separately.
+#[unconfined]
+pub fn measure_verifier_init() -> Result<VerifierInit, BenchFailure> {
+    let start = read_clock(Stage::VerifierInit, None, None)?;
+    let verifier = match Verifier::new() {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(BenchFailure::at_stage(Stage::VerifierInit, err, "shieldedverify::Verifier::new failed"));
+        }
+    };
+    let end = read_clock(Stage::VerifierInit, None, None)?;
+    let init_nanos = elapsed_nanos(start, end, Stage::VerifierInit, None, None)?;
+    Ok(VerifierInit { verifier, init_nanos })
+}
+
+// In the three pair checks below `s` is the pairing's baseline output and `p`
+// its candidate output. The letters come from the default serial and parallel
+// pairing. `pairing` only selects the failure text that names the two modes.
+fn verify_authorized_tx<'b, 'c>(
+    pairing: Pairing,
+    group_index: usize,
+    expected_height: u32,
+    b_raw: &[u8],
+    s: &Authorized<'b>,
+    p: &Authorized<'c>,
+    tx_idx: usize,
+) -> Result<(), BenchFailure> {
+    let Some(s_tx) = s.view().transactions().get(tx_idx) else {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "serial transaction index out of bounds",
+                "parallel transaction index out of bounds",
+            ),
+        ));
+    };
+    let Some(p_tx) = p.view().transactions().get(tx_idx) else {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "parallel transaction index out of bounds",
+                "balanced transaction index out of bounds",
+            ),
+        ));
+    };
+    if s_tx.id != p_tx.id {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "authorized txid mismatch between serial and parallel",
+                "authorized txid mismatch between parallel and balanced",
+            ),
+        ));
+    }
+    if s_tx.start >= s_tx.end || s_tx.end > b_raw.len() || s_tx.start != p_tx.start || s_tx.end != p_tx.end {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt, "authorized transaction byte span mismatch",
+        ));
+    }
+    let Some(s_slice) = s.view().transaction_bytes(tx_idx) else {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "serial transaction byte slice extraction failed",
+                "parallel transaction byte slice extraction failed",
+            ),
+        ));
+    };
+    let Some(p_slice) = p.view().transaction_bytes(tx_idx) else {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "parallel transaction byte slice extraction failed",
+                "balanced transaction byte slice extraction failed",
+            ),
+        ));
+    };
+    let Some(exp_slice) = b_raw.get(s_tx.start..s_tx.end) else {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt, "expected transaction byte slice extraction failed",
+        ));
+    };
+    if s_slice.len() != exp_slice.len()
+        || p_slice.len() != exp_slice.len()
+        || !std::ptr::addr_eq(s_slice.as_ptr(), exp_slice.as_ptr())
+        || !std::ptr::addr_eq(p_slice.as_ptr(), exp_slice.as_ptr())
+        || s_slice != exp_slice
+        || p_slice != exp_slice
+    {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt, "authorized transaction slice disagreed with exact block span",
+        ));
+    }
+    if s_tx != p_tx {
+        return Err(BenchFailure::at_tx(
+            Stage::PreGate, None, None, group_index, expected_height, tx_idx,
+            Error::Corrupt,
+            pairing.detail(
+                "authorized transaction view disagreed between serial and parallel",
+                "authorized transaction view disagreed between parallel and balanced",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_authorized_block<'b, 'c>(
+    pairing: Pairing,
+    group_index: usize,
+    expected_height: u32,
+    b_raw: &[u8],
+    s: &Authorized<'b>,
+    p: &Authorized<'c>,
+) -> Result<(), BenchFailure> {
+    if s.height() != expected_height || p.height() != expected_height || s.height() != p.height() {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt,
+            pairing.detail(
+                "authorized height mismatch between serial and parallel",
+                "authorized height mismatch between parallel and balanced",
+            ),
+        ));
+    }
+    let s_raw = s.view().raw();
+    let p_raw = p.view().raw();
+    if s_raw.len() != b_raw.len() || p_raw.len() != b_raw.len() {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt, "authorized raw block byte length mismatch",
+        ));
+    }
+    if !std::ptr::addr_eq(s_raw.as_ptr(), b_raw.as_ptr())
+        || !std::ptr::addr_eq(p_raw.as_ptr(), b_raw.as_ptr())
+    {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt, "authorized raw slice did not borrow exact input buffer",
+        ));
+    }
+    if s_raw != b_raw || p_raw != b_raw {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt, "authorized raw block bytes disagreed with input",
+        ));
+    }
+    let s_hdr = s.view().header();
+    let p_hdr = p.view().header();
+    if s_hdr.id != p_hdr.id {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt,
+            pairing.detail(
+                "authorized block id mismatch between serial and parallel",
+                "authorized block id mismatch between parallel and balanced",
+            ),
+        ));
+    }
+    if s_hdr.start != 0
+        || s_hdr.end > b_raw.len()
+        || s_hdr.start != p_hdr.start
+        || s_hdr.end != p_hdr.end
+        || s_hdr.extra_start != p_hdr.extra_start
+        || s_hdr.extra_end != p_hdr.extra_end
+        || s_hdr.hash_end != p_hdr.hash_end
+        || s_hdr != p_hdr
+    {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt, "authorized header or header byte span mismatch",
+        ));
+    }
+    let s_txs = s.view().transactions();
+    let p_txs = p.view().transactions();
+    if s_txs.is_empty() || s_txs.len() != p_txs.len() {
+        return Err(BenchFailure::at_block(
+            Stage::PreGate, None, None, Some(group_index), expected_height,
+            Error::Corrupt, "authorized transaction count mismatch",
+        ));
+    }
+    for tx_idx in 0usize..s_txs.len() {
+        verify_authorized_tx(pairing, group_index, expected_height, b_raw, s, p, tx_idx)?;
+    }
+    Ok(())
+}
+
+/// Gate exact equality of heights, block IDs (and full headers), exact borrowed
+/// byte spans (raw block, header, and transactions), and transaction IDs
+/// between `prepare_serial` and `prepare` outputs for one group.
+pub fn verify_authorized_pair<'a, 'b, 'c>(
+    group_index: usize,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    serial: &[Authorized<'b>],
+    parallel: &[Authorized<'c>],
+) -> Result<(), BenchFailure> {
+    verify_authorized_pairing(
+        Pairing::SerialParallel, group_index, first_height, bodies, serial, parallel,
+    )
+}
+
+/// The same exact equality gate as `verify_authorized_pair` between the
+/// baseline and candidate outputs of any pairing for one group. Every check is
+/// shared. The pairing only names the two modes in a failure.
+pub fn verify_authorized_pairing<'a, 'b, 'c>(
+    pairing: Pairing,
+    group_index: usize,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    baseline: &[Authorized<'b>],
+    candidate: &[Authorized<'c>],
+) -> Result<(), BenchFailure> {
+    if baseline.len() != bodies.len() || candidate.len() != bodies.len() {
+        return Err(BenchFailure::at_group(
+            Stage::PreGate, None, None, group_index, Error::Corrupt,
+            pairing.detail(
+                "serial or parallel authorized length disagreed with input group",
+                "parallel or balanced authorized length disagreed with input group",
+            ),
+        ));
+    }
+    for idx in 0usize..bodies.len() {
+        let Ok(offset) = u32::try_from(idx) else {
+            return Err(BenchFailure::at_group(Stage::PreGate, None, None, group_index, Error::Limit, "offset overflow"));
+        };
+        let Some(expected_height) = first_height.checked_add(offset) else {
+            return Err(BenchFailure::at_group(Stage::PreGate, None, None, group_index, Error::Limit, "height overflow"));
+        };
+        let Some(body) = bodies.get(idx) else {
+            return Err(BenchFailure::at_block(
+                Stage::PreGate, None, None, Some(group_index), expected_height,
+                Error::Corrupt, "input body index out of bounds",
+            ));
+        };
+        let Some(s) = baseline.get(idx) else {
+            return Err(BenchFailure::at_block(
+                Stage::PreGate, None, None, Some(group_index), expected_height,
+                Error::Corrupt,
+                pairing.detail(
+                    "serial authorized index out of bounds",
+                    "parallel authorized index out of bounds",
+                ),
+            ));
+        };
+        let Some(p) = candidate.get(idx) else {
+            return Err(BenchFailure::at_block(
+                Stage::PreGate, None, None, Some(group_index), expected_height,
+                Error::Corrupt,
+                pairing.detail(
+                    "parallel authorized index out of bounds",
+                    "balanced authorized index out of bounds",
+                ),
+            ));
+        };
+        verify_authorized_block(pairing, group_index, expected_height, body.as_slice(), s, p)?;
+    }
+    Ok(())
+}
+
+fn consume_authorized_block<'b>(
+    stage: Stage,
+    round: Option<u32>,
+    mode: Mode,
+    group_index: usize,
+    expected_height: u32,
+    b_raw: &[u8],
+    item: &Authorized<'b>,
+    metrics: &mut PassMetrics,
+    acc: &mut Sha256,
+) -> Result<(), BenchFailure> {
+    if item.height() != expected_height {
+        return Err(BenchFailure::at_block(
+            stage, round, Some(mode), Some(group_index), expected_height,
+            Error::Corrupt, "authorized block height disagreed with expected group height",
+        ));
+    }
+    let raw = item.view().raw();
+    if raw.len() != b_raw.len() || !std::ptr::addr_eq(raw.as_ptr(), b_raw.as_ptr()) {
+        return Err(BenchFailure::at_block(
+            stage, round, Some(mode), Some(group_index), expected_height,
+            Error::Corrupt, "authorized raw slice disagreed with exact input span",
+        ));
+    }
+    let hdr = item.view().header();
+    if hdr.start != 0 || hdr.end > raw.len() {
+        return Err(BenchFailure::at_block(
+            stage, round, Some(mode), Some(group_index), expected_height,
+            Error::Corrupt, "authorized header span outside block buffer",
+        ));
+    }
+    let txs = item.view().transactions();
+    if txs.is_empty() {
+        return Err(BenchFailure::at_block(
+            stage, round, Some(mode), Some(group_index), expected_height,
+            Error::Corrupt, "authorized block had zero transactions",
+        ));
+    }
+    acc.update(item.height().to_le_bytes().as_slice());
+    acc.update(hdr.id.as_slice());
+    acc.update((hdr.start as u64).to_le_bytes().as_slice());
+    acc.update((hdr.end as u64).to_le_bytes().as_slice());
+    acc.update((raw.len() as u64).to_le_bytes().as_slice());
+    acc.update((txs.len() as u64).to_le_bytes().as_slice());
+
+    *metrics = match metrics.checked_add_block(raw.len(), txs.len()) {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(BenchFailure::at_block(
+                stage, round, Some(mode), Some(group_index), expected_height,
+                err, "block or transaction counter overflow",
+            ));
+        }
+    };
+    for tx_idx in 0usize..txs.len() {
+        let Some(tx) = txs.get(tx_idx) else {
+            return Err(BenchFailure::at_tx(
+                stage, round, Some(mode), group_index, expected_height, tx_idx, Error::Corrupt, "tx index oob",
+            ));
+        };
+        if tx.start >= tx.end || tx.end > raw.len() {
+            return Err(BenchFailure::at_tx(
+                stage, round, Some(mode), group_index, expected_height, tx_idx,
+                Error::Corrupt, "authorized transaction span outside block buffer",
+            ));
+        }
+        acc.update(tx.id.as_slice());
+        acc.update((tx.start as u64).to_le_bytes().as_slice());
+        acc.update((tx.end as u64).to_le_bytes().as_slice());
+        if tx.has_shielded() {
+            *metrics = match metrics.checked_add_shielded_tx(
+                tx.shielded.spends.count, tx.shielded.outputs.count, tx.shielded.joinsplits.count,
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    return Err(BenchFailure::at_tx(
+                        stage, round, Some(mode), group_index, expected_height, tx_idx,
+                        err, "shielded action counter overflow",
+                    ));
+                }
+            };
+        }
+    }
+    Ok(())
+}
+
+fn consume_authorized_batch<'a, 'b>(
+    stage: Stage,
+    round: Option<u32>,
+    mode: Mode,
+    group_index: usize,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+    items: &[Authorized<'b>],
+    metrics: &mut PassMetrics,
+    acc: &mut Sha256,
+) -> Result<(), BenchFailure> {
+    if items.len() != bodies.len() {
+        return Err(BenchFailure::at_group(
+            stage, round, Some(mode), group_index, Error::Corrupt,
+            "authorized batch length disagreed with input group",
+        ));
+    }
+    *metrics = match metrics.checked_add_group() {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(BenchFailure::at_group(stage, round, Some(mode), group_index, err, "group counter overflow"));
+        }
+    };
+    acc.update((group_index as u64).to_le_bytes().as_slice());
+    acc.update(first_height.to_le_bytes().as_slice());
+    acc.update((items.len() as u64).to_le_bytes().as_slice());
+
+    for idx in 0usize..bodies.len() {
+        let Ok(offset) = u32::try_from(idx) else {
+            return Err(BenchFailure::at_group(stage, round, Some(mode), group_index, Error::Limit, "offset overflow"));
+        };
+        let Some(expected_height) = first_height.checked_add(offset) else {
+            return Err(BenchFailure::at_group(stage, round, Some(mode), group_index, Error::Limit, "height overflow"));
+        };
+        let Some(body) = bodies.get(idx) else {
+            return Err(BenchFailure::at_block(
+                stage, round, Some(mode), Some(group_index), expected_height, Error::Corrupt, "body index oob",
+            ));
+        };
+        let Some(item) = items.get(idx) else {
+            return Err(BenchFailure::at_block(
+                stage, round, Some(mode), Some(group_index), expected_height, Error::Corrupt, "batch index oob",
+            ));
+        };
+        consume_authorized_block(
+            stage, round, mode, group_index, expected_height, body.as_slice(), item, metrics, acc,
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs the `//authbatch` entry point that `mode` measures over one group. The
+/// gate and the timed pass both dispatch here, so each mode maps to its
+/// function in exactly one place.
+fn prepare_mode<'a>(
+    verifier: &Verifier,
+    mode: Mode,
+    first_height: u32,
+    bodies: &'a [Vec<u8>],
+) -> Result<Vec<Authorized<'a>>, Error> {
+    match mode {
+        Mode::Serial => prepare_serial(verifier, first_height, bodies),
+        Mode::Parallel => prepare(verifier, first_height, bodies),
+        Mode::Balanced => prepare_balanced(verifier, first_height, bodies),
+    }
+}
+
+/// Untimed correctness gate running both `authbatch::prepare_serial` and
+/// `authbatch::prepare` over every comparable adjacent group, verifying exact
+/// pairwise equality of heights, block IDs, exact byte spans, and txids, and
+/// matching consumed output metrics and digests.
+pub fn gate_selection(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+) -> Result<GateSummary, BenchFailure> {
+    let gate = gate_pairing(verifier, selection, Pairing::SerialParallel)?;
+    Ok(gate.slots)
+}
+
+/// The untimed correctness gate of `gate_selection` for any pairing. It runs
+/// the pairing's baseline and candidate over every comparable adjacent group
+/// and applies the same pairwise equality checks, consumed metrics and
+/// digests. No check depends on the pairing.
+pub fn gate_pairing(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+    pairing: Pairing,
+) -> Result<PairingGate, BenchFailure> {
+    validate_selection_groups(selection)?;
+    let baseline = pairing.baseline();
+    let candidate = pairing.candidate();
+    let mut baseline_metrics = PassMetrics::zero();
+    let mut candidate_metrics = PassMetrics::zero();
+    let mut baseline_acc = Sha256::new();
+    let mut candidate_acc = Sha256::new();
+
+    for group_index in 0usize..selection.groups.len() {
+        let Some(group) = selection.groups.as_slice().get(group_index) else {
+            return Err(BenchFailure::at_group(Stage::PreGate, None, None, group_index, Error::Corrupt, "group oob"));
+        };
+        let bodies = group.bodies.as_slice();
+        let baseline_items = match prepare_mode(verifier, baseline, group.first_height, bodies) {
+            Ok(items) => items,
+            Err(err) => {
+                return Err(BenchFailure::at_block(
+                    Stage::PreGate, None, Some(baseline), Some(group_index), group.first_height,
+                    err, baseline.gate_failure_detail(),
+                ));
+            }
+        };
+        let candidate_items = match prepare_mode(verifier, candidate, group.first_height, bodies) {
+            Ok(items) => items,
+            Err(err) => {
+                return Err(BenchFailure::at_block(
+                    Stage::PreGate, None, Some(candidate), Some(group_index), group.first_height,
+                    err, candidate.gate_failure_detail(),
+                ));
+            }
+        };
+        verify_authorized_pairing(
+            pairing, group_index, group.first_height, bodies,
+            baseline_items.as_slice(), candidate_items.as_slice(),
+        )?;
+        consume_authorized_batch(
+            Stage::PreGate, None, baseline, group_index, group.first_height,
+            bodies, baseline_items.as_slice(), &mut baseline_metrics, &mut baseline_acc,
+        )?;
+        consume_authorized_batch(
+            Stage::PreGate, None, candidate, group_index, group.first_height,
+            bodies, candidate_items.as_slice(), &mut candidate_metrics, &mut candidate_acc,
+        )?;
+    }
+
+    let baseline_pass = PassResult {
+        metrics: baseline_metrics, digest: black_box(baseline_acc.finalize()),
+    };
+    let candidate_pass = PassResult {
+        metrics: candidate_metrics, digest: black_box(candidate_acc.finalize()),
+    };
+    match GateSummary::build(
+        selection.start_height, selection.end_height,
+        selection.groups.len(), selection.selected_blocks, selection.selected_bytes,
+        baseline_pass, candidate_pass,
+    ) {
+        Ok(slots) => Ok(PairingGate { pairing, slots }),
+        Err(err) => Err(BenchFailure::at_stage(
+            Stage::PreGate, err,
+            pairing.detail(
+                "serial vs parallel parity gate metrics or digests disagreed",
+                "parallel vs balanced parity gate metrics or digests disagreed",
+            ),
+        )),
+    }
+}
+
+/// Runs one complete pass across all comparable adjacent groups in `mode`,
+/// consuming every `Authorized` output into `PassMetrics` and a SHA-256 digest.
+pub fn run_mode_pass(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+    mode: Mode,
+    stage: Stage,
+    round: Option<u32>,
+) -> Result<PassResult, BenchFailure> {
+    validate_selection_groups(selection)?;
+    let mut metrics = PassMetrics::zero();
+    let mut acc = Sha256::new();
+
+    for group_index in 0usize..selection.groups.len() {
+        let Some(group) = selection.groups.as_slice().get(group_index) else {
+            return Err(BenchFailure::at_group(stage, round, Some(mode), group_index, Error::Corrupt, "group oob"));
+        };
+        let body_count = black_box(group.bodies.len());
+        let Some(bodies) = group.bodies.as_slice().get(..body_count) else {
+            return Err(BenchFailure::at_group(
+                stage, round, Some(mode), group_index, Error::Corrupt, "immutable group body slice failed",
+            ));
+        };
+        let first_height = black_box(group.first_height);
+        let res = black_box(prepare_mode(verifier, mode, first_height, bodies));
+        let items = match res {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(BenchFailure::at_block(
+                    stage, round, Some(mode), Some(group_index), group.first_height,
+                    err, "authbatch authorization pass failed",
+                ));
+            }
+        };
+        consume_authorized_batch(
+            stage, round, mode, group_index, group.first_height, bodies, items.as_slice(), &mut metrics, &mut acc,
+        )?;
+    }
+
+    if metrics.groups() != selection.groups.len() as u64
+        || metrics.blocks() != selection.selected_blocks as u64
+        || metrics.raw_bytes() != selection.selected_bytes as u64
+    {
+        return Err(BenchFailure::at_mode(
+            stage, round, Some(mode), Error::Corrupt, "consumed pass metrics disagreed with selection totals",
+        ));
+    }
+    Ok(PassResult { metrics, digest: black_box(acc.finalize()) })
+}
+
+#[unconfined]
+fn time_mode_pass(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+    mode: Mode,
+    round: u32,
+) -> Result<(u128, PassResult), BenchFailure> {
+    let start = read_clock(Stage::TimedRound, Some(round), Some(mode))?;
+    let pass = run_mode_pass(verifier, selection, mode, Stage::TimedRound, Some(round))?;
+    let end = read_clock(Stage::TimedRound, Some(round), Some(mode))?;
+    let nanos = elapsed_nanos(start, end, Stage::TimedRound, Some(round), Some(mode))?;
+    Ok((nanos, pass))
+}
+
+/// Measure one alternating paired round (`Serial` vs `Parallel`) using `CLOCK_MONOTONIC`,
+/// failing closed on any metric or digest mismatch against `gate` or across modes.
+#[unconfined]
+pub fn measure_round(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+    gate: GateSummary,
+    plan: RoundPlan,
+) -> Result<RoundSample, BenchFailure> {
+    let paired = PairingGate { pairing: Pairing::SerialParallel, slots: gate };
+    let sample = measure_pairing_round(verifier, selection, paired, plan)?;
+    Ok(sample.slots)
+}
+
+/// The alternating paired round of `measure_round` for the pairing of `gate`.
+/// The baseline runs first when the plan's first slot code is 0 and the
+/// candidate otherwise. Both passes must reproduce the gate's metrics and
+/// digest.
+#[unconfined]
+pub fn measure_pairing_round(
+    verifier: &Verifier,
+    selection: &PreparedSelection,
+    gate: PairingGate,
+    plan: RoundPlan,
+) -> Result<PairingRound, BenchFailure> {
+    let pairing = gate.pairing;
+    let baseline = pairing.baseline();
+    let candidate = pairing.candidate();
+    let round = plan.round();
+    let (baseline_nanos, baseline_pass, candidate_nanos, candidate_pass) = if plan.first_code() == 0 {
+        let (b_ns, b_res) = time_mode_pass(verifier, selection, baseline, round)?;
+        let (c_ns, c_res) = time_mode_pass(verifier, selection, candidate, round)?;
+        (b_ns, b_res, c_ns, c_res)
+    } else {
+        let (c_ns, c_res) = time_mode_pass(verifier, selection, candidate, round)?;
+        let (b_ns, b_res) = time_mode_pass(verifier, selection, baseline, round)?;
+        (b_ns, b_res, c_ns, c_res)
+    };
+    match RoundSample::build(
+        plan, gate.slots, baseline_pass, candidate_pass, baseline_nanos, candidate_nanos,
+    ) {
+        Ok(slots) => Ok(PairingRound { pairing, slots }),
+        Err(err) => Err(BenchFailure::at_mode(
+            Stage::TimedRound, Some(round), None, err, "paired round metrics or digests disagreed with gate",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

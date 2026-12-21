@@ -1,0 +1,943 @@
+//! Anonymous / immediately-unlinked temporary branch block spool and
+//! `archive::BlockSource` implementation.
+//!
+//! Stages untrusted raw candidate blocks or already-decoded immutable
+//! `block::OwnedBlock` bodies sequentially on disk while holding only a
+//! fixed-size per-slot descriptor table in memory. Does not verify consensus
+//! rules beyond `block::decode` structural/Merkle parsing and pinned slot
+//! identity/parent linkage, and never grants publication permission.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::linux;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+use archive::BlockSource;
+use outcome::Error;
+
+use crate::rules::{
+    BackingKind, MAX_CREATE_ATTEMPTS, NEG_ERRNO_EINTR, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_TMPFILE,
+    PRIVATE_FILE_MODE, SessionPin, SlotReceipt, SpoolConfig, SpoolStats, check_append_budget,
+    check_block_len, check_branch_heights, check_created_private_metadata,
+    check_file_identity_stable, check_generation, check_scratch_dir_path, check_slot_read_extent,
+    check_unlinked_private_metadata, check_verified_header_bounds, checked_add_usize,
+    checked_sub_usize, classify_disk_io_error, format_spool_filename,
+    is_tmpfile_unsupported_io_error, resize_bytes, slot_height_checked,
+};
+
+#[derive(Clone, Copy)]
+struct StageSlotPlan {
+    index: usize,
+    height: u32,
+    expected_id: [u8; 32],
+    expected_prev: [u8; 32],
+    raw_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedCandidate<'a> {
+    raw: &'a [u8],
+    id: [u8; 32],
+    prev: [u8; 32],
+    is_pon: bool,
+}
+
+fn read_owned_header(body: &block::OwnedBlock) -> Result<header::Header, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw = body.raw();
+    if body.retained_metadata_bytes() > 0 {
+        let (hdr, view_len) = {
+            let view = match body.view() {
+                Ok(view) => view,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            (*view.header(), view.raw().len())
+        };
+        if view_len != raw.len() {
+            return Err(Error::Corrupt);
+        }
+        return Ok(hdr);
+    }
+    let mut pos: usize = 0;
+    match header::decode(raw, &mut pos) {
+        Ok(hdr) => Ok(hdr),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+impl<'a> VerifiedCandidate<'a> {
+    fn decode_raw(raw: &'a [u8]) -> Result<VerifiedCandidate<'a>, Error> {
+        let hdr = {
+            let decoded = block::decode(raw)?;
+            *decoded.header()
+        };
+        check_verified_header_bounds(hdr.start, hdr.end, raw.len())?;
+        Ok(VerifiedCandidate {
+            raw,
+            id: hdr.id,
+            prev: hdr.prev,
+            is_pon: hdr.is_pon(),
+        })
+    }
+
+    fn from_owned(
+        body: &'a block::OwnedBlock,
+        expected_id: [u8; 32],
+    ) -> Result<VerifiedCandidate<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let sealed_id = body.id();
+        if sealed_id != expected_id {
+            return Err(Error::Stale);
+        }
+        let raw = body.raw();
+        let hdr = read_owned_header(body)?;
+        if hdr.id != sealed_id {
+            return Err(Error::Corrupt);
+        }
+        check_verified_header_bounds(hdr.start, hdr.end, raw.len())?;
+        Ok(VerifiedCandidate {
+            raw,
+            id: hdr.id,
+            prev: hdr.prev,
+            is_pon: hdr.is_pon(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoredSlot {
+    offset: u64,
+    byte_len: u32,
+    raw_digest: [u8; 32],
+    is_pon: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotEntry {
+    expected_id: [u8; 32],
+    stored: Option<StoredSlot>,
+}
+
+#[unconfined]
+fn open_scratch_dir(dir: RefPath<'_>) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_scratch_dir_path(dir)?;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let handle = match options.open(dir) {
+        Ok(file) => file,
+        Err(err) => return Err(classify_disk_io_error(&err)),
+    };
+    let meta = match handle.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_disk_io_error(&err)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::Corrupt);
+    }
+    Ok((handle, meta.dev(), meta.ino()))
+}
+
+#[unconfined]
+fn fill_random_nonce() -> Result<[u8; 16], Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut nonce = [0u8; 16];
+    let mut filled: usize = 0;
+    for _ in 0..16 {
+        if filled >= 16 {
+            break;
+        }
+        let Some(rest) = nonce.as_mut_slice().get_mut(filled..) else {
+            return Err(Error::Corrupt);
+        };
+        if rest.len() == 0 {
+            break;
+        }
+        let ans = linux::getrandom(rest, 0);
+        if ans < 0 {
+            if ans == NEG_ERRNO_EINTR {
+                continue;
+            }
+            return Err(Error::Temporary);
+        }
+        let Ok(got) = usize::try_from(ans) else {
+            return Err(Error::Corrupt);
+        };
+        if got == 0 || got > rest.len() {
+            return Err(Error::Corrupt);
+        }
+        let Some(next) = filled.checked_add(got) else {
+            return Err(Error::Corrupt);
+        };
+        filled = next;
+    }
+    if filled != 16 {
+        return Err(Error::Temporary);
+    }
+    Ok(nonce)
+}
+
+#[unconfined]
+fn verify_backing_file(
+    file: &File,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_len: u64,
+) -> Result<(), Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_disk_io_error(&err)),
+    };
+    check_unlinked_private_metadata(
+        meta.is_file(),
+        meta.nlink(),
+        meta.mode(),
+        meta.len(),
+        expected_len,
+    )?;
+    check_file_identity_stable(expected_dev, expected_ino, meta.dev(), meta.ino())
+}
+
+#[unconfined]
+fn try_open_anonymous_tmpfile(
+    dir: RefPath<'_>,
+    dir_dev: u64,
+) -> Result<Option<(File, u64, u64)>, Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(O_TMPFILE | O_EXCL | O_NOFOLLOW);
+    let file = match options.open(dir) {
+        Ok(f) => f,
+        Err(err) => {
+            if is_tmpfile_unsupported_io_error(&err) {
+                return Ok(None);
+            }
+            return Err(classify_disk_io_error(&err));
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_disk_io_error(&err)),
+    };
+    check_unlinked_private_metadata(meta.is_file(), meta.nlink(), meta.mode(), meta.len(), 0)?;
+    if meta.dev() != dir_dev {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some((file, meta.dev(), meta.ino())))
+}
+
+#[unconfined]
+fn open_unlinked_create_new(
+    dir: RefPath<'_>,
+    dir_dev: u64,
+    dir_ino: u64,
+) -> Result<(File, u64, u64), Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    for _ in 0..MAX_CREATE_ATTEMPTS {
+        let nonce = fill_random_nonce()?;
+        let name = match format_spool_filename(&nonce) {
+            Ok(s) => s,
+            Err(_) => return Err(Error::Temporary),
+        };
+        let candidate = dir.join(name.as_str());
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(O_NOFOLLOW);
+        let file = match options.open(candidate.as_path()) {
+            Ok(f) => f,
+            Err(err) => {
+                if err.kind() == ErrorKind::AlreadyExists {
+                    continue;
+                }
+                return Err(classify_disk_io_error(&err));
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(err) => return Err(classify_disk_io_error(&err)),
+        };
+        check_created_private_metadata(meta.is_file(), meta.nlink(), meta.mode(), meta.len())?;
+        let file_dev = meta.dev();
+        let file_ino = meta.ino();
+        if file_dev != dir_dev {
+            return Err(Error::Corrupt);
+        }
+
+        // Re-check both the parent directory and the fresh entry before unlinking
+        // so this fallback can never unlink a foreign path.
+        let mut dir_opts = OpenOptions::new();
+        dir_opts.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+        let cur_dir = match dir_opts.open(dir) {
+            Ok(d) => d,
+            Err(err) => return Err(classify_disk_io_error(&err)),
+        };
+        let cur_dir_meta = match cur_dir.metadata() {
+            Ok(m) => m,
+            Err(err) => return Err(classify_disk_io_error(&err)),
+        };
+        if !cur_dir_meta.is_dir() {
+            return Err(Error::Corrupt);
+        }
+        check_file_identity_stable(dir_dev, dir_ino, cur_dir_meta.dev(), cur_dir_meta.ino())?;
+
+        let path_meta = match fs::symlink_metadata(candidate.as_path()) {
+            Ok(m) => m,
+            Err(err) => return Err(classify_disk_io_error(&err)),
+        };
+        check_created_private_metadata(
+            path_meta.is_file(),
+            path_meta.nlink(),
+            path_meta.mode(),
+            path_meta.len(),
+        )?;
+        check_file_identity_stable(file_dev, file_ino, path_meta.dev(), path_meta.ino())?;
+
+        if let Err(err) = fs::remove_file(candidate.as_path()) {
+            return Err(classify_disk_io_error(&err));
+        }
+        verify_backing_file(&file, file_dev, file_ino, 0)?;
+        return Ok((file, file_dev, file_ino));
+    }
+    Err(Error::Temporary)
+}
+
+#[unconfined]
+fn open_scratch_file(
+    scratch_dir: RefPath<'_>,
+    prefer_tmpfile: bool,
+) -> Result<(File, u64, u64, BackingKind), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (_dir_handle, dir_dev, dir_ino) = open_scratch_dir(scratch_dir)?;
+    if prefer_tmpfile {
+        if let Some((file, dev, ino)) = try_open_anonymous_tmpfile(scratch_dir, dir_dev)? {
+            return Ok((file, dev, ino, BackingKind::AnonymousTmpfile));
+        }
+    }
+    let (file, dev, ino) = open_unlinked_create_new(scratch_dir, dir_dev, dir_ino)?;
+    Ok((file, dev, ino, BackingKind::UnlinkedCreateNew))
+}
+
+#[unconfined]
+fn write_all_at_checked(file: &File, bytes: &[u8], offset: u64) -> Result<(), Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.write_all_at(bytes, offset) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_disk_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn read_exact_at_checked(file: &File, buf: &mut [u8], offset: u64) -> Result<(), Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.read_exact_at(buf, offset) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(classify_disk_io_error(&err)),
+    }
+}
+
+#[unconfined]
+fn close_file(file: File) -> Result<(), Error>
+    ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match file.close() {
+        Ok(_) => Ok(()),
+        Err(err) => Err(classify_disk_io_error(&err)),
+    }
+}
+
+fn build_slots(
+    parent_id: [u8; 32],
+    expected_hashes: &[[u8; 32]],
+) -> Result<Vec<SlotEntry>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = expected_hashes.len();
+    let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut slots: Vec<SlotEntry> = Vec::new();
+    if slots.try_reserve_exact(count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for i in 0..count {
+        let Some(&hash) = expected_hashes.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if hash == parent_id {
+            return Err(Error::Malformed);
+        }
+        match seen.try_put(hash) {
+            Ok(true) => {}
+            Ok(false) => return Err(Error::Malformed),
+            Err(_) => return Err(Error::Temporary),
+        }
+        if slots
+            .try_push(SlotEntry {
+                expected_id: hash,
+                stored: None,
+            })
+            .is_err()
+        {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(slots)
+}
+
+/// Scratch-only temporary disk spool for one pinned candidate branch generation.
+///
+/// Supports out-of-order staging across `0..slot_count`, sequential append-only
+/// disk offsets bounded by `SpoolConfig::max_bytes`, strong per-slot full-byte
+/// integrity checks (covering PoN signatures), and checked `archive::BlockSource`
+/// playback for `archive::Archive::activate`.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct BranchSpool {
+    generation: u64,
+    parent_height: u32,
+    parent_id: [u8; 32],
+    max_bytes: u64,
+    written_bytes: u64,
+    staged_count: usize,
+    backing: BackingKind,
+    pub(crate) file: File,
+    file_dev: u64,
+    file_ino: u64,
+    slots: Vec<SlotEntry>,
+    failed: bool,
+    retired: bool,
+}
+
+impl BranchSpool {
+    /// Create a fresh anonymous or immediately-unlinked private scratch spool
+    /// inside an existing absolute disposable directory `scratch_dir`.
+    ///
+    /// Pins `generation`, `parent_height`, `parent_id`, and the ordered distinct
+    /// `expected_hashes` (`1..=archive::MAX_BATCH_BLOCKS`). Never creates or
+    /// modifies any existing directory entries in `scratch_dir`.
+    #[unconfined]
+    pub fn create(
+        scratch_dir: RefPath<'_>,
+        generation: u64,
+        parent_height: u32,
+        parent_id: [u8; 32],
+        expected_hashes: &[[u8; 32]],
+        config: SpoolConfig,
+    ) -> Result<BranchSpool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        BranchSpool::create_inner(
+            scratch_dir,
+            generation,
+            parent_height,
+            parent_id,
+            expected_hashes,
+            config,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    #[unconfined]
+    pub(crate) fn create_unlinked_fallback(
+        scratch_dir: RefPath<'_>,
+        generation: u64,
+        parent_height: u32,
+        parent_id: [u8; 32],
+        expected_hashes: &[[u8; 32]],
+        config: SpoolConfig,
+    ) -> Result<BranchSpool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        BranchSpool::create_inner(
+            scratch_dir,
+            generation,
+            parent_height,
+            parent_id,
+            expected_hashes,
+            config,
+            false,
+        )
+    }
+
+    #[unconfined]
+    fn create_inner(
+        scratch_dir: RefPath<'_>,
+        generation: u64,
+        parent_height: u32,
+        parent_id: [u8; 32],
+        expected_hashes: &[[u8; 32]],
+        config: SpoolConfig,
+        prefer_tmpfile: bool,
+    ) -> Result<BranchSpool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        config.validate()?;
+        let _tip_height = check_branch_heights(parent_height, expected_hashes.len())?;
+        check_scratch_dir_path(scratch_dir)?;
+        let slots = build_slots(parent_id, expected_hashes)?;
+        let (file, file_dev, file_ino, backing) =
+            open_scratch_file(scratch_dir, prefer_tmpfile)?;
+        Ok(BranchSpool {
+            generation,
+            parent_height,
+            parent_id,
+            max_bytes: config.max_bytes,
+            written_bytes: 0,
+            staged_count: 0,
+            backing,
+            file,
+            file_dev,
+            file_ino,
+            slots,
+            failed: false,
+            retired: false,
+        })
+    }
+
+    #[total]
+    pub fn session(&self) -> SessionPin {
+        SessionPin {
+            generation: self.generation,
+            parent_height: self.parent_height,
+            parent_id: self.parent_id,
+            slot_count: self.slots.len(),
+        }
+    }
+
+    #[total]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[total]
+    pub fn parent_height(&self) -> u32 {
+        self.parent_height
+    }
+
+    #[total]
+    pub fn parent_id(&self) -> [u8; 32] {
+        self.parent_id
+    }
+
+    #[total]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[total]
+    pub fn staged_count(&self) -> usize {
+        self.staged_count
+    }
+
+    #[total]
+    pub fn is_complete(&self) -> bool {
+        !self.failed && !self.retired && self.staged_count == self.slots.len()
+    }
+
+    #[total]
+    pub fn written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+
+    #[total]
+    pub fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.written_bytes)
+    }
+
+    #[total]
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    #[total]
+    pub fn backing_kind(&self) -> BackingKind {
+        self.backing
+    }
+
+    #[total]
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    #[total]
+    pub fn is_retired(&self) -> bool {
+        self.retired
+    }
+
+    #[total]
+    pub fn stats(&self) -> SpoolStats {
+        SpoolStats {
+            generation: self.generation,
+            parent_height: self.parent_height,
+            slot_count: self.slots.len(),
+            staged_count: self.staged_count,
+            written_bytes: self.written_bytes,
+            max_bytes: self.max_bytes,
+            backing: self.backing,
+            failed: self.failed,
+            retired: self.retired,
+        }
+    }
+
+    /// Permanently retire this spool session so subsequent stages and reads
+    /// (including `archive::BlockSource::block`) fail closed with `Error::Stale`.
+    #[total]
+    pub fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    /// Verify that `expected_generation` matches this spool's pinned generation
+    /// and that the spool has not been retired.
+    #[total]
+    pub fn check_generation(&self, expected_generation: u64) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.retired {
+            return Err(Error::Stale);
+        }
+        check_generation(expected_generation, self.generation)
+    }
+
+    /// Return the pinned height `parent_height + 1 + index` for `index < slot_count`.
+    #[total]
+    pub fn slot_height(&self, index: usize) -> Result<u32, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        slot_height_checked(self.parent_height, index, self.slots.len())
+    }
+
+    /// Return the pinned expected block hash for slot `index`.
+    #[total]
+    pub fn expected_id(&self, index: usize) -> Result<[u8; 32], Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.slots.as_slice().get(index) {
+            Some(slot) => Ok(slot.expected_id),
+            None => Err(Error::Malformed),
+        }
+    }
+
+    /// Return the pinned expected parent hash for slot `index` (`parent_id` for slot 0,
+    /// or `expected_hashes[index - 1]` for `index > 0`).
+    #[total]
+    pub fn expected_prev(&self, index: usize) -> Result<[u8; 32], Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if index >= self.slots.len() {
+            return Err(Error::Malformed);
+        }
+        if index == 0 {
+            return Ok(self.parent_id);
+        }
+        let prev_index = checked_sub_usize(index, 1, Error::Corrupt)?;
+        match self.slots.as_slice().get(prev_index) {
+            Some(slot) => Ok(slot.expected_id),
+            None => Err(Error::Corrupt),
+        }
+    }
+
+    /// Return true if slot `index` already holds staged bytes.
+    #[total]
+    pub fn is_staged(&self, index: usize) -> Result<bool, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        match self.slots.as_slice().get(index) {
+            Some(slot) => Ok(slot.stored.is_some()),
+            None => Err(Error::Malformed),
+        }
+    }
+
+    /// Return the staged slot receipt (offset, byte length, strong digest, linkage),
+    /// or `Ok(None)` if slot `index` has not yet arrived.
+    #[total]
+    pub fn slot_receipt(&self, index: usize) -> Result<Option<SlotReceipt>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let height = slot_height_checked(self.parent_height, index, self.slots.len())?;
+        let prev = self.expected_prev(index)?;
+        let Some(slot) = self.slots.as_slice().get(index) else {
+            return Err(Error::Malformed);
+        };
+        let Some(stored) = slot.stored else {
+            return Ok(None);
+        };
+        Ok(Some(SlotReceipt {
+            generation: self.generation,
+            index,
+            height,
+            id: slot.expected_id,
+            prev,
+            offset: stored.offset,
+            byte_len: stored.byte_len,
+            raw_digest: stored.raw_digest,
+            is_pon: stored.is_pon,
+        }))
+    }
+
+    /// Re-verify backing file metadata: regular, unlinked (`nlink == 0`), owner-only
+    /// mode, pinned `(dev, ino)`, and exact sequential `written_bytes` length.
+    #[unconfined]
+    pub fn check_backing_file(&self) -> Result<(), Error>
+        ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        verify_backing_file(&self.file, self.file_dev, self.file_ino, self.written_bytes)
+    }
+
+    #[total]
+    fn prepare_stage_slot(
+        &self,
+        generation: u64,
+        index: usize,
+        raw_len: usize,
+    ) -> Result<StageSlotPlan, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Temporary);
+        }
+        if self.retired {
+            return Err(Error::Stale);
+        }
+        check_generation(generation, self.generation)?;
+        let height = slot_height_checked(self.parent_height, index, self.slots.len())?;
+        let expected_id = self.expected_id(index)?;
+        let expected_prev = self.expected_prev(index)?;
+
+        match self.slots.as_slice().get(index) {
+            Some(slot) => {
+                if slot.stored.is_some() {
+                    return Err(Error::Stale);
+                }
+            }
+            None => return Err(Error::Malformed),
+        }
+
+        let raw_len_u32 = check_block_len(raw_len)?;
+        Ok(StageSlotPlan {
+            index,
+            height,
+            expected_id,
+            expected_prev,
+            raw_len: raw_len_u32,
+        })
+    }
+
+    #[unconfined]
+    fn commit_stage_slot(
+        &mut self,
+        plan: StageSlotPlan,
+        candidate: VerifiedCandidate<'_>,
+    ) -> Result<SlotReceipt, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if candidate.raw.len() != (plan.raw_len as usize) {
+            return Err(Error::Corrupt);
+        }
+        if candidate.id != plan.expected_id || candidate.prev != plan.expected_prev {
+            return Err(Error::Stale);
+        }
+
+        let offset = self.written_bytes;
+        let next_written = check_append_budget(offset, plan.raw_len, self.max_bytes)?;
+        let next_staged = checked_add_usize(self.staged_count, 1, Error::Limit)?;
+        if next_staged > self.slots.len() {
+            return Err(Error::Corrupt);
+        }
+
+        let raw_digest = digest::sha256d(candidate.raw);
+        match self.check_backing_file() {
+            Ok(()) => {}
+            Err(err) => {
+                self.failed = true;
+                return Err(err);
+            }
+        }
+
+        self.failed = true;
+        write_all_at_checked(&self.file, candidate.raw, offset)?;
+        verify_backing_file(&self.file, self.file_dev, self.file_ino, next_written)?;
+        let Some(slot) = self.slots.as_mut_slice().get_mut(plan.index) else {
+            return Err(Error::Corrupt);
+        };
+        slot.stored = Some(StoredSlot {
+            offset,
+            byte_len: plan.raw_len,
+            raw_digest,
+            is_pon: candidate.is_pon,
+        });
+        self.written_bytes = next_written;
+        self.staged_count = next_staged;
+        self.failed = false;
+
+        Ok(SlotReceipt {
+            generation: self.generation,
+            index: plan.index,
+            height: plan.height,
+            id: plan.expected_id,
+            prev: plan.expected_prev,
+            offset,
+            byte_len: plan.raw_len,
+            raw_digest,
+            is_pon: candidate.is_pon,
+        })
+    }
+
+    /// Stage one candidate raw block into slot `index` (out-of-order delivery allowed).
+    ///
+    /// Checks generation, slot bounds, duplicate occupancy, 2,000,000-byte limit,
+    /// full `block::decode` exact wire/Merkle parsing, exact `id`/`prev` linkage,
+    /// and local byte budget strictly before appending sequentially to disk.
+    ///
+    /// Input, identity, duplicate, and budget rejections leave the spool healthy
+    /// and write zero bytes. Disk I/O or backing-file faults latch `is_failed()`
+    /// and report `Corrupt` or `Temporary`, never `Invalid`.
+    #[unconfined]
+    pub fn stage_block(
+        &mut self,
+        generation: u64,
+        index: usize,
+        raw: &[u8],
+    ) -> Result<SlotReceipt, Error> {
+        let plan = self.prepare_stage_slot(generation, index, raw.len())?;
+        let candidate = VerifiedCandidate::decode_raw(raw)?;
+        self.commit_stage_slot(plan, candidate)
+    }
+
+    /// Stage one already-decoded immutable `block::OwnedBlock` into slot `index`
+    /// without repeating full `block::decode` transaction/Merkle parsing.
+    ///
+    /// Uses the retained header via `body.view()` when metadata was retained within
+    /// budget, or decodes only the header prefix of `body.raw()` and cross-checks
+    /// `body.id()` when metadata was not retained. Enforces the exact same session
+    /// generation, retirement, slot bounds, duplicate occupancy, 2,000,000-byte cap,
+    /// `id`/`prev` linkage, local byte budget, full-byte `sha256d` digest, backing-file
+    /// verification, and readback checks as `stage_block`, and confers no consensus
+    /// validation verdict or publication permission.
+    #[unconfined]
+    pub fn stage_owned(
+        &mut self,
+        generation: u64,
+        index: usize,
+        body: &block::OwnedBlock,
+    ) -> Result<SlotReceipt, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let plan = self.prepare_stage_slot(generation, index, body.raw().len())?;
+        let candidate = VerifiedCandidate::from_owned(body, plan.expected_id)?;
+        self.commit_stage_slot(plan, candidate)
+    }
+
+    /// Read back exact staged raw bytes for slot `index` under pinned `generation`,
+    /// verifying backing-file metadata, bounded extent, and full-byte `sha256d`
+    /// digest (covering PoN signatures). Never returns consensus `Invalid`.
+    #[unconfined]
+    pub fn read_at_generation(
+        &self,
+        generation: u64,
+        index: usize,
+    ) -> Result<Vec<u8>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if self.failed {
+            return Err(Error::Temporary);
+        }
+        if self.retired {
+            return Err(Error::Stale);
+        }
+        check_generation(generation, self.generation)?;
+        let Some(slot) = self.slots.as_slice().get(index) else {
+            return Err(Error::Malformed);
+        };
+        let Some(stored) = slot.stored else {
+            return Err(Error::Incomplete);
+        };
+        let byte_len = check_slot_read_extent(
+            stored.offset,
+            stored.byte_len,
+            self.written_bytes,
+            self.max_bytes,
+        )?;
+        self.check_backing_file()?;
+
+        let mut raw: Vec<u8> = Vec::new();
+        resize_bytes(&mut raw, byte_len)?;
+        read_exact_at_checked(&self.file, raw.as_mut_slice(), stored.offset)?;
+        if digest::sha256d(raw.as_slice()) != stored.raw_digest {
+            return Err(Error::Corrupt);
+        }
+        Ok(raw)
+    }
+
+    /// Checked `#[unconfined]` read of slot `index` for this spool's pinned generation.
+    #[unconfined]
+    pub fn read_at(&self, index: usize) -> Result<Vec<u8>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.read_at_generation(self.generation, index)
+    }
+
+    /// Explicitly close the anonymous scratch backing file and report any OS close error.
+    #[unconfined]
+    pub fn close(self) -> Result<(), Error>
+        ensures err_disk_fault { (err : _) → result ≡ Err err → specs.is_disk_fault_error err ≡ true }
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let BranchSpool {
+            generation: _,
+            parent_height: _,
+            parent_id: _,
+            max_bytes: _,
+            written_bytes: _,
+            staged_count: _,
+            backing: _,
+            file,
+            file_dev: _,
+            file_ino: _,
+            slots: _,
+            failed: _,
+            retired: _,
+        } = self;
+        close_file(file)
+    }
+}
+
+/// Rattle allows `#[unconfined]` on an impl method when the trait method has no
+/// `spec` or `io` clauses; callers naming this impl (such as `Archive::activate`)
+/// are already `#[unconfined]`.
+impl BlockSource for BranchSpool {
+    #[unconfined]
+    fn block(&mut self, index: usize) -> Result<Vec<u8>, Error> {
+        self.read_at(index)
+    }
+}

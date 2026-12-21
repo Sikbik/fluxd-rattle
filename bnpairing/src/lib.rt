@@ -1,0 +1,222 @@
+//! Standard alt_bn128 optimal Ate pairing product check for historical Flux
+//! Sprout PHGR13 public proof verification interoperability.
+//!
+//! Specification and reference sources:
+//! - Pinned historical Flux / libsnark `alt_bn128` implementation
+//!   (`.toolchain/reference/sprout/fluxd-d49ad6279f1bf5aa5018636795cdf37c49d13756/src/snark/libsnark/algebra/curves/alt_bn128/alt_bn128_pairing.cpp`,
+//!   `alt_bn128_init.cpp`, `alt_bn128_g2.cpp`).
+//! - Curves and D-type sextic twist: `E(Fq): y^2 = x^3 + 3`,
+//!   `E'(Fq2): y^2 = x^3 + 3 / (9 + u)` (`u^2 = -1`, `v^3 = 9 + u`, `w^2 = v`),
+//!   BN seed `z = 4965661367192848881`, Ate loop count `6*z + 2 = 29793968203157093288`,
+//!   final Frobenius steps `Q1 = pi_q(Q)` and `Q2 = -pi_q(Q1)`.
+//! - Standard libsnark final exponentiation: Beuchat et al. easy part
+//!   `(q^6 - 1)(q^2 + 1)` followed by the Fuentes-Castaneda et al. hard part
+//!   `2*z*(6*z^2 + 3*z + 1) * (q^4 - q^2 + 1) / r`.
+//! - Offline public Sprout verification key (`sprout-verifying.key`, SHA-256
+//!   `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`) and
+//!   `src/gtest/test_proofs.cpp` for real offline test points.
+//!
+//! Scope boundary:
+//! - Public pairing product verification only, bounded to at most 4 pairs.
+//! - No key generation, signing, proof creation, secret handling, or daemon activation.
+//! - Defensively verifies on-curve and prime-order subgroup checks on all finite
+//!   inputs and fails closed on any invalid coordinate or zero Miller accumulator.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+mod final_exp;
+mod miller;
+mod paired4x;
+mod prepared;
+
+pub use paired4x::{PairingWorkspace4x, PreparedG2x4};
+pub use prepared::PreparedG2;
+
+use bnext::{Fq12, Fq2, Fq2x4, Frobenius4x};
+use bnfield::{Fq, Fq29x4};
+use bnpoint::{G1, G2};
+use outcome::Error;
+
+use final_exp::final_exponentiation;
+use miller::{miller_loop_slots, ActivePair, MillerParams};
+
+/// Maximum number of `(G1, G2)` pairs accepted by `product_is_one`.
+pub const MAX_PAIRS: usize = 4;
+
+/// Lower 64 bits of the 65-bit libsnark `alt_bn128_ate_loop_count`:
+/// `6 * z + 2 = 29793968203157093288 = 2^64 + 11347224129447541672`
+/// (`alt_bn128_ate_is_loop_count_neg = false`).
+pub const ATE_LOOP_COUNT_LO: u64 = 11_347_224_129_447_541_672;
+
+/// Number of doubling iterations in the alt_bn128 optimal Ate Miller loop
+/// (bits 63 down to 0 of `6*z + 2`; bit 64 = 1 initializes `R = Q`).
+pub const ATE_LOOP_STEPS: usize = 64;
+
+/// Bit-disjoint 64-step signed 2-NAF masks for `6 * z + 2 - 2^64` (bits 63 down to 0).
+/// Proved in `specs/Lib.antt`: `2^64 + ATE_NAF_POS_MASK == (6 * z + 2) + ATE_NAF_NEG_MASK`
+/// with 9 positive (`+Q`) and 12 negative (`-Q`) additions instead of 36 binary additions.
+pub const ATE_NAF_POS_MASK: u64 = 0xa002_0042_0080_4028;
+pub const ATE_NAF_NEG_MASK: u64 = 0x0288_9008_420a_0480;
+
+/// One doubling per bit (64), 21 signed 2-NAF mixed additions (9 `+Q`, 12 `-Q`), then two Frobenius lines.
+pub const LINE_COUNT: usize = 87;
+
+/// Libsnark `alt_bn128_final_exponent_z = 4965661367192848881`
+/// (63-bit integer, `alt_bn128_final_exponent_is_z_neg = false`).
+pub const FINAL_EXP_Z: u64 = 4_965_661_367_192_848_881;
+
+/// Total cyclotomic squarings in the exact signed addition-subtraction chain
+/// for `FINAL_EXP_Z` (7 precomputation squarings + 55 online squarings = 62).
+pub const FINAL_EXP_Z_LOOP_STEPS: usize = 62;
+
+/// Exact 12-multiplication signed addition-subtraction chain for `FINAL_EXP_Z`
+/// over `{1, 15, 19, 133}` (start at `133`, then shift left and add/subtract
+/// each step; 3 precomputation muls + 9 online muls = 12 muls total).
+/// The AnTT specification checks these exact arrays against `FINAL_EXP_Z`.
+pub(crate) const Z_SQUARES: [usize; 9] = [2, 6, 7, 6, 8, 2, 5, 10, 9];
+pub(crate) const Z_MAGNITUDES: [usize; 9] = [19, 19, 19, 19, 19, 1, 19, 133, 15];
+pub(crate) const Z_NEGATIVE: [bool; 9] = [
+    false, false, false, true, false, true, true, false, true,
+];
+
+#[inline]
+#[total]
+fn g1_affine_on_curve(x: Fq, y: Fq) -> bool {
+    let lhs = y.square();
+    let rhs = x.square().mul(x).add(Fq::three());
+    lhs == rhs
+}
+
+#[inline]
+#[total]
+fn g2_affine_on_curve(x: Fq2, y: Fq2, twist_coeff_b: Fq2) -> bool {
+    let lhs = y.square();
+    let rhs = x.square().mul(x).add(twist_coeff_b);
+    lhs == rhs
+}
+
+/// Both entry points recheck the affine equations and reject zero y after
+/// applying any signs, even when the order checks were performed earlier.
+#[total]
+fn active_pair(p: G1, q: G2, twist_coeff_b: Fq2) -> Option<ActivePair> {
+    let (px, py) = p.coordinates()?;
+    let (qx, qy) = q.coordinates()?;
+    if !g1_affine_on_curve(px, py) || !g2_affine_on_curve(qx, qy, twist_coeff_b) {
+        return None;
+    }
+    if py.is_zero() || qy.is_zero() {
+        return None;
+    }
+    Some(ActivePair::new(px, py, qx, qy))
+}
+
+/// Validates and extracts affine coordinates for up to 4 `(G1, G2)` pairs, skipping
+/// pairs where either point is the identity (which contribute factor `1`).
+/// Fails closed (`None`) if any finite point fails curve, subgroup, or coordinate checks.
+#[total]
+fn prepare_pairs(
+    pairs: &[(G1, G2)],
+    twist_coeff_b: Fq2,
+) -> Option<([Option<ActivePair>; 4], bool)>
+    requires { length pairs.now ≤ types.MAX_PAIRS }
+{
+    let mut slots: [Option<ActivePair>; 4] = [None, None, None, None];
+    let mut any_active = false;
+
+    for i in 0usize..MAX_PAIRS {
+        if i < pairs.len() {
+            let p = pairs[i].0;
+            let q = pairs[i].1;
+            let p_id = p.is_identity();
+            let q_id = q.is_identity();
+            if !p_id {
+                if !p.is_on_curve() || !p.is_in_subgroup() {
+                    return None;
+                }
+            }
+            if !q_id {
+                if !q.is_on_curve() || !q.is_in_subgroup() {
+                    return None;
+                }
+            }
+            if !p_id && !q_id {
+                slots[i] = Some(active_pair(p, q, twist_coeff_b)?);
+                any_active = true;
+            }
+        }
+    }
+
+    Some((slots, any_active))
+}
+
+/// Checks whether the alt_bn128 optimal Ate multi-pairing product
+/// `prod_i e(P_i, Q_i)` equals the identity `1` in `G_T`, for at most 4 pairs.
+///
+/// - Returns `Err(Error::Limit)` when `pairs.len() > MAX_PAIRS`.
+/// - Returns `Ok(true)` when `pairs` is empty or every pair contains an identity point
+///   (with all finite inputs valid on-curve subgroup points).
+/// - Returns `Err(Error::Invalid)` if parameter derivation fails, any finite input
+///   fails validation or coordinate extraction, or the Miller accumulator is non-invertible.
+#[total]
+pub fn product_is_one(pairs: &[(bnpoint::G1, bnpoint::G2)]) -> Result<bool, outcome::Error>
+    ensures { specs.ProductOutcome (length pairs.now) result }
+{
+    if pairs.len() > MAX_PAIRS {
+        return Err(Error::Limit);
+    }
+    if pairs.len() == 0 {
+        return Ok(true);
+    }
+
+    let params = match MillerParams::derive() {
+        Some(p) => p,
+        None => return Err(Error::Invalid),
+    };
+    let (slots, any_active) = match prepare_pairs(pairs, params.twist_coeff_b) {
+        Some(prepared) => prepared,
+        None => return Err(Error::Invalid),
+    };
+    if !any_active {
+        return Ok(true);
+    }
+
+    check_product(miller_loop_slots(slots, params))
+}
+
+#[total]
+fn check_product(f: Fq12) -> Result<bool, Error>
+    ensures { (err : _) → result ≡ Err err → err ≡ Invalid }
+{
+    match final_exponentiation(f) {
+        Some(gt) => Ok(gt == Fq12::one()),
+        None => Err(Error::Invalid),
+    }
+}
+
+/// Shared public constants for repeated checks with the same curve.
+/// Only accepts arguments that carry their own complete subgroup checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairingContext {
+    params: MillerParams,
+    frob4: Frobenius4x,
+    two_inv4: Fq29x4,
+    twist_b4: Fq2x4,
+}
+
+impl PairingContext {
+    #[total]
+    pub fn new() -> Option<Self> {
+        let params = MillerParams::derive()?;
+        Some(PairingContext {
+            two_inv4: Fq29x4::broadcast(params.two_inv),
+            twist_b4: Fq2x4::broadcast(params.twist_coeff_b),
+            frob4: Frobenius4x::new(),
+            params,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

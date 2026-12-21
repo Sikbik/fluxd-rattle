@@ -1,0 +1,601 @@
+//! Bounded monotonic latency statistics (nearest-rank p50/p95/p99 and max in
+//! nanoseconds), published-tip change interval tracking, and sanitized
+//! machine-readable metrics formatting for `liveprobe`.
+//!
+//! Scope limits:
+//! - Measures verified mixed JSON-RPC probe batches over loopback only,
+//!   separating TCP connect, HTTP request+response transfer, and client
+//!   verification work.
+//! - Published-tip change intervals are observed from the client monotonic
+//!   clock across verified batch completions and are quantized by client
+//!   polling cadence.
+//! - Formats zero credentials, zero IP addresses, zero ports, and zero paths.
+
+use crate::{is_monotonic_step, push_bytes, push_u64_decimal, push_u128_decimal};
+use outcome::Error;
+use std::time::Instant;
+
+pub const MAX_LATENCY_SAMPLES: usize = 65_535;
+pub const METRICS_WORK_LABEL: &str = "verified_mixed_batch_rpc_loopback";
+pub const METRICS_PHASES_LABEL: &str = "connect,req_resp_transfer,client_verify";
+pub const METRICS_CLOCK_LABEL: &str = "CLOCK_MONOTONIC";
+pub const METRICS_RANK_LABEL: &str = "nearest_rank";
+
+// ---- Monotonic clock helpers
+
+#[unconfined]
+pub(crate) fn read_monotonic() -> Result<Instant, Error> {
+    Instant::try_now().map_err(|_| Error::Temporary)
+}
+
+/// Computes monotonic elapsed nanoseconds `end - start`, failing closed with
+/// `Error::Temporary` if `end` precedes `start`.
+#[total]
+pub fn elapsed_nanos(start: Instant, end: Instant) -> Result<u128, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err e ↦ specs.is_probe_outcome e ≡ true
+        ]
+    }
+{
+    match end.checked_duration_since(start) {
+        Some(dur) => Ok(dur.as_nanos()),
+        None => Err(Error::Temporary),
+    }
+}
+
+// ---- Proved bounds, ordering, and nearest-rank percentile indexing
+
+/// Checks bounded non-empty latency sample count (`1..=65535`).
+#[total]
+pub fn is_valid_sample_count(count: usize) -> bool
+    ensures { result ≡ specs.valid_sample_count count }
+{
+    count >= 1 && count <= MAX_LATENCY_SAMPLES
+}
+
+/// Checks integer nearest-rank percentile (`1..=100`).
+#[total]
+pub fn is_valid_percentile(pct: u8) -> bool
+    ensures { result ≡ specs.valid_percentile pct }
+{
+    pct >= 1 && pct <= 100
+}
+
+/// Checks non-decreasing latency summary ordering `p50 <= p95 <= p99 <= max_ns`.
+#[total]
+pub fn is_ordered_summary(p50: u128, p95: u128, p99: u128, max_ns: u128) -> bool
+    ensures { result ≡ specs.summary_ordered p50 p95 p99 max_ns }
+{
+    p50 <= p95 && p95 <= p99 && p99 <= max_ns
+}
+
+/// Returns the larger of two nanosecond intervals.
+#[total]
+pub fn max_u128(a: u128, b: u128) -> u128
+    ensures { result ≡ specs.update_max_interval a b }
+{
+    if a >= b { a } else { b }
+}
+
+/// Computes the 0-based nearest-rank index `ceil(pct * count / 100) - 1`
+/// (`(pct * count - 1) / 100`) for `1 <= count <= 65535` and `1 <= pct <= 100`.
+#[total]
+pub fn nearest_rank_index(count: usize, pct: u8) -> Option<usize>
+    ensures {
+        elim result [
+            | Some idx ↦ (specs.valid_sample_count count ≡ true)
+                × (specs.valid_percentile pct ≡ true)
+                × (idx ≡ specs.nearest_rank_index count pct)
+                × (idx < count)
+            | None ↦ ⊤
+        ]
+    }
+{
+    if !is_valid_sample_count(count) || !is_valid_percentile(pct) {
+        return None;
+    }
+    let Some(prod) = (pct as usize).checked_mul(count) else {
+        return None;
+    };
+    let Some(numer) = prod.checked_sub(1) else {
+        return None;
+    };
+    let idx = numer / 100;
+    if idx >= count {
+        return None;
+    }
+    Some(idx)
+}
+
+/// Bounded, ordered 0-based nearest-rank indices for `p50`, `p95`, `p99`, and `max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PercentileRanks {
+    p50: usize,
+    p95: usize,
+    p99: usize,
+    max_idx: usize,
+    count: usize,
+    ghost count_ok: { (1 ≤ count) × (count ≤ 65535) },
+    ghost ordered: { (p50 ≤ p95) × (p95 ≤ p99) × (p99 ≤ max_idx) × (max_idx + 1 ≡ count) },
+}
+
+impl PercentileRanks {
+    #[total]
+    pub fn count(self) -> usize
+        ensures { (result ≡ self.count) × (1 ≤ result) × (result ≤ 65535) }
+    {
+        self.count
+    }
+
+    #[total]
+    pub fn p50(self) -> usize
+        ensures { (result ≡ self.p50) × (result < self.count) }
+    {
+        self.p50
+    }
+
+    #[total]
+    pub fn p95(self) -> usize
+        ensures { (result ≡ self.p95) × (self.p50 ≤ result) × (result < self.count) }
+    {
+        self.p95
+    }
+
+    #[total]
+    pub fn p99(self) -> usize
+        ensures { (result ≡ self.p99) × (self.p95 ≤ result) × (result < self.count) }
+    {
+        self.p99
+    }
+
+    #[total]
+    pub fn max(self) -> usize
+        ensures { (result ≡ self.max_idx) × (self.p99 ≤ result) × (result + 1 ≡ self.count) }
+    {
+        self.max_idx
+    }
+}
+
+/// Computes exact ordered nearest-rank indices for `p50`, `p95`, `p99`, and `max`
+/// over any bounded non-empty window `1 <= count <= 65535` (including partial
+/// windows with `count < 100`).
+#[total]
+pub fn percentile_ranks(count: usize) -> Option<PercentileRanks>
+    ensures {
+        elim result [
+            | Some r ↦ (r.count ≡ count)
+                × (r.p50 ≡ specs.nearest_rank_index count 50)
+                × (r.p95 ≡ specs.nearest_rank_index count 95)
+                × (r.p99 ≡ specs.nearest_rank_index count 99)
+                × (r.max_idx ≡ count - 1)
+            | None ↦ specs.valid_sample_count count ≡ false
+        ]
+    }
+{
+    if !is_valid_sample_count(count) {
+        return None;
+    }
+    let p50 = (50 * count - 1) / 100;
+    let p95 = (95 * count - 1) / 100;
+    let p99 = (99 * count - 1) / 100;
+    let max_idx = count - 1;
+    Some(PercentileRanks {
+        p50,
+        p95,
+        p99,
+        max_idx,
+        count,
+    })
+}
+
+// ---- Bounded nearest-rank latency summary and sample series
+
+/// Nearest-rank latency summary in nanoseconds over `count` verified samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencySummary {
+    count: usize,
+    p50_ns: u128,
+    p95_ns: u128,
+    p99_ns: u128,
+    max_ns: u128,
+    ghost count_ok: { (1 ≤ count) × (count ≤ 65535) },
+    ghost ordered: { (p50_ns ≤ p95_ns) × (p95_ns ≤ p99_ns) × (p99_ns ≤ max_ns) },
+}
+
+impl LatencySummary {
+    #[total]
+    pub fn count(self) -> usize
+        ensures { (result ≡ self.count) × (1 ≤ result) × (result ≤ 65535) }
+    {
+        self.count
+    }
+
+    #[total]
+    pub fn p50_ns(self) -> u128
+        ensures { (result ≡ self.p50_ns) × (result ≤ self.p95_ns) }
+    {
+        self.p50_ns
+    }
+
+    #[total]
+    pub fn p95_ns(self) -> u128
+        ensures { (result ≡ self.p95_ns) × (self.p50_ns ≤ result) × (result ≤ self.p99_ns) }
+    {
+        self.p95_ns
+    }
+
+    #[total]
+    pub fn p99_ns(self) -> u128
+        ensures { (result ≡ self.p99_ns) × (self.p95_ns ≤ result) × (result ≤ self.max_ns) }
+    {
+        self.p99_ns
+    }
+
+    #[total]
+    pub fn max_ns(self) -> u128
+        ensures { (result ≡ self.max_ns) × (self.p99_ns ≤ result) }
+    {
+        self.max_ns
+    }
+}
+
+/// Computes nearest-rank `p50`, `p95`, `p99`, and `max` in nanoseconds from an
+/// arbitrary (possibly unsorted) non-empty bounded slice of samples without
+/// mutating the caller's slice.
+#[total]
+pub fn summarize_latencies(samples: &[u128]) -> Result<LatencySummary, Error>
+    ensures {
+        elim result [
+            | Ok s ↦ s.count ≡ length samples.now
+            | Err e ↦ specs.is_probe_outcome e ≡ true
+        ]
+    }
+{
+    let count = samples.len();
+    if count == 0 {
+        return Err(Error::Incomplete);
+    }
+    if count > MAX_LATENCY_SAMPLES {
+        return Err(Error::Limit);
+    }
+    let Some(ranks) = percentile_ranks(count) else {
+        return Err(Error::Limit);
+    };
+    let mut sorted: Vec<u128> = Vec::new();
+    if sorted.try_reserve_exact(count).is_err() {
+        return Err(Error::Temporary);
+    }
+    if sorted.try_extend_from_copies(samples).is_err() {
+        return Err(Error::Temporary);
+    }
+    if sorted.len() != count {
+        return Err(Error::Corrupt);
+    }
+    sorted.as_mut_slice().sort_unstable();
+    let slice = sorted.as_slice();
+    if slice.len() != count {
+        return Err(Error::Corrupt);
+    }
+    let Some(&p50_ns) = slice.get(ranks.p50()) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(&p95_ns) = slice.get(ranks.p95()) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(&p99_ns) = slice.get(ranks.p99()) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(&max_ns) = slice.get(ranks.max()) else {
+        return Err(Error::Corrupt);
+    };
+    if !is_ordered_summary(p50_ns, p95_ns, p99_ns, max_ns) {
+        return Err(Error::Corrupt);
+    }
+    Ok(LatencySummary {
+        count,
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        max_ns,
+    })
+}
+
+/// Bounded latency sample accumulator capped at `cap <= MAX_LATENCY_SAMPLES`.
+#[derive(Drop)]
+pub struct LatencySeries {
+    samples: Vec<u128>,
+    cap: usize,
+    ghost cap_ok: { (1 ≤ cap) × (cap ≤ 65535) },
+    ghost len_ok: { length samples ≤ cap },
+}
+
+impl LatencySeries {
+    #[total]
+    pub fn with_cap(cap: usize) -> Result<LatencySeries, Error>
+        ensures {
+            elim result [
+                | Ok s ↦ (s.cap ≡ cap) × (length s.samples ≡ 0)
+                | Err e ↦ specs.is_probe_outcome e ≡ true
+            ]
+        }
+    {
+        if !is_valid_sample_count(cap) {
+            return Err(Error::Limit);
+        }
+        Ok(LatencySeries {
+            samples: Vec::new(),
+            cap,
+        })
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { (result ≡ length self.now.samples) × (result ≤ self.now.cap) }
+    {
+        self.samples.len()
+    }
+
+    #[total]
+    pub fn cap(&self) -> usize
+        ensures { (result ≡ self.now.cap) × (1 ≤ result) × (result ≤ 65535) }
+    {
+        self.cap
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.samples) 0 }
+    {
+        self.samples.is_empty()
+    }
+
+    #[total]
+    pub fn as_slice(&self) -> &[u128]
+        ensures { result.now ≡ self.now.samples }
+    {
+        self.samples.as_slice()
+    }
+
+    #[total]
+    pub fn record(&mut self, latency_ns: u128) -> Result<(), Error>
+        ensures {
+            elim result [
+                | Ok _ ↦ (length self.new.samples ≡ length self.old.samples + 1)
+                    × (self.new.cap ≡ self.old.cap)
+                | Err e ↦ (specs.is_probe_outcome e ≡ true)
+                    × (length self.new.samples ≡ length self.old.samples)
+                    × (self.new.cap ≡ self.old.cap)
+            ]
+        }
+    {
+        if self.samples.len() >= self.cap {
+            return Err(Error::Limit);
+        }
+        match self.samples.try_push(latency_ns) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(Error::Temporary),
+        }
+    }
+
+    #[total]
+    pub fn summarize(&self) -> Result<LatencySummary, Error>
+        ensures {
+            elim result [
+                | Ok s ↦ s.count ≡ length self.now.samples
+                | Err e ↦ specs.is_probe_outcome e ≡ true
+            ]
+        }
+    {
+        summarize_latencies(self.samples.as_slice())
+    }
+}
+
+// ---- Observed published-tip change interval tracker
+
+/// Summary of observed published-tip transitions across verified batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TipChangeSummary {
+    pub distinct_tips: u32,
+    pub tip_changes: u32,
+    pub max_interval_ns: Option<u128>,
+}
+
+/// Tracks straight-chain monotonic tip heights and monotonic observation
+/// timestamps in nanoseconds.
+///
+/// Repeated observations of the same tip advance the monotonic high-water clock
+/// without resetting the start of the current tip dwell window, so any dwell
+/// across repeated tips rolls into the next genuine published-tip change
+/// interval. Unclosed partial windows (zero tip changes or trailing repeated
+/// tips) never fabricate a spurious tip-change interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TipChangeTracker {
+    last_tip: Option<u32>,
+    last_change_at_ns: u128,
+    last_observed_at_ns: u128,
+    distinct_tips: u32,
+    tip_changes: u32,
+    max_interval_ns: Option<u128>,
+}
+
+impl TipChangeTracker {
+    #[total]
+    pub fn new() -> TipChangeTracker {
+        TipChangeTracker {
+            last_tip: None,
+            last_change_at_ns: 0,
+            last_observed_at_ns: 0,
+            distinct_tips: 0,
+            tip_changes: 0,
+            max_interval_ns: None,
+        }
+    }
+
+    #[total]
+    pub fn distinct_tips(&self) -> u32 {
+        self.distinct_tips
+    }
+
+    #[total]
+    pub fn tip_changes(&self) -> u32 {
+        self.tip_changes
+    }
+
+    #[total]
+    pub fn max_interval_ns(&self) -> Option<u128> {
+        self.max_interval_ns
+    }
+
+    #[total]
+    pub fn summary(&self) -> TipChangeSummary {
+        TipChangeSummary {
+            distinct_tips: self.distinct_tips,
+            tip_changes: self.tip_changes,
+            max_interval_ns: self.max_interval_ns,
+        }
+    }
+
+    /// Records one verified `(tip_height, observed_at_ns)` observation.
+    /// Fails closed with `Error::Corrupt` on tip regression or height > target,
+    /// `Error::Temporary` on non-monotonic timestamp, or `Error::Limit` on
+    /// counter overflow, leaving tracker state untouched on error.
+    #[total]
+    pub fn record(
+        &mut self,
+        tip_height: u32,
+        target: u32,
+        observed_at_ns: u128,
+    ) -> Result<(), Error>
+        ensures {
+            elim result [
+                | Ok _ ↦ ⊤
+                | Err e ↦ (specs.is_probe_outcome e ≡ true) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if tip_height > target {
+            return Err(Error::Corrupt);
+        }
+        match self.last_tip {
+            None => {
+                self.last_tip = Some(tip_height);
+                self.last_change_at_ns = observed_at_ns;
+                self.last_observed_at_ns = observed_at_ns;
+                self.distinct_tips = 1;
+                self.tip_changes = 0;
+                self.max_interval_ns = None;
+                Ok(())
+            }
+            Some(prev_tip) => {
+                if !is_monotonic_step(prev_tip, tip_height, target) {
+                    return Err(Error::Corrupt);
+                }
+                if observed_at_ns < self.last_observed_at_ns
+                    || observed_at_ns < self.last_change_at_ns
+                {
+                    return Err(Error::Temporary);
+                }
+                if tip_height > prev_tip {
+                    let Some(interval_ns) = observed_at_ns.checked_sub(self.last_change_at_ns)
+                    else {
+                        return Err(Error::Temporary);
+                    };
+                    let Some(next_distinct) = self.distinct_tips.checked_add(1) else {
+                        return Err(Error::Limit);
+                    };
+                    let Some(next_changes) = self.tip_changes.checked_add(1) else {
+                        return Err(Error::Limit);
+                    };
+                    let next_max = match self.max_interval_ns {
+                        Some(prev_max) => max_u128(prev_max, interval_ns),
+                        None => interval_ns,
+                    };
+                    self.last_tip = Some(tip_height);
+                    self.last_change_at_ns = observed_at_ns;
+                    self.last_observed_at_ns = observed_at_ns;
+                    self.distinct_tips = next_distinct;
+                    self.tip_changes = next_changes;
+                    self.max_interval_ns = Some(next_max);
+                } else {
+                    self.last_observed_at_ns = observed_at_ns;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// ---- Aggregated probe metrics and sanitized single-line formatter
+
+/// Verified mixed-batch probe latency and published-tip change metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeMetrics {
+    pub connect: LatencySummary,
+    pub request_response: LatencySummary,
+    pub verify: LatencySummary,
+    pub tip_changes: u32,
+    pub max_tip_change_interval_ns: Option<u128>,
+}
+
+fn push_phase_metrics(
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+    summary: LatencySummary,
+) -> Result<(), Error> {
+    push_bytes(out, b" ".as_slice())?;
+    push_bytes(out, prefix)?;
+    push_bytes(out, b"_p50_ns=".as_slice())?;
+    push_u128_decimal(out, summary.p50_ns())?;
+    push_bytes(out, b" ".as_slice())?;
+    push_bytes(out, prefix)?;
+    push_bytes(out, b"_p95_ns=".as_slice())?;
+    push_u128_decimal(out, summary.p95_ns())?;
+    push_bytes(out, b" ".as_slice())?;
+    push_bytes(out, prefix)?;
+    push_bytes(out, b"_p99_ns=".as_slice())?;
+    push_u128_decimal(out, summary.p99_ns())?;
+    push_bytes(out, b" ".as_slice())?;
+    push_bytes(out, prefix)?;
+    push_bytes(out, b"_max_ns=".as_slice())?;
+    push_u128_decimal(out, summary.max_ns())?;
+    Ok(())
+}
+
+/// Formats one explicit, sanitized machine-readable metrics line naming the
+/// measured work and phases without any credentials, IP addresses, or paths.
+pub fn format_metrics_line(metrics: ProbeMetrics) -> Result<Vec<u8>, Error> {
+    let samples = metrics.connect.count();
+    if metrics.request_response.count() != samples || metrics.verify.count() != samples {
+        return Err(Error::Corrupt);
+    }
+    if (metrics.tip_changes == 0) != metrics.max_tip_change_interval_ns.is_none() {
+        return Err(Error::Corrupt);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"liveprobe_metrics work=".as_slice())?;
+    push_bytes(&mut out, METRICS_WORK_LABEL.as_bytes())?;
+    push_bytes(&mut out, b" phases=".as_slice())?;
+    push_bytes(&mut out, METRICS_PHASES_LABEL.as_bytes())?;
+    push_bytes(&mut out, b" clock=".as_slice())?;
+    push_bytes(&mut out, METRICS_CLOCK_LABEL.as_bytes())?;
+    push_bytes(&mut out, b" rank=".as_slice())?;
+    push_bytes(&mut out, METRICS_RANK_LABEL.as_bytes())?;
+    push_bytes(&mut out, b" samples=".as_slice())?;
+    push_u64_decimal(&mut out, samples as u64)?;
+
+    push_phase_metrics(&mut out, b"connect".as_slice(), metrics.connect)?;
+    push_phase_metrics(&mut out, b"req_resp".as_slice(), metrics.request_response)?;
+    push_phase_metrics(&mut out, b"verify".as_slice(), metrics.verify)?;
+
+    push_bytes(&mut out, b" tip_changes=".as_slice())?;
+    push_u64_decimal(&mut out, metrics.tip_changes as u64)?;
+    push_bytes(&mut out, b" max_tip_change_interval_ns=".as_slice())?;
+    match metrics.max_tip_change_interval_ns {
+        Some(ns) => push_u128_decimal(&mut out, ns)?,
+        None => push_bytes(&mut out, b"none".as_slice())?,
+    }
+    Ok(out)
+}

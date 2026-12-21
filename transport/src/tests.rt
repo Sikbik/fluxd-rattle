@@ -1,0 +1,740 @@
+use super::*;
+use std::net::{Shutdown, TcpListener};
+
+#[unconfined]
+fn pair() -> (TcpStream, Stream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timeout = Duration::from_millis(5_000);
+    let sender = TcpStream::connect_timeout(&addr, timeout).unwrap();
+    let (socket, remote) = listener.accept().unwrap();
+    assert_eq!(remote, sender.local_addr().unwrap());
+    sender.set_write_timeout(Some(timeout)).unwrap();
+    (sender, Stream::new(socket))
+}
+
+#[unconfined]
+fn end() -> Instant { deadline(Duration::from_millis(5_000)).unwrap() }
+
+#[unconfined]
+fn short_end(ms: u64) -> Instant { deadline(Duration::from_millis(ms)).unwrap() }
+
+fn patterned_payload(len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let byte = ((i % 251) as u8) ^ 0x5a;
+        out.push(byte);
+    }
+    out
+}
+
+#[test]
+fn separate_frame_budget_never_wraps() {
+    assert!(!held(0, 23));
+    assert!(held(0, 24));
+    assert!(!held(2_000_000, 2_000_023));
+    assert!(held(2_000_000, 2_000_024));
+    assert!(!held(usize::MAX, usize::MAX));
+}
+
+#[test]
+fn incremental_payload_window_and_capacity_bounds() {
+    assert_eq!(next_read_end(0, 2_000_000), READ_CHUNK_BYTES);
+    assert_eq!(next_read_end(0, 8), 8);
+    assert_eq!(next_read_end(1_990_000, 2_000_000), 2_000_000);
+    assert_eq!(next_read_end(2_000_000, 2_000_000), 2_000_000);
+
+    assert_eq!(next_payload_capacity(0, 0, 2_000_000), READ_CHUNK_BYTES);
+    assert_eq!(next_payload_capacity(0, 0, 8), 8);
+    assert_eq!(next_payload_capacity(65_536, 65_536, 2_000_000), 131_072);
+    assert_eq!(next_payload_capacity(131_072, 65_536, 2_000_000), 131_072);
+    assert_eq!(next_payload_capacity(1_048_576, 1_048_576, 2_000_000), 2_000_000);
+    assert_eq!(next_payload_capacity(usize::MAX, 0, 100), 100);
+}
+
+#[test]
+#[unconfined]
+fn loopback_fragmented_block_and_following_command() {
+    let (mut sender, mut reader) = pair();
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    let raw = genesis::block().unwrap();
+    let frame = framing::frame_bytes(Command::Block, &raw).unwrap();
+    let next = framing::frame_bytes(Command::Ping, &123u64.to_le_bytes()).unwrap();
+    let (a, b) = frame.split_at_checked(11).unwrap();
+    sender.write_all(a).unwrap();
+    sender.write_all(b).unwrap();
+    sender.write_all(&next).unwrap();
+    // An exhausted budget before the header consumes no bytes.
+    assert!(matches!(reader.receive(23, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    let received = reader.receive(frame.len(), end()).unwrap();
+    assert_eq!(received.command(), Command::Block);
+    assert_eq!(received.payload(), raw.as_slice());
+    assert_eq!(received.into_payload(), raw);
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    // Exact frame boundary preserved: second frame was not overread.
+    let ping = reader.receive(32, end()).unwrap();
+    assert_eq!(ping.command(), Command::Ping);
+    assert_eq!(reader.retained_bytes(), 0);
+    reader.send(Command::Pong, ping.payload(), end()).unwrap();
+    let mut peer = Stream::new(sender);
+    let pong = peer.receive(32, end()).unwrap();
+    assert_eq!(pong.command(), Command::Pong);
+    assert_eq!(pong.payload(), ping.payload());
+    assert_eq!(peer.retained_bytes(), 0);
+}
+
+#[test]
+#[unconfined]
+fn two_frames_coalesced_in_one_write_never_overread_or_lose_bytes() {
+    let (mut sender, mut reader) = pair();
+    let verack = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    let ping_nonce = 0x0102_0304_0506_0708u64.to_le_bytes();
+    let pong_nonce = 0x1112_1314_1516_1718u64.to_le_bytes();
+    let ping = framing::frame_bytes(Command::Ping, &ping_nonce).unwrap();
+    let pong = framing::frame_bytes(Command::Pong, &pong_nonce).unwrap();
+
+    let mut combined = Vec::new();
+    combined.try_extend_from_copies(verack.as_slice()).unwrap();
+    combined.try_extend_from_copies(ping.as_slice()).unwrap();
+    combined.try_extend_from_copies(pong.as_slice()).unwrap();
+    sender.write_all(combined.as_slice()).unwrap();
+
+    let first = reader.receive(FRAME_HEADER_BYTES, end()).unwrap();
+    assert_eq!(first.command(), Command::Verack);
+    assert!(first.payload().is_empty());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(!reader.failed());
+
+    // Budget fits only the 24-byte header of the second frame: no overread into payload or third frame.
+    assert!(matches!(reader.receive(FRAME_HEADER_BYTES, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+
+    let second = reader.receive(32, end()).unwrap();
+    assert_eq!(second.command(), Command::Ping);
+    assert_eq!(second.payload(), ping_nonce.as_slice());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    let third = reader.receive(32, end()).unwrap();
+    assert_eq!(third.command(), Command::Pong);
+    assert_eq!(third.payload(), pong_nonce.as_slice());
+    assert_eq!(reader.retained_bytes(), 0);
+}
+
+#[test]
+#[unconfined]
+fn fragmented_header_and_payload_survive_timeouts_and_grow_incrementally() {
+    let (mut sender, mut reader) = pair();
+    let payload = patterned_payload(150_000);
+    let frame = framing::frame_bytes(Command::Block, payload.as_slice()).unwrap();
+    let frame_len = frame.len();
+
+    // Fragment 1: first 10 bytes of header, then timeout.
+    sender.write_all(frame.as_slice().get(..10).unwrap()).unwrap();
+    assert!(matches!(reader.receive(frame_len, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 10);
+
+    // Fragment 2: remaining 14 bytes of header with zero payload bytes yet.
+    sender.write_all(frame.as_slice().get(10..24).unwrap()).unwrap();
+    assert!(matches!(reader.receive(frame_len, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+
+    // Fragment 3: first 100 payload bytes allocate only the 64 KiB chunk, not 150,000.
+    sender.write_all(frame.as_slice().get(24..124).unwrap()).unwrap();
+    assert!(matches!(reader.receive(frame_len, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES + READ_CHUNK_BYTES);
+
+    // Fragment 4: 32,768 more bytes stay within the existing 64 KiB buffer.
+    sender.write_all(frame.as_slice().get(124..32_892).unwrap()).unwrap();
+    assert!(matches!(reader.receive(frame_len, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES + READ_CHUNK_BYTES);
+
+    // Fragment 5: cross 65,536 bytes (total 70,000 payload bytes) to double capacity to 131,072.
+    sender.write_all(frame.as_slice().get(32_892..70_024).unwrap()).unwrap();
+    assert!(matches!(reader.receive(frame_len, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES + 131_072);
+
+    // Fragment 6: deliver the remaining 80,000 bytes concurrently to avoid loopback buffer stalls.
+    let tail = frame.as_slice().get(70_024..).unwrap();
+    let (_, received) = std::thread::join(
+        move || { sender.write_all(tail).unwrap(); },
+        || reader.receive(frame_len, end()).unwrap(),
+    );
+    assert_eq!(received.command(), Command::Block);
+    assert_eq!(received.payload(), payload.as_slice());
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+}
+
+#[test]
+#[unconfined]
+fn backpressure_temporary_budget_shortage_retries_without_poison() {
+    let (mut sender, mut reader) = pair();
+    let nonce = 99u64.to_le_bytes();
+    let ping = framing::frame_bytes(Command::Ping, &nonce).unwrap();
+    sender.write_all(ping.as_slice()).unwrap();
+
+    // Exact Issue 6 item 1 repro: budget drops to 24 when body buffer is full.
+    assert!(matches!(reader.receive(24, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+
+    // Still 1 byte short (31 < 32) and even 0 budget stay retryable without losing the header.
+    assert!(matches!(reader.receive(31, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+    assert!(matches!(reader.receive(0, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+
+    // Once caller frees room, exact budget 32 completes the buffered frame.
+    let pkt = reader.receive(32, end()).unwrap();
+    assert_eq!(pkt.command(), Command::Ping);
+    assert_eq!(pkt.payload(), nonce.as_slice());
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Mid-payload budget tightening preserves partial payload and resumes after recovery.
+    let body = patterned_payload(4_000);
+    let block = framing::frame_bytes(Command::Block, body.as_slice()).unwrap();
+    sender.write_all(block.as_slice().get(..524).unwrap()).unwrap();
+    assert!(matches!(reader.receive(block.len(), short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), block.len());
+
+    assert!(matches!(reader.receive(1_000, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), block.len());
+
+    sender.write_all(block.as_slice().get(524..).unwrap()).unwrap();
+    let completed = reader.receive(block.len(), end()).unwrap();
+    assert_eq!(completed.command(), Command::Block);
+    assert_eq!(completed.payload(), body.as_slice());
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // A valid 2,000,000-byte Block header under a 2,000,023 local budget does not poison.
+    let mut max_prefix = framing::frame_bytes(Command::Block, &[]).unwrap();
+    max_prefix.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&2_000_000u32.to_le_bytes());
+    sender.write_all(max_prefix.as_slice()).unwrap();
+    assert!(matches!(reader.receive(2_000_023, end()), Err(Error::Limit)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+    reader.send(Command::Verack, &[], end()).unwrap();
+    assert_eq!(Stream::new(sender).receive(24, end()).unwrap().command(), Command::Verack);
+}
+
+#[test]
+#[unconfined]
+fn deadline_retry_semantics_for_idle_partial_header_payload_and_send() {
+    let (mut sender, mut reader) = pair();
+    let elapsed = short_end(0);
+    assert!(matches!(reader.receive(32, elapsed), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    assert!(matches!(reader.receive(32, short_end(20)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    let nonce = 777u64.to_le_bytes();
+    let ping = framing::frame_bytes(Command::Ping, &nonce).unwrap();
+
+    // Partial header with poll timeout, then already-expired deadline retry.
+    sender.write_all(ping.as_slice().get(..12).unwrap()).unwrap();
+    assert!(matches!(reader.receive(32, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 12);
+    assert!(matches!(reader.receive(32, short_end(0)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 12);
+
+    // Rest of header plus partial payload with poll timeout and expired deadline retry.
+    sender.write_all(ping.as_slice().get(12..27).unwrap()).unwrap();
+    assert!(matches!(reader.receive(32, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 32);
+    assert!(matches!(reader.receive(32, short_end(0)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 32);
+
+    // Expired send deadline leaves stream and buffered inbound frame intact.
+    assert!(matches!(reader.send(Command::Verack, &[], short_end(0)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 32);
+
+    // Finish payload and verify both inbound completion and outbound send work.
+    sender.write_all(ping.as_slice().get(27..).unwrap()).unwrap();
+    let pkt = reader.receive(32, end()).unwrap();
+    assert_eq!(pkt.command(), Command::Ping);
+    assert_eq!(pkt.payload(), nonce.as_slice());
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    reader.send(Command::Verack, &[], end()).unwrap();
+    assert_eq!(Stream::new(sender).receive(24, end()).unwrap().command(), Command::Verack);
+}
+
+#[test]
+#[unconfined]
+fn malicious_header_bounds_and_invalid_headers_poison_before_allocation() {
+    // Block declaring 2,000,001 bytes exceeds the 2,000,000 command cap.
+    let (mut sender, mut reader) = pair();
+    let mut prefix = framing::frame_bytes(Command::Block, &[]).unwrap();
+    prefix.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&2_000_001u32.to_le_bytes());
+    sender.write_all(prefix.as_slice()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Limit)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(matches!(reader.receive(24, end()), Err(Error::Stale)));
+
+    // Ping declaring 9 bytes exceeds its 8-byte command-specific cap.
+    let (mut sender, mut reader) = pair();
+    let mut ping_hdr = framing::frame_bytes(Command::Ping, &0u64.to_le_bytes()).unwrap();
+    ping_hdr.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&9u32.to_le_bytes());
+    sender.write_all(ping_hdr.as_slice().get(..24).unwrap()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Limit)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Verack declaring 1 byte exceeds its 0-byte command-specific cap.
+    let (mut sender, mut reader) = pair();
+    let mut verack_hdr = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    verack_hdr.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&1u32.to_le_bytes());
+    sender.write_all(verack_hdr.as_slice()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Limit)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // u32::MAX payload length is rejected before any payload allocation even with usize::MAX budget.
+    let (mut sender, mut reader) = pair();
+    prefix.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&u32::MAX.to_le_bytes());
+    sender.write_all(prefix.as_slice()).unwrap();
+    assert!(matches!(reader.receive(usize::MAX, end()), Err(Error::Limit)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Bad network magic -> Malformed and poisoned.
+    let (mut sender, mut reader) = pair();
+    let mut bad_magic = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    bad_magic.as_mut_slice().get_mut(0..4).unwrap().copy_from_slice(&[0u8, 0u8, 0u8, 0u8]);
+    sender.write_all(bad_magic.as_slice()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Malformed)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Non-zero byte after NUL in command field -> Malformed and poisoned.
+    let (mut sender, mut reader) = pair();
+    let mut bad_pad = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    bad_pad.as_mut_slice().get_mut(15..16).unwrap().copy_from_slice(&[b'x']);
+    sender.write_all(bad_pad.as_slice()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Malformed)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Syntactically valid unsupported command -> Unsupported and poisoned.
+    let (mut sender, mut reader) = pair();
+    let mut unknown_cmd = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    unknown_cmd.as_mut_slice().get_mut(4..16).unwrap().copy_from_slice(b"tx\0\0\0\0\0\0\0\0\0\0");
+    sender.write_all(unknown_cmd.as_slice()).unwrap();
+    assert!(matches!(reader.receive(4_194_304, end()), Err(Error::Unsupported)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Valid 2,000,000-byte Block header with stalled/truncated body never allocates 2 MB upfront.
+    let (mut sender, mut reader) = pair();
+    prefix.as_mut_slice().get_mut(16..20).unwrap().copy_from_slice(&2_000_000u32.to_le_bytes());
+    sender.write_all(prefix.as_slice()).unwrap();
+    assert!(matches!(reader.receive(2_000_024, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES);
+    assert!(!reader.frame_fits(2_000_023));
+    assert!(reader.frame_fits(2_000_024));
+
+    sender.write_all(&[0xaa]).unwrap();
+    assert!(matches!(reader.receive(2_000_024, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), FRAME_HEADER_BYTES + READ_CHUNK_BYTES);
+
+    sender.shutdown(Shutdown::Write).unwrap();
+    assert!(matches!(reader.receive(2_000_024, end()), Err(Error::Incomplete)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+}
+
+#[test]
+#[unconfined]
+fn eof_truncation_malformed_and_poison_release_buffers() {
+    // Clean EOF at frame boundary -> Incomplete and poisoned.
+    let (sender, mut reader) = pair();
+    sender.shutdown(Shutdown::Write).unwrap();
+    assert!(matches!(reader.receive(32, end()), Err(Error::Incomplete)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(matches!(reader.receive(32, end()), Err(Error::Stale)));
+
+    // Truncated header EOF -> Incomplete and poisoned, retained bytes cleared.
+    let (mut sender, mut reader) = pair();
+    let verack = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    sender.write_all(verack.as_slice().get(..12).unwrap()).unwrap();
+    assert!(matches!(reader.receive(24, short_end(25)), Err(Error::Temporary)));
+    assert_eq!(reader.retained_bytes(), 12);
+    sender.shutdown(Shutdown::Write).unwrap();
+    assert!(matches!(reader.receive(24, end()), Err(Error::Incomplete)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(matches!(reader.receive(24, end()), Err(Error::Stale)));
+
+    // Truncated payload EOF -> Incomplete and poisoned, payload buffer cleared.
+    let (mut sender, mut reader) = pair();
+    let mut frame = framing::frame_bytes(Command::Ping, &1u64.to_le_bytes()).unwrap();
+    sender.write_all(frame.as_slice().get(..29).unwrap()).unwrap();
+    assert!(matches!(reader.receive(32, short_end(25)), Err(Error::Temporary)));
+    assert_eq!(reader.retained_bytes(), 32);
+    sender.shutdown(Shutdown::Write).unwrap();
+    assert!(matches!(reader.receive(32, end()), Err(Error::Incomplete)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(matches!(reader.receive(32, end()), Err(Error::Stale)));
+
+    // Bad payload checksum -> Malformed and poisoned; subsequent send/receive return Stale.
+    let (mut sender, mut reader) = pair();
+    *frame.last_mut().unwrap() ^= 1;
+    sender.write_all(frame.as_slice()).unwrap();
+    assert!(matches!(reader.receive(32, end()), Err(Error::Malformed)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert_eq!(reader.send(Command::Verack, &[], end()), Err(Error::Stale));
+    assert!(matches!(reader.receive(32, end()), Err(Error::Stale)));
+
+    // Bad checksum on zero-length payload -> Malformed and poisoned.
+    let (mut sender, mut reader) = pair();
+    let mut bad_verack = framing::frame_bytes(Command::Verack, &[]).unwrap();
+    *bad_verack.last_mut().unwrap() ^= 1;
+    sender.write_all(bad_verack.as_slice()).unwrap();
+    assert!(matches!(reader.receive(24, end()), Err(Error::Malformed)));
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+
+    // Terminal write failure poisons stream and releases any retained partial inbound frame.
+    let (mut sender, mut reader) = pair();
+    sender.write_all(verack.as_slice().get(..12).unwrap()).unwrap();
+    assert!(matches!(reader.receive(24, short_end(25)), Err(Error::Temporary)));
+    assert!(!reader.failed());
+    assert_eq!(reader.retained_bytes(), 12);
+    std::mem::drop(sender);
+    let mut poisoned = false;
+    for _ in 0..8 {
+        match reader.send(Command::Verack, &[], end()) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(5)),
+            Err(Error::Temporary) => {
+                poisoned = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(poisoned);
+    assert!(reader.failed());
+    assert_eq!(reader.retained_bytes(), 0);
+    assert!(matches!(reader.receive(24, end()), Err(Error::Stale)));
+}
+
+#[test]
+#[unconfined]
+fn readiness_preserves_frames_and_observes_close() {
+    let (mut peer, mut stream) = pair();
+    assert_eq!(stream.readable(u32::MAX), Err(Error::Limit));
+    assert_eq!(stream.readable(0), Ok(false));
+    let msg = framing::frame_bytes(Command::Ping, &37u64.to_le_bytes()).unwrap();
+    peer.write_all(&msg).unwrap();
+    assert_eq!(stream.readable(1_000), Ok(true));
+    assert_eq!(stream.readable(0), Ok(true));
+    let packet = stream.receive(32, end()).unwrap();
+    assert_eq!(packet.command(), Command::Ping);
+    assert_eq!(packet.payload(), 37u64.to_le_bytes().as_slice());
+    assert_eq!(stream.readable(0), Ok(false));
+    peer.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(stream.readable(1_000), Ok(true));
+    assert!(matches!(stream.receive(32, end()), Err(Error::Incomplete)));
+    assert_eq!(stream.readable(0), Err(Error::Stale));
+}
+
+#[test]
+fn poll_helper_bounds_and_event_classification() {
+    assert!(!poll_limits_allowed(0, 0));
+    assert!(!poll_limits_allowed(0, MAX_POLL_TIMEOUT_MS));
+    for count in 1..17 {
+        assert!(poll_limits_allowed(count, 0));
+        assert!(poll_limits_allowed(count, MAX_POLL_TIMEOUT_MS));
+        assert!(!poll_limits_allowed(count, 0x8000_0000));
+        assert!(!poll_limits_allowed(count, u32::MAX));
+    }
+    assert!(!poll_limits_allowed(17, 0));
+    assert!(!poll_limits_allowed(usize::MAX, 0));
+
+    for i in 0..MAX_POLL_STREAMS {
+        assert_eq!(poll_slot_bit(i), 1u32 << (i as u32));
+    }
+    assert_eq!(poll_slot_bit(16), 0);
+    assert_eq!(poll_slot_bit(17), 0);
+    assert_eq!(poll_slot_bit(usize::MAX), 0);
+
+    // Timeout (0) and EINTR (-4) yield 0; other negative or out-of-range values fail closed.
+    assert_eq!(poll_ready_count(0, 1), Ok(0));
+    assert_eq!(poll_ready_count(-4, 1), Ok(0));
+    assert_eq!(poll_ready_count(-4, 16), Ok(0));
+    assert_eq!(poll_ready_count(1, 1), Ok(1));
+    assert_eq!(poll_ready_count(16, 16), Ok(16));
+    assert_eq!(poll_ready_count(2, 1), Err(Error::Temporary));
+    assert_eq!(poll_ready_count(17, 16), Err(Error::Temporary));
+    assert_eq!(poll_ready_count(-1, 4), Err(Error::Temporary));
+    assert_eq!(poll_ready_count(-22, 4), Err(Error::Temporary));
+    assert_eq!(poll_ready_count(isize::MIN, 4), Err(Error::Temporary));
+    assert_eq!(poll_ready_count(isize::MAX, 16), Err(Error::Temporary));
+
+    // POLLIN, POLLERR, POLLHUP report ready; POLLOUT alone does not; POLLNVAL fails atomically.
+    assert_eq!(poll_revents_ready(0), Ok(false));
+    assert_eq!(poll_revents_ready(0x0001), Ok(true));
+    assert_eq!(poll_revents_ready(0x0004), Ok(false));
+    assert_eq!(poll_revents_ready(0x0008), Ok(true));
+    assert_eq!(poll_revents_ready(0x0010), Ok(true));
+    assert_eq!(poll_revents_ready(0x0011), Ok(true));
+    assert_eq!(poll_revents_ready(0x0018), Ok(true));
+    assert_eq!(poll_revents_ready(0x0019), Ok(true));
+    assert_eq!(poll_revents_ready(0x0020), Err(Error::Temporary));
+    assert_eq!(poll_revents_ready(0x0021), Err(Error::Temporary));
+
+    // Bitmask collection ignores unused entries (>= count) and fails atomically on POLLNVAL.
+    let mut table = [0u8; POLL_TABLE_BYTES];
+    assert_eq!(collect_ready_mask(&table, 4), Err(Error::Temporary));
+    table[6] = 0x01; // slot 0: POLLIN
+    table[14] = 0x08; // slot 1: POLLERR
+    table[22] = 0x10; // slot 2: POLLHUP
+    table[30] = 0x04; // slot 3: POLLOUT only (not ready)
+    table[38] = 0x01; // slot 4: unused when count == 4 (ignored)
+    table[126] = 0x20; // slot 15: unused when count == 4 (ignored)
+    assert_eq!(collect_ready_mask(&table, 4), Ok(0b0111));
+    assert_eq!(collect_ready_mask(&table, 5), Ok(0b1_0111));
+    assert_eq!(collect_ready_mask(&table, 16), Err(Error::Temporary));
+    table[126] = 0x19; // slot 15: POLLIN | POLLERR | POLLHUP
+    assert_eq!(collect_ready_mask(&table, 16), Ok((1u32 << 15) | 0b1_0111));
+    table[22] = 0x21; // slot 2: POLLIN | POLLNVAL aborts entire mask atomically
+    assert_eq!(collect_ready_mask(&table, 4), Err(Error::Temporary));
+}
+
+#[test]
+#[unconfined]
+fn readable_mask_rejects_bad_limits_failed_and_duplicate_streams() {
+    let empty: [&Stream; 0] = [];
+    assert_eq!(readable_mask(&empty, 0), Err(Error::Limit));
+    assert_eq!(readable_mask(&empty, MAX_POLL_TIMEOUT_MS), Err(Error::Limit));
+
+    let (mut peer0, mut s0) = pair();
+    let (peer1, mut s1) = pair();
+
+    // Out-of-range timeouts return Limit before polling.
+    assert_eq!(readable_mask(&[&s0], 0x8000_0000), Err(Error::Limit));
+    assert_eq!(readable_mask(&[&s0], u32::MAX), Err(Error::Limit));
+
+    // Duplicate descriptors return Limit before polling even when a stream is ready.
+    let ping = framing::frame_bytes(Command::Ping, &55u64.to_le_bytes()).unwrap();
+    peer0.write_all(&ping).unwrap();
+    assert_eq!(readable_mask(&[&s0, &s0], 5_000), Err(Error::Limit));
+    assert_eq!(readable_mask(&[&s0, &s1, &s0], 5_000), Err(Error::Limit));
+
+    // Poison s1 via EOF; any slice containing a failed stream returns Stale before polling.
+    peer1.shutdown(Shutdown::Write).unwrap();
+    assert!(matches!(s1.receive(32, end()), Err(Error::Incomplete)));
+    assert!(s1.failed());
+    assert_eq!(readable_mask(&[&s1], 5_000), Err(Error::Stale));
+    assert_eq!(readable_mask(&[&s0, &s1], 5_000), Err(Error::Stale));
+    assert_eq!(readable_mask(&[&s1, &s0], 5_000), Err(Error::Stale));
+    assert_eq!(readable_mask(&[&s1, &s1], 5_000), Err(Error::Stale));
+    assert_eq!(readable_mask(&[&s0, &s0, &s1], 5_000), Err(Error::Stale));
+
+    // Rejected calls never consumed s0's queued frame.
+    assert_eq!(readable_mask(&[&s0], 0), Ok(1));
+    let pkt = s0.receive(32, end()).unwrap();
+    assert_eq!(pkt.command(), Command::Ping);
+    assert_eq!(pkt.payload(), 55u64.to_le_bytes().as_slice());
+    assert_eq!(readable_mask(&[&s0], 0), Ok(0));
+
+    // More than 16 distinct streams returns Limit before polling.
+    let mut extra_peers = Vec::new();
+    let mut extra_streams = Vec::new();
+    for _ in 0..17 {
+        let (p, s) = pair();
+        extra_peers.push(p);
+        extra_streams.push(s);
+    }
+    let mut refs_17: Vec<&Stream> = Vec::new();
+    for i in 0..17 {
+        refs_17.push(extra_streams.as_slice().get(i).unwrap());
+    }
+    assert_eq!(readable_mask(refs_17.as_slice(), 0), Err(Error::Limit));
+    assert_eq!(readable_mask(refs_17.as_slice(), 5_000), Err(Error::Limit));
+    let _ = extra_peers.len();
+}
+
+#[test]
+#[unconfined]
+fn readable_mask_partial_frames_order_eof_and_peer_reset() {
+    let (mut peer0, mut s0) = pair();
+    let (mut peer1, mut s1) = pair();
+    let (peer2, mut s2) = pair();
+    let (mut peer3, mut s3) = pair();
+
+    // Idle streams report 0 without blocking past timeout 0.
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Ok(0));
+
+    // Partial frame buffered in s0 stays non-ready until the peer sends remaining bytes.
+    let ping0 = framing::frame_bytes(Command::Ping, &101u64.to_le_bytes()).unwrap();
+    peer0.write_all(ping0.as_slice().get(..10).unwrap()).unwrap();
+    assert!(matches!(s0.receive(32, short_end(25)), Err(Error::Temporary)));
+    assert!(!s0.failed());
+    assert_eq!(s0.retained_bytes(), 10);
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Ok(0));
+
+    // Deliver the rest of s0's frame and a full frame on s3; check slice-order bit mapping.
+    let ping3 = framing::frame_bytes(Command::Ping, &303u64.to_le_bytes()).unwrap();
+    peer0.write_all(ping0.as_slice().get(10..).unwrap()).unwrap();
+    peer3.write_all(&ping3).unwrap();
+    assert_eq!(s0.readable(1_000), Ok(true));
+    assert_eq!(s3.readable(1_000), Ok(true));
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 1_000), Ok((1u32 << 0) | (1u32 << 3)));
+    // Rotating [s1, s3, s0, s2] moves the same ready sockets to bits 1 and 2.
+    assert_eq!(readable_mask(&[&s1, &s3, &s0, &s2], 0), Ok((1u32 << 1) | (1u32 << 2)));
+    // Non-destructive: retained header bytes on s0 are untouched until receive().
+    assert_eq!(s0.retained_bytes(), 10);
+
+    let got0 = s0.receive(32, end()).unwrap();
+    assert_eq!(got0.command(), Command::Ping);
+    assert_eq!(got0.payload(), 101u64.to_le_bytes().as_slice());
+    assert_eq!(s0.retained_bytes(), 0);
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Ok(1u32 << 3));
+
+    let got3 = s3.receive(32, end()).unwrap();
+    assert_eq!(got3.command(), Command::Ping);
+    assert_eq!(got3.payload(), 303u64.to_le_bytes().as_slice());
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Ok(0));
+
+    // Clean EOF on s2 plus data on s1 appear together in one poll mask.
+    let ping1 = framing::frame_bytes(Command::Ping, &202u64.to_le_bytes()).unwrap();
+    peer1.write_all(&ping1).unwrap();
+    peer2.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(s1.readable(1_000), Ok(true));
+    assert_eq!(s2.readable(1_000), Ok(true));
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 1_000), Ok((1u32 << 1) | (1u32 << 2)));
+    let got1 = s1.receive(32, end()).unwrap();
+    assert_eq!(got1.payload(), 202u64.to_le_bytes().as_slice());
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Ok(1u32 << 2));
+    assert!(matches!(s2.receive(32, end()), Err(Error::Incomplete)));
+    assert!(s2.failed());
+    assert_eq!(readable_mask(&[&s0, &s1, &s2, &s3], 0), Err(Error::Stale));
+
+    // Peer drop with unread data triggers loopback RST/hangup readiness on s0 without affecting s1/s3.
+    s0.send(Command::Verack, &[], end()).unwrap();
+    std::mem::drop(peer0);
+    assert_eq!(readable_mask(&[&s0, &s1, &s3], 1_000), Ok(1u32 << 0));
+    assert!(s0.receive(32, end()).is_err());
+    assert!(s0.failed());
+    assert_eq!(readable_mask(&[&s1, &s3], 0), Ok(0));
+}
+
+#[test]
+#[unconfined]
+fn readable_mask_sizes_one_through_sixteen_and_full_table() {
+    let mut peers = Vec::new();
+    let mut streams = Vec::new();
+    for _ in 0..MAX_POLL_STREAMS {
+        let (peer, stream) = pair();
+        peers.push(peer);
+        streams.push(stream);
+    }
+
+    // Exercise every slice length 1..=16, confirming exact bit index 0..=15 and unused -1 slots.
+    for idx in 0..MAX_POLL_STREAMS {
+        let count = idx + 1;
+        let nonce = (count as u64).to_le_bytes();
+        let msg = framing::frame_bytes(Command::Ping, &nonce).unwrap();
+        let expected = poll_slot_bit(idx);
+        {
+            let mut refs: Vec<&Stream> = Vec::new();
+            for i in 0..count {
+                refs.push(streams.as_slice().get(i).unwrap());
+            }
+            assert_eq!(readable_mask(refs.as_slice(), 0), Ok(0));
+            peers.as_mut_slice().get_mut(idx).unwrap().write_all(&msg).unwrap();
+            assert_eq!(readable_mask(refs.as_slice(), 1_000), Ok(expected));
+            assert_eq!(readable_mask(refs.as_slice(), 0), Ok(expected));
+        }
+        let pkt = streams.as_mut_slice().get_mut(idx).unwrap().receive(32, end()).unwrap();
+        assert_eq!(pkt.command(), Command::Ping);
+        assert_eq!(pkt.payload(), nonce.as_slice());
+        assert_eq!(streams.as_slice().get(idx).unwrap().retained_bytes(), 0);
+    }
+
+    // Partial subset across all 16 streams: slots 0, 3, 7, 12, 15.
+    let subset: [usize; 5] = [0, 3, 7, 12, 15];
+    let mut subset_mask: u32 = 0;
+    for k in 0..5 {
+        let idx = subset[k];
+        subset_mask = subset_mask | poll_slot_bit(idx);
+        let msg = framing::frame_bytes(Command::Ping, &(idx as u64).to_le_bytes()).unwrap();
+        peers.as_mut_slice().get_mut(idx).unwrap().write_all(&msg).unwrap();
+        assert_eq!(streams.as_slice().get(idx).unwrap().readable(1_000), Ok(true));
+    }
+    assert_eq!(subset_mask, 0x9089);
+    {
+        let mut refs: Vec<&Stream> = Vec::new();
+        for i in 0..MAX_POLL_STREAMS {
+            refs.push(streams.as_slice().get(i).unwrap());
+        }
+        assert_eq!(readable_mask(refs.as_slice(), 1_000), Ok(subset_mask));
+        assert_eq!(readable_mask(refs.as_slice(), 0), Ok(subset_mask));
+    }
+    for k in 0..5 {
+        let idx = subset[k];
+        let pkt = streams.as_mut_slice().get_mut(idx).unwrap().receive(32, end()).unwrap();
+        assert_eq!(pkt.command(), Command::Ping);
+        assert_eq!(pkt.payload(), (idx as u64).to_le_bytes().as_slice());
+    }
+
+    // All 16 streams ready simultaneously yields 0xffff.
+    for idx in 0..MAX_POLL_STREAMS {
+        let msg = framing::frame_bytes(Command::Ping, &((idx + 100) as u64).to_le_bytes()).unwrap();
+        peers.as_mut_slice().get_mut(idx).unwrap().write_all(&msg).unwrap();
+        assert_eq!(streams.as_slice().get(idx).unwrap().readable(1_000), Ok(true));
+    }
+    {
+        let mut refs: Vec<&Stream> = Vec::new();
+        for i in 0..MAX_POLL_STREAMS {
+            refs.push(streams.as_slice().get(i).unwrap());
+        }
+        assert_eq!(readable_mask(refs.as_slice(), 1_000), Ok(0xffff));
+        assert_eq!(streams.as_slice().get(0).unwrap().readable(0), Ok(true));
+        assert_eq!(streams.as_slice().get(15).unwrap().readable(0), Ok(true));
+    }
+    for idx in 0..MAX_POLL_STREAMS {
+        let pkt = streams.as_mut_slice().get_mut(idx).unwrap().receive(32, end()).unwrap();
+        assert_eq!(pkt.command(), Command::Ping);
+        assert_eq!(pkt.payload(), ((idx + 100) as u64).to_le_bytes().as_slice());
+    }
+    {
+        let mut refs: Vec<&Stream> = Vec::new();
+        for i in 0..MAX_POLL_STREAMS {
+            refs.push(streams.as_slice().get(i).unwrap());
+        }
+        assert_eq!(readable_mask(refs.as_slice(), 0), Ok(0));
+    }
+}

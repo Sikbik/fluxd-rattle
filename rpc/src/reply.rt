@@ -1,0 +1,686 @@
+//! Bounded JSON-RPC reply envelope builder, safe ID echoing, exact integer
+//! zatoshi decimal formatting, and batch response budget preflight.
+
+use outcome::Error;
+
+use super::{
+    Batch, DecodeError, Item, ItemError, PreflightReport, RawId, Request, ResponseBudget, RpcError,
+    RpcErrorKind, Verbosity, budget_valid, fits_budget, json, remaining_result_budget,
+    zatoshi_parts,
+};
+
+/// Maximum JSON container depth permitted in caller-supplied raw reply fragments.
+const REPLY_JSON_MAX_DEPTH: usize = 16;
+
+const HEX_LOWER: [u8; 16] = [
+    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e',
+    b'f',
+];
+
+fn push_stack_byte(buf: &mut [u8; 24], len: &mut usize, byte: u8) {
+    if let Some(slot) = buf.as_mut_slice().get_mut(*len) {
+        *slot = byte;
+        *len = len.saturating_add(1);
+    }
+}
+
+fn format_u64_buf(value: u64) -> ([u8; 24], usize) {
+    let mut rev = [b'0'; 20];
+    let mut rlen: usize = 0;
+    if value == 0 {
+        rlen = 1;
+    } else {
+        let mut v = value;
+        for i in 0..20 {
+            if v == 0 {
+                break;
+            }
+            let digit = (v % 10) as u8;
+            rev[i] = b'0' + digit;
+            v = v / 10;
+            rlen = i + 1;
+        }
+    }
+
+    let mut out = [0u8; 24];
+    let mut len: usize = 0;
+    let mut rem = rlen;
+    for _ in 0..20 {
+        if rem == 0 {
+            break;
+        }
+        rem = rem - 1;
+        if let Some(&digit) = rev.as_slice().get(rem) {
+            push_stack_byte(&mut out, &mut len, digit);
+        }
+    }
+    (out, len)
+}
+
+fn format_i32_buf(value: i32) -> ([u8; 24], usize) {
+    let negative = value.is_negative();
+    let mag = value.unsigned_abs() as u64;
+    let (digits, dlen) = format_u64_buf(mag);
+    let mut out = [0u8; 24];
+    let mut len: usize = 0;
+    if negative {
+        push_stack_byte(&mut out, &mut len, b'-');
+    }
+    if let Some(slice) = digits.as_slice().get(..dlen) {
+        for &b in slice {
+            push_stack_byte(&mut out, &mut len, b);
+        }
+    }
+    (out, len)
+}
+
+fn format_zatoshi_buf(amount: i64) -> ([u8; 24], usize) {
+    let parts = zatoshi_parts(amount);
+    let (whole_digits, wlen) = format_u64_buf(parts.whole);
+
+    let mut frac_digits = [b'0'; 8];
+    let mut f = parts.frac;
+    for i in 0..8 {
+        let idx = 7 - i;
+        let digit = (f % 10) as u8;
+        frac_digits[idx] = b'0' + digit;
+        f = f / 10;
+    }
+
+    let mut out = [0u8; 24];
+    let mut len: usize = 0;
+    if parts.negative {
+        push_stack_byte(&mut out, &mut len, b'-');
+    }
+    if let Some(slice) = whole_digits.as_slice().get(..wlen) {
+        for &b in slice {
+            push_stack_byte(&mut out, &mut len, b);
+        }
+    }
+    push_stack_byte(&mut out, &mut len, b'.');
+    for &b in frac_digits.as_slice() {
+        push_stack_byte(&mut out, &mut len, b);
+    }
+    (out, len)
+}
+
+/// Renders a signed integer zatoshi amount as an exact 8-decimal JSON number string
+/// (`0.00000000`, `-0.00000001`, `440000000.00000000`) without floating-point arithmetic.
+pub fn format_zatoshi(amount: i64) -> String {
+    let (buf, len) = format_zatoshi_buf(amount);
+    let mut out = String::with_capacity(len);
+    if let Some(slice) = buf.as_slice().get(..len) {
+        for &b in slice {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Appends an exact 8-decimal JSON number for `amount` to `out` if it fits `max_bytes`.
+/// Leaves `out` unchanged on error.
+pub fn write_zatoshi(out: &mut Vec<u8>, amount: i64, max_bytes: usize) -> Result<(), Error> {
+    let (buf, len) = format_zatoshi_buf(amount);
+    let Some(slice) = buf.as_slice().get(..len) else {
+        return Err(Error::Malformed);
+    };
+    append_bounded(out, slice, max_bytes)
+}
+
+fn append_bounded(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Error> {
+    if !fits_budget(out.len(), bytes.len(), limit) {
+        return Err(Error::Limit);
+    }
+    if out.try_extend_from_copies(bytes).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn append_byte_bounded(out: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), Error> {
+    if !fits_budget(out.len(), 1, limit) {
+        return Err(Error::Limit);
+    }
+    if out.try_push(byte).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn append_escaped_json_string(out: &mut Vec<u8>, text: &[u8], limit: usize) -> Result<(), Error> {
+    if std::str::from_utf8(text).is_err() {
+        return Err(Error::Malformed);
+    }
+    append_byte_bounded(out, b'"', limit)?;
+    for &b in text {
+        if b == b'"' {
+            append_bounded(out, b"\\\"".as_slice(), limit)?;
+        } else if b == b'\\' {
+            append_bounded(out, b"\\\\".as_slice(), limit)?;
+        } else if b == 0x08 {
+            append_bounded(out, b"\\b".as_slice(), limit)?;
+        } else if b == 0x0c {
+            append_bounded(out, b"\\f".as_slice(), limit)?;
+        } else if b == b'\n' {
+            append_bounded(out, b"\\n".as_slice(), limit)?;
+        } else if b == b'\r' {
+            append_bounded(out, b"\\r".as_slice(), limit)?;
+        } else if b == b'\t' {
+            append_bounded(out, b"\\t".as_slice(), limit)?;
+        } else if b < 0x20 {
+            let hi = HEX_LOWER[(b / 16) as usize];
+            let lo = HEX_LOWER[(b % 16) as usize];
+            let esc = [b'\\', b'u', b'0', b'0', hi, lo];
+            append_bounded(out, esc.as_slice(), limit)?;
+        } else {
+            append_byte_bounded(out, b, limit)?;
+        }
+    }
+    append_byte_bounded(out, b'"', limit)
+}
+
+/// Standard stale-chain retry error when an expected block hash is no longer active.
+#[total]
+pub fn stale_chain_error() -> RpcError {
+    RpcError::new(
+        RpcErrorKind::InvalidAddressOrKey,
+        "block hash is no longer on the active chain; retry against active tip",
+    )
+}
+
+/// Standard batch retry error when a batch exceeds the bounded response byte budget.
+#[total]
+pub fn batch_budget_error() -> RpcError {
+    RpcError::new(
+        RpcErrorKind::MiscError,
+        "batch response exceeds byte budget; retry with a smaller batch",
+    )
+}
+
+/// Standard storage integrity error when committed data fails verification.
+#[total]
+pub fn storage_corrupt_error() -> RpcError {
+    RpcError::new(
+        RpcErrorKind::DatabaseError,
+        "committed storage integrity failure",
+    )
+}
+
+/// Standard temporary unavailability error when node state cannot serve the request yet.
+#[total]
+pub fn temporary_unavailable_error() -> RpcError {
+    RpcError::new(
+        RpcErrorKind::InWarmup,
+        "node state temporarily unavailable; retry",
+    )
+}
+
+/// Standard per-item error when a supported method encounters an unsupported result field.
+/// Uses `RPC_MISC_ERROR` (`-1`), distinct from `RPC_METHOD_NOT_FOUND` (`-32601`).
+#[total]
+pub fn unsupported_data_error() -> RpcError
+    ensures {
+        (result.kind ≡ types.MiscError)
+        × (result.code ≡ specs.rpc_error_code types.MiscError)
+    }
+{
+    RpcError::new(RpcErrorKind::MiscError, "Unsupported result encoding")
+}
+
+/// Bounded JSON-RPC reply envelope builder for a single response or ordered batch array.
+///
+/// Enforces `max_bytes` before every write, rolls back atomically if an entry fails,
+/// echoes only validated `RawId` tokens, and escapes all error message strings.
+#[derive(Debug, Drop)]
+pub struct ReplyBuilder {
+    is_batch: bool,
+    expected_len: usize,
+    written_len: usize,
+    max_bytes: usize,
+    buf: Vec<u8>,
+}
+
+impl ReplyBuilder {
+    /// Creates a bounded builder for a single JSON-RPC reply object.
+    pub fn single(max_bytes: usize) -> Result<ReplyBuilder, Error> {
+        if max_bytes == 0 {
+            return Err(Error::Limit);
+        }
+        Ok(ReplyBuilder {
+            is_batch: false,
+            expected_len: 1,
+            written_len: 0,
+            max_bytes,
+            buf: Vec::new(),
+        })
+    }
+
+    /// Creates a bounded builder for a JSON-RPC batch reply array of `expected_len` items.
+    pub fn batch(expected_len: usize, max_bytes: usize) -> Result<ReplyBuilder, Error> {
+        if expected_len == 0 {
+            return Err(Error::Malformed);
+        }
+        if max_bytes < 2 {
+            return Err(Error::Limit);
+        }
+        let mut buf = Vec::new();
+        if buf.try_push(b'[').is_err() {
+            return Err(Error::Temporary);
+        }
+        Ok(ReplyBuilder {
+            is_batch: true,
+            expected_len,
+            written_len: 0,
+            max_bytes,
+            buf,
+        })
+    }
+
+    /// Creates a reply builder sized for `decoded` (single object or batch array).
+    pub fn for_batch(decoded: &Batch<'_>, max_bytes: usize) -> Result<ReplyBuilder, Error> {
+        if decoded.is_batch() {
+            ReplyBuilder::batch(decoded.len(), max_bytes)
+        } else {
+            if decoded.len() != 1 {
+                return Err(Error::Malformed);
+            }
+            ReplyBuilder::single(max_bytes)
+        }
+    }
+
+    #[total]
+    pub fn is_batch(&self) -> bool {
+        self.is_batch
+    }
+
+    #[total]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[total]
+    pub fn written_count(&self) -> usize {
+        self.written_len
+    }
+
+    #[total]
+    pub fn expected_count(&self) -> usize {
+        self.expected_len
+    }
+
+    #[total]
+    fn write_limit(&self) -> usize {
+        if self.is_batch {
+            self.max_bytes.saturating_sub(1)
+        } else {
+            self.max_bytes
+        }
+    }
+
+    #[total]
+    pub fn remaining_bytes(&self) -> usize {
+        self.write_limit().saturating_sub(self.buf.len())
+    }
+
+    /// Exact maximum byte length available for the next success `result` JSON fragment
+    /// with `id`, after subtracting the exact `{"result":...,"error":null,"id":<id>}`
+    /// envelope overhead, any batch `,` separator, and the final batch closing `]` byte.
+    #[total]
+    pub fn remaining_result_bytes(&self, id: RawId<'_>) -> usize {
+        remaining_result_budget(
+            self.is_batch,
+            self.expected_len,
+            self.written_len,
+            self.buf.len(),
+            self.max_bytes,
+            id.as_bytes().len(),
+        )
+    }
+
+    fn begin_entry(&mut self) -> Result<usize, Error> {
+        if self.written_len >= self.expected_len {
+            return Err(Error::Limit);
+        }
+        let saved = self.buf.len();
+        let limit = self.write_limit();
+        if self.is_batch && self.written_len > 0 {
+            if let Err(err) = append_byte_bounded(&mut self.buf, b',', limit) {
+                self.buf.truncate(saved);
+                return Err(err);
+            }
+        }
+        Ok(saved)
+    }
+
+    fn finish_ok_tail(&mut self, id: RawId<'_>) -> Result<(), Error> {
+        let limit = self.write_limit();
+        append_bounded(&mut self.buf, b",\"error\":null,\"id\":".as_slice(), limit)?;
+        append_bounded(&mut self.buf, id.as_bytes(), limit)?;
+        append_byte_bounded(&mut self.buf, b'}', limit)
+    }
+
+    /// Appends one success reply whose `result` is a validated raw JSON fragment.
+    pub fn push_ok_raw(&mut self, id: RawId<'_>, raw_json: &[u8]) -> Result<(), Error> {
+        let remaining = self.remaining_result_bytes(id);
+        json::validate_reply_json(raw_json, REPLY_JSON_MAX_DEPTH, remaining)?;
+        let saved = self.begin_entry()?;
+        let limit = self.write_limit();
+        let res = match append_bounded(&mut self.buf, b"{\"result\":".as_slice(), limit) {
+            Ok(()) => match append_bounded(&mut self.buf, raw_json, limit) {
+                Ok(()) => self.finish_ok_tail(id),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(()) => {
+                self.written_len = self.written_len.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.buf.truncate(saved);
+                Err(err)
+            }
+        }
+    }
+
+    /// Appends one success reply with an unsigned 64-bit integer result (e.g. `getblockcount`).
+    pub fn push_ok_u64(&mut self, id: RawId<'_>, value: u64) -> Result<(), Error> {
+        let (digits, dlen) = format_u64_buf(value);
+        let Some(slice) = digits.as_slice().get(..dlen) else {
+            return Err(Error::Malformed);
+        };
+        let saved = self.begin_entry()?;
+        let limit = self.write_limit();
+        let res = match append_bounded(&mut self.buf, b"{\"result\":".as_slice(), limit) {
+            Ok(()) => match append_bounded(&mut self.buf, slice, limit) {
+                Ok(()) => self.finish_ok_tail(id),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(()) => {
+                self.written_len = self.written_len.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.buf.truncate(saved);
+                Err(err)
+            }
+        }
+    }
+
+    /// Appends one success reply with a 32-byte wire hash rendered as a quoted
+    /// conventional display-order 64-character lowercase hex string.
+    pub fn push_ok_hash(&mut self, id: RawId<'_>, wire_hash: &[u8; 32]) -> Result<(), Error> {
+        let mut display_bytes = *wire_hash;
+        display_bytes.reverse();
+        self.push_ok_hex(id, display_bytes.as_slice())
+    }
+
+    /// Appends one success reply with `raw_bytes` rendered as a quoted lowercase hex string.
+    /// Checks exact encoded length against the remaining byte budget before mutating the buffer.
+    pub fn push_ok_hex(&mut self, id: RawId<'_>, raw_bytes: &[u8]) -> Result<(), Error> {
+        let Some(hex_len) = raw_bytes.len().checked_mul(2) else {
+            return Err(Error::Limit);
+        };
+        let Some(quoted_hex_len) = hex_len.checked_add(2) else {
+            return Err(Error::Limit);
+        };
+        let limit = self.write_limit();
+        if !fits_budget(self.buf.len(), quoted_hex_len, limit) {
+            return Err(Error::Limit);
+        }
+
+        let saved = self.begin_entry()?;
+        let res = self.write_hex_entry(id, raw_bytes, quoted_hex_len, limit);
+        match res {
+            Ok(()) => {
+                self.written_len = self.written_len.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.buf.truncate(saved);
+                Err(err)
+            }
+        }
+    }
+
+    fn write_hex_entry(
+        &mut self,
+        id: RawId<'_>,
+        raw_bytes: &[u8],
+        quoted_hex_len: usize,
+        limit: usize,
+    ) -> Result<(), Error> {
+        // Check full entry length up front so large raw blocks fail immediately without partial copies.
+        let prefix = b"{\"result\":".as_slice();
+        let suffix = b",\"error\":null,\"id\":".as_slice();
+        let Some(a) = prefix.len().checked_add(quoted_hex_len) else {
+            return Err(Error::Limit);
+        };
+        let Some(b) = a.checked_add(suffix.len()) else {
+            return Err(Error::Limit);
+        };
+        let Some(c) = b.checked_add(id.as_bytes().len()) else {
+            return Err(Error::Limit);
+        };
+        let Some(total_entry) = c.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        if !fits_budget(self.buf.len(), total_entry, limit) {
+            return Err(Error::Limit);
+        }
+        if self.buf.try_reserve(total_entry).is_err() {
+            return Err(Error::Temporary);
+        }
+
+        append_bounded(&mut self.buf, prefix, limit)?;
+        append_byte_bounded(&mut self.buf, b'"', limit)?;
+        for &byte in raw_bytes {
+            let pair = [
+                HEX_LOWER[(byte / 16) as usize],
+                HEX_LOWER[(byte % 16) as usize],
+            ];
+            append_bounded(&mut self.buf, pair.as_slice(), limit)?;
+        }
+        append_byte_bounded(&mut self.buf, b'"', limit)?;
+        self.finish_ok_tail(id)
+    }
+
+    /// Appends one success reply with an exact 8-decimal zatoshi JSON number result.
+    pub fn push_ok_zatoshi(&mut self, id: RawId<'_>, zatoshis: i64) -> Result<(), Error> {
+        let saved = self.begin_entry()?;
+        let limit = self.write_limit();
+        let res = match append_bounded(&mut self.buf, b"{\"result\":".as_slice(), limit) {
+            Ok(()) => match write_zatoshi(&mut self.buf, zatoshis, limit) {
+                Ok(()) => self.finish_ok_tail(id),
+                Err(err) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        match res {
+            Ok(()) => {
+                self.written_len = self.written_len.saturating_add(1);
+                Ok(())
+            }
+            Err(err) => {
+                self.buf.truncate(saved);
+                Err(err)
+            }
+        }
+    }
+
+    /// Appends one error reply with a fixed error code, escaped message, and safe echoed ID.
+    pub fn push_error(&mut self, id: RawId<'_>, err: RpcError) -> Result<(), Error> {
+        let (code_buf, clen) = format_i32_buf(err.code);
+        let Some(code_slice) = code_buf.as_slice().get(..clen) else {
+            return Err(Error::Malformed);
+        };
+        let saved = self.begin_entry()?;
+        let limit = self.write_limit();
+        let res = self.write_error_entry(id, code_slice, err.message.as_bytes(), limit);
+        match res {
+            Ok(()) => {
+                self.written_len = self.written_len.saturating_add(1);
+                Ok(())
+            }
+            Err(write_err) => {
+                self.buf.truncate(saved);
+                Err(write_err)
+            }
+        }
+    }
+
+    fn write_error_entry(
+        &mut self,
+        id: RawId<'_>,
+        code_slice: &[u8],
+        message: &[u8],
+        limit: usize,
+    ) -> Result<(), Error> {
+        append_bounded(
+            &mut self.buf,
+            b"{\"result\":null,\"error\":{\"code\":".as_slice(),
+            limit,
+        )?;
+        append_bounded(&mut self.buf, code_slice, limit)?;
+        append_bounded(&mut self.buf, b",\"message\":".as_slice(), limit)?;
+        append_escaped_json_string(&mut self.buf, message, limit)?;
+        append_bounded(&mut self.buf, b"},\"id\":".as_slice(), limit)?;
+        append_bounded(&mut self.buf, id.as_bytes(), limit)?;
+        append_byte_bounded(&mut self.buf, b'}', limit)
+    }
+
+    /// Convenience helper appending a per-item decoder error with its safe echoed ID.
+    pub fn push_item_error(&mut self, id: RawId<'_>, err: ItemError) -> Result<(), Error> {
+        self.push_error(id, err.to_rpc_error())
+    }
+
+    /// Finalizes the single reply object or closes the batch reply array.
+    /// Fails with `Error::Incomplete` unless every expected item has been written.
+    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+        if self.written_len != self.expected_len {
+            return Err(Error::Incomplete);
+        }
+        if self.is_batch {
+            append_byte_bounded(&mut self.buf, b']', self.max_bytes)?;
+        }
+        Ok(self.buf)
+    }
+}
+
+/// Encodes a top-level `DecodeError` (`-32700` parse error or `-32600` invalid request)
+/// as a single JSON-RPC error envelope with `"id":null`.
+pub fn encode_top_level_error(err: DecodeError, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let mut builder = ReplyBuilder::single(max_bytes)?;
+    builder.push_error(RawId::null(), err.to_rpc_error())?;
+    builder.finish()
+}
+
+#[total]
+fn estimate_request_payload_bytes(req: Request<'_>, budget: &ResponseBudget) -> usize {
+    match req {
+        Request::BlockchainInfo => budget.chain_info_bytes,
+        Request::BlockCount => budget.block_count_bytes,
+        Request::BestBlockHash => budget.block_hash_bytes,
+        Request::BlockHash { .. } => budget.block_hash_bytes,
+        Request::BlockHeader { verbose, .. } => {
+            if verbose {
+                budget.decoded_header_bytes
+            } else {
+                budget.raw_header_hex_bytes
+            }
+        }
+        Request::Block { verbosity, .. } => match verbosity {
+            Verbosity::RawHex => budget.raw_block_hex_bytes,
+            Verbosity::BlockSummary => budget.decoded_block_v1_bytes,
+            Verbosity::BlockWithTxs => budget.decoded_block_v2_bytes,
+        },
+        Request::NetworkInfo => budget.network_info_bytes,
+        Request::FluxNodes { .. } => budget.fluxnode_list_bytes,
+    }
+}
+
+#[total]
+fn estimate_item_bytes(item: &Item<'_>, budget: &ResponseBudget) -> Result<usize, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_rpc_outcome err ≡ true
+        ]
+    }
+{
+    let payload_bytes = match item.request {
+        Ok(req) => estimate_request_payload_bytes(req, budget),
+        Err(_) => budget.error_item_bytes,
+    };
+    let Some(with_overhead) = payload_bytes.checked_add(budget.per_item_overhead_bytes) else {
+        return Err(Error::Limit);
+    };
+    let Some(with_id) = with_overhead.checked_add(item.id.as_bytes().len()) else {
+        return Err(Error::Limit);
+    };
+    Ok(with_id)
+}
+
+/// Preflights a decoded single or batched request against a conservative response
+/// byte budget before touching chain storage or allocating large output buffers.
+///
+/// Returns `Err(Error::Limit)` when the batch should be split and retried smaller.
+pub fn preflight_batch(
+    batch: &Batch<'_>,
+    budget: &ResponseBudget,
+) -> Result<PreflightReport, Error>
+    ensures {
+        elim result [
+          | Ok report ↦
+              (report.estimated_bytes ≤ budget.now.max_response_bytes)
+              × (report.max_response_bytes ≡ budget.now.max_response_bytes)
+          | Err err ↦ specs.is_rpc_outcome err ≡ true
+        ]
+    }
+{
+    if !budget_valid(budget) {
+        return Err(Error::Limit);
+    }
+    if batch.is_empty() {
+        return Err(Error::Malformed);
+    }
+
+    let mut total: usize = if batch.is_batch() { 2 } else { 0 };
+    if total > budget.max_response_bytes {
+        return Err(Error::Limit);
+    }
+
+    let mut valid_count: usize = 0;
+    let mut error_count: usize = 0;
+    for item in batch.items() {
+        let item_est = estimate_item_bytes(item, budget)?;
+        if !fits_budget(total, item_est, budget.max_response_bytes) {
+            return Err(Error::Limit);
+        }
+        let Some(next) = total.checked_add(item_est) else {
+            return Err(Error::Limit);
+        };
+        total = next;
+        if item.request.is_ok() {
+            valid_count = valid_count.saturating_add(1);
+        } else {
+            error_count = error_count.saturating_add(1);
+        }
+    }
+
+    if total > budget.max_response_bytes {
+        return Err(Error::Limit);
+    }
+
+    Ok(PreflightReport {
+        item_count: batch.len(),
+        valid_count,
+        error_count,
+        estimated_bytes: total,
+        max_response_bytes: budget.max_response_bytes,
+    })
+}

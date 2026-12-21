@@ -1,0 +1,925 @@
+//! Deterministic bounded peer address selection, v1 `addr` decoding, and BIP 155
+//! `addrv2` clearnet ingestion for the outbound Flux archive client.
+//!
+//! Targets protocol compatibility with Flux C++ v9.1.0 (`chainparams.cpp`,
+//! `netbase.cpp`, `addrman.{h,cpp}`, `main.cpp`, `protocol.h`) and
+//! `fluxd-rust` d8c2e40 (`crates/consensus/src/params.rs`,
+//! `crates/p2p/src/wire.rs`, `crates/node/src/{p2p,main}.rs`).
+//!
+//! Scope limits:
+//! - Pure in-memory address policy, v1 `addr` codec, BIP 155 `addrv2` clearnet
+//!   ingestion via `//addrv2`, and bounded peer registry.
+//! - No DNS resolution, no sockets, no network I/O, no scanning, no disk
+//!   persistence, no secrets, and no placeholder overlay services.
+//! - Never treats Tor, I2P, CJDNS, or unknown BIP 155 entries as clearnet.
+//! - Never performs consensus validation and never emits `Error::Invalid`,
+//!   `Error::Corrupt`, or `Error::Temporary`.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use outcome::Error;
+use peer::NetAddr;
+
+mod addr;
+mod registry;
+
+pub use addr::*;
+pub use registry::*;
+
+/// Flux mainnet default P2P TCP port (`params::DEFAULT_PORT = 16_125`).
+pub const DEFAULT_PORT: u16 = params::DEFAULT_PORT;
+/// Full block-serving service bit (`peer::NODE_NETWORK = 1`).
+pub const NODE_NETWORK: u64 = peer::NODE_NETWORK;
+/// Wire limits mirrored from `//framing`.
+pub const MAX_ADDR_ITEMS: usize = framing::MAX_ADDR_ITEMS;
+pub const ADDR_ENTRY_BYTES: usize = framing::ADDR_ENTRY_BYTES;
+pub const MAX_ADDR_PAYLOAD_BYTES: usize = framing::MAX_ADDR_PAYLOAD_BYTES;
+/// Wire limits mirrored from `//addrv2` (BIP 155).
+pub const MAX_ADDRV2_ITEMS: usize = addrv2::MAX_ADDRV2_ITEMS;
+pub const MAX_ADDRV2_BYTES: usize = addrv2::MAX_ADDRV2_BYTES;
+
+/// Timestamp clamping and freshness constants matching Flux C++ v9.1.0
+/// (`main.cpp:7397-7398,7441`, `addrman.h:160`, `addrman.cpp:39-43`).
+pub const MIN_VALID_TIMESTAMP: u64 = 100_000_000;
+pub const MAX_FUTURE_DRIFT_SECS: u64 = 600;
+pub const CLAMPED_TIMESTAMP_PENALTY_SECS: u64 = 432_000;
+pub const ADDR_HORIZON_SECS: u64 = 2_592_000;
+pub const ADDR_PENALTY_GOSSIP_SECS: u64 = 7_200;
+
+/// Default bounded retry, backoff, cooldown, and registry capacity settings.
+pub const DEFAULT_BASE_BACKOFF_SECS: u64 = 5;
+pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3_600;
+pub const DEFAULT_PUBLIC_COOLDOWN_SECS: u64 = 60;
+pub const DEFAULT_LOOPBACK_COOLDOWN_SECS: u64 = 5;
+pub const DEFAULT_MAX_FAILURES_UNTRIED: u32 = 3;
+pub const DEFAULT_MAX_FAILURES_TRIED: u32 = 10;
+pub const DEFAULT_MAX_ENTRIES: usize = 4_096;
+pub const DEFAULT_MAX_PER_SOURCE: usize = 256;
+pub const DEFAULT_MAX_PER_GROUP: usize = 32;
+pub const MAX_REGISTRY_ENTRIES: usize = 16_384;
+
+/// Pinned mainnet DNS seed hostnames from Flux C++ v9.1.0 (`chainparams.cpp:195-197`)
+/// and `fluxd-rust` d8c2e40 (`crates/consensus/src/params.rs:709-713`).
+/// Discovery performs no DNS lookups; callers resolve these externally if desired.
+pub const MAINNET_DNS_SEED_HOSTS: [&str; 3] = [
+    "dnsseed.asoftwaresolution.com",
+    "dnsseed.zel.network",
+    "dnsseed.runonflux.io",
+];
+
+/// Pinned mainnet DNS seed operator labels matching C++ `CDNSSeedData::name`.
+pub const MAINNET_DNS_SEED_NAMES: [&str; 3] = [
+    "dnsseed.asoftwaresolution.com",
+    "vps.zel.network",
+    "vps.runonflux.io",
+];
+
+/// Pinned mainnet fallback IPv4 seed octets from `fluxd-rust` d8c2e40
+/// (`crates/consensus/src/params.rs:715-727`, port `16_125`).
+/// Flux C++ v9.1.0 `chainparamsseeds.h` defines an empty `pnSeed6_main[]`.
+/// Never loaded or dialed automatically without explicit caller invocation.
+pub const MAINNET_FALLBACK_SEED_IPV4S: [[u8; 4]; 11] = [
+    [46, 36, 38, 23],
+    [46, 36, 39, 93],
+    [45, 63, 86, 148],
+    [45, 63, 83, 125],
+    [52, 171, 140, 27],
+    [142, 44, 143, 182],
+    [173, 212, 207, 13],
+    [173, 249, 13, 224],
+    [136, 33, 111, 57],
+    [35, 194, 136, 53],
+    [35, 205, 124, 144],
+];
+
+const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// Static mainnet DNS seed descriptor (hostname only, never resolved here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsSeed {
+    pub name: &'static str,
+    pub host: &'static str,
+}
+
+/// Canonical peer endpoint storing 16 wire-order IP bytes (IPv4 as `::ffff:a.b.c.d`)
+/// and host-order `u16` TCP port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub ip: [u8; 16],
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// Builds an IPv4 endpoint in canonical IPv4-mapped wire form (`::ffff:a.b.c.d`).
+    #[total]
+    pub fn ipv4(octets: [u8; 4], port: u16) -> Endpoint {
+        Endpoint {
+            ip: [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, octets[0], octets[1], octets[2],
+                octets[3],
+            ],
+            port,
+        }
+    }
+
+    /// Builds an IPv4 endpoint on mainnet `DEFAULT_PORT` (`16_125`).
+    #[total]
+    pub fn ipv4_default_port(octets: [u8; 4]) -> Endpoint {
+        Endpoint::ipv4(octets, DEFAULT_PORT)
+    }
+
+    /// Builds an endpoint from 16 wire-order IP bytes and a host-order port.
+    #[total]
+    pub fn ipv6(ip: [u8; 16], port: u16) -> Endpoint {
+        Endpoint { ip, port }
+    }
+
+    /// Extracts an endpoint from an existing `//peer` `NetAddr`.
+    #[total]
+    pub fn from_net_addr(addr: NetAddr) -> Endpoint {
+        Endpoint {
+            ip: addr.ip,
+            port: addr.port,
+        }
+    }
+
+    /// Converts a clearnet BIP 155 `addrv2::Address` (`Ipv4` or non-forbidden `Ipv6`)
+    /// into a canonical `Endpoint` (IPv4 as `::ffff:a.b.c.d`).
+    /// Returns `None` for Tor v3, unsupported/unknown networks, mismatched
+    /// network/payload pairs, and BIP 155 forbidden IPv6 embedded prefixes.
+    #[total]
+    pub fn from_addrv2(addr: &addrv2::Address) -> Option<Endpoint>
+        ensures {
+            elim result [
+              | Some _ ↦ specs.addrv2_clearnet_pair addr.now.network addr.now.addr ≡ true
+              | None ↦ ⊤
+            ]
+        }
+    {
+        match addr.network {
+            addrv2::Network::Ipv4 => match addr.addr {
+                addrv2::WireAddr::V4(octets) => return Some(Endpoint::ipv4(octets, addr.port)),
+                addrv2::WireAddr::V6(_) | addrv2::WireAddr::OnionV3(_) => {}
+            },
+            addrv2::Network::Ipv6 => match addr.addr {
+                addrv2::WireAddr::V6(octets) => {
+                    if !addrv2::is_forbidden_ipv6_prefix(&octets) {
+                        return Some(Endpoint::ipv6(octets, addr.port));
+                    }
+                }
+                addrv2::WireAddr::V4(_) | addrv2::WireAddr::OnionV3(_) => {}
+            },
+            addrv2::Network::TorV2
+            | addrv2::Network::TorV3
+            | addrv2::Network::I2p
+            | addrv2::Network::Cjdns
+            | addrv2::Network::Unknown(_) => {}
+        }
+        None
+    }
+
+    /// Converts this endpoint back to a `//peer` `NetAddr` for handshake wiring.
+    #[total]
+    pub fn to_net_addr(self, services: u64) -> NetAddr {
+        NetAddr {
+            services,
+            ip: self.ip,
+            port: self.port,
+        }
+    }
+
+    /// Replaces port `0` with `default_port`; preserves any non-zero port.
+    #[total]
+    pub fn with_default_port(self, default_port: u16) -> Endpoint {
+        Endpoint {
+            ip: self.ip,
+            port: resolve_port(self.port, default_port),
+        }
+    }
+
+    /// Returns the 16 wire-order IP bytes.
+    #[total]
+    pub fn wire_ip(&self) -> [u8; 16] {
+        self.ip
+    }
+
+    /// Returns the host-order TCP port.
+    #[total]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns the 4 IPv4 octets when this endpoint is IPv4-mapped (`::ffff:a.b.c.d`).
+    #[total]
+    pub fn ipv4_octets(&self) -> Option<[u8; 4]> {
+        if is_ipv4_mapped(self.ip) {
+            Some([self.ip[12], self.ip[13], self.ip[14], self.ip[15]])
+        } else {
+            None
+        }
+    }
+
+    #[total]
+    pub fn is_ipv4(&self) -> bool {
+        is_ipv4_mapped(self.ip)
+    }
+
+    #[total]
+    pub fn is_ipv6(&self) -> bool {
+        !is_ipv4_mapped(self.ip)
+    }
+
+    #[total]
+    pub fn group(&self) -> AddressGroup {
+        address_group(self.ip)
+    }
+}
+
+/// Returns the 3 pinned mainnet DNS seeds (hostnames only, no resolution).
+#[total]
+pub fn mainnet_dns_seeds() -> [DnsSeed; 3] {
+    [
+        DnsSeed {
+            name: MAINNET_DNS_SEED_NAMES[0],
+            host: MAINNET_DNS_SEED_HOSTS[0],
+        },
+        DnsSeed {
+            name: MAINNET_DNS_SEED_NAMES[1],
+            host: MAINNET_DNS_SEED_HOSTS[1],
+        },
+        DnsSeed {
+            name: MAINNET_DNS_SEED_NAMES[2],
+            host: MAINNET_DNS_SEED_HOSTS[2],
+        },
+    ]
+}
+
+/// Returns the 11 pinned mainnet fallback IPv4 seed endpoints on `DEFAULT_PORT`.
+#[total]
+pub fn mainnet_fallback_seeds() -> [Endpoint; 11] {
+    [
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[0]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[1]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[2]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[3]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[4]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[5]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[6]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[7]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[8]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[9]),
+        Endpoint::ipv4_default_port(MAINNET_FALLBACK_SEED_IPV4S[10]),
+    ]
+}
+
+/// Explicit caller-provided IP admission policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressPolicy {
+    /// Admit only loopback endpoints (`127.0.0.0/8` via `::ffff:127.x.x.x` or `::1`).
+    LoopbackOnly,
+    /// Admit only ordinary globally routable IPv4 and IPv6 unicast endpoints.
+    PublicRoutable,
+}
+
+/// Explicit port policy for admitted and selected peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortPolicy {
+    /// Admit any non-zero port; prioritize `default_port` ahead of non-default ports.
+    PreferDefault,
+    /// Admit only `default_port` (`16_125` on mainnet).
+    DefaultOnly,
+    /// Admit any non-zero port without port preference (suited to loopback harnesses).
+    AnyNonZero,
+}
+
+/// Network family classification for address group diversity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetClass {
+    NetUnroutable,
+    NetIpv4,
+    NetIpv6,
+    NetLocal,
+}
+
+/// Canonical network diversity group following Flux v9.1.0 `CNetAddr::GetGroup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressGroup {
+    pub class: NetClass,
+    pub prefix: [u8; 5],
+}
+
+/// Origin class of a peer address for source caps and deterministic ranking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Configured,
+    DnsSeed,
+    FallbackSeed,
+    PeerAddr,
+}
+
+/// Identifies a specific origin feeding peer addresses into `Registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceId {
+    pub kind: SourceKind,
+    pub id: u64,
+}
+
+impl SourceId {
+    #[total]
+    pub fn configured(id: u64) -> SourceId {
+        SourceId {
+            kind: SourceKind::Configured,
+            id,
+        }
+    }
+
+    #[total]
+    pub fn dns_seed(seed_index: u64) -> SourceId {
+        SourceId {
+            kind: SourceKind::DnsSeed,
+            id: seed_index,
+        }
+    }
+
+    #[total]
+    pub fn fallback_seed() -> SourceId {
+        SourceId {
+            kind: SourceKind::FallbackSeed,
+            id: 0,
+        }
+    }
+
+    #[total]
+    pub fn peer(peer_id: u64) -> SourceId {
+        SourceId {
+            kind: SourceKind::PeerAddr,
+            id: peer_id,
+        }
+    }
+}
+
+/// Connection lifecycle state tracked by `Registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerState {
+    Idle,
+    Dialing,
+    Connected,
+}
+
+/// Single decoded entry from a Flux v1 `addr` payload (30 wire bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireAddrEntry {
+    pub time: u32,
+    pub addr: NetAddr,
+}
+
+/// Bounded configuration for `Registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub address_policy: AddressPolicy,
+    pub port_policy: PortPolicy,
+    pub default_port: u16,
+    pub require_node_network: bool,
+    pub max_entries: usize,
+    pub max_per_source: usize,
+    pub max_per_group: usize,
+    pub max_active_per_group: usize,
+    pub max_failures_untried: u32,
+    pub max_failures_tried: u32,
+    pub base_backoff_secs: u64,
+    pub max_backoff_secs: u64,
+    pub min_attempt_cooldown_secs: u64,
+    pub max_addr_age_secs: u64,
+    pub gossip_time_penalty_secs: u64,
+}
+
+impl Config {
+    /// Standard mainnet configuration for ordinary public-routable outbound peers.
+    #[total]
+    pub fn public_mainnet() -> Config {
+        Config {
+            address_policy: AddressPolicy::PublicRoutable,
+            port_policy: PortPolicy::PreferDefault,
+            default_port: DEFAULT_PORT,
+            require_node_network: true,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_per_source: DEFAULT_MAX_PER_SOURCE,
+            max_per_group: DEFAULT_MAX_PER_GROUP,
+            max_active_per_group: 1,
+            max_failures_untried: DEFAULT_MAX_FAILURES_UNTRIED,
+            max_failures_tried: DEFAULT_MAX_FAILURES_TRIED,
+            base_backoff_secs: DEFAULT_BASE_BACKOFF_SECS,
+            max_backoff_secs: DEFAULT_MAX_BACKOFF_SECS,
+            min_attempt_cooldown_secs: DEFAULT_PUBLIC_COOLDOWN_SECS,
+            max_addr_age_secs: ADDR_HORIZON_SECS,
+            gossip_time_penalty_secs: ADDR_PENALTY_GOSSIP_SECS,
+        }
+    }
+
+    /// Explicit loopback-only configuration for isolated local test peers.
+    #[total]
+    pub fn loopback_only() -> Config {
+        Config {
+            address_policy: AddressPolicy::LoopbackOnly,
+            port_policy: PortPolicy::AnyNonZero,
+            default_port: DEFAULT_PORT,
+            require_node_network: true,
+            max_entries: 64,
+            max_per_source: 64,
+            max_per_group: 64,
+            max_active_per_group: 64,
+            max_failures_untried: DEFAULT_MAX_FAILURES_UNTRIED,
+            max_failures_tried: DEFAULT_MAX_FAILURES_TRIED,
+            base_backoff_secs: DEFAULT_BASE_BACKOFF_SECS,
+            max_backoff_secs: 60,
+            min_attempt_cooldown_secs: DEFAULT_LOOPBACK_COOLDOWN_SECS,
+            max_addr_age_secs: ADDR_HORIZON_SECS,
+            gossip_time_penalty_secs: ADDR_PENALTY_GOSSIP_SECS,
+        }
+    }
+}
+
+/// Public snapshot of a tracked peer address record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRecord {
+    pub endpoint: Endpoint,
+    pub group: AddressGroup,
+    pub services: u64,
+    pub source: SourceId,
+    pub state: PeerState,
+    pub last_seen: u64,
+    pub last_attempt: u64,
+    pub last_success: u64,
+    pub last_failure: u64,
+    pub retry_after: u64,
+    pub successes: u32,
+    pub failures: u32,
+}
+
+/// Per-entry accounting returned by batch ingestion
+/// (`ingest_addr_payload`, `ingest_addrv2_payload`, `add_fallback_seeds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngestReport {
+    pub decoded: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub rejected_policy: usize,
+    pub rejected_services: usize,
+    pub rejected_stale: usize,
+    pub rejected_cap: usize,
+}
+
+impl IngestReport {
+    #[total]
+    pub fn empty() -> IngestReport {
+        IngestReport {
+            decoded: 0,
+            added: 0,
+            updated: 0,
+            rejected_policy: 0,
+            rejected_services: 0,
+            rejected_stale: 0,
+            rejected_cap: 0,
+        }
+    }
+}
+
+/// Summary counters for `Registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryStats {
+    pub total: usize,
+    pub idle: usize,
+    pub dialing: usize,
+    pub connected: usize,
+    pub tried: usize,
+    pub exhausted: usize,
+}
+
+// ---- Core proved rules
+
+#[total]
+pub(crate) fn discovery_error(err: Error) -> Error
+    ensures { specs.is_discovery_error result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary | Error::Corrupt | Error::Invalid => Error::Malformed,
+    }
+}
+
+/// Resolves port `0` to `default_port` for caller-provided endpoints.
+#[total]
+pub fn resolve_port(port: u16, default_port: u16) -> u16
+    ensures { result ≡ specs.resolve_port port default_port }
+{
+    if port == 0 {
+        default_port
+    } else {
+        port
+    }
+}
+
+/// Returns true iff the `NODE_NETWORK` service bit (`1 << 0`) is set.
+#[total]
+pub fn has_node_network(services: u64) -> bool
+    ensures { result ≡ specs.has_node_network services }
+{
+    (services & NODE_NETWORK) == NODE_NETWORK
+}
+
+/// Checks whether `port` is permitted by `policy` relative to `default_port`.
+/// Port `0` is always rejected.
+#[total]
+pub fn port_allowed(policy: PortPolicy, default_port: u16, port: u16) -> bool
+    ensures { result ≡ specs.port_allowed policy default_port port }
+{
+    match policy {
+        PortPolicy::PreferDefault => port > 0,
+        PortPolicy::DefaultOnly => port > 0 && port == default_port,
+        PortPolicy::AnyNonZero => port > 0,
+    }
+}
+
+/// Returns true if `(a, b)` falls in IPv4 unspecified, RFC 1918 private,
+/// RFC 6598 CGNAT, loopback, or RFC 3927 link-local ranges.
+#[total]
+pub fn ipv4_is_private_or_local(a: u8, b: u8) -> bool
+    ensures { result ≡ specs.ipv4_private_or_local a b }
+{
+    a == 0
+        || a == 10
+        || (a == 100 && b >= 64 && b <= 127)
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+}
+
+/// Returns true if `(a, b, c)` falls in IPv4 IETF protocol-assignment,
+/// RFC 5737 documentation, RFC 2544 benchmarking, multicast, or reserved/broadcast ranges.
+#[total]
+pub fn ipv4_is_reserved_or_doc(a: u8, b: u8, c: u8) -> bool
+    ensures { result ≡ specs.ipv4_reserved_or_doc a b c }
+{
+    (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+/// Returns true iff an IPv4 address with leading octets `(a, b, c)` is globally routable.
+#[total]
+pub fn ipv4_is_public_prefix(a: u8, b: u8, c: u8) -> bool
+    ensures { result ≡ specs.ipv4_public a b c }
+{
+    !(ipv4_is_private_or_local(a, b) || ipv4_is_reserved_or_doc(a, b, c))
+}
+
+/// Returns true iff leading IPv6 bytes inside `2000::/3` match documentation
+/// (RFC 3849), benchmarking (RFC 5180), ORCHID (RFC 4843), or ORCHIDv2 (RFC 7343).
+#[total]
+pub fn ipv6_is_special_global(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) -> bool
+    ensures { result ≡ specs.ipv6_special_global b0 b1 b2 b3 b4 b5 }
+{
+    (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8)
+        || (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00)
+        || (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 >= 0x10 && b3 <= 0x2f)
+}
+
+/// Returns true iff a non-IPv4-mapped IPv6 address with leading bytes `b0..b5`
+/// is an ordinary globally routable unicast address (`2000::/3` minus special ranges).
+#[total]
+pub fn ipv6_is_public_prefix(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) -> bool
+    ensures { result ≡ specs.ipv6_public b0 b1 b2 b3 b4 b5 }
+{
+    if b0 < 0x20 || b0 > 0x3f {
+        return false;
+    }
+    !ipv6_is_special_global(b0, b1, b2, b3, b4, b5)
+}
+
+/// Returns true iff `ip` has the canonical IPv4-mapped IPv6 prefix `::ffff:0:0/96`.
+#[total]
+pub fn is_ipv4_mapped(ip: [u8; 16]) -> bool {
+    ip[0] == 0
+        && ip[1] == 0
+        && ip[2] == 0
+        && ip[3] == 0
+        && ip[4] == 0
+        && ip[5] == 0
+        && ip[6] == 0
+        && ip[7] == 0
+        && ip[8] == 0
+        && ip[9] == 0
+        && ip[10] == 0xff
+        && ip[11] == 0xff
+}
+
+/// Returns true iff `ip` is IPv4 loopback (`::ffff:127.0.0.0/104`) or IPv6 loopback (`::1`).
+#[total]
+pub fn is_loopback_ip(ip: [u8; 16]) -> bool {
+    if is_ipv4_mapped(ip) {
+        return ip[12] == 127;
+    }
+    ip == IPV6_LOOPBACK
+}
+
+/// Returns true iff `ip` is an ordinary globally routable IPv4 or IPv6 unicast address.
+#[total]
+pub fn is_public_routable_ip(ip: [u8; 16]) -> bool {
+    if is_ipv4_mapped(ip) {
+        return ipv4_is_public_prefix(ip[12], ip[13], ip[14]);
+    }
+    ipv6_is_public_prefix(ip[0], ip[1], ip[2], ip[3], ip[4], ip[5])
+}
+
+/// Checks whether `ip` is admitted by `policy`.
+#[total]
+pub fn ip_allowed(policy: AddressPolicy, ip: [u8; 16]) -> bool {
+    match policy {
+        AddressPolicy::LoopbackOnly => is_loopback_ip(ip),
+        AddressPolicy::PublicRoutable => is_public_routable_ip(ip),
+    }
+}
+
+/// Checks both `AddressPolicy` and `PortPolicy` for `endpoint`.
+#[total]
+pub fn endpoint_allowed(
+    address_policy: AddressPolicy,
+    port_policy: PortPolicy,
+    default_port: u16,
+    endpoint: Endpoint,
+) -> bool {
+    ip_allowed(address_policy, endpoint.ip) && port_allowed(port_policy, default_port, endpoint.port)
+}
+
+/// Computes the canonical address diversity group following Flux v9.1.0 `CNetAddr::GetGroup`.
+#[total]
+pub fn address_group(ip: [u8; 16]) -> AddressGroup {
+    if is_loopback_ip(ip) {
+        return AddressGroup {
+            class: NetClass::NetLocal,
+            prefix: [0, 0, 0, 0, 0],
+        };
+    }
+    if !is_public_routable_ip(ip) {
+        return AddressGroup {
+            class: NetClass::NetUnroutable,
+            prefix: [0, 0, 0, 0, 0],
+        };
+    }
+    if is_ipv4_mapped(ip) {
+        return AddressGroup {
+            class: NetClass::NetIpv4,
+            prefix: [ip[12], ip[13], 0, 0, 0],
+        };
+    }
+    // RFC 3964 6to4 (`2002::/16`): group by encapsulated IPv4 /16.
+    if ip[0] == 0x20 && ip[1] == 0x02 {
+        return AddressGroup {
+            class: NetClass::NetIpv4,
+            prefix: [ip[2], ip[3], 0, 0, 0],
+        };
+    }
+    // RFC 4380 Teredo (`2001:0000::/32`): group by inverted embedded IPv4 /16.
+    if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x00 && ip[3] == 0x00 {
+        return AddressGroup {
+            class: NetClass::NetIpv4,
+            prefix: [ip[12] ^ 0xff, ip[13] ^ 0xff, 0, 0, 0],
+        };
+    }
+    // Hurricane Electric `2001:470::/32`: group by /36.
+    if ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x04 && ip[3] == 0x70 {
+        return AddressGroup {
+            class: NetClass::NetIpv6,
+            prefix: [ip[0], ip[1], ip[2], ip[3], ip[4] & 0xf0],
+        };
+    }
+    // Ordinary IPv6: group by /32.
+    AddressGroup {
+        class: NetClass::NetIpv6,
+        prefix: [ip[0], ip[1], ip[2], ip[3], 0],
+    }
+}
+
+/// Normalizes a wire `addr` timestamp following Flux C++ v9.1.0 (`main.cpp:7397-7398,7441`).
+/// Ancient (`<= 100_000_000`) or far-future (`> now + 600`) timestamps clamp to 5 days ago
+/// before applying `penalty_secs`.
+#[total]
+pub fn normalize_addr_timestamp(wire_time: u32, now: u64, penalty_secs: u64) -> u64
+    ensures { result ≡ specs.normalize_timestamp wire_time now penalty_secs }
+{
+    let raw = wire_time as u64;
+    if raw <= MIN_VALID_TIMESTAMP || (raw > now && raw - now > MAX_FUTURE_DRIFT_SECS) {
+        return now
+            .saturating_sub(CLAMPED_TIMESTAMP_PENALTY_SECS)
+            .saturating_sub(penalty_secs);
+    }
+    raw.saturating_sub(penalty_secs)
+}
+
+/// Returns true iff `timestamp` is non-zero, at most 600s ahead of `now`,
+/// and at most `max_age_secs` behind `now`.
+#[total]
+pub fn is_timestamp_fresh(timestamp: u64, now: u64, max_age_secs: u64) -> bool
+    ensures { result ≡ specs.timestamp_fresh timestamp now max_age_secs }
+{
+    if timestamp == 0 {
+        return false;
+    }
+    if timestamp > now && timestamp - now > MAX_FUTURE_DRIFT_SECS {
+        return false;
+    }
+    if now > timestamp && now - timestamp > max_age_secs {
+        return false;
+    }
+    true
+}
+
+/// Bounded exponential backoff factor: `0` for `0` failures, else `2^(min(failures - 1, 10))`.
+#[total]
+pub fn backoff_factor(failures: u32) -> u64
+    ensures { result ≡ specs.backoff_factor failures }
+{
+    if failures == 0 { return 0; }
+    if failures == 1 { return 1; }
+    if failures == 2 { return 2; }
+    if failures == 3 { return 4; }
+    if failures == 4 { return 8; }
+    if failures == 5 { return 16; }
+    if failures == 6 { return 32; }
+    if failures == 7 { return 64; }
+    if failures == 8 { return 128; }
+    if failures == 9 { return 256; }
+    if failures == 10 { return 512; }
+    1024
+}
+
+/// Multiplies `base_secs` by `factor` and clamps to `max_secs` without overflow.
+#[total]
+pub fn clamp_backoff_secs(factor: u64, base_secs: u64, max_secs: u64) -> u64
+    ensures { result ≡ specs.clamp_backoff factor base_secs max_secs }
+{
+    if factor == 0 || base_secs == 0 || max_secs == 0 {
+        return 0;
+    }
+    match base_secs.checked_mul(factor) {
+        Some(scaled) => {
+            if scaled > max_secs {
+                max_secs
+            } else {
+                scaled
+            }
+        }
+        None => max_secs,
+    }
+}
+
+/// Computes bounded exponential retry backoff in seconds, capped at `max_secs`.
+#[total]
+pub fn failure_backoff_secs(failures: u32, base_secs: u64, max_secs: u64) -> u64
+    ensures { result ≡ specs.backoff_secs failures base_secs max_secs }
+{
+    clamp_backoff_secs(backoff_factor(failures), base_secs, max_secs)
+}
+
+/// Returns true when a peer has reached its consecutive failure bound.
+#[total]
+pub fn is_retry_exhausted(
+    failures: u32,
+    successes: u32,
+    max_untried: u32,
+    max_tried: u32,
+) -> bool
+    ensures { result ≡ specs.retry_exhausted failures successes max_untried max_tried }
+{
+    if successes == 0 {
+        failures >= max_untried
+    } else {
+        failures >= max_tried
+    }
+}
+
+/// Returns true when both failure backoff (`retry_after`) and attempt cooldown have elapsed.
+#[total]
+pub fn cooldown_elapsed(
+    now: u64,
+    retry_after: u64,
+    last_attempt: u64,
+    min_cooldown_secs: u64,
+) -> bool
+    ensures { result ≡ specs.cooldown_ready now retry_after last_attempt min_cooldown_secs }
+{
+    if now < retry_after {
+        return false;
+    }
+    if last_attempt == 0 {
+        return true;
+    }
+    now >= last_attempt && now - last_attempt >= min_cooldown_secs
+}
+
+#[total]
+pub fn config_caps_valid(
+    default_port: u16,
+    max_entries: usize,
+    max_per_source: usize,
+    max_per_group: usize,
+    max_active_per_group: usize,
+) -> bool
+    ensures {
+        result ≡ specs.config_caps_valid
+            default_port max_entries max_per_source max_per_group max_active_per_group
+    }
+{
+    default_port > 0
+        && max_entries > 0
+        && max_entries <= MAX_REGISTRY_ENTRIES
+        && max_per_source > 0
+        && max_per_source <= max_entries
+        && max_per_group > 0
+        && max_per_group <= max_entries
+        && max_active_per_group > 0
+        && max_active_per_group <= max_per_group
+}
+
+#[total]
+pub fn config_retry_valid(
+    max_failures_untried: u32,
+    max_failures_tried: u32,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+    max_addr_age_secs: u64,
+) -> bool
+    ensures {
+        result ≡ specs.config_retry_valid
+            max_failures_untried max_failures_tried
+            base_backoff_secs max_backoff_secs max_addr_age_secs
+    }
+{
+    max_failures_untried > 0
+        && max_failures_tried >= max_failures_untried
+        && base_backoff_secs <= max_backoff_secs
+        && max_addr_age_secs > 0
+}
+
+#[total]
+pub fn config_is_valid(config: &Config) -> bool
+    ensures {
+        result ≡ specs.config_valid
+            config.now.default_port
+            config.now.max_entries
+            config.now.max_per_source
+            config.now.max_per_group
+            config.now.max_active_per_group
+            config.now.max_failures_untried
+            config.now.max_failures_tried
+            config.now.base_backoff_secs
+            config.now.max_backoff_secs
+            config.now.max_addr_age_secs
+    }
+{
+    config_caps_valid(
+        config.default_port,
+        config.max_entries,
+        config.max_per_source,
+        config.max_per_group,
+        config.max_active_per_group,
+    ) && config_retry_valid(
+        config.max_failures_untried,
+        config.max_failures_tried,
+        config.base_backoff_secs,
+        config.max_backoff_secs,
+        config.max_addr_age_secs,
+    )
+}
+
+/// Deterministic lexicographic ordering on 16-byte wire IP addresses.
+#[total]
+pub fn wire_ip_less(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0..16 {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+/// Deterministic strict total ordering on canonical endpoints `(ip, port)`.
+#[total]
+pub fn endpoint_less(a: Endpoint, b: Endpoint) -> bool {
+    if a.ip != b.ip {
+        return wire_ip_less(a.ip, b.ip);
+    }
+    a.port < b.port
+}
+
+#[cfg(test)]
+mod tests;

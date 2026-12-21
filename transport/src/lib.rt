@@ -1,0 +1,773 @@
+//! Bounded, cancel-safe Flux v1 TCP frames. One absolute deadline covers each
+//! receive or send call. Poll timeouts and temporary local budget shortages
+//! preserve buffered bytes without poisoning the stream; wire violations,
+//! EOF/truncation, and terminal I/O errors poison the stream and drop retained
+//! memory immediately.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Temporary };
+
+use framing::{Command, FRAME_HEADER_BYTES, FrameHeader};
+use outcome::Error;
+use std::io::{ErrorKind, Read, Write};
+use std::mem;
+use std::net::TcpStream;
+use std::os::{fd::AsRawFd, linux};
+use std::time::{Duration, Instant};
+
+/// Incremental payload allocation and read step matching Rust
+/// `READ_BUF_CHUNK_RESERVE` (64 KiB, `flux_v2_transport.rs:44`).
+pub const READ_CHUNK_BYTES: usize = 65_536;
+
+/// Stack probe size for the first payload read so a 24-byte header with no
+/// arriving payload bytes allocates zero heap memory.
+const INITIAL_PROBE_BYTES: usize = 4_096;
+
+/// Maximum simultaneous streams accepted by `readable_mask`.
+pub const MAX_POLL_STREAMS: usize = 16;
+
+/// Largest signed 32-bit timeout (in milliseconds) accepted by Linux `poll`.
+pub const MAX_POLL_TIMEOUT_MS: u32 = 0x7fff_ffff;
+
+/// Fixed byte size of one native x86-64 `struct pollfd`.
+const POLLFD_BYTES: usize = 8;
+
+/// Fixed byte size of the 16-entry poll table (`16 * 8`).
+const POLL_TABLE_BYTES: usize = 128;
+
+/// Low byte of `POLLIN` (`0x0001`).
+const POLLIN_LO: u8 = 1;
+
+/// Readiness bits reported by `readable_mask`: `POLLIN | POLLERR | POLLHUP`.
+const POLL_READY_EVENTS: u16 = 0x0019;
+
+/// Invalid descriptor bit returned by Linux `poll`: `POLLNVAL`.
+const POLLNVAL_EVENT: u16 = 0x0020;
+
+#[derive(Drop)]
+pub struct Packet {
+    header: FrameHeader,
+    bytes: Vec<u8>,
+}
+
+impl Packet {
+    pub fn command(&self) -> Command { self.header.command }
+    pub fn payload(&self) -> &[u8] { &self.bytes }
+    pub fn into_payload(self) -> Vec<u8> { self.bytes }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Stream {
+    socket: TcpStream,
+    failed: bool,
+    prefix: [u8; FRAME_HEADER_BYTES],
+    prefix_len: usize,
+    header: Option<FrameHeader>,
+    payload: Vec<u8>,
+    payload_filled: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ReadResult {
+    Bytes(usize),
+    Eof,
+    Timeout,
+    Terminal,
+}
+
+/// A caller reserves the header as well as the payload from its shared budget.
+/// This limit is independent of the wire and per-command payload ceilings.
+#[total]
+pub fn held(payload: usize, budget: usize) -> bool
+    ensures { result ≡ specs.held payload budget }
+{
+    budget >= FRAME_HEADER_BYTES && payload <= budget - FRAME_HEADER_BYTES
+}
+
+/// Next initialized payload read window after `filled` bytes have arrived,
+/// advancing by at most `READ_CHUNK_BYTES` and never exceeding `total`.
+#[total]
+pub fn next_read_end(filled: usize, total: usize) -> usize
+    ensures value { result ≡ specs.next_read_end filled total }
+    ensures bounded { result ≤ total }
+{
+    if filled >= total {
+        return total;
+    }
+    let rem = total - filled;
+    let step = if rem < READ_CHUNK_BYTES { rem } else { READ_CHUNK_BYTES };
+    filled + step
+}
+
+/// Next payload capacity for incremental reads: starts at
+/// `min(total, READ_CHUNK_BYTES)`, doubles only when prior capacity fills,
+/// and never exceeds `total`.
+#[total]
+pub fn next_payload_capacity(current: usize, filled: usize, total: usize) -> usize
+    ensures value { result ≡ specs.next_payload_capacity current filled total }
+    ensures bounded { result ≤ total }
+{
+    if current >= total {
+        return total;
+    }
+    let min_target = next_read_end(filled, total);
+    if current >= min_target {
+        return current;
+    }
+    let doubled = if current <= total - current {
+        current + current
+    } else {
+        total
+    };
+    if doubled > min_target { doubled } else { min_target }
+}
+
+/// Returns whether a multi-stream poll request is within `1..=16` streams and
+/// the non-negative signed 32-bit Linux millisecond timeout range.
+#[total]
+pub fn poll_limits_allowed(count: usize, timeout_ms: u32) -> bool
+    ensures { result ≡ specs.poll_limits_allowed count timeout_ms }
+{
+    count > 0 && count <= MAX_POLL_STREAMS && timeout_ms <= MAX_POLL_TIMEOUT_MS
+}
+
+/// Bit mask position corresponding to slice index `0..16`, or `0` out of range.
+#[total]
+pub fn poll_slot_bit(index: usize) -> u32
+    ensures value { result ≡ specs.poll_slot_bit index }
+    ensures bounded { result < 2 ^ 16 }
+{
+    if index >= MAX_POLL_STREAMS { return 0; }
+    if index < 8 {
+        if index < 4 {
+            if index < 2 {
+                if index == 0 { return 1; } else { return 2; }
+            } else {
+                if index == 2 { return 4; } else { return 8; }
+            }
+        } else {
+            if index < 6 {
+                if index == 4 { return 16; } else { return 32; }
+            } else {
+                if index == 6 { return 64; } else { return 128; }
+            }
+        }
+    } else {
+        if index < 12 {
+            if index < 10 {
+                if index == 8 { return 256; } else { return 512; }
+            } else {
+                if index == 10 { return 1024; } else { return 2048; }
+            }
+        } else {
+            if index < 14 {
+                if index == 12 { return 4096; } else { return 8192; }
+            } else {
+                if index == 14 { return 16384; } else { return 32768; }
+            }
+        }
+    }
+}
+
+#[total]
+fn poll_event_byte(index: usize, count: usize) -> u8
+    ensures { result ≡ specs.poll_event_byte index count }
+{
+    if index < count { POLLIN_LO } else { 0 }
+}
+
+/// Classify a Linux `poll` return value for `count` active descriptors.
+/// `0` (timeout) and `-4` (`EINTR`) yield `Ok(0)`; `1..=count` yields that count;
+/// any other error or out-of-range return yields `Err(Error::Temporary)`.
+#[total]
+fn poll_ready_count(raw: isize, count: usize) -> Result<usize, Error>
+    requires { 0 < count × count ≤ 16 }
+    ensures {
+        elim result [
+          | Ok n ↦ n ≤ count
+          | Err err ↦ err ≡ Temporary
+        ]
+    }
+{
+    if raw == 0 || raw == -4 {
+        return Ok(0);
+    }
+    if raw < 0 {
+        return Err(Error::Temporary);
+    }
+    let ready = raw.cast_unsigned();
+    if ready > count {
+        return Err(Error::Temporary);
+    }
+    Ok(ready)
+}
+
+/// Classify one Linux `pollfd.revents` word: `POLLNVAL` fails with `Error::Temporary`,
+/// while `POLLIN`, `POLLERR`, or `POLLHUP` marks the slot ready.
+#[total]
+fn poll_revents_ready(revents: u16) -> Result<bool, Error>
+    ensures {
+        elim result [
+          | Ok ready ↦
+              (bit_and revents 32 ≡ 0)
+              × (ready ≡ specs.poll_revents_ready revents)
+          | Err err ↦
+              (err ≡ Temporary)
+              × (0 < bit_and revents 32)
+        ]
+    }
+{
+    if (revents & POLLNVAL_EVENT) > 0 {
+        return Err(Error::Temporary);
+    }
+    Ok(0 < (revents & POLL_READY_EVENTS))
+}
+
+#[total]
+fn or_mask16(a: u32, b: u32) -> u32
+    requires { a < 2 ^ 16 × b < 2 ^ 16 }
+    ensures value { result ≡ bit_or a b }
+    ensures bounded { result < 2 ^ 16 }
+{
+    a | b
+}
+
+#[total]
+fn poll_slot_ready_bit(
+    table: &[u8; POLL_TABLE_BYTES],
+    index: usize,
+    count: usize,
+) -> Result<u32, Error>
+    requires { index < 16 × count ≤ 16 }
+    ensures {
+        elim result [
+          | Ok bit ↦ (bit < 2 ^ 16) × (count ≤ index → bit ≡ 0)
+          | Err err ↦ (err ≡ Temporary) × (index < count)
+        ]
+    }
+{
+    if index >= count {
+        return Ok(0);
+    }
+    let base = index * POLLFD_BYTES;
+    let revents = u16::from_le_bytes([table[base + 6], table[base + 7]]);
+    if poll_revents_ready(revents)? {
+        Ok(poll_slot_bit(index))
+    } else {
+        Ok(0)
+    }
+}
+
+/// Atomically collects the readiness bitmask for `count` active entries from a
+/// completed 16-entry `pollfd` table without reading any bytes from sockets.
+#[total]
+fn collect_ready_mask(table: &[u8; POLL_TABLE_BYTES], count: usize) -> Result<u32, Error>
+    requires { 0 < count × count ≤ 16 }
+    ensures {
+        elim result [
+          | Ok mask ↦ (0 < mask) × (mask < 2 ^ 16)
+          | Err err ↦ err ≡ Temporary
+        ]
+    }
+{
+    let b0 = poll_slot_ready_bit(table, 0, count)?;
+    let b1 = poll_slot_ready_bit(table, 1, count)?;
+    let b2 = poll_slot_ready_bit(table, 2, count)?;
+    let b3 = poll_slot_ready_bit(table, 3, count)?;
+    let b4 = poll_slot_ready_bit(table, 4, count)?;
+    let b5 = poll_slot_ready_bit(table, 5, count)?;
+    let b6 = poll_slot_ready_bit(table, 6, count)?;
+    let b7 = poll_slot_ready_bit(table, 7, count)?;
+    let b8 = poll_slot_ready_bit(table, 8, count)?;
+    let b9 = poll_slot_ready_bit(table, 9, count)?;
+    let b10 = poll_slot_ready_bit(table, 10, count)?;
+    let b11 = poll_slot_ready_bit(table, 11, count)?;
+    let b12 = poll_slot_ready_bit(table, 12, count)?;
+    let b13 = poll_slot_ready_bit(table, 13, count)?;
+    let b14 = poll_slot_ready_bit(table, 14, count)?;
+    let b15 = poll_slot_ready_bit(table, 15, count)?;
+    let q0 = or_mask16(or_mask16(b0, b1), or_mask16(b2, b3));
+    let q1 = or_mask16(or_mask16(b4, b5), or_mask16(b6, b7));
+    let q2 = or_mask16(or_mask16(b8, b9), or_mask16(b10, b11));
+    let q3 = or_mask16(or_mask16(b12, b13), or_mask16(b14, b15));
+    let mask = or_mask16(or_mask16(q0, q1), or_mask16(q2, q3));
+    if mask == 0 {
+        return Err(Error::Temporary);
+    }
+    Ok(mask)
+}
+
+/// Poll `1..=16` streams for input, EOF or a socket error in a single Linux
+/// `poll` call without consuming any bytes. Bit `i` in the returned mask
+/// corresponds to `streams[i]`. An interrupted poll yields `Ok(0)` so callers
+/// can recheck deadlines. Rejects empty or oversized slices, out-of-range
+/// timeouts, failed streams, and duplicate descriptors before polling.
+#[unconfined]
+pub fn readable_mask(streams: &[&Stream], timeout_ms: u32) -> Result<u32, Error> {
+    let count = streams.len();
+    if !poll_limits_allowed(count, timeout_ms) {
+        return Err(Error::Limit);
+    }
+    let mut fds = [-1i32; MAX_POLL_STREAMS];
+    for i in 0..count {
+        let stream = streams[i];
+        if stream.failed {
+            return Err(Error::Stale);
+        }
+        let fd = stream.socket.as_raw_fd();
+        if fd < 0 {
+            return Err(Error::Stale);
+        }
+        fds[i] = fd;
+    }
+    for i in 0..count {
+        let fd = fds[i];
+        for j in 0..i {
+            if fds[j] == fd {
+                return Err(Error::Limit);
+            }
+        }
+    }
+    let [a0, b0, c0, d0] = fds[0].to_le_bytes();
+    let [a1, b1, c1, d1] = fds[1].to_le_bytes();
+    let [a2, b2, c2, d2] = fds[2].to_le_bytes();
+    let [a3, b3, c3, d3] = fds[3].to_le_bytes();
+    let [a4, b4, c4, d4] = fds[4].to_le_bytes();
+    let [a5, b5, c5, d5] = fds[5].to_le_bytes();
+    let [a6, b6, c6, d6] = fds[6].to_le_bytes();
+    let [a7, b7, c7, d7] = fds[7].to_le_bytes();
+    let [a8, b8, c8, d8] = fds[8].to_le_bytes();
+    let [a9, b9, c9, d9] = fds[9].to_le_bytes();
+    let [a10, b10, c10, d10] = fds[10].to_le_bytes();
+    let [a11, b11, c11, d11] = fds[11].to_le_bytes();
+    let [a12, b12, c12, d12] = fds[12].to_le_bytes();
+    let [a13, b13, c13, d13] = fds[13].to_le_bytes();
+    let [a14, b14, c14, d14] = fds[14].to_le_bytes();
+    let [a15, b15, c15, d15] = fds[15].to_le_bytes();
+    let e0 = poll_event_byte(0, count);
+    let e1 = poll_event_byte(1, count);
+    let e2 = poll_event_byte(2, count);
+    let e3 = poll_event_byte(3, count);
+    let e4 = poll_event_byte(4, count);
+    let e5 = poll_event_byte(5, count);
+    let e6 = poll_event_byte(6, count);
+    let e7 = poll_event_byte(7, count);
+    let e8 = poll_event_byte(8, count);
+    let e9 = poll_event_byte(9, count);
+    let e10 = poll_event_byte(10, count);
+    let e11 = poll_event_byte(11, count);
+    let e12 = poll_event_byte(12, count);
+    let e13 = poll_event_byte(13, count);
+    let e14 = poll_event_byte(14, count);
+    let e15 = poll_event_byte(15, count);
+    // Native x86-64 fixed 16-entry pollfd table; unused slots carry fd = -1 and zero revents.
+    let mut table = [
+        a0, b0, c0, d0, e0, 0, 0, 0,
+        a1, b1, c1, d1, e1, 0, 0, 0,
+        a2, b2, c2, d2, e2, 0, 0, 0,
+        a3, b3, c3, d3, e3, 0, 0, 0,
+        a4, b4, c4, d4, e4, 0, 0, 0,
+        a5, b5, c5, d5, e5, 0, 0, 0,
+        a6, b6, c6, d6, e6, 0, 0, 0,
+        a7, b7, c7, d7, e7, 0, 0, 0,
+        a8, b8, c8, d8, e8, 0, 0, 0,
+        a9, b9, c9, d9, e9, 0, 0, 0,
+        a10, b10, c10, d10, e10, 0, 0, 0,
+        a11, b11, c11, d11, e11, 0, 0, 0,
+        a12, b12, c12, d12, e12, 0, 0, 0,
+        a13, b13, c13, d13, e13, 0, 0, 0,
+        a14, b14, c14, d14, e14, 0, 0, 0,
+        a15, b15, c15, d15, e15, 0, 0, 0,
+    ];
+    let answer = linux::poll(&mut table, 16, timeout_ms);
+    let ready = poll_ready_count(answer, count)?;
+    if ready == 0 {
+        return Ok(0);
+    }
+    collect_ready_mask(&table, count)
+}
+
+#[unconfined]
+fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() { return Err(Error::Temporary); }
+    Ok(left)
+}
+
+#[unconfined]
+pub fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now().map_err(|_| Error::Temporary)?.checked_add(timeout).ok_or(Error::Limit)
+}
+
+#[unconfined]
+fn read_once_short(socket: &mut TcpStream, dest: &mut [u8]) -> ReadResult {
+    if dest.is_empty() {
+        return ReadResult::Terminal;
+    }
+    if socket.set_read_timeout(Some(Duration::from_millis(1))).is_err() {
+        return ReadResult::Terminal;
+    }
+    loop {
+        match socket.read(dest) {
+            Ok(0) => return ReadResult::Eof,
+            Ok(n) => {
+                if n > dest.len() {
+                    return ReadResult::Terminal;
+                }
+                return ReadResult::Bytes(n);
+            }
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted => {}
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => return ReadResult::Timeout,
+                _ => return ReadResult::Terminal,
+            },
+        }
+    }
+}
+
+#[unconfined]
+fn read_once(socket: &mut TcpStream, dest: &mut [u8], end: Option<Instant>) -> ReadResult {
+    let Some(end) = end else {
+        return read_once_short(socket, dest);
+    };
+    if dest.is_empty() {
+        return ReadResult::Terminal;
+    }
+    loop {
+        let Ok(left) = remaining(end) else {
+            return ReadResult::Timeout;
+        };
+        if socket.set_read_timeout(Some(left)).is_err() {
+            return ReadResult::Terminal;
+        }
+        match socket.read(dest) {
+            Ok(0) => return ReadResult::Eof,
+            Ok(n) => {
+                if n > dest.len() {
+                    return ReadResult::Terminal;
+                }
+                return ReadResult::Bytes(n);
+            }
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted => {}
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => return ReadResult::Timeout,
+                _ => return ReadResult::Terminal,
+            },
+        }
+    }
+}
+
+#[unconfined]
+fn flush(socket: &mut TcpStream, mut bytes: &[u8], end: Instant) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        socket.set_write_timeout(Some(remaining(end)?)).map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => bytes = bytes.get(n..).ok_or(Error::Temporary)?,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(Error::Temporary),
+        }
+    }
+    Ok(())
+}
+
+impl Stream {
+    pub fn new(socket: TcpStream) -> Stream {
+        Stream {
+            socket,
+            failed: false,
+            prefix: [0u8; FRAME_HEADER_BYTES],
+            prefix_len: 0,
+            header: None,
+            payload: Vec::new(),
+            payload_filled: 0,
+        }
+    }
+
+    #[total]
+    pub fn failed(&self) -> bool { self.failed }
+
+    /// Poll for input, EOF or a socket error without consuming any bytes.
+    /// An interrupted poll yields control to the caller for a deadline check.
+    /// Keep the timeout in the positive signed range accepted by Linux.
+    #[unconfined]
+    pub fn readable(&self, timeout_ms: u32) -> Result<bool, Error> {
+        if self.failed { return Err(Error::Stale); }
+        if timeout_ms > 0x7fff_ffff { return Err(Error::Limit); }
+        let [a, b, c, d] = self.socket.as_raw_fd().to_le_bytes();
+        // Native x86-64 pollfd with POLLIN and zero initial revents.
+        let mut entry = [a, b, c, d, 1, 0, 0, 0];
+        match linux::poll(&mut entry, 1, timeout_ms) {
+            0 | -4 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Temporary),
+        }
+    }
+
+    /// Check the current frame's next required reservation without consuming it.
+    /// A prefix with no decoded header only needs room for the header itself.
+    #[total]
+    pub fn frame_fits(&self, budget: usize) -> bool {
+        match self.header {
+            Some(header) => held(header.payload_len, budget),
+            None => budget >= FRAME_HEADER_BYTES,
+        }
+    }
+
+    /// Buffered partial-frame header bytes plus any reserved payload capacity.
+    /// Zero at clean frame boundaries and after terminal stream failure.
+    #[total]
+    pub fn retained_bytes(&self) -> usize {
+        self.prefix_len.saturating_add(self.payload.capacity())
+    }
+
+    fn clear_frame(&mut self) {
+        self.prefix_len = 0;
+        self.header = None;
+        self.payload = Vec::new();
+        self.payload_filled = 0;
+    }
+
+    fn poison(&mut self) {
+        self.failed = true;
+        self.clear_frame();
+    }
+
+    #[unconfined]
+    fn require_ready_if_nonblocking(&mut self, end: Option<Instant>) -> Result<(), Error> {
+        if end.is_some() { return Ok(()); }
+        match self.readable(0) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Temporary),
+            Err(_) => {
+                self.poison();
+                Err(Error::Temporary)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn read_header(&mut self, end: Option<Instant>) -> Result<FrameHeader, Error> {
+        if let Some(header) = self.header {
+            return Ok(header);
+        }
+        while self.prefix_len < FRAME_HEADER_BYTES {
+            self.require_ready_if_nonblocking(end)?;
+            let start = self.prefix_len;
+            let step = match self.prefix.as_mut_slice().get_mut(start..FRAME_HEADER_BYTES) {
+                Some(dest) => read_once(&mut self.socket, dest, end),
+                None => ReadResult::Terminal,
+            };
+            match step {
+                ReadResult::Bytes(n) => {
+                    let Some(next) = start.checked_add(n) else {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    };
+                    if next > FRAME_HEADER_BYTES {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    }
+                    self.prefix_len = next;
+                }
+                ReadResult::Eof => {
+                    self.poison();
+                    return Err(Error::Incomplete);
+                }
+                ReadResult::Timeout => return Err(Error::Temporary),
+                ReadResult::Terminal => {
+                    self.poison();
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        match framing::peek_header(self.prefix.as_slice()) {
+            Ok(header) => {
+                self.header = Some(header);
+                Ok(header)
+            }
+            Err(err) => {
+                self.poison();
+                Err(err)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn read_initial_payload(&mut self, total: usize, end: Option<Instant>) -> Result<(), Error> {
+        self.require_ready_if_nonblocking(end)?;
+        let want = if total < INITIAL_PROBE_BYTES { total } else { INITIAL_PROBE_BYTES };
+        let mut probe = [0u8; INITIAL_PROBE_BYTES];
+        let step = match probe.as_mut_slice().get_mut(..want) {
+            Some(dest) => read_once(&mut self.socket, dest, end),
+            None => ReadResult::Terminal,
+        };
+        let n = match step {
+            ReadResult::Bytes(n) => n,
+            ReadResult::Eof => {
+                self.poison();
+                return Err(Error::Incomplete);
+            }
+            ReadResult::Timeout => return Err(Error::Temporary),
+            ReadResult::Terminal => {
+                self.poison();
+                return Err(Error::Temporary);
+            }
+        };
+        if n == 0 || n > want {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        let Some(got) = probe.as_slice().get(..n) else {
+            self.poison();
+            return Err(Error::Temporary);
+        };
+        let init_cap = next_payload_capacity(0, 0, total);
+        let init_len = next_read_end(0, total);
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(init_cap).is_err() {
+            if buf.try_reserve_exact(n).is_err() || buf.try_extend_from_copies(got).is_err() {
+                self.poison();
+                return Err(Error::Temporary);
+            }
+            self.payload = buf;
+            self.payload_filled = n;
+            return Ok(());
+        }
+        if buf.try_extend_from_copies(got).is_err() {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        if n < total && init_len > n {
+            if buf.try_resize(init_len, 0u8).is_err() {
+                self.payload = buf;
+                self.payload_filled = n;
+                return Err(Error::Temporary);
+            }
+        }
+        self.payload = buf;
+        self.payload_filled = n;
+        Ok(())
+    }
+
+    #[unconfined]
+    fn grow_payload_window(&mut self, total: usize) -> Result<(), Error> {
+        let filled = self.payload_filled;
+        let target_len = next_read_end(filled, total);
+        let current_cap = self.payload.capacity();
+        if current_cap < target_len {
+            let target_cap = next_payload_capacity(current_cap, filled, total);
+            if let Some(extra) = target_cap.checked_sub(self.payload.len()) {
+                if extra > 0 && self.payload.try_reserve_exact(extra).is_err() {
+                    let Some(min_extra) = target_len.checked_sub(self.payload.len()) else {
+                        return Err(Error::Temporary);
+                    };
+                    if min_extra > 0 && self.payload.try_reserve_exact(min_extra).is_err() {
+                        return Err(Error::Temporary);
+                    }
+                }
+            }
+        }
+        if self.payload.len() < target_len {
+            if self.payload.try_resize(target_len, 0u8).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn fill_payload(&mut self, total: usize, end: Option<Instant>) -> Result<(), Error> {
+        while self.payload_filled < total {
+            if self.payload_filled == 0 && self.payload.is_empty() {
+                self.read_initial_payload(total, end)?;
+                continue;
+            }
+            if self.payload_filled >= self.payload.len() {
+                self.grow_payload_window(total)?;
+            }
+            self.require_ready_if_nonblocking(end)?;
+            let filled = self.payload_filled;
+            let cap_len = self.payload.len();
+            let step = match self.payload.as_mut_slice().get_mut(filled..cap_len) {
+                Some(dest) => read_once(&mut self.socket, dest, end),
+                None => ReadResult::Terminal,
+            };
+            match step {
+                ReadResult::Bytes(n) => {
+                    let Some(next) = filled.checked_add(n) else {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    };
+                    if next > total || next > cap_len {
+                        self.poison();
+                        return Err(Error::Temporary);
+                    }
+                    self.payload_filled = next;
+                }
+                ReadResult::Eof => {
+                    self.poison();
+                    return Err(Error::Incomplete);
+                }
+                ReadResult::Timeout => return Err(Error::Temporary),
+                ReadResult::Terminal => {
+                    self.poison();
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn receive_inner(&mut self, budget: usize, end: Option<Instant>) -> Result<Packet, Error> {
+        if self.failed { return Err(Error::Stale); }
+        if budget < FRAME_HEADER_BYTES { return Err(Error::Limit); }
+        let header = self.read_header(end)?;
+        if !held(header.payload_len, budget) { return Err(Error::Limit); }
+        self.fill_payload(header.payload_len, end)?;
+        if self.payload_filled != header.payload_len || self.payload.len() != header.payload_len {
+            self.poison();
+            return Err(Error::Temporary);
+        }
+        if framing::checksum4(self.payload.as_slice()) != header.checksum {
+            self.poison();
+            return Err(Error::Malformed);
+        }
+        let bytes = mem::replace(&mut self.payload, Vec::new());
+        self.prefix_len = 0;
+        self.header = None;
+        self.payload_filled = 0;
+        Ok(Packet { header, bytes })
+    }
+
+    #[unconfined]
+    pub fn receive(&mut self, budget: usize, end: Instant) -> Result<Packet, Error> {
+        self.receive_inner(budget, Some(end))
+    }
+
+    /// Drain already-buffered bytes without sleeping on a partial frame.
+    /// Any incomplete frame remains preserved for the next poll readiness event.
+    #[unconfined]
+    pub fn try_receive(&mut self, budget: usize) -> Result<Packet, Error> {
+        self.receive_inner(budget, None)
+    }
+
+    #[unconfined]
+    pub fn send(&mut self, command: Command, payload: &[u8], end: Instant) -> Result<(), Error> {
+        if self.failed { return Err(Error::Stale); }
+        let _ = remaining(end)?;
+        let frame = framing::frame_bytes(command, payload)?;
+        if let Err(err) = flush(&mut self.socket, &frame, end) {
+            self.poison();
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

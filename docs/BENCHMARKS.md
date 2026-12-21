@@ -13,6 +13,70 @@ The initial engineering goal is to beat the strict Rust median by at least 20% w
 
 The [historical Rust measurements](https://github.com/Sikbik/fluxd-rust/blob/d8c2e40ca283ad463db83e248f93909326da63ba/docs/BENCHMARKS.md) used different validation workloads and final heights. Rerun the comparison. Count transactions, script checks, proofs and bytes per interval to explain expensive stretches, especially heights one to two million and the transition to PoN.
 
+## Measure from a fresh archive on loopback
+
+Build the proved targets, then start a new fixture peer in a separate terminal for each trial. Set `corpus` to the verified directory described in [the replay procedure](REPLAY.md). This example uses height 5,500, a height with a complete reference row.
+
+```sh
+bazel build //fixturepeer:fixturepeer_runner //syncbench:syncbench_runner
+bazel-bin/fixturepeer/fixturepeer_runner 0 5500 default < "$corpus/blocks.dat"
+```
+
+Set `ports` to the printed port, or a comma-separated list of up to 16 distinct ports for a multi-peer run. The input files are concatenated without a delimiter.
+
+```sh
+trial="$(mktemp -d)"
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
+```
+
+For a disk-backed trial, start a fresh fixture peer and use its new port. Use separate workspaces for the live writer and the independent recovery.
+
+```sh
+trial="$(mktemp -d)"
+cat "$corpus"/{blocks.dat,strict-state.tsv} |
+  bazel-bin/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
+```
+
+The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
+
+Both coin backends report `sync_ledger` and `recover_ledger`. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
+
+Use the byte counters to track headroom against the [shielded state limit](../shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
+
+At height 5,500 the runner also checks a fixture-specific reference. The pinned `joinsplits.tsv` contains 2,903 JoinSplits at 1,811 distinct heights. Each contributes two nullifiers. Each of these blocks adds one final Sprout anchor. The [accounting rules](../shieldedstate/src/rules.rt) charge `1811 * 1024 + 5806 * 32 = 2040256` bytes. The empty tree root is implicit. Sapling and FluxNode counters must still be zero. This check runs after comparing the receipt and the read-only state against the pinned files.
+
+The runner refuses an existing output directory. Use a target between 1 and 5,500 and mode `full` or `compact`. To exercise missing-transaction requests, use a peer in mode `compact` or `compact-fallback` with a `compact` client.
+
+* `sync_stats` starts before opening the production loopback session and includes the handshake, genesis download, full verification, durable publication and a checked explorer batch. The batch reads the raw block, decoded transactions, best hash and chain information in process. The timer stops after the session returns with the same receipt. Peer startup, public discovery and HTTP transport are outside this interval.
+* `recover_stats` measures reopening, replaying and checking the new archive. After this step the runner reads the reference files. `verify_stats` measures the independent read-only comparison. Check the input digests, row count, target hash, work and state fields in `pinned` and `state`. A height absent from the table has no independent Rust state row at that height.
+* Wall time uses the monotonic clock. User and system CPU cover the client process and its threads. Peak resident memory is the process high-water mark in KiB through the end of each phase. The input and output counters are Linux `getrusage` block operations. Measure physical device traffic separately. The [live explorer probe](EXPLORER.md) measures authenticated HTTP while publication continues.
+
+These trials compare Rattle revisions or settings under a fixed workload. The pinned Rust mainnet daemon filters loopback peers, attempts seed discovery and initializes a wallet in its RPC build. Its shielded verifier also skips historical PHGR proof checks. These differences prevent a matched end-to-end Rust comparison with this fixture and these operating constraints. The Rust state rows remain useful for checking the result.
+
+## Isolate proof verification
+
+Build both proved runners for each revision before timing. Set `rust` to the pinned Rust source tree. This example uses one physical core for Sprout and four distinct physical cores for the two Groth16 schedules. Check the core topology on the measurement host before choosing CPU numbers.
+
+```sh
+bazel build //phgrbench:phgrbench_runner //proofbench:proofbench_runner
+taskset -c 4 bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
+taskset -c 4,6,8,10 bazel-bin/proofbench/proofbench_runner 12 2 \
+  < "$rust/crates/node/tests/vectors/historical_blocks.txt"
+```
+
+Alternate the two binaries across at least five fresh process pairs. Require the same corpus, result digests and counts on both revisions. For Sprout the gate must accept 2,903 originals and reject the same 2,903 proofs with one bit changed in each public anchor. Time only the following pass over the originals. For Groth16, compare serial with serial and parallel with parallel, averaging the two orderings within each process. Each timed side covers 84 proof checks and the accompanying signature checks. Report verifying key setup separately. These rates exclude chain state, peer traffic and storage.
+
+## Isolate request scheduling
+
+Run the same client in `full` mode with one fixture peer. First use `default`, then repeat with `delay:25`. The delay is 25 ms before each header or body request group is served on loopback. This models peer processing time. Public network latency and bandwidth can differ substantially.
+
+```sh
+bazel-bin/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
+```
+
+With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `receipts.flx` and `records.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
+
 ## Separate workloads
 
 | Experiment | What it isolates | Required observations |

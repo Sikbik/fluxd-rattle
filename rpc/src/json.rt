@@ -1,0 +1,1387 @@
+//! Strict bounded RFC 8259 JSON scanner and read-only explorer request decoder.
+//!
+//! Uses iterative container tracking bounded by `Limits::max_depth` with zero
+//! recursion, checks duplicate keys on every decoded or skipped JSON object,
+//! rejects trailing bytes and disallowed escapes, and uses checked arithmetic
+//! and checked slice access throughout.
+
+use outcome::Error;
+
+use super::{
+    Batch, BlockTarget, DecodeError, Item, ItemError, Limits, Method, RawId, RawIdKind, Request,
+    RpcErrorKind, Verbosity, is_ascii_digit, is_decimal_leading_zero, is_hash_target_len,
+    is_json_ws, is_printable_ascii, is_simple_json_escape, limits_valid, parse_bool_verbosity,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawString<'a> {
+    raw: &'a [u8],
+    inner: &'a [u8],
+    has_escape: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JsonNumber<'a> {
+    raw: &'a [u8],
+    negative: bool,
+    has_frac: bool,
+    has_exp: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerKind {
+    JsonArray,
+    JsonObject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePhase {
+    ExpectFirst,
+    ExpectAfterValue,
+}
+
+#[derive(Debug, Drop)]
+struct SkipFrame<'a> {
+    kind: ContainerKind,
+    phase: FramePhase,
+    keys: Vec<&'a [u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SkipPolicy {
+    max_depth: usize,
+    max_string_bytes: usize,
+    max_object_keys: usize,
+    enforce_unique_keys: bool,
+    allow_key_escapes: bool,
+    allow_unicode_escapes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamToken<'a> {
+    TokNull,
+    TokBool(bool),
+    TokNumber(JsonNumber<'a>),
+    TokString(RawString<'a>),
+    TokComposite,
+}
+
+#[derive(Debug, Drop)]
+struct ParsedParams<'a> {
+    tokens: Vec<ParamToken<'a>>,
+    too_many: bool,
+}
+
+impl<'a> ParsedParams<'a> {
+    fn empty() -> ParsedParams<'a> {
+        ParsedParams {
+            tokens: Vec::new(),
+            too_many: false,
+        }
+    }
+}
+
+fn parse_incomplete(message: &'static str) -> DecodeError {
+    DecodeError::parse(Error::Incomplete, message)
+}
+
+fn parse_malformed(message: &'static str) -> DecodeError {
+    DecodeError::parse(Error::Malformed, message)
+}
+
+fn parse_noncanonical(message: &'static str) -> DecodeError {
+    DecodeError::parse(Error::NonCanonical, message)
+}
+
+fn parse_limit(message: &'static str) -> DecodeError {
+    DecodeError::parse(Error::Limit, message)
+}
+
+fn parse_temporary(message: &'static str) -> DecodeError {
+    DecodeError::parse(Error::Temporary, message)
+}
+
+fn invalid_req(outcome: Error, message: &'static str) -> DecodeError {
+    DecodeError::invalid_request(outcome, message)
+}
+
+fn advance(pos: usize) -> Result<usize, DecodeError> {
+    pos.checked_add(1)
+        .ok_or(parse_limit("input byte offset overflow"))
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    loop {
+        let Some(&b) = bytes.get(*pos) else {
+            break;
+        };
+        if !is_json_ws(b) {
+            break;
+        }
+        match pos.checked_add(1) {
+            Some(next) => *pos = next,
+            None => break,
+        }
+    }
+}
+
+fn is_hex_digit(byte: u8) -> bool {
+    is_ascii_digit(byte)
+        || (byte >= b'a' && byte <= b'f')
+        || (byte >= b'A' && byte <= b'F')
+}
+
+fn expect_literal(bytes: &[u8], pos: &mut usize, literal: &[u8]) -> Result<(), DecodeError> {
+    let mut cur = *pos;
+    for &expected in literal {
+        let Some(&actual) = bytes.get(cur) else {
+            return Err(parse_incomplete("unexpected end of JSON literal"));
+        };
+        if actual != expected {
+            return Err(parse_malformed("invalid JSON literal"));
+        }
+        cur = advance(cur)?;
+    }
+    *pos = cur;
+    Ok(())
+}
+
+fn scan_string<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    max_raw_bytes: usize,
+    allow_unicode_escapes: bool,
+) -> Result<RawString<'a>, DecodeError> {
+    let start = *pos;
+    let Some(&first) = bytes.get(start) else {
+        return Err(parse_incomplete("unexpected end before JSON string"));
+    };
+    if first != b'"' {
+        return Err(parse_malformed("expected opening quote for JSON string"));
+    }
+    let inner_start = advance(start)?;
+    let mut cur = inner_start;
+    let mut has_escape = false;
+
+    loop {
+        if cur.saturating_sub(start) >= max_raw_bytes {
+            return Err(parse_limit("JSON string exceeds byte limit"));
+        }
+        let Some(&b) = bytes.get(cur) else {
+            return Err(parse_incomplete("unterminated JSON string"));
+        };
+        if b == b'"' {
+            let end = advance(cur)?;
+            let Some(raw) = bytes.get(start..end) else {
+                return Err(parse_malformed("invalid JSON string bounds"));
+            };
+            let Some(inner) = bytes.get(inner_start..cur) else {
+                return Err(parse_malformed("invalid JSON string inner bounds"));
+            };
+            if std::str::from_utf8(inner).is_err() {
+                return Err(parse_malformed("JSON string contains invalid UTF-8"));
+            }
+            *pos = end;
+            return Ok(RawString {
+                raw,
+                inner,
+                has_escape,
+            });
+        }
+        if b == b'\\' {
+            has_escape = true;
+            cur = advance(cur)?;
+            let Some(&esc) = bytes.get(cur) else {
+                return Err(parse_incomplete("unterminated escape sequence in JSON string"));
+            };
+            if is_simple_json_escape(esc) {
+                cur = advance(cur)?;
+            } else if esc == b'u' {
+                if !allow_unicode_escapes {
+                    return Err(parse_noncanonical("unicode escape sequences are not permitted"));
+                }
+                cur = advance(cur)?;
+                for _ in 0..4 {
+                    let Some(&hex) = bytes.get(cur) else {
+                        return Err(parse_incomplete("truncated unicode escape sequence"));
+                    };
+                    if !is_hex_digit(hex) {
+                        return Err(parse_malformed("invalid hex digit in unicode escape"));
+                    }
+                    cur = advance(cur)?;
+                }
+            } else if esc == b'/' {
+                return Err(parse_noncanonical("noncanonical slash escape is not permitted"));
+            } else {
+                return Err(parse_malformed("invalid escape sequence in JSON string"));
+            }
+        } else if b < 0x20 {
+            return Err(parse_malformed("unescaped control character in JSON string"));
+        } else {
+            cur = advance(cur)?;
+        }
+    }
+}
+
+fn scan_number<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    max_bytes: usize,
+) -> Result<JsonNumber<'a>, DecodeError> {
+    let start = *pos;
+    let mut cur = start;
+    let mut negative = false;
+    let mut has_frac = false;
+    let mut has_exp = false;
+
+    if let Some(&b'-') = bytes.get(cur) {
+        negative = true;
+        cur = advance(cur)?;
+    }
+
+    match bytes.get(cur) {
+        None => return Err(parse_incomplete("unexpected end of JSON number")),
+        Some(&b'0') => {
+            cur = advance(cur)?;
+            if let Some(&next) = bytes.get(cur) {
+                if is_ascii_digit(next) {
+                    return Err(parse_malformed("leading zero in JSON number"));
+                }
+            }
+        }
+        Some(&d) => {
+            if d < b'1' || d > b'9' {
+                return Err(parse_malformed("invalid JSON number"));
+            }
+            cur = advance(cur)?;
+            loop {
+                let Some(&next) = bytes.get(cur) else {
+                    break;
+                };
+                if !is_ascii_digit(next) {
+                    break;
+                }
+                if cur.saturating_sub(start) >= max_bytes {
+                    return Err(parse_limit("JSON number exceeds byte limit"));
+                }
+                cur = advance(cur)?;
+            }
+        }
+    }
+
+    if let Some(&b'.') = bytes.get(cur) {
+        has_frac = true;
+        cur = advance(cur)?;
+        let Some(&first_frac) = bytes.get(cur) else {
+            return Err(parse_incomplete("truncated fractional JSON number"));
+        };
+        if !is_ascii_digit(first_frac) {
+            return Err(parse_malformed("expected digit after decimal point"));
+        }
+        cur = advance(cur)?;
+        loop {
+            let Some(&next) = bytes.get(cur) else {
+                break;
+            };
+            if !is_ascii_digit(next) {
+                break;
+            }
+            if cur.saturating_sub(start) >= max_bytes {
+                return Err(parse_limit("JSON number exceeds byte limit"));
+            }
+            cur = advance(cur)?;
+        }
+    }
+
+    let is_exp = match bytes.get(cur) {
+        Some(&b'e') | Some(&b'E') => true,
+        _ => false,
+    };
+    if is_exp {
+        has_exp = true;
+        cur = advance(cur)?;
+        if let Some(&sign) = bytes.get(cur) {
+            if sign == b'+' || sign == b'-' {
+                cur = advance(cur)?;
+            }
+        }
+        let Some(&first_exp) = bytes.get(cur) else {
+            return Err(parse_incomplete("truncated exponent in JSON number"));
+        };
+        if !is_ascii_digit(first_exp) {
+            return Err(parse_malformed("expected digit in JSON number exponent"));
+        }
+        cur = advance(cur)?;
+        loop {
+            let Some(&next) = bytes.get(cur) else {
+                break;
+            };
+            if !is_ascii_digit(next) {
+                break;
+            }
+            if cur.saturating_sub(start) >= max_bytes {
+                return Err(parse_limit("JSON number exceeds byte limit"));
+            }
+            cur = advance(cur)?;
+        }
+    }
+
+    if cur.saturating_sub(start) > max_bytes {
+        return Err(parse_limit("JSON number exceeds byte limit"));
+    }
+    let Some(raw) = bytes.get(start..cur) else {
+        return Err(parse_malformed("invalid JSON number bounds"));
+    };
+    *pos = cur;
+    Ok(JsonNumber {
+        raw,
+        negative,
+        has_frac,
+        has_exp,
+    })
+}
+
+fn contains_key(keys: &[&[u8]], target: &[u8]) -> bool {
+    for &existing in keys {
+        if existing == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_object_key<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    seen: &mut Vec<&'a [u8]>,
+    policy: SkipPolicy,
+) -> Result<&'a [u8], DecodeError> {
+    let key = scan_string(
+        bytes,
+        pos,
+        policy.max_string_bytes,
+        policy.allow_unicode_escapes,
+    )?;
+    if key.has_escape && !policy.allow_key_escapes {
+        return Err(parse_noncanonical("escaped JSON object keys are not permitted"));
+    }
+    if policy.enforce_unique_keys {
+        if seen.len() >= policy.max_object_keys {
+            return Err(parse_limit("JSON object exceeds maximum key count"));
+        }
+        if contains_key(seen.as_slice(), key.inner) {
+            return Err(parse_noncanonical("duplicate key in JSON object"));
+        }
+        if seen.try_push(key.inner).is_err() {
+            return Err(parse_temporary("allocation failed while tracking JSON keys"));
+        }
+    }
+    skip_ws(bytes, pos);
+    let Some(&colon) = bytes.get(*pos) else {
+        return Err(parse_incomplete("expected ':' after JSON object key"));
+    };
+    if colon != b':' {
+        return Err(parse_malformed("expected ':' after JSON object key"));
+    }
+    *pos = advance(*pos)?;
+    Ok(key.inner)
+}
+
+fn request_skip_policy(limits: Limits) -> SkipPolicy {
+    SkipPolicy {
+        max_depth: limits.max_depth,
+        max_string_bytes: limits.max_string_bytes,
+        max_object_keys: limits.max_object_keys,
+        enforce_unique_keys: true,
+        allow_key_escapes: false,
+        allow_unicode_escapes: false,
+    }
+}
+
+fn skip_value<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    base_depth: usize,
+    policy: SkipPolicy,
+) -> Result<(), DecodeError> {
+    let mut cur = *pos;
+    let mut stack: Vec<SkipFrame<'a>> = Vec::new();
+    let mut expect_value = true;
+
+    loop {
+        if expect_value {
+            skip_ws(bytes, &mut cur);
+            let Some(&b) = bytes.get(cur) else {
+                return Err(parse_incomplete("unexpected end while expecting JSON value"));
+            };
+            if b == b'{' || b == b'[' {
+                let Some(depth_so_far) = base_depth.checked_add(stack.len()) else {
+                    return Err(parse_limit("JSON nesting depth overflow"));
+                };
+                let Some(next_depth) = depth_so_far.checked_add(1) else {
+                    return Err(parse_limit("JSON nesting depth overflow"));
+                };
+                if next_depth > policy.max_depth {
+                    return Err(parse_limit("JSON nesting depth limit exceeded"));
+                }
+                cur = advance(cur)?;
+                let kind = if b == b'{' {
+                    ContainerKind::JsonObject
+                } else {
+                    ContainerKind::JsonArray
+                };
+                let frame = SkipFrame {
+                    kind,
+                    phase: FramePhase::ExpectFirst,
+                    keys: Vec::new(),
+                };
+                if stack.try_push(frame).is_err() {
+                    return Err(parse_temporary("allocation failed for JSON container stack"));
+                }
+                expect_value = false;
+            } else {
+                if b == b'"' {
+                    let _ = scan_string(
+                        bytes,
+                        &mut cur,
+                        policy.max_string_bytes,
+                        policy.allow_unicode_escapes,
+                    )?;
+                } else if b == b't' {
+                    expect_literal(bytes, &mut cur, b"true".as_slice())?;
+                } else if b == b'f' {
+                    expect_literal(bytes, &mut cur, b"false".as_slice())?;
+                } else if b == b'n' {
+                    expect_literal(bytes, &mut cur, b"null".as_slice())?;
+                } else if b == b'-' || is_ascii_digit(b) {
+                    let _ = scan_number(bytes, &mut cur, policy.max_string_bytes)?;
+                } else {
+                    return Err(parse_malformed("unexpected byte in JSON value"));
+                }
+                expect_value = false;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+        } else {
+            skip_ws(bytes, &mut cur);
+            let mut pop_frame = false;
+            {
+                let Some(top) = stack.as_mut_slice().last_mut() else {
+                    break;
+                };
+                match top.kind {
+                    ContainerKind::JsonArray => match top.phase {
+                        FramePhase::ExpectFirst => {
+                            let Some(&b) = bytes.get(cur) else {
+                                return Err(parse_incomplete("unterminated JSON array"));
+                            };
+                            if b == b']' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else {
+                                top.phase = FramePhase::ExpectAfterValue;
+                                expect_value = true;
+                            }
+                        }
+                        FramePhase::ExpectAfterValue => {
+                            let Some(&b) = bytes.get(cur) else {
+                                return Err(parse_incomplete("unterminated JSON array"));
+                            };
+                            if b == b']' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if b == b',' {
+                                cur = advance(cur)?;
+                                expect_value = true;
+                            } else {
+                                return Err(parse_malformed("expected ',' or ']' in JSON array"));
+                            }
+                        }
+                    },
+                    ContainerKind::JsonObject => match top.phase {
+                        FramePhase::ExpectFirst => {
+                            let Some(&b) = bytes.get(cur) else {
+                                return Err(parse_incomplete("unterminated JSON object"));
+                            };
+                            if b == b'}' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if b == b'"' {
+                                let _ = scan_object_key(bytes, &mut cur, &mut top.keys, policy)?;
+                                top.phase = FramePhase::ExpectAfterValue;
+                                expect_value = true;
+                            } else {
+                                return Err(parse_malformed("expected string key or '}' in JSON object"));
+                            }
+                        }
+                        FramePhase::ExpectAfterValue => {
+                            let Some(&b) = bytes.get(cur) else {
+                                return Err(parse_incomplete("unterminated JSON object"));
+                            };
+                            if b == b'}' {
+                                cur = advance(cur)?;
+                                pop_frame = true;
+                            } else if b == b',' {
+                                cur = advance(cur)?;
+                                skip_ws(bytes, &mut cur);
+                                let Some(&next) = bytes.get(cur) else {
+                                    return Err(parse_incomplete("unterminated JSON object"));
+                                };
+                                if next != b'"' {
+                                    return Err(parse_malformed("expected string key after ',' in JSON object"));
+                                }
+                                let _ = scan_object_key(bytes, &mut cur, &mut top.keys, policy)?;
+                                expect_value = true;
+                            } else {
+                                return Err(parse_malformed("expected ',' or '}' in JSON object"));
+                            }
+                        }
+                    },
+                }
+            }
+            if pop_frame {
+                let _ = stack.pop();
+                if stack.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    *pos = cur;
+    Ok(())
+}
+
+/// Validates a standalone raw JSON `id` token (`null`, number, or strict string)
+/// with no surrounding whitespace or trailing bytes.
+pub(crate) fn parse_raw_id_token<'a>(token: &'a [u8], max_bytes: usize) -> Result<RawId<'a>, Error> {
+    if max_bytes == 0 || token.len() > max_bytes {
+        return Err(Error::Limit);
+    }
+    let Some(&first) = token.get(0) else {
+        return Err(Error::Malformed);
+    };
+    let mut pos: usize = 0;
+    if first == b'n' {
+        match expect_literal(token, &mut pos, b"null".as_slice()) {
+            Ok(()) => {}
+            Err(err) => return Err(err.outcome),
+        }
+        if pos != token.len() {
+            return Err(Error::Malformed);
+        }
+        return Ok(RawId::null());
+    }
+    if first == b'"' {
+        let s = match scan_string(token, &mut pos, max_bytes, false) {
+            Ok(s) => s,
+            Err(err) => return Err(err.outcome),
+        };
+        if pos != token.len() {
+            return Err(Error::Malformed);
+        }
+        return Ok(RawId::from_validated(RawIdKind::Text, s.raw));
+    }
+    if first == b'-' || is_ascii_digit(first) {
+        let num = match scan_number(token, &mut pos, max_bytes) {
+            Ok(num) => num,
+            Err(err) => return Err(err.outcome),
+        };
+        if pos != token.len() {
+            return Err(Error::Malformed);
+        }
+        return Ok(RawId::from_validated(RawIdKind::Number, num.raw));
+    }
+    Err(Error::Malformed)
+}
+
+/// Validates a raw JSON reply fragment as one complete well-formed JSON value
+/// with bounded depth and no trailing bytes.
+pub(crate) fn validate_reply_json(
+    raw_json: &[u8],
+    max_depth: usize,
+    max_bytes: usize,
+) -> Result<(), Error> {
+    if raw_json.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if raw_json.len() > max_bytes {
+        return Err(Error::Limit);
+    }
+    let policy = SkipPolicy {
+        max_depth,
+        max_string_bytes: max_bytes,
+        max_object_keys: max_bytes,
+        enforce_unique_keys: false,
+        allow_key_escapes: false,
+        allow_unicode_escapes: true,
+    };
+    let mut pos: usize = 0;
+    skip_ws(raw_json, &mut pos);
+    if pos >= raw_json.len() {
+        return Err(Error::Malformed);
+    }
+    if let Err(err) = skip_value(raw_json, &mut pos, 0, policy) {
+        return Err(err.outcome);
+    }
+    skip_ws(raw_json, &mut pos);
+    if pos != raw_json.len() {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+fn record_first_error(slot: &mut Option<ItemError>, err: ItemError) {
+    if slot.is_none() {
+        *slot = Some(err);
+    }
+}
+
+fn parse_params_array<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    obj_depth: usize,
+    limits: Limits,
+) -> Result<ParsedParams<'a>, DecodeError> {
+    let Some(array_depth) = obj_depth.checked_add(1) else {
+        return Err(parse_limit("JSON nesting depth overflow"));
+    };
+    if array_depth > limits.max_depth {
+        return Err(parse_limit("JSON nesting depth limit exceeded"));
+    }
+    let mut cur = advance(*pos)?;
+    skip_ws(bytes, &mut cur);
+
+    if let Some(&b']') = bytes.get(cur) {
+        *pos = advance(cur)?;
+        return Ok(ParsedParams::empty());
+    }
+
+    let policy = request_skip_policy(limits);
+    let mut tokens: Vec<ParamToken<'a>> = Vec::new();
+    let mut too_many = false;
+
+    loop {
+        skip_ws(bytes, &mut cur);
+        let Some(&b) = bytes.get(cur) else {
+            return Err(parse_incomplete("unterminated params array"));
+        };
+        let token = if b == b'n' {
+            expect_literal(bytes, &mut cur, b"null".as_slice())?;
+            ParamToken::TokNull
+        } else if b == b't' {
+            expect_literal(bytes, &mut cur, b"true".as_slice())?;
+            ParamToken::TokBool(true)
+        } else if b == b'f' {
+            expect_literal(bytes, &mut cur, b"false".as_slice())?;
+            ParamToken::TokBool(false)
+        } else if b == b'"' {
+            let s = scan_string(bytes, &mut cur, limits.max_string_bytes, false)?;
+            ParamToken::TokString(s)
+        } else if b == b'-' || is_ascii_digit(b) {
+            let num = scan_number(bytes, &mut cur, limits.max_string_bytes)?;
+            ParamToken::TokNumber(num)
+        } else if b == b'[' || b == b'{' {
+            skip_value(bytes, &mut cur, array_depth, policy)?;
+            ParamToken::TokComposite
+        } else {
+            return Err(parse_malformed("invalid value in params array"));
+        };
+
+        if tokens.len() < limits.max_params {
+            if tokens.try_push(token).is_err() {
+                return Err(parse_temporary("allocation failed for params array"));
+            }
+        } else {
+            too_many = true;
+        }
+
+        skip_ws(bytes, &mut cur);
+        match bytes.get(cur) {
+            Some(&b',') => {
+                cur = advance(cur)?;
+                skip_ws(bytes, &mut cur);
+                if let Some(&b']') = bytes.get(cur) {
+                    return Err(parse_malformed("trailing comma in params array"));
+                }
+            }
+            Some(&b']') => {
+                cur = advance(cur)?;
+                break;
+            }
+            None => return Err(parse_incomplete("unterminated params array")),
+            _ => return Err(parse_malformed("expected ',' or ']' in params array")),
+        }
+    }
+
+    *pos = cur;
+    Ok(ParsedParams { tokens, too_many })
+}
+
+fn parse_strict_u32(num: JsonNumber<'_>, label: &'static str) -> Result<u32, ItemError> {
+    if num.negative || num.has_frac || num.has_exp || num.raw.is_empty() {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::Malformed,
+            label,
+        ));
+    }
+    let mut acc: u32 = 0;
+    for &b in num.raw {
+        if !is_ascii_digit(b) {
+            return Err(ItemError::new(
+                RpcErrorKind::InvalidParameter,
+                Error::Malformed,
+                label,
+            ));
+        }
+        let digit = (b - b'0') as u32;
+        let Some(mul) = acc.checked_mul(10) else {
+            return Err(ItemError::new(
+                RpcErrorKind::InvalidParameter,
+                Error::Malformed,
+                label,
+            ));
+        };
+        let Some(next) = mul.checked_add(digit) else {
+            return Err(ItemError::new(
+                RpcErrorKind::InvalidParameter,
+                Error::Malformed,
+                label,
+            ));
+        };
+        acc = next;
+    }
+    Ok(acc)
+}
+
+fn parse_decimal_u32_bytes(digits: &[u8], label: &'static str) -> Result<u32, ItemError> {
+    let Some(&first) = digits.get(0) else {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::Malformed,
+            label,
+        ));
+    };
+    let has_leading_zero = is_decimal_leading_zero(digits.len(), first);
+    let mut acc: u32 = 0;
+    let mut overflowed = false;
+    for &b in digits {
+        if !is_ascii_digit(b) {
+            return Err(ItemError::new(
+                RpcErrorKind::InvalidParameter,
+                Error::Malformed,
+                label,
+            ));
+        }
+        if !overflowed {
+            let digit = (b - b'0') as u32;
+            match acc.checked_mul(10) {
+                Some(mul) => match mul.checked_add(digit) {
+                    Some(next) => acc = next,
+                    None => overflowed = true,
+                },
+                None => overflowed = true,
+            }
+        }
+    }
+    if has_leading_zero {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::NonCanonical,
+            "block height string must not have leading zeros",
+        ));
+    }
+    if overflowed {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::Malformed,
+            label,
+        ));
+    }
+    Ok(acc)
+}
+
+fn parse_hash_string(s: RawString<'_>) -> Result<[u8; 32], ItemError> {
+    if s.has_escape || s.inner.len() != 64 {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::Malformed,
+            "block hash must be a 64-character hexadecimal string",
+        ));
+    }
+    match hexcodec::from_display(s.inner) {
+        Ok(hash) => Ok(hash),
+        Err(err) => Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            err,
+            "invalid hexadecimal block hash",
+        )),
+    }
+}
+
+fn parse_block_target_string(s: RawString<'_>) -> Result<BlockTarget, ItemError> {
+    if s.has_escape {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::NonCanonical,
+            "block target string must not use escape sequences",
+        ));
+    }
+    if is_hash_target_len(s.inner.len()) {
+        return Ok(BlockTarget::ByHash(parse_hash_string(s)?));
+    }
+    let height = parse_decimal_u32_bytes(
+        s.inner,
+        "block target string must be a 64-hex hash or unsigned 32-bit decimal height",
+    )?;
+    Ok(BlockTarget::ByHeight(height))
+}
+
+fn parse_method_name(name: &[u8]) -> Option<Method> {
+    if name == b"getblockchaininfo".as_slice() {
+        Some(Method::GetBlockchainInfo)
+    } else if name == b"getblockcount".as_slice() {
+        Some(Method::GetBlockCount)
+    } else if name == b"getbestblockhash".as_slice() {
+        Some(Method::GetBestBlockHash)
+    } else if name == b"getblockhash".as_slice() {
+        Some(Method::GetBlockHash)
+    } else if name == b"getblockheader".as_slice() {
+        Some(Method::GetBlockHeader)
+    } else if name == b"getblock".as_slice() {
+        Some(Method::GetBlock)
+    } else if name == b"getnetworkinfo".as_slice() {
+        Some(Method::GetNetworkInfo)
+    } else if name == b"listfluxnodes".as_slice() {
+        Some(Method::ListFluxNodes)
+    } else {
+        None
+    }
+}
+
+fn decode_method_and_params<'a>(
+    name: &'a [u8],
+    params: &ParsedParams<'a>,
+    limits: Limits,
+) -> Result<Request<'a>, ItemError> {
+    let Some(method) = parse_method_name(name) else {
+        return Err(ItemError::new(
+            RpcErrorKind::MethodNotFound,
+            Error::Unsupported,
+            "method not supported in read-only explorer mode",
+        ));
+    };
+
+    if params.too_many || !method.arity_allowed(params.tokens.len()) {
+        return Err(ItemError::new(
+            RpcErrorKind::InvalidParameter,
+            Error::Malformed,
+            "invalid parameter count for method",
+        ));
+    }
+
+    let items = params.tokens.as_slice();
+    match method {
+        Method::GetBlockchainInfo => Ok(Request::BlockchainInfo),
+        Method::GetBlockCount => Ok(Request::BlockCount),
+        Method::GetBestBlockHash => Ok(Request::BestBlockHash),
+        Method::GetNetworkInfo => Ok(Request::NetworkInfo),
+        Method::GetBlockHash => {
+            let Some(&first) = items.get(0) else {
+                return Err(ItemError::new(
+                    RpcErrorKind::InvalidParameter,
+                    Error::Malformed,
+                    "getblockhash expects 1 parameter",
+                ));
+            };
+            match first {
+                ParamToken::TokNumber(num) => {
+                    let height = parse_strict_u32(num, "block height must be an unsigned 32-bit integer")?;
+                    Ok(Request::BlockHash { height })
+                }
+                _ => Err(ItemError::new(
+                    RpcErrorKind::TypeError,
+                    Error::Malformed,
+                    "block height must be a JSON integer",
+                )),
+            }
+        }
+        Method::GetBlockHeader => {
+            let Some(&first) = items.get(0) else {
+                return Err(ItemError::new(
+                    RpcErrorKind::InvalidParameter,
+                    Error::Malformed,
+                    "getblockheader expects 1 or 2 parameters",
+                ));
+            };
+            let hash = match first {
+                ParamToken::TokString(s) => parse_hash_string(s)?,
+                _ => {
+                    return Err(ItemError::new(
+                        RpcErrorKind::TypeError,
+                        Error::Malformed,
+                        "block hash must be a JSON string",
+                    ));
+                }
+            };
+            let verbose = match items.get(1) {
+                None => true,
+                Some(tok) => match *tok {
+                    ParamToken::TokBool(flag) => flag,
+                    _ => {
+                        return Err(ItemError::new(
+                            RpcErrorKind::TypeError,
+                            Error::Malformed,
+                            "verbose parameter must be a JSON boolean",
+                        ));
+                    }
+                },
+            };
+            Ok(Request::BlockHeader { hash, verbose })
+        }
+        Method::GetBlock => {
+            let Some(&first) = items.get(0) else {
+                return Err(ItemError::new(
+                    RpcErrorKind::InvalidParameter,
+                    Error::Malformed,
+                    "getblock expects 1 or 2 parameters",
+                ));
+            };
+            let target = match first {
+                ParamToken::TokString(s) => parse_block_target_string(s)?,
+                ParamToken::TokNumber(num) => {
+                    let height =
+                        parse_strict_u32(num, "block height must be an unsigned 32-bit integer")?;
+                    BlockTarget::ByHeight(height)
+                }
+                _ => {
+                    return Err(ItemError::new(
+                        RpcErrorKind::TypeError,
+                        Error::Malformed,
+                        "block target must be a 64-hex hash string or integer/decimal-string height",
+                    ));
+                }
+            };
+            let verbosity = match items.get(1) {
+                None => Verbosity::BlockSummary,
+                Some(tok) => match *tok {
+                    ParamToken::TokNumber(num) => {
+                        let raw = parse_strict_u32(num, "verbosity must be 0, 1, or 2")?;
+                        let Some(level) = Verbosity::from_u32(raw) else {
+                            return Err(ItemError::new(
+                                RpcErrorKind::InvalidParameter,
+                                Error::Malformed,
+                                "verbosity must be 0, 1, or 2",
+                            ));
+                        };
+                        level
+                    }
+                    ParamToken::TokBool(flag) => parse_bool_verbosity(flag),
+                    _ => {
+                        return Err(ItemError::new(
+                            RpcErrorKind::TypeError,
+                            Error::Malformed,
+                            "verbosity must be a JSON integer (0, 1, or 2) or boolean",
+                        ));
+                    }
+                },
+            };
+            Ok(Request::Block { target, verbosity })
+        }
+        Method::ListFluxNodes => match items.get(0) {
+            None => Ok(Request::FluxNodes { filter: None }),
+            Some(tok) => match *tok {
+                ParamToken::TokNull => Ok(Request::FluxNodes { filter: None }),
+                ParamToken::TokString(s) => {
+                    if s.has_escape {
+                        return Err(ItemError::new(
+                            RpcErrorKind::InvalidParameter,
+                            Error::NonCanonical,
+                            "listfluxnodes filter must not use escape sequences",
+                        ));
+                    }
+                    if s.inner.len() > limits.max_filter_bytes {
+                        return Err(ItemError::new(
+                            RpcErrorKind::InvalidParameter,
+                            Error::Limit,
+                            "listfluxnodes filter exceeds byte limit",
+                        ));
+                    }
+                    for &b in s.inner {
+                        if !is_printable_ascii(b) {
+                            return Err(ItemError::new(
+                                RpcErrorKind::InvalidParameter,
+                                Error::Malformed,
+                                "listfluxnodes filter must be printable ASCII",
+                            ));
+                        }
+                    }
+                    Ok(Request::FluxNodes {
+                        filter: Some(s.inner),
+                    })
+                }
+                _ => Err(ItemError::new(
+                    RpcErrorKind::TypeError,
+                    Error::Malformed,
+                    "listfluxnodes filter must be a JSON string or null",
+                )),
+            },
+        },
+    }
+}
+
+fn parse_request_object<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    base_depth: usize,
+    limits: Limits,
+) -> Result<Item<'a>, DecodeError> {
+    let Some(obj_depth) = base_depth.checked_add(1) else {
+        return Err(parse_limit("JSON nesting depth overflow"));
+    };
+    if obj_depth > limits.max_depth {
+        return Err(parse_limit("JSON nesting depth limit exceeded"));
+    }
+
+    let mut cur = advance(*pos)?;
+    skip_ws(bytes, &mut cur);
+
+    let policy = request_skip_policy(limits);
+    let mut seen_keys: Vec<&'a [u8]> = Vec::new();
+    let mut id: RawId<'a> = RawId::null();
+    let mut id_err: Option<ItemError> = None;
+    let mut struct_err: Option<ItemError> = None;
+    let mut method_name: Option<&'a [u8]> = None;
+    let mut params = ParsedParams::empty();
+
+    if let Some(&b'}') = bytes.get(cur) {
+        cur = advance(cur)?;
+    } else {
+        loop {
+            skip_ws(bytes, &mut cur);
+            let Some(&first) = bytes.get(cur) else {
+                return Err(parse_incomplete("unterminated JSON-RPC request object"));
+            };
+            if first != b'"' {
+                return Err(parse_malformed("expected string key in JSON-RPC request object"));
+            }
+            let key = scan_object_key(bytes, &mut cur, &mut seen_keys, policy)?;
+            skip_ws(bytes, &mut cur);
+
+            if key == b"jsonrpc".as_slice() {
+                if let Some(&b'"') = bytes.get(cur) {
+                    let s = scan_string(bytes, &mut cur, limits.max_string_bytes, false)?;
+                    if s.has_escape
+                        || (s.inner != b"2.0".as_slice() && s.inner != b"1.0".as_slice())
+                    {
+                        record_first_error(
+                            &mut struct_err,
+                            ItemError::new(
+                                RpcErrorKind::InvalidRequest,
+                                Error::Malformed,
+                                "jsonrpc version must be \"1.0\" or \"2.0\"",
+                            ),
+                        );
+                    }
+                } else {
+                    skip_value(bytes, &mut cur, obj_depth, policy)?;
+                    record_first_error(
+                        &mut struct_err,
+                        ItemError::new(
+                            RpcErrorKind::InvalidRequest,
+                            Error::Malformed,
+                            "jsonrpc field must be a string",
+                        ),
+                    );
+                }
+            } else if key == b"id".as_slice() {
+                match bytes.get(cur) {
+                    None => return Err(parse_incomplete("unexpected end in id field")),
+                    Some(&b'n') => {
+                        expect_literal(bytes, &mut cur, b"null".as_slice())?;
+                        id = RawId::null();
+                    }
+                    Some(&b'"') => {
+                        let s = scan_string(bytes, &mut cur, limits.max_string_bytes, false)?;
+                        if s.raw.len() <= limits.max_id_bytes {
+                            id = RawId::from_validated(RawIdKind::Text, s.raw);
+                        } else {
+                            id = RawId::null();
+                            record_first_error(
+                                &mut id_err,
+                                ItemError::new(
+                                    RpcErrorKind::InvalidRequest,
+                                    Error::Limit,
+                                    "id token exceeds byte limit",
+                                ),
+                            );
+                        }
+                    }
+                    Some(&b) => {
+                        if b == b'-' || is_ascii_digit(b) {
+                            let num = scan_number(bytes, &mut cur, limits.max_string_bytes)?;
+                            if num.raw.len() <= limits.max_id_bytes {
+                                id = RawId::from_validated(RawIdKind::Number, num.raw);
+                            } else {
+                                id = RawId::null();
+                                record_first_error(
+                                    &mut id_err,
+                                    ItemError::new(
+                                        RpcErrorKind::InvalidRequest,
+                                        Error::Limit,
+                                        "id token exceeds byte limit",
+                                    ),
+                                );
+                            }
+                        } else {
+                            skip_value(bytes, &mut cur, obj_depth, policy)?;
+                            id = RawId::null();
+                            record_first_error(
+                                &mut id_err,
+                                ItemError::new(
+                                    RpcErrorKind::InvalidRequest,
+                                    Error::Malformed,
+                                    "id must be null, number, or string",
+                                ),
+                            );
+                        }
+                    }
+                }
+            } else if key == b"method".as_slice() {
+                if let Some(&b'"') = bytes.get(cur) {
+                    let s = scan_string(bytes, &mut cur, limits.max_string_bytes, false)?;
+                    if s.has_escape {
+                        record_first_error(
+                            &mut struct_err,
+                            ItemError::new(
+                                RpcErrorKind::InvalidRequest,
+                                Error::NonCanonical,
+                                "method name must not use escape sequences",
+                            ),
+                        );
+                    } else {
+                        method_name = Some(s.inner);
+                    }
+                } else {
+                    skip_value(bytes, &mut cur, obj_depth, policy)?;
+                    record_first_error(
+                        &mut struct_err,
+                        ItemError::new(
+                            RpcErrorKind::InvalidRequest,
+                            Error::Malformed,
+                            "method must be a string",
+                        ),
+                    );
+                }
+            } else if key == b"params".as_slice() {
+                match bytes.get(cur) {
+                    None => return Err(parse_incomplete("unexpected end in params field")),
+                    Some(&b'[') => {
+                        params = parse_params_array(bytes, &mut cur, obj_depth, limits)?;
+                    }
+                    Some(&b'n') => {
+                        expect_literal(bytes, &mut cur, b"null".as_slice())?;
+                        params = ParsedParams::empty();
+                    }
+                    Some(_) => {
+                        skip_value(bytes, &mut cur, obj_depth, policy)?;
+                        record_first_error(
+                            &mut struct_err,
+                            ItemError::new(
+                                RpcErrorKind::InvalidRequest,
+                                Error::Malformed,
+                                "params must be a JSON array or null",
+                            ),
+                        );
+                    }
+                }
+            } else {
+                skip_value(bytes, &mut cur, obj_depth, policy)?;
+                record_first_error(
+                    &mut struct_err,
+                    ItemError::new(
+                        RpcErrorKind::InvalidRequest,
+                        Error::Malformed,
+                        "unknown field in JSON-RPC request object",
+                    ),
+                );
+            }
+
+            skip_ws(bytes, &mut cur);
+            match bytes.get(cur) {
+                Some(&b',') => {
+                    cur = advance(cur)?;
+                    skip_ws(bytes, &mut cur);
+                    if let Some(&b'}') = bytes.get(cur) {
+                        return Err(parse_malformed("trailing comma in JSON-RPC request object"));
+                    }
+                }
+                Some(&b'}') => {
+                    cur = advance(cur)?;
+                    break;
+                }
+                None => return Err(parse_incomplete("unterminated JSON-RPC request object")),
+                _ => {
+                    return Err(parse_malformed(
+                        "expected ',' or '}' in JSON-RPC request object",
+                    ));
+                }
+            }
+        }
+    }
+
+    *pos = cur;
+
+    if let Some(err) = id_err {
+        return Ok(Item {
+            id: RawId::null(),
+            request: Err(err),
+        });
+    }
+    if let Some(err) = struct_err {
+        return Ok(Item {
+            id,
+            request: Err(err),
+        });
+    }
+    let Some(name) = method_name else {
+        return Ok(Item {
+            id,
+            request: Err(ItemError::new(
+                RpcErrorKind::InvalidRequest,
+                Error::Malformed,
+                "missing method field",
+            )),
+        });
+    };
+    let request = decode_method_and_params(name, &params, limits);
+    Ok(Item { id, request })
+}
+
+/// Decodes a complete JSON-RPC single or batch payload into a bounded `Batch`.
+pub(crate) fn decode_payload<'a>(
+    bytes: &'a [u8],
+    limits: Limits,
+) -> Result<Batch<'a>, DecodeError> {
+    if !limits_valid(&limits) {
+        return Err(invalid_req(Error::Limit, "invalid JSON-RPC decoder limits"));
+    }
+    if bytes.len() > limits.max_request_bytes {
+        return Err(invalid_req(
+            Error::Limit,
+            "request exceeds maximum byte size",
+        ));
+    }
+    if bytes.starts_with([0xefu8, 0xbb, 0xbf].as_slice()) {
+        return Err(parse_malformed("UTF-8 BOM is not permitted"));
+    }
+
+    let mut pos: usize = 0;
+    skip_ws(bytes, &mut pos);
+    let Some(&first) = bytes.get(pos) else {
+        return Err(parse_incomplete("empty JSON-RPC payload"));
+    };
+
+    if first == b'{' {
+        let item = parse_request_object(bytes, &mut pos, 0, limits)?;
+        skip_ws(bytes, &mut pos);
+        if pos != bytes.len() {
+            return Err(parse_malformed("trailing bytes after JSON-RPC request"));
+        }
+        let mut items: Vec<Item<'a>> = Vec::new();
+        if items.try_push(item).is_err() {
+            return Err(parse_temporary("allocation failed for single request"));
+        }
+        return Ok(Batch::new(false, items));
+    }
+
+    if first == b'[' {
+        if limits.max_depth < 1 {
+            return Err(parse_limit("JSON nesting depth limit exceeded"));
+        }
+        pos = advance(pos)?;
+        skip_ws(bytes, &mut pos);
+        match bytes.get(pos) {
+            None => return Err(parse_incomplete("unterminated JSON batch array")),
+            Some(&b']') => {
+                pos = advance(pos)?;
+                skip_ws(bytes, &mut pos);
+                if pos != bytes.len() {
+                    return Err(parse_malformed("trailing bytes after empty JSON batch"));
+                }
+                return Err(invalid_req(Error::Malformed, "empty batch request"));
+            }
+            Some(_) => {}
+        }
+
+        let policy = request_skip_policy(limits);
+        let mut items: Vec<Item<'a>> = Vec::new();
+        loop {
+            if items.len() >= limits.max_batch_len {
+                return Err(invalid_req(
+                    Error::Limit,
+                    "batch request exceeds maximum item count",
+                ));
+            }
+            skip_ws(bytes, &mut pos);
+            let item = match bytes.get(pos) {
+                None => return Err(parse_incomplete("unterminated JSON batch array")),
+                Some(&b'{') => parse_request_object(bytes, &mut pos, 1, limits)?,
+                Some(_) => {
+                    skip_value(bytes, &mut pos, 1, policy)?;
+                    Item {
+                        id: RawId::null(),
+                        request: Err(ItemError::new(
+                            RpcErrorKind::InvalidRequest,
+                            Error::Malformed,
+                            "batch element must be a JSON object",
+                        )),
+                    }
+                }
+            };
+            if items.try_push(item).is_err() {
+                return Err(parse_temporary("allocation failed for batch items"));
+            }
+            skip_ws(bytes, &mut pos);
+            match bytes.get(pos) {
+                Some(&b',') => {
+                    pos = advance(pos)?;
+                    skip_ws(bytes, &mut pos);
+                    match bytes.get(pos) {
+                        None => return Err(parse_incomplete("unterminated JSON batch array")),
+                        Some(&b']') => {
+                            return Err(parse_malformed("trailing comma in JSON batch array"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Some(&b']') => {
+                    pos = advance(pos)?;
+                    break;
+                }
+                None => return Err(parse_incomplete("unterminated JSON batch array")),
+                _ => return Err(parse_malformed("expected ',' or ']' in JSON batch array")),
+            }
+        }
+
+        skip_ws(bytes, &mut pos);
+        if pos != bytes.len() {
+            return Err(parse_malformed("trailing bytes after JSON batch"));
+        }
+        return Ok(Batch::new(true, items));
+    }
+
+    // Valid top-level JSON scalar (null, boolean, number, string) is a well-formed
+    // JSON document that fails JSON-RPC envelope validation (-32600), not parse (-32700).
+    skip_value(bytes, &mut pos, 0, request_skip_policy(limits))?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(parse_malformed("trailing bytes after JSON value"));
+    }
+    Err(invalid_req(
+        Error::Malformed,
+        "top-level JSON-RPC request must be an object or array",
+    ))
+}

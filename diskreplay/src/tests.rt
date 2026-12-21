@@ -1,0 +1,1459 @@
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, FileExt, symlink};
+use std::path::{PathBuf, RefPath};
+
+use archive::Archive;
+use coindelta::{Group as DeltaGroup, Limits as DeltaLimits};
+use coinfile::{DiskRunWriter, RunPaths};
+use coinlayers::{
+    DEFAULT_MAX_SCAN_STEPS, DiskSnapshot, LayerDescriptor, LayerManifest, MAX_SCAN_STEPS,
+    SnapshotIdentity,
+};
+use coinpage::{RunIdentity, RunLimits};
+use outcome::Error;
+use transparent::Changes;
+use utxo::{Coin, DeltaEntry, OutPoint, OverlayLimits, UtxoDelta, UtxoTable, UtxoTotals};
+
+use super::*;
+
+#[unconfined]
+fn scratch(name: &str) -> PathBuf {
+    let base = PathBuf::from(env::var("TEST_TMPDIR").unwrap());
+    let dir = base.as_path().join(name);
+    assert!(!fs::exists(dir.as_path()).unwrap());
+    dir
+}
+
+#[unconfined]
+fn make_empty_dir(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    DirBuilder::new().mode(0o700).create(dir.as_path()).unwrap();
+    dir
+}
+
+#[unconfined]
+fn create_genesis_archive(dir: RefPath<'_>) {
+    let raw = genesis::block().unwrap();
+    let verified = connect::origin(raw.as_slice()).unwrap();
+    let store = Archive::create(dir, &verified).unwrap();
+    assert_eq!(store.head().unwrap().height, 0);
+}
+
+#[unconfined]
+fn create_height_one_archive(dir: RefPath<'_>) {
+    let raw = genesis::block().unwrap();
+    let verified = connect::origin(raw.as_slice()).unwrap();
+    let mut store = Archive::create(dir, &verified).unwrap();
+    let first = samples::first_block().unwrap();
+    let row = store.append(&block::decode(first.as_slice()).unwrap()).unwrap();
+    assert_eq!(row.height, 1);
+    assert_eq!(row.tip, hexcodec::from_display(samples::FIRST_ID).unwrap());
+}
+
+#[unconfined]
+fn create_height_two_archive(dir: RefPath<'_>) {
+    let raw = genesis::block().unwrap();
+    let verified = connect::origin(raw.as_slice()).unwrap();
+    let mut store = Archive::create(dir, &verified).unwrap();
+    let first = samples::first_block().unwrap();
+    let second = samples::second_block().unwrap();
+    let r1 = store.append(&block::decode(first.as_slice()).unwrap()).unwrap();
+    assert_eq!(r1.height, 1);
+    let r2 = store.append(&block::decode(second.as_slice()).unwrap()).unwrap();
+    assert_eq!(r2.height, 2);
+    assert_eq!(r2.tip, hexcodec::from_display(samples::SECOND_ID).unwrap());
+}
+
+#[unconfined]
+fn snapshot_archive_files(dir: RefPath<'_>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let current = fs::read(dir.join("CURRENT")).unwrap();
+    let receipts = fs::read(dir.join("receipts.flx")).unwrap();
+    let records = fs::read(dir.join("records.flx")).unwrap();
+    (current, receipts, records)
+}
+
+#[unconfined]
+fn flip_file_byte(path: RefPath<'_>, offset: u64) {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    let file = opts.open(path).unwrap();
+    let mut buf = [0u8; 1];
+    file.read_exact_at(&mut buf, offset).unwrap();
+    let cur = *buf.as_slice().get(0).unwrap();
+    *buf.as_mut_slice().get_mut(0).unwrap() = cur ^ 0x01;
+    file.write_all_at(&buf, offset).unwrap();
+    file.sync_all().unwrap();
+    let _ = file.close();
+}
+
+fn sample_coin(value: i64, tag: u8, height: u32, coinbase: bool) -> Coin {
+    Coin::new(value, vec![0x76u8, 0xa9u8, 0x14u8, tag, 0x88u8, 0xacu8], height, coinbase)
+}
+
+fn make_changes(
+    base_generation: u64,
+    entries: Vec<DeltaEntry>,
+    fees: i64,
+    sigops: u32,
+    probes: prefetch::Stats,
+) -> Changes {
+    Changes {
+        delta: UtxoDelta {
+            base_generation,
+            entries,
+        },
+        fees,
+        sigops,
+        probes,
+    }
+}
+
+#[test]
+fn pure_rules_cli_and_changes_parity() {
+    // Range and tip-bounded rules.
+    assert_eq!(check_probe_range(0, 0), Err(Error::Malformed));
+    assert_eq!(check_probe_range(0, 1), Err(Error::Malformed));
+    assert_eq!(check_probe_range(5, 4), Err(Error::Malformed));
+    assert_eq!(check_probe_range(1, 1), Ok(1));
+    assert_eq!(check_probe_range(1, 64), Ok(64));
+    assert_eq!(check_probe_range(1, 65), Err(Error::Limit));
+    assert_eq!(check_probe_range(5437, 5500), Ok(64));
+    assert_eq!(check_probe_range(5436, 5500), Err(Error::Limit));
+    assert_eq!(check_probe_range(5500, 5500), Ok(1));
+    assert_eq!(check_probe_range(5500, 5501), Err(Error::Limit));
+
+    assert_eq!(check_range_against_tip(1, 1, 0), Err(Error::Stale));
+    assert_eq!(check_range_against_tip(1, 2, 1), Err(Error::Stale));
+    assert_eq!(check_range_against_tip(1, 2, 2), Ok(2));
+    assert_eq!(check_range_against_tip(5437, 5500, 5500), Ok(64));
+    assert_eq!(check_range_against_tip(5437, 5500, 6000), Ok(64));
+    assert_eq!(check_range_against_tip(5500, 5501, 6000), Err(Error::Limit));
+
+    let r = ProbeRange::new(10, 15).unwrap();
+    assert_eq!(r.start(), 10);
+    assert_eq!(r.end(), 15);
+    assert_eq!(r.parent_height(), 9);
+    assert_eq!(r.block_count(), 6);
+    assert_eq!(r.check_against_tip(15), Ok(6));
+    assert_eq!(r.check_against_tip(14), Err(Error::Stale));
+    assert_eq!(ProbeRange::for_tip(1, 2, 2).unwrap().block_count(), 2);
+    assert_eq!(ProbeRange::for_tip(1, 2, 1), Err(Error::Stale));
+
+    // Generation, layer count, scan budget, totals, walk, and receipt rules.
+    assert_eq!(check_generation_advance(0, 1), Ok(1));
+    assert_eq!(check_generation_advance(0, 0), Err(Error::Corrupt));
+    assert_eq!(check_generation_advance(0, 2), Err(Error::Corrupt));
+    assert_eq!(check_generation_advance(u64::MAX, u64::MAX), Err(Error::Limit));
+
+    assert_eq!(check_layer_count(0), Err(Error::Corrupt));
+    assert_eq!(check_layer_count(1), Ok(1));
+    assert_eq!(check_layer_count(MAX_LAYER_RUNS), Ok(MAX_LAYER_RUNS));
+    assert_eq!(
+        check_layer_count(MAX_LAYER_RUNS.checked_add(1).unwrap()),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(check_scan_step_budget(0), Ok(DEFAULT_MAX_SCAN_STEPS));
+    assert_eq!(
+        check_scan_step_budget(MAX_SCAN_STEPS as u64),
+        Ok(MAX_SCAN_STEPS)
+    );
+    assert_eq!(
+        check_scan_step_budget((MAX_SCAN_STEPS as u64).checked_add(1).unwrap()),
+        Err(Error::Limit)
+    );
+    let limits = layer_limits_for_entries(164_950).unwrap();
+    assert_eq!(limits.max_runs, MAX_LAYER_RUNS);
+    assert_eq!(limits.max_scan_steps, DEFAULT_MAX_SCAN_STEPS);
+
+    assert_eq!(check_totals_consistent(UtxoTotals::empty()), Ok(()));
+    assert_eq!(
+        check_totals_consistent(UtxoTotals { count: 0, total_value: 1 }),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_totals_consistent(UtxoTotals { count: 1, total_value: -1 }),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        check_totals_match(
+            UtxoTotals { count: 2, total_value: 500 },
+            UtxoTotals { count: 2, total_value: 500 }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_totals_match(
+            UtxoTotals { count: 2, total_value: 500 },
+            UtxoTotals { count: 2, total_value: 501 }
+        ),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(check_walk_complete(2, 2, 148, 148, true, true), Ok(()));
+    assert_eq!(check_walk_complete(2, 2, 148, 148, false, true), Err(Error::Corrupt));
+    assert_eq!(check_walk_complete(2, 2, 148, 148, true, false), Err(Error::Corrupt));
+    assert_eq!(check_receipt_parity(2, 2, true, true, true, true), Ok(()));
+    assert_eq!(check_receipt_parity(2, 2, false, true, true, true), Err(Error::Corrupt));
+    assert_eq!(check_receipt_parity(2, 2, true, true, false, true), Err(Error::Corrupt));
+    assert_eq!(non_invalid(Error::Invalid), Error::Corrupt);
+    assert_eq!(non_invalid(Error::Stale), Error::Stale);
+
+    // compare_changes ignores instrumentation (prefetch::Stats) differences and enforces
+    // exact parity on fees, sigops, base_generation, delta entries, and totals.
+    let op_spent = OutPoint::new([0x11u8; 32], 0);
+    let op_created = OutPoint::new([0x22u8; 32], 0);
+    let spent_coin = sample_coin(500, 1, 1, false);
+    let created_coin = sample_coin(450, 2, 5, false);
+    let base_entries = vec![
+        DeltaEntry {
+            outpoint: op_spent,
+            before: Some(spent_coin.clone()),
+            after: None,
+        },
+        DeltaEntry {
+            outpoint: op_created,
+            before: None,
+            after: Some(created_coin.clone()),
+        },
+    ];
+    let mut ram_stats = prefetch::Stats::empty();
+    ram_stats.bip30_probes = 2;
+    ram_stats.spend_probes = 1;
+    ram_stats.cached_spends = 1;
+    ram_stats.spawned_threads = 2;
+    let mut disk_stats = prefetch::Stats::empty();
+    disk_stats.bip30_probes = 99;
+    disk_stats.fallback_spends = 7;
+
+    let parent_totals = UtxoTotals {
+        count: 1,
+        total_value: 500,
+    };
+    let ram_ok = make_changes(4, base_entries.clone(), 50, 4, ram_stats);
+    let disk_ok = make_changes(4, base_entries.clone(), 50, 4, disk_stats);
+    let parity = compare_changes(4, parent_totals, &ram_ok, &disk_ok).unwrap();
+    assert_eq!(parity.fees, 50);
+    assert_eq!(parity.sigops, 4);
+    assert_eq!(parity.delta_entries, 2);
+    assert_eq!(parity.created_coins, 1);
+    assert_eq!(parity.tombstones, 1);
+    assert_eq!(parity.created_value, 450);
+    assert_eq!(
+        parity.next_totals,
+        UtxoTotals {
+            count: 1,
+            total_value: 450
+        }
+    );
+
+    // Diverging consensus/state fields fail closed as Corrupt.
+    let bad_fees = make_changes(4, base_entries.clone(), 51, 4, disk_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &ram_ok, &bad_fees),
+        Err(Error::Corrupt)
+    );
+    let bad_sigops = make_changes(4, base_entries.clone(), 50, 5, disk_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &ram_ok, &bad_sigops),
+        Err(Error::Corrupt)
+    );
+    let bad_gen = make_changes(5, base_entries.clone(), 50, 4, disk_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &ram_ok, &bad_gen),
+        Err(Error::Corrupt)
+    );
+    let short_entries = vec![DeltaEntry {
+        outpoint: op_spent,
+        before: Some(spent_coin.clone()),
+        after: None,
+    }];
+    let bad_len = make_changes(4, short_entries, 50, 4, disk_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &ram_ok, &bad_len),
+        Err(Error::Corrupt)
+    );
+    let mutated_entries = vec![
+        DeltaEntry {
+            outpoint: op_spent,
+            before: Some(spent_coin.clone()),
+            after: None,
+        },
+        DeltaEntry {
+            outpoint: op_created,
+            before: None,
+            after: Some(sample_coin(450, 9, 5, false)),
+        },
+    ];
+    let bad_script = make_changes(4, mutated_entries, 50, 4, disk_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &ram_ok, &bad_script),
+        Err(Error::Corrupt)
+    );
+    let unsorted_entries = vec![
+        DeltaEntry {
+            outpoint: op_created,
+            before: None,
+            after: Some(created_coin.clone()),
+        },
+        DeltaEntry {
+            outpoint: op_spent,
+            before: Some(spent_coin.clone()),
+            after: None,
+        },
+    ];
+    let bad_order = make_changes(4, unsorted_entries.clone(), 50, 4, ram_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &bad_order, &bad_order),
+        Err(Error::Corrupt)
+    );
+    let noop_entries = vec![DeltaEntry {
+        outpoint: op_spent,
+        before: Some(spent_coin.clone()),
+        after: Some(spent_coin),
+    }];
+    let bad_noop = make_changes(4, noop_entries, 50, 4, ram_stats);
+    assert_eq!(
+        compare_changes(4, parent_totals, &bad_noop, &bad_noop),
+        Err(Error::Corrupt)
+    );
+
+    // Strict CLI parsing.
+    assert_eq!(parse_cli_args(&[b"--help".as_slice()]), Ok(CliAction::Help));
+    assert_eq!(parse_cli_args(&[b"-h".as_slice()]), Ok(CliAction::Help));
+    let parsed = parse_cli_args(&[
+        b"/tmp/dr-arch".as_slice(),
+        b"/tmp/dr-fresh".as_slice(),
+        b"5437".as_slice(),
+        b"5500".as_slice(),
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed,
+        CliAction::Run {
+            archive_dir: "/tmp/dr-arch",
+            fresh_dir: "/tmp/dr-fresh",
+            range: ProbeRange::new(5437, 5500).unwrap(),
+        }
+    );
+
+    assert_eq!(parse_cli_args(&[]), Err(Error::Malformed));
+    assert_eq!(
+        parse_cli_args(&[b"--help".as_slice(), b"extra".as_slice()]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"2".as_slice(),
+            b"extra".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"rel/arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"1".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-arch/sub".as_slice(),
+            b"1".as_slice(),
+            b"1".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/../dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"1".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"0".as_slice(),
+            b"1".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"01".as_slice(),
+            b"2".as_slice(),
+        ]),
+        Err(Error::NonCanonical)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"65".as_slice(),
+        ]),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"5500".as_slice(),
+            b"5501".as_slice(),
+        ]),
+        Err(Error::Limit)
+    );
+
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+    assert_eq!(display_hash(&first_id).as_bytes(), samples::FIRST_ID);
+    assert_eq!(
+        hex_lower(&[0x0fu8; 32]).as_str(),
+        "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+    );
+}
+
+#[test]
+#[unconfined]
+fn replay_height_one_from_genesis_parent() {
+    let src_dir = scratch("diskreplay-h1-src");
+    let fresh_dir = scratch("diskreplay-h1-fresh");
+    create_height_one_archive(src_dir.as_path());
+    let before = snapshot_archive_files(src_dir.as_path());
+
+    let range = ProbeRange::new(1, 1).unwrap();
+    let report = run(src_dir.as_path(), fresh_dir.as_path(), range).unwrap();
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+
+    assert_eq!(report.source_tip_height, 1);
+    assert_eq!(report.source_tip_hash, first_id);
+    assert_eq!(report.parent_height, 0);
+    assert_eq!(report.parent_generation, 0);
+    assert_eq!(report.parent_totals, UtxoTotals::empty());
+    assert_eq!(report.prefix_blocks_replayed, 1);
+    assert_eq!(report.final_tip_hash, first_id);
+    assert_eq!(report.final_generation, 1);
+    assert_eq!(
+        report.final_totals,
+        UtxoTotals {
+            count: 1,
+            total_value: 0
+        }
+    );
+    assert_eq!(report.final_commitments.outputs, 1);
+    assert_eq!(report.final_commitments.transactions, 1);
+
+    assert_eq!(report.probed_blocks.len(), 1);
+    let b1 = report.probed_blocks.as_slice().get(0).unwrap();
+    assert_eq!(b1.height, 1);
+    assert_eq!(b1.block_id, first_id);
+    assert_eq!(b1.fees, 0);
+    assert_eq!(b1.delta_entries, 1);
+    assert_eq!(b1.created_coins, 1);
+    assert_eq!(b1.tombstones, 0);
+    assert_eq!(b1.generation, 1);
+    assert_eq!(b1.delta_run_id, FIRST_DELTA_RUN_ID);
+    assert_eq!(b1.delta_pages, 1);
+    assert_eq!(b1.layer_count, 2);
+
+    assert_eq!(report.walk.layer_count, 2);
+    assert_eq!(report.walk.generation, 1);
+    assert_eq!(report.walk.walked_count, 1);
+    assert_eq!(report.walk.walked_value, 0);
+    assert_eq!(report.walk.walked_ram_bytes, 74);
+
+    // Check committed outputs exist with no leftover temporary files.
+    let base_paths = RunPaths::for_run(fresh_dir.as_path().join("base").as_path(), BASE_RUN_ID).unwrap();
+    assert!(fs::exists(base_paths.index_path()).unwrap());
+    assert!(!fs::exists(base_paths.pages_temp_path()).unwrap());
+    assert!(!fs::exists(base_paths.index_temp_path()).unwrap());
+    let d_paths = RunPaths::for_run(
+        fresh_dir.as_path().join("deltas").as_path(),
+        FIRST_DELTA_RUN_ID,
+    )
+    .unwrap();
+    assert!(fs::exists(d_paths.pages_path()).unwrap());
+    assert!(fs::exists(d_paths.index_path()).unwrap());
+    assert!(!fs::exists(d_paths.pages_temp_path()).unwrap());
+    assert!(!fs::exists(d_paths.index_temp_path()).unwrap());
+
+    // Source archive remained strictly read-only.
+    assert_eq!(before, snapshot_archive_files(src_dir.as_path()));
+
+    // Refuses to reuse an existing fresh_dir.
+    assert_eq!(
+        run(src_dir.as_path(), fresh_dir.as_path(), range),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+#[unconfined]
+fn replay_height_one_and_two_multi_layer_and_offset() {
+    let src_dir = scratch("diskreplay-h2-src");
+    create_height_two_archive(src_dir.as_path());
+    let before = snapshot_archive_files(src_dir.as_path());
+
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+    let second_id = hexcodec::from_display(samples::SECOND_ID).unwrap();
+
+    // Run A: probe heights 1..=2 from empty genesis base (3 final layers: base + 2 deltas).
+    let fresh_a = scratch("diskreplay-h2-fresh-a");
+    let rep_a = run(
+        src_dir.as_path(),
+        fresh_a.as_path(),
+        ProbeRange::new(1, 2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep_a.prefix_blocks_replayed, 1);
+    assert_eq!(rep_a.parent_height, 0);
+    assert_eq!(rep_a.probed_blocks.len(), 2);
+    let a1 = rep_a.probed_blocks.as_slice().get(0).unwrap();
+    let a2 = rep_a.probed_blocks.as_slice().get(1).unwrap();
+    assert_eq!(a1.height, 1);
+    assert_eq!(a1.block_id, first_id);
+    assert_eq!(a1.layer_count, 2);
+    assert_eq!(a1.delta_run_id, 2);
+    assert_eq!(a2.height, 2);
+    assert_eq!(a2.block_id, second_id);
+    assert_eq!(a2.layer_count, 3);
+    assert_eq!(a2.delta_run_id, 3);
+    assert_eq!(rep_a.final_tip_hash, second_id);
+    assert_eq!(rep_a.final_generation, 2);
+    assert_eq!(rep_a.final_totals.count, 2);
+    assert!(rep_a.final_totals.total_value > 0);
+    assert_eq!(rep_a.walk.layer_count, 3);
+    assert_eq!(rep_a.walk.walked_count, 2);
+
+    // Run B: probe height 2..=2 from non-empty height-1 coinstore base (2 final layers).
+    let fresh_b = scratch("diskreplay-h2-fresh-b");
+    let rep_b = run(
+        src_dir.as_path(),
+        fresh_b.as_path(),
+        ProbeRange::new(2, 2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep_b.prefix_blocks_replayed, 2);
+    assert_eq!(rep_b.parent_height, 1);
+    assert_eq!(rep_b.parent_tip_hash, first_id);
+    assert_eq!(rep_b.parent_generation, 1);
+    assert_eq!(
+        rep_b.parent_totals,
+        UtxoTotals {
+            count: 1,
+            total_value: 0
+        }
+    );
+    assert_eq!(rep_b.probed_blocks.len(), 1);
+    let b2 = rep_b.probed_blocks.as_slice().get(0).unwrap();
+    assert_eq!(b2.height, 2);
+    assert_eq!(b2.block_id, second_id);
+    assert_eq!(b2.layer_count, 2);
+    assert_eq!(b2.delta_run_id, 2);
+    assert_eq!(rep_b.walk.layer_count, 2);
+
+    // Different layer decompositions must converge to identical final state and walk digest.
+    assert_eq!(rep_a.final_tip_hash, rep_b.final_tip_hash);
+    assert_eq!(rep_a.final_work, rep_b.final_work);
+    assert_eq!(rep_a.final_state_seal, rep_b.final_state_seal);
+    assert_eq!(rep_a.final_generation, rep_b.final_generation);
+    assert_eq!(rep_a.final_totals, rep_b.final_totals);
+    assert_eq!(rep_a.final_commitments, rep_b.final_commitments);
+    assert_eq!(rep_a.walk.walked_count, rep_b.walk.walked_count);
+    assert_eq!(rep_a.walk.walked_value, rep_b.walk.walked_value);
+    assert_eq!(rep_a.walk.walked_ram_bytes, rep_b.walk.walked_ram_bytes);
+    assert_eq!(rep_a.walk.stream_digest, rep_b.walk.stream_digest);
+
+    // Source archive remained byte-for-byte unchanged across both runs.
+    assert_eq!(before, snapshot_archive_files(src_dir.as_path()));
+}
+
+#[test]
+#[unconfined]
+fn negative_bounds_paths_tamper_and_stage_checks() {
+    // 1. Genesis-only archive rejects 1..=1 as Stale without creating fresh_dir.
+    let gen_src = scratch("diskreplay-neg-gen");
+    create_genesis_archive(gen_src.as_path());
+    let unused_gen_out = scratch("diskreplay-neg-gen-out");
+    assert_eq!(
+        run(
+            gen_src.as_path(),
+            unused_gen_out.as_path(),
+            ProbeRange::new(1, 1).unwrap()
+        ),
+        Err(Error::Stale)
+    );
+    assert!(!fs::exists(unused_gen_out.as_path()).unwrap());
+
+    // 2. Height-1 archive rejects end > tip (1..=2) as Stale without creating fresh_dir.
+    let h1_src = scratch("diskreplay-neg-h1");
+    create_height_one_archive(h1_src.as_path());
+    let unused_h1_out = scratch("diskreplay-neg-h1-out");
+    assert_eq!(
+        run(
+            h1_src.as_path(),
+            unused_h1_out.as_path(),
+            ProbeRange::new(1, 2).unwrap()
+        ),
+        Err(Error::Stale)
+    );
+    assert!(!fs::exists(unused_h1_out.as_path()).unwrap());
+
+    // 3. Missing source archive fails closed (never Invalid) without creating fresh_dir.
+    let missing_src = scratch("diskreplay-neg-missing");
+    let unused_missing_out = scratch("diskreplay-neg-missing-out");
+    let missing_err = run(
+        missing_src.as_path(),
+        unused_missing_out.as_path(),
+        ProbeRange::new(1, 1).unwrap(),
+    )
+    .unwrap_err();
+    assert_ne!(missing_err, Error::Invalid);
+    assert!(!fs::exists(unused_missing_out.as_path()).unwrap());
+
+    // 4. Overlapping paths, pre-existing user directory, and symlinked parent fail closed.
+    let r1 = ProbeRange::new(1, 1).unwrap();
+    assert_eq!(run(h1_src.as_path(), h1_src.as_path(), r1), Err(Error::Malformed));
+    assert_eq!(
+        run(h1_src.as_path(), h1_src.as_path().join("nested").as_path(), r1),
+        Err(Error::Malformed)
+    );
+
+    let user_dir = make_empty_dir("diskreplay-neg-user");
+    let sentinel_path = user_dir.as_path().join("keep.txt");
+    let sentinel = b"keep-untouched".as_slice();
+    fs::write(sentinel_path.as_path(), sentinel).unwrap();
+    assert_eq!(run(h1_src.as_path(), user_dir.as_path(), r1), Err(Error::Stale));
+    assert_eq!(fs::read(sentinel_path.as_path()).unwrap().as_slice(), sentinel);
+
+    let real_parent = make_empty_dir("diskreplay-neg-real-parent");
+    let sym_parent = scratch("diskreplay-neg-sym-parent");
+    symlink(real_parent.as_path(), sym_parent.as_path()).unwrap();
+    let under_sym = sym_parent.as_path().join("child");
+    assert_eq!(
+        run(h1_src.as_path(), under_sym.as_path(), r1),
+        Err(Error::Corrupt)
+    );
+    assert!(!fs::exists(real_parent.as_path().join("child")).unwrap());
+
+    // 5. Direct compare_block_stage negative cases on height-1 RAM + coinstore snapshot.
+    let arch_ro = Archive::read_only(h1_src.as_path()).unwrap();
+    let store_dir = scratch("diskreplay-neg-store");
+    let _ = coinstore::export_fresh(&arch_ro, store_dir.as_path()).unwrap();
+    let snap = coinstore::open_matching(&arch_ro, store_dir.as_path()).unwrap();
+    let head1 = arch_ro.head().unwrap();
+    let table1 = arch_ro.chain().unwrap().coins();
+    let id1 = SnapshotIdentity::mainnet(head1.tip, table1.generation());
+    let probe_limits = coinprobes::Limits::default_mainnet();
+    let overlay_limits = OverlayLimits::default_bounds();
+
+    let first_raw = samples::first_block().unwrap();
+    let first_view = block::decode(first_raw.as_slice()).unwrap();
+    let second_raw = samples::second_block().unwrap();
+    let second_view = block::decode(second_raw.as_slice()).unwrap();
+
+    // Genesis height 0 is unsupported.
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            id1,
+            &second_view,
+            0,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Unsupported)
+    ));
+
+    // Wrong contextual height (3 instead of 2) fails both stage_ledger and stage_view as Invalid.
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            id1,
+            &second_view,
+            3,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Invalid)
+    ));
+
+    // Replaying block 1 over height-1 state triggers BIP30 duplicate rejection in both RAM and disk.
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            id1,
+            &first_view,
+            1,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Invalid)
+    ));
+
+    // Stale branch or stale generation fails closed as Stale.
+    let wrong_branch = SnapshotIdentity::mainnet([0xabu8; 32], table1.generation());
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            wrong_branch,
+            &second_view,
+            2,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Stale)
+    ));
+    let wrong_gen = SnapshotIdentity::mainnet(head1.tip, table1.generation().checked_add(1).unwrap());
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            wrong_gen,
+            &second_view,
+            2,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Stale)
+    ));
+
+    // Corrupting a byte inside page 0 of the disk snapshot fails closed as Corrupt when probed.
+    let run_paths = RunPaths::for_run(store_dir.as_path(), BASE_RUN_ID).unwrap();
+    flip_file_byte(run_paths.pages_path(), 130);
+    assert!(matches!(
+        compare_block_stage(
+            table1,
+            &snap,
+            id1,
+            &first_view,
+            1,
+            probe_limits,
+            overlay_limits
+        ),
+        Err(Error::Corrupt)
+    ));
+}
+
+#[test]
+fn grouped_rules_cli_and_coalescing_summary() {
+    // Group size, flush count, layer count, and flush trigger rules.
+    assert_eq!(check_group_size(0), Err(Error::Malformed));
+    assert_eq!(check_group_size(MIN_GROUP_SIZE), Ok(1));
+    assert_eq!(check_group_size(DEFAULT_GROUP_SIZE), Ok(1));
+    assert_eq!(check_group_size(MAX_GROUP_SIZE), Ok(32));
+    assert_eq!(
+        check_group_size(MAX_GROUP_SIZE.checked_add(1).unwrap()),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(expected_flush_count(64, 1), Ok(64));
+    assert_eq!(expected_flush_count(64, 8), Ok(8));
+    assert_eq!(expected_flush_count(64, 32), Ok(2));
+    assert_eq!(expected_flush_count(5, 3), Ok(2));
+    assert_eq!(expected_flush_count(2, 2), Ok(1));
+    assert_eq!(expected_flush_count(2, 32), Ok(1));
+    assert_eq!(expected_flush_count(0, 1), Err(Error::Limit));
+    assert_eq!(
+        expected_flush_count(MAX_PROBE_BLOCKS.checked_add(1).unwrap(), 1),
+        Err(Error::Limit)
+    );
+    assert_eq!(expected_flush_count(1, 0), Err(Error::Malformed));
+    assert_eq!(expected_flush_count(1, 33), Err(Error::Limit));
+
+    assert_eq!(expected_layer_count(64, 1), Ok(65));
+    assert_eq!(expected_layer_count(64, 8), Ok(9));
+    assert_eq!(expected_layer_count(64, 32), Ok(3));
+    assert_eq!(expected_layer_count(5, 3), Ok(3));
+    assert_eq!(expected_layer_count(2, 2), Ok(2));
+    assert_eq!(expected_layer_count(2, 32), Ok(2));
+    assert_eq!(expected_layer_count(0, 1), Err(Error::Limit));
+    assert_eq!(expected_layer_count(1, 0), Err(Error::Malformed));
+    assert_eq!(expected_layer_count(1, 33), Err(Error::Limit));
+
+    assert_eq!(should_flush_group(1, 1, false), Ok(true));
+    assert_eq!(should_flush_group(1, 1, true), Ok(true));
+    assert_eq!(should_flush_group(1, 4, false), Ok(false));
+    assert_eq!(should_flush_group(3, 4, false), Ok(false));
+    assert_eq!(should_flush_group(4, 4, false), Ok(true));
+    assert_eq!(should_flush_group(1, 4, true), Ok(true));
+    assert_eq!(should_flush_group(0, 4, true), Err(Error::Corrupt));
+    assert_eq!(should_flush_group(5, 4, false), Err(Error::Corrupt));
+    assert_eq!(should_flush_group(1, 0, false), Err(Error::Malformed));
+    assert_eq!(should_flush_group(1, 33, false), Err(Error::Limit));
+
+    // Generation span, flush window, delta count diff, and distinct run counts.
+    assert_eq!(check_group_generation_span(5436, 0, 5436), Ok(5436));
+    assert_eq!(check_group_generation_span(5436, 32, 5468), Ok(5468));
+    assert_eq!(check_group_generation_span(5436, 32, 5469), Err(Error::Corrupt));
+    assert_eq!(check_group_generation_span(0, 33, 33), Err(Error::Limit));
+    assert_eq!(
+        check_group_generation_span(u64::MAX, 1, u64::MAX),
+        Err(Error::Limit)
+    );
+
+    assert_eq!(check_flush_window(5437, 5468, 32, 32), Ok(32));
+    assert_eq!(check_flush_window(5469, 5470, 2, 32), Ok(2));
+    assert_eq!(check_flush_window(5437, 5468, 31, 32), Err(Error::Corrupt));
+    assert_eq!(check_flush_window(0, 1, 2, 32), Err(Error::Corrupt));
+    assert_eq!(check_flush_window(5, 4, 1, 32), Err(Error::Corrupt));
+    assert_eq!(check_flush_window(1, 1, 1, 0), Err(Error::Malformed));
+    assert_eq!(check_flush_window(1, 1, 1, 33), Err(Error::Limit));
+
+    assert_eq!(check_delta_count_diff(10, 10, 0), Ok(0));
+    assert_eq!(check_delta_count_diff(10, 7, 3), Ok(3));
+    assert_eq!(check_delta_count_diff(10, 8, 3), Err(Error::Corrupt));
+    assert_eq!(check_delta_count_diff(10, u64::MAX, 1), Err(Error::Corrupt));
+
+    assert_eq!(check_distinct_run_counts(1, 64, 65), Ok(65));
+    assert_eq!(check_distinct_run_counts(1, 2, 3), Ok(3));
+    assert_eq!(check_distinct_run_counts(0, 1, 1), Err(Error::Corrupt));
+    assert_eq!(check_distinct_run_counts(1, 0, 1), Err(Error::Corrupt));
+    assert_eq!(check_distinct_run_counts(1, 65, 66), Err(Error::Corrupt));
+    assert_eq!(check_distinct_run_counts(1, 2, 4), Err(Error::Corrupt));
+
+    // Optional 5th CLI argument GROUP_SIZE 1..=32.
+    assert_eq!(CliAction::Help.group_size(), None);
+    let run4 = parse_cli_args(&[
+        b"/tmp/dr-arch".as_slice(),
+        b"/tmp/dr-fresh".as_slice(),
+        b"5437".as_slice(),
+        b"5500".as_slice(),
+    ])
+    .unwrap();
+    assert_eq!(run4.group_size(), Some(1));
+
+    let run5_one = parse_cli_args(&[
+        b"/tmp/dr-arch".as_slice(),
+        b"/tmp/dr-fresh".as_slice(),
+        b"5437".as_slice(),
+        b"5500".as_slice(),
+        b"1".as_slice(),
+    ])
+    .unwrap();
+    assert_eq!(
+        run5_one,
+        CliAction::RunGrouped {
+            archive_dir: "/tmp/dr-arch",
+            fresh_dir: "/tmp/dr-fresh",
+            range: ProbeRange::new(5437, 5500).unwrap(),
+            group_size: 1,
+        }
+    );
+    assert_eq!(run5_one.group_size(), Some(1));
+
+    let run5_max = parse_cli_args(&[
+        b"/tmp/dr-arch".as_slice(),
+        b"/tmp/dr-fresh".as_slice(),
+        b"5437".as_slice(),
+        b"5500".as_slice(),
+        b"32".as_slice(),
+    ])
+    .unwrap();
+    assert_eq!(
+        run5_max,
+        CliAction::RunGrouped {
+            archive_dir: "/tmp/dr-arch",
+            fresh_dir: "/tmp/dr-fresh",
+            range: ProbeRange::new(5437, 5500).unwrap(),
+            group_size: 32,
+        }
+    );
+    assert_eq!(run5_max.group_size(), Some(32));
+
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"2".as_slice(),
+            b"0".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"2".as_slice(),
+            b"01".as_slice(),
+        ]),
+        Err(Error::NonCanonical)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"2".as_slice(),
+            b"33".as_slice(),
+        ]),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            b"/tmp/dr-arch".as_slice(),
+            b"/tmp/dr-fresh".as_slice(),
+            b"1".as_slice(),
+            b"2".as_slice(),
+            b"4".as_slice(),
+            b"extra".as_slice(),
+        ]),
+        Err(Error::Malformed)
+    );
+
+    // Group flush summarization captures exact 1 vs grouped delta count differences
+    // when an intra-group transient coin is created in block 1 and spent in block 2.
+    let op_base = OutPoint::new([0x11u8; 32], 0);
+    let op_temp = OutPoint::new([0x22u8; 32], 0);
+    let op_final = OutPoint::new([0x33u8; 32], 0);
+    let c_base = sample_coin(500, 1, 1, false);
+    let c_temp = sample_coin(480, 2, 2, false);
+    let c_final = sample_coin(450, 3, 3, false);
+
+    let mut group = DeltaGroup::new(
+        1,
+        UtxoTotals {
+            count: 1,
+            total_value: 500,
+        },
+        DeltaLimits::default_bounds(),
+    )
+    .unwrap();
+    // Empty group with zero pushed deltas cannot flush.
+    assert_eq!(summarize_group_delta(&group), Err(Error::Corrupt));
+
+    let d1 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_base,
+                before: Some(c_base),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_temp,
+                before: None,
+                after: Some(c_temp.clone()),
+            },
+        ],
+    };
+    let d2 = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_temp,
+                before: Some(c_temp),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_final,
+                before: None,
+                after: Some(c_final),
+            },
+        ],
+    };
+    group.push(&d1).unwrap();
+    group.push(&d2).unwrap();
+
+    let summary = summarize_group_delta(&group).unwrap();
+    assert_eq!(summary.block_count, 2);
+    assert_eq!(summary.absorbed_entries, 4);
+    assert_eq!(summary.written_entries, 2);
+    assert_eq!(summary.coalesced_entries, 2);
+    assert_eq!(summary.cancelled_entries, 1);
+    assert_eq!(summary.created_coins, 1);
+    assert_eq!(summary.tombstones, 1);
+    assert_eq!(summary.created_value, 450);
+    assert_eq!(
+        check_delta_count_diff(
+            summary.absorbed_entries,
+            summary.written_entries,
+            summary.coalesced_entries
+        ),
+        Ok(2)
+    );
+}
+
+#[test]
+#[unconfined]
+fn replay_grouped_flushes_partial_window_and_run_parity() {
+    let src_dir = scratch("diskreplay-grp-src");
+    create_height_two_archive(src_dir.as_path());
+    let before = snapshot_archive_files(src_dir.as_path());
+
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+    let second_id = hexcodec::from_display(samples::SECOND_ID).unwrap();
+    let range = ProbeRange::new(1, 2).unwrap();
+
+    // Baseline 4-arg default (group_size = 1) vs explicit group_size = 1.
+    let fresh_1 = scratch("diskreplay-grp-1");
+    let rep_1 = run(src_dir.as_path(), fresh_1.as_path(), range).unwrap();
+    let fresh_1_exp = scratch("diskreplay-grp-1-exp");
+    let rep_1_exp = run_grouped(src_dir.as_path(), fresh_1_exp.as_path(), range, 1).unwrap();
+
+    assert_eq!(rep_1.group_size, 1);
+    assert_eq!(rep_1.flush_count, 2);
+    assert_eq!(rep_1.distinct_run_count, 3);
+    assert_eq!(rep_1.flushes.len(), 2);
+    assert_eq!(rep_1.ungrouped_delta_entries, 2);
+    assert_eq!(rep_1.grouped_delta_entries, 2);
+    assert_eq!(rep_1.coalesced_delta_entries, 0);
+    assert_eq!(rep_1.cancelled_delta_entries, 0);
+    assert_eq!(
+        rep_1.total_delta_stored_bytes,
+        rep_1
+            .total_delta_pages_bytes
+            .checked_add(rep_1.total_delta_index_bytes)
+            .unwrap()
+    );
+    assert_eq!(rep_1.flushes, rep_1_exp.flushes);
+    assert_eq!(rep_1.walk, rep_1_exp.walk);
+    assert_eq!(rep_1.total_delta_stored_bytes, rep_1_exp.total_delta_stored_bytes);
+    assert_eq!(rep_1.base_stored_bytes, rep_1_exp.base_stored_bytes);
+
+    let p1_0 = rep_1.probed_blocks.as_slice().get(0).unwrap();
+    let p1_1 = rep_1.probed_blocks.as_slice().get(1).unwrap();
+    assert!(p1_0.flushed);
+    assert_eq!(p1_0.persisted_generation, 0);
+    assert_eq!(p1_0.parent_staged_blocks, 0);
+    assert_eq!(p1_0.pending_blocks, 0);
+    assert!(p1_1.flushed);
+    assert_eq!(p1_1.persisted_generation, 1);
+    assert_eq!(p1_1.parent_staged_blocks, 0);
+    assert_eq!(p1_1.pending_blocks, 0);
+
+    // Exact group flush (group_size = 2 over 2 blocks): block 1 stays buffered in Group,
+    // block 2 stages over Group::view(&probes) against persisted gen 0, then flushes 1 run.
+    let fresh_2 = scratch("diskreplay-grp-2");
+    let rep_2 = run_grouped(src_dir.as_path(), fresh_2.as_path(), range, 2).unwrap();
+
+    assert_eq!(rep_2.group_size, 2);
+    assert_eq!(rep_2.flush_count, 1);
+    assert_eq!(rep_2.distinct_run_count, 2);
+    assert_eq!(rep_2.flushes.len(), 1);
+    assert_eq!(rep_2.ungrouped_delta_entries, 2);
+    assert_eq!(rep_2.grouped_delta_entries, 2);
+    assert_eq!(rep_2.coalesced_delta_entries, 0);
+    assert_eq!(rep_2.walk.layer_count, 2);
+
+    let g2_b1 = rep_2.probed_blocks.as_slice().get(0).unwrap();
+    let g2_b2 = rep_2.probed_blocks.as_slice().get(1).unwrap();
+    assert_eq!(g2_b1.height, 1);
+    assert_eq!(g2_b1.block_id, first_id);
+    assert!(!g2_b1.flushed);
+    assert_eq!(g2_b1.persisted_generation, 0);
+    assert_eq!(g2_b1.parent_staged_blocks, 0);
+    assert_eq!(g2_b1.pending_blocks, 1);
+    assert_eq!(g2_b1.delta_run_id, 0);
+    assert_eq!(g2_b1.delta_pages, 0);
+    assert_eq!(g2_b1.delta_stored_bytes, 0);
+    assert_eq!(g2_b1.layer_count, 1);
+
+    assert_eq!(g2_b2.height, 2);
+    assert_eq!(g2_b2.block_id, second_id);
+    assert!(g2_b2.flushed);
+    assert_eq!(g2_b2.persisted_generation, 0);
+    assert_eq!(g2_b2.parent_staged_blocks, 1);
+    assert_eq!(g2_b2.pending_blocks, 0);
+    assert_eq!(g2_b2.delta_run_id, FIRST_DELTA_RUN_ID);
+    assert_eq!(g2_b2.delta_pages, 1);
+    assert!(g2_b2.delta_stored_bytes > 0);
+    assert_eq!(g2_b2.layer_count, 2);
+
+    let f2 = rep_2.flushes.as_slice().get(0).unwrap();
+    assert_eq!(f2.start_height, 1);
+    assert_eq!(f2.end_height, 2);
+    assert_eq!(f2.block_count, 2);
+    assert_eq!(f2.base_generation, 0);
+    assert_eq!(f2.generation, 2);
+    assert_eq!(f2.tip_hash, second_id);
+    assert_eq!(f2.run_id, FIRST_DELTA_RUN_ID);
+    assert_eq!(f2.absorbed_entries, 2);
+    assert_eq!(f2.written_entries, 2);
+    assert_eq!(f2.coalesced_entries, 0);
+    assert_eq!(f2.layer_count, 2);
+    assert_eq!(f2.stored_bytes, g2_b2.delta_stored_bytes);
+    assert_eq!(rep_2.total_delta_stored_bytes, f2.stored_bytes);
+    assert!(rep_2.total_delta_stored_bytes < rep_1.total_delta_stored_bytes);
+
+    // Exactly one delta run file pair (run 2) exists under fresh_2/deltas; run 3 does not.
+    let g2_deltas = fresh_2.as_path().join("deltas");
+    let run2_paths = RunPaths::for_run(g2_deltas.as_path(), FIRST_DELTA_RUN_ID).unwrap();
+    assert!(fs::exists(run2_paths.pages_path()).unwrap());
+    assert!(fs::exists(run2_paths.index_path()).unwrap());
+    assert!(!fs::exists(run2_paths.pages_temp_path()).unwrap());
+    assert!(!fs::exists(run2_paths.index_temp_path()).unwrap());
+    let run3_paths = RunPaths::for_run(g2_deltas.as_path(), 3).unwrap();
+    assert!(!fs::exists(run3_paths.pages_path()).unwrap());
+    assert!(!fs::exists(run3_paths.index_path()).unwrap());
+
+    // Partial trailing windows (group_size = 8 and MAX_GROUP_SIZE = 32 over 2 blocks).
+    let fresh_8 = scratch("diskreplay-grp-8");
+    let rep_8 = run_grouped(src_dir.as_path(), fresh_8.as_path(), range, 8).unwrap();
+    let fresh_32 = scratch("diskreplay-grp-32");
+    let rep_32 =
+        run_grouped(src_dir.as_path(), fresh_32.as_path(), range, MAX_GROUP_SIZE).unwrap();
+
+    assert_eq!(rep_8.flush_count, 1);
+    assert_eq!(rep_8.distinct_run_count, 2);
+    assert_eq!(rep_8.flushes, rep_2.flushes);
+    assert_eq!(rep_32.flush_count, 1);
+    assert_eq!(rep_32.distinct_run_count, 2);
+    assert_eq!(rep_32.flushes, rep_2.flushes);
+
+    // Every group size converges to identical final chain state, commitments, and walk digest.
+    assert_eq!(rep_2.final_tip_hash, rep_1.final_tip_hash);
+    assert_eq!(rep_2.final_work, rep_1.final_work);
+    assert_eq!(rep_2.final_state_seal, rep_1.final_state_seal);
+    assert_eq!(rep_2.final_generation, rep_1.final_generation);
+    assert_eq!(rep_2.final_totals, rep_1.final_totals);
+    assert_eq!(rep_2.final_commitments, rep_1.final_commitments);
+    assert_eq!(rep_2.walk.walked_count, rep_1.walk.walked_count);
+    assert_eq!(rep_2.walk.walked_value, rep_1.walk.walked_value);
+    assert_eq!(rep_2.walk.walked_ram_bytes, rep_1.walk.walked_ram_bytes);
+    assert_eq!(rep_2.walk.stream_digest, rep_1.walk.stream_digest);
+    assert_eq!(rep_8.walk.stream_digest, rep_1.walk.stream_digest);
+    assert_eq!(rep_32.walk.stream_digest, rep_1.walk.stream_digest);
+
+    // Source archive remained byte-for-byte read-only across all grouped runs.
+    assert_eq!(before, snapshot_archive_files(src_dir.as_path()));
+}
+
+#[test]
+#[unconfined]
+fn compare_block_stage_grouped_and_coalesced_disk_flush() {
+    // 1. Out-of-bounds group_size fails closed before creating fresh_dir.
+    let h1_src = scratch("diskreplay-grpneg-h1");
+    create_height_one_archive(h1_src.as_path());
+    let unused_0 = scratch("diskreplay-grpneg-out0");
+    let unused_33 = scratch("diskreplay-grpneg-out33");
+    let r1 = ProbeRange::new(1, 1).unwrap();
+    assert_eq!(
+        run_grouped(h1_src.as_path(), unused_0.as_path(), r1, 0),
+        Err(Error::Malformed)
+    );
+    assert!(!fs::exists(unused_0.as_path()).unwrap());
+    assert_eq!(
+        run_grouped(h1_src.as_path(), unused_33.as_path(), r1, 33),
+        Err(Error::Limit)
+    );
+    assert!(!fs::exists(unused_33.as_path()).unwrap());
+
+    // 2. Direct compare_block_stage_grouped over persisted genesis DiskSnapshot + block-1 Group.
+    let gen_src = scratch("diskreplay-grpneg-gen");
+    create_genesis_archive(gen_src.as_path());
+    let arch0 = Archive::read_only(gen_src.as_path()).unwrap();
+    let base0_dir = scratch("diskreplay-grpneg-base0");
+    let _ = coinstore::export_fresh(&arch0, base0_dir.as_path()).unwrap();
+    let snap0 = coinstore::open_matching(&arch0, base0_dir.as_path()).unwrap();
+    let head0 = arch0.head().unwrap();
+    let id0 = SnapshotIdentity::mainnet(head0.tip, 0);
+
+    let arch1 = Archive::read_only(h1_src.as_path()).unwrap();
+    let base1_dir = scratch("diskreplay-grpneg-base1");
+    let _ = coinstore::export_fresh(&arch1, base1_dir.as_path()).unwrap();
+    let snap1 = coinstore::open_matching(&arch1, base1_dir.as_path()).unwrap();
+    let head1 = arch1.head().unwrap();
+    let table1 = arch1.chain().unwrap().coins();
+    let id1 = SnapshotIdentity::mainnet(head1.tip, table1.generation());
+
+    let probe_limits = coinprobes::Limits::default_mainnet();
+    let overlay_limits = OverlayLimits::default_bounds();
+    let first_raw = samples::first_block().unwrap();
+    let first_view = block::decode(first_raw.as_slice()).unwrap();
+    let second_raw = samples::second_block().unwrap();
+    let second_view = block::decode(second_raw.as_slice()).unwrap();
+
+    let table0 = arch0.chain().unwrap().coins();
+    let stage1 = transparent::stage_ledger(table0, &first_view, 1, overlay_limits).unwrap();
+    let mut group1 =
+        DeltaGroup::new(0, UtxoTotals::empty(), DeltaLimits::default_bounds()).unwrap();
+    group1.push(&stage1.delta).unwrap();
+
+    let direct_h2 = compare_block_stage(
+        table1,
+        &snap1,
+        id1,
+        &second_view,
+        2,
+        probe_limits,
+        overlay_limits,
+    )
+    .unwrap();
+    let grouped_h2 = compare_block_stage_grouped(
+        table1,
+        &snap0,
+        id0,
+        &group1,
+        &second_view,
+        2,
+        probe_limits,
+        overlay_limits,
+    )
+    .unwrap();
+    assert_eq!(grouped_h2.parity, direct_h2.parity);
+    assert_eq!(grouped_h2.delta, direct_h2.delta);
+
+    // BIP30 duplicate block 1 is live ONLY inside group1 (not in snap0); Group::view rejects it.
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap0,
+            id0,
+            &group1,
+            &first_view,
+            1,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Invalid)
+    ));
+
+    // Negative height, stale group base, and stale group tip fail closed cleanly.
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap0,
+            id0,
+            &group1,
+            &second_view,
+            0,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap0,
+            id0,
+            &group1,
+            &second_view,
+            3,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap1,
+            id1,
+            &group1,
+            &second_view,
+            2,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Stale)
+    ));
+    let empty_group0 =
+        DeltaGroup::new(0, UtxoTotals::empty(), DeltaLimits::default_bounds()).unwrap();
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap0,
+            id0,
+            &empty_group0,
+            &second_view,
+            2,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Stale)
+    ));
+
+    // 3. Flush a coalesced multi-block Group with create-then-spend cancellation through
+    // DiskRunWriter over a persisted gen-1 base run and verify continuity + checked walk.
+    let flush_dir = make_empty_dir("diskreplay-grp-coalesce-disk");
+    let op_keep = OutPoint::new([0x10u8; 32], 0);
+    let op_spent = OutPoint::new([0x20u8; 32], 0);
+    let op_temp = OutPoint::new([0x30u8; 32], 0);
+    let op_new = OutPoint::new([0x40u8; 32], 0);
+    let c_keep = sample_coin(300, 1, 1, false);
+    let c_spent = sample_coin(500, 2, 1, false);
+    let c_temp = sample_coin(490, 3, 2, false);
+    let c_new = sample_coin(470, 4, 3, false);
+
+    let mut serial_ram = UtxoTable::new();
+    let init_delta = UtxoDelta {
+        base_generation: 0,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_keep,
+                before: None,
+                after: Some(c_keep.clone()),
+            },
+            DeltaEntry {
+                outpoint: op_spent,
+                before: None,
+                after: Some(c_spent.clone()),
+            },
+        ],
+    };
+    serial_ram.apply_delta(&init_delta).unwrap();
+    let gen1_totals = serial_ram.totals();
+
+    let run_limits = RunLimits::default_bounds();
+    let base_paths = RunPaths::for_run(flush_dir.as_path(), BASE_RUN_ID).unwrap();
+    let mut base_writer =
+        DiskRunWriter::create(base_paths.clone(), RunIdentity::mainnet(BASE_RUN_ID, 1), run_limits)
+            .unwrap();
+    let _ = base_writer.push_coin(op_keep, &c_keep).unwrap();
+    let _ = base_writer.push_coin(op_spent, &c_spent).unwrap();
+    let base_receipt = base_writer.finish().unwrap();
+
+    let d_blk2 = UtxoDelta {
+        base_generation: 1,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_spent,
+                before: Some(c_spent),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_temp,
+                before: None,
+                after: Some(c_temp.clone()),
+            },
+        ],
+    };
+    let d_blk3 = UtxoDelta {
+        base_generation: 2,
+        entries: vec![
+            DeltaEntry {
+                outpoint: op_temp,
+                before: Some(c_temp),
+                after: None,
+            },
+            DeltaEntry {
+                outpoint: op_new,
+                before: None,
+                after: Some(c_new),
+            },
+        ],
+    };
+    serial_ram.apply_delta(&d_blk2).unwrap();
+    serial_ram.apply_delta(&d_blk3).unwrap();
+
+    let mut grp = DeltaGroup::new(1, gen1_totals, DeltaLimits::default_bounds()).unwrap();
+    grp.push(&d_blk2).unwrap();
+    grp.push(&d_blk3).unwrap();
+    let summary = summarize_group_delta(&grp).unwrap();
+    assert_eq!(summary.absorbed_entries, 4);
+    assert_eq!(summary.written_entries, 2);
+    assert_eq!(summary.coalesced_entries, 2);
+    assert_eq!(summary.cancelled_entries, 1);
+
+    let delta_paths = RunPaths::for_run(flush_dir.as_path(), FIRST_DELTA_RUN_ID).unwrap();
+    let mut delta_writer = DiskRunWriter::create(
+        delta_paths.clone(),
+        RunIdentity::mainnet(FIRST_DELTA_RUN_ID, 3),
+        run_limits,
+    )
+    .unwrap();
+    for entry in grp.entries().iter() {
+        let _ = delta_writer.push_delta_entry(entry).unwrap();
+    }
+    let delta_receipt = delta_writer.finish().unwrap();
+    assert_eq!(delta_receipt.summary.total_entries, 2);
+    assert_eq!(delta_receipt.summary.total_live, 1);
+    assert_eq!(delta_receipt.summary.total_tombstones, 1);
+
+    let tip3 = [0x5au8; 32];
+    let bad_gap_layers = vec![
+        LayerDescriptor::new(delta_paths.clone(), delta_receipt, tip3, 2),
+        LayerDescriptor::new(base_paths.clone(), base_receipt, tip3, 0),
+    ];
+    assert_eq!(
+        verify_distinct_layer_run_ids(bad_gap_layers.as_slice(), 1),
+        Err(Error::Corrupt)
+    );
+    let bad_dup_layers = vec![
+        LayerDescriptor::new(base_paths.clone(), base_receipt, tip3, 1),
+        LayerDescriptor::new(base_paths.clone(), base_receipt, tip3, 0),
+    ];
+    assert_eq!(
+        verify_distinct_layer_run_ids(bad_dup_layers.as_slice(), 1),
+        Err(Error::Corrupt)
+    );
+    let layers = vec![
+        LayerDescriptor::new(delta_paths, delta_receipt, tip3, 1),
+        LayerDescriptor::new(base_paths, base_receipt, tip3, 0),
+    ];
+    assert_eq!(verify_distinct_layer_run_ids(layers.as_slice(), 1), Ok(2));
+
+    let snap3_id = SnapshotIdentity::mainnet(tip3, 3);
+    let manifest3 = LayerManifest::mainnet(tip3, 3, serial_ram.totals(), layers);
+    let limits3 = layer_limits_for_entries(4).unwrap();
+    let snap3 = DiskSnapshot::open_checked(snap3_id, &manifest3, limits3).unwrap();
+    assert_eq!(snap3.run_count(), 2);
+    assert_eq!(snap3.run_id_at(0), Some(FIRST_DELTA_RUN_ID));
+    assert_eq!(snap3.base_generation_at(0), Some(1));
+    assert_eq!(snap3.run_id_at(1), Some(BASE_RUN_ID));
+    assert_eq!(snap3.base_generation_at(1), Some(0));
+
+    let mut walk3 = snap3.walk_all_checked(&snap3_id).unwrap();
+    let mut ram_iter = serial_ram.entries();
+    let mut live_matched: u64 = 0;
+    for _ in 0..4usize {
+        match (ram_iter.next(), walk3.next_live().unwrap()) {
+            (None, None) => break,
+            (Some((rk, rc)), Some(dl)) => {
+                assert_eq!(dl.outpoint, *rk);
+                assert_eq!(dl.coin, *rc);
+                live_matched = live_matched.checked_add(1).unwrap();
+            }
+            _ => panic!("coalesced disk walk diverged from serial RAM"),
+        }
+    }
+    assert_eq!(live_matched, 2);
+    assert_eq!(walk3.finish_totals().unwrap().live_totals, serial_ram.totals());
+
+    // 4. Corrupting a byte inside page 0 of snap1 fails compare_block_stage_grouped as Corrupt.
+    let group_at_1 =
+        DeltaGroup::new(table1.generation(), table1.totals(), DeltaLimits::default_bounds())
+            .unwrap();
+    let base1_paths = RunPaths::for_run(base1_dir.as_path(), BASE_RUN_ID).unwrap();
+    flip_file_byte(base1_paths.pages_path(), 130);
+    assert!(matches!(
+        compare_block_stage_grouped(
+            table1,
+            &snap1,
+            id1,
+            &group_at_1,
+            &first_view,
+            1,
+            probe_limits,
+            overlay_limits,
+        ),
+        Err(Error::Corrupt)
+    ));
+}

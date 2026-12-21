@@ -1,0 +1,447 @@
+//! Flux BIP 152 compact block payload codecs, SipHash-2-4 short txids, and
+//! bounded stateless reconstruction planning.
+//!
+//! Matches pinned `fluxd-rust` (`d8c2e40`) `crates/primitives/src/compact_block.rs`
+//! and `crates/p2p/src/wire.rs` alongside Flux C++ v9.1.0 `src/blockencodings.h`,
+//! `src/blockencodings.cpp`, and `src/crypto/siphash.cpp`.
+//!
+//! Scope limits:
+//! - Pure in-memory payload codecs, SipHash-2-4 short-ID calculation for public
+//!   block interoperability, and bounded stateless assembly planning only.
+//! - No mempool, relay service, peer/framing integration, mining, or signing.
+//! - Decoding and candidate block assembly never validate PoW, PoN, Merkle roots,
+//!   scripts, shielded proofs, or chain state, never promote candidates to
+//!   validated state, and never emit `outcome::Error::Invalid`.
+//! - Missing transactions, collisions, non-canonical CompactSize encodings, and
+//!   out-of-bounds indexes fail closed.
+#![targets("x86_64-linux")]
+
+use header::Header;
+use outcome::Error;
+use transaction::Transaction;
+
+mod codec;
+mod plan;
+mod siphash;
+
+pub use codec::*;
+pub use plan::*;
+pub use siphash::*;
+
+/// Minimum peer protocol version supporting Flux BIP 152 `sendcmpct` and `cmpctblock`.
+pub const SENDCMPCT_PROTOCOL_VERSION: i32 = params::PROTOCOL_VERSION;
+/// Flux BIP 152 compact block protocol version (version 1; Flux has no SegWit).
+pub const COMPACT_BLOCK_VERSION: u64 = 1;
+/// Maximum tip depth for accepting compact blocks (`MAX_CMPCTBLOCK_DEPTH = 100`).
+pub const MAX_CMPCTBLOCK_DEPTH: u32 = 100;
+/// Flux BIP 152 inventory type (`MSG_CMPCT_BLOCK = 11`; type 4 is `MSG_SPORK` on Flux).
+pub const INV_TYPE_CMPCT_BLOCK: u32 = 11;
+
+/// Width in bits of a BIP 152 short transaction identifier.
+pub const SHORT_TXID_BITS: u32 = 48;
+/// Maximum 48-bit short transaction identifier (`0xffff_ffff_ffff`).
+pub const SHORT_TXID_MASK: u64 = 0x0000_ffff_ffff_ffff;
+/// Flux wire size of one short txid: `u64` LE low 32 bits + `u16` LE high 16 bits.
+pub const SHORT_TXID_WIRE_BYTES: usize = 10;
+/// Exact serialized size of a `sendcmpct` payload (`bool` byte + `u64` LE version).
+pub const SENDCMPCT_PAYLOAD_BYTES: usize = 9;
+
+/// Maximum wire transaction index representable in Flux `uint16_t` index fields.
+pub const MAX_INDEX: usize = 65_535;
+/// Maximum wire item count in `short_txids`, `prefilled_txn`, `getblocktxn`, and `blocktxn`.
+pub const MAX_WIRE_COUNT: usize = 65_535;
+/// Maximum total transactions admitted in compact block reconstruction (`MAX_BLOCK_SIZE / 100`).
+pub const MAX_BLOCK_TX_COUNT: usize = params::MAX_BLOCK_BYTES / 100;
+
+/// Minimum serialized bytes of a valid transaction (v1 header, empty vin/vout, locktime).
+pub const MIN_TX_WIRE_BYTES: usize = 10;
+/// Minimum serialized bytes of one prefilled transaction entry (`1`-byte index + `10`-byte tx).
+pub const MIN_PREFILLED_TX_WIRE_BYTES: usize = 11;
+
+/// Provisional v1 outer transport payload ceiling (2 MiB, matching C++ `MAX_PROTOCOL_MESSAGE_LENGTH`).
+/// Kept separate from the `2,000,000`-byte consensus block limit (`params::MAX_BLOCK_BYTES`).
+pub const MAX_TRANSPORT_PAYLOAD_BYTES: usize = 2_097_152;
+/// Exact worst-case `getblocktxn` payload size: `32 + 3 + 65_535 * 3 = 196_640` bytes.
+pub const MAX_GETBLOCKTXN_PAYLOAD_BYTES: usize = 196_640;
+/// Maximum serialized `cmpctblock` payload bytes under the provisional v1 outer policy.
+pub const MAX_CMPCTBLOCK_PAYLOAD_BYTES: usize = MAX_TRANSPORT_PAYLOAD_BYTES;
+/// Maximum serialized `blocktxn` payload bytes under the provisional v1 outer policy.
+pub const MAX_BLOCKTXN_PAYLOAD_BYTES: usize = MAX_TRANSPORT_PAYLOAD_BYTES;
+
+pub(crate) const SHORT_TXID_LO_MOD: u64 = 0x1_0000_0000;
+pub(crate) const SHORT_TXID_LO_MAX: u64 = 0xffff_ffff;
+pub(crate) const SHORT_TXID_MOD: u64 = 0x0001_0000_0000_0000;
+
+/// Decoded or outbound BIP 152 `sendcmpct` payload (`9` wire bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendCmpct {
+    pub high_bandwidth: bool,
+    pub version: u64,
+}
+
+impl SendCmpct {
+    /// Low-bandwidth version 1 announcement used by read-only archive peers.
+    #[total]
+    pub fn low_bandwidth_v1() -> SendCmpct
+        ensures { (result.high_bandwidth ≡ false) × (result.version ≡ 1) }
+    {
+        SendCmpct {
+            high_bandwidth: false,
+            version: COMPACT_BLOCK_VERSION,
+        }
+    }
+
+    #[total]
+    pub fn is_supported_version(&self) -> bool
+        ensures { result ≡ specs.sendcmpct_version_ok self.now.version }
+    {
+        is_supported_sendcmpct_version(self.version)
+    }
+}
+
+/// 128-bit SipHash-2-4 key pair derived from `SHA256(wire_header || nonce_le)[0..16]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortIdKeys {
+    pub k0: u64,
+    pub k1: u64,
+}
+
+/// Prefilled transaction view inside a decoded `cmpctblock` payload.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct PrefilledTx {
+    /// Differentially encoded offset from the preceding prefilled transaction on the wire.
+    pub diff_index: u16,
+    /// Validated absolute transaction index in `0..block_tx_count`.
+    pub abs_index: u16,
+    /// Borrowed transaction view whose offsets refer to the parent `CompactBlock` slice.
+    pub tx: Transaction,
+}
+
+/// Borrowed raw prefilled transaction input for `encode_cmpctblock_parts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefilledBytes<'a> {
+    pub diff_index: u16,
+    pub raw_tx: &'a [u8],
+}
+
+/// Borrowed read-only view of a Flux `cmpctblock` (`CBlockHeaderAndShortTxIDs`) payload.
+///
+/// Holds a full PoW or PoN `header::Header` and offset-based `transaction::Transaction`
+/// views into `raw`. Decoding never establishes consensus validity.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct CompactBlock<'a> {
+    pub(crate) raw: &'a [u8],
+    pub header: Header,
+    pub nonce: u64,
+    pub short_txids: Vec<u64>,
+    pub prefilled_txn: Vec<PrefilledTx>,
+}
+
+impl<'a> CompactBlock<'a> {
+    #[total]
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    #[total]
+    pub fn header_bytes(&self) -> Option<&'a [u8]> {
+        self.header.raw_bytes(self.raw)
+    }
+
+    #[total]
+    pub fn prefilled_tx_bytes(&self, index: usize) -> Option<&'a [u8]> {
+        let pre = self.prefilled_txn.as_slice().get(index)?;
+        if pre.tx.start > pre.tx.end || pre.tx.end > self.raw.len() {
+            return None;
+        }
+        self.raw.get(pre.tx.start..pre.tx.end)
+    }
+
+    #[total]
+    pub fn block_tx_count(&self) -> usize {
+        self.short_txids
+            .len()
+            .saturating_add(self.prefilled_txn.len())
+    }
+
+    #[total]
+    pub fn short_id_keys(&self) -> Result<ShortIdKeys, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compact_error err ≡ true
+            ]
+        }
+    {
+        let Some(header_raw) = self.header_bytes() else {
+            return Err(Error::Malformed);
+        };
+        Ok(short_txid_keys(header_raw, self.nonce))
+    }
+
+    #[total]
+    pub fn short_id(&self, txid: &[u8; 32]) -> Result<u64, Error>
+        ensures {
+            elim result [
+              | Ok sid ↦ sid ≤ 281474976710655
+              | Err err ↦ specs.is_compact_error err ≡ true
+            ]
+        }
+    {
+        let keys = self.short_id_keys()?;
+        Ok(short_txid(keys, txid))
+    }
+
+    #[total]
+    pub fn plan(&self) -> Result<CompactPlan, Error> {
+        plan_compact_block(self)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        encode_cmpctblock(self, out)
+    }
+}
+
+/// Flux `getblocktxn` (`BlockTransactionsRequest`) carrying absolute `u16` tx indexes.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockTransactionsRequest {
+    pub block_hash: [u8; 32],
+    pub indexes: Vec<u16>,
+}
+
+/// Borrowed read-only view of a Flux `blocktxn` (`BlockTransactions`) response payload.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockTransactions<'a> {
+    pub(crate) raw: &'a [u8],
+    pub block_hash: [u8; 32],
+    pub txn: Vec<Transaction>,
+}
+
+impl<'a> BlockTransactions<'a> {
+    #[total]
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.txn }
+    {
+        self.txn.len()
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.txn.is_empty()
+    }
+
+    #[total]
+    pub fn tx_bytes(&self, index: usize) -> Option<&'a [u8]> {
+        let tx = self.txn.as_slice().get(index)?;
+        if tx.start > tx.end || tx.end > self.raw.len() {
+            return None;
+        }
+        self.raw.get(tx.start..tx.end)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        encode_blocktxn(self, out)
+    }
+}
+
+/// Resolved non-prefilled block slot bound to its 48-bit short transaction identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortSlot {
+    pub abs_index: u16,
+    pub short_id: u64,
+}
+
+/// Stateless compact block slot-resolution status (no mempool lookups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutStatus {
+    /// Every transaction slot was prefilled; no `getblocktxn` fetch is required.
+    Complete,
+    /// Non-prefilled slots remain missing and must be fetched via `getblocktxn`.
+    MissingTransactions,
+    /// Duplicate short txids detected; caller must fall back to full block download.
+    CollisionFallback,
+}
+
+/// Bounded stateless reconstruction plan derived from a decoded `CompactBlock`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct CompactPlan {
+    pub block_hash: [u8; 32],
+    pub total_tx_count: usize,
+    pub missing_indexes: Vec<u16>,
+    pub short_slots: Vec<ShortSlot>,
+    pub status: LayoutStatus,
+}
+
+impl CompactPlan {
+    /// Builds a `getblocktxn` request when missing transactions are needed.
+    /// Returns `Ok(None)` when complete or when a short-ID collision requires fallback.
+    #[total]
+    pub fn missing_request(&self) -> Result<Option<BlockTransactionsRequest>, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compact_error err ≡ true
+            ]
+        }
+    {
+        match self.status {
+            LayoutStatus::MissingTransactions => {
+                if self.missing_indexes.is_empty() {
+                    return Ok(None);
+                }
+                let mut indexes: Vec<u16> = Vec::new();
+                match indexes.try_reserve_exact(self.missing_indexes.len()) {
+                    Ok(()) => {}
+                    Err(_) => return Err(Error::Temporary),
+                }
+                match indexes.try_extend_from_copies(self.missing_indexes.as_slice()) {
+                    Ok(()) => {}
+                    Err(_) => return Err(Error::Temporary),
+                }
+                Ok(Some(BlockTransactionsRequest {
+                    block_hash: self.block_hash,
+                    indexes,
+                }))
+            }
+            LayoutStatus::Complete | LayoutStatus::CollisionFallback => Ok(None),
+        }
+    }
+}
+
+// ---- Core proved compact block protocol rules
+
+/// Returns true when a peer protocol version negotiates BIP 152 `sendcmpct` (`>= 170_021`).
+#[total]
+pub fn sendcmpct_negotiated(peer_protocol_version: i32) -> bool
+    ensures { result ≡ specs.sendcmpct_enabled peer_protocol_version }
+{
+    peer_protocol_version >= SENDCMPCT_PROTOCOL_VERSION
+}
+
+/// Returns true iff `version` is Flux's supported BIP 152 version (`1`).
+#[total]
+pub fn is_supported_sendcmpct_version(version: u64) -> bool
+    ensures { result ≡ specs.sendcmpct_version_ok version }
+{
+    version == COMPACT_BLOCK_VERSION
+}
+
+/// Fails closed with `Error::Unsupported` unless `msg.version == 1`.
+#[total]
+pub fn check_sendcmpct_supported(msg: SendCmpct) -> Result<(), Error>
+    ensures { result ≡ specs.check_sendcmpct_version msg.version }
+{
+    if is_supported_sendcmpct_version(msg.version) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Returns true when `sid` fits within the 48-bit BIP 152 short txid domain.
+#[total]
+pub fn is_valid_short_id(sid: u64) -> bool
+    ensures { result ≡ specs.short_id_valid sid }
+{
+    sid <= SHORT_TXID_MASK
+}
+
+/// Combines Flux wire `(u64 lsb, u16 msb)` into a canonical 48-bit short txid.
+/// Rejects non-zero upper 32 bits in `lsb` with `Error::Malformed`.
+#[total]
+pub fn pack_short_id(lsb: u64, msb: u16) -> Result<u64, Error>
+    ensures {
+        elim result [
+          | Ok sid ↦ (sid ≡ specs.pack_short_id lsb msb) × (sid ≤ 281474976710655)
+          | Err err ↦ (specs.is_compact_error err ≡ true) × (4294967295 < lsb)
+        ]
+    }
+{
+    if lsb > SHORT_TXID_LO_MAX {
+        return Err(Error::Malformed);
+    }
+    Ok((msb as u64) * SHORT_TXID_LO_MOD + lsb)
+}
+
+/// Splits a canonical 48-bit short txid into Flux wire `(u64 lsb, u16 msb)`.
+/// Rejects values above `SHORT_TXID_MASK` with `Error::Malformed`.
+#[total]
+pub fn unpack_short_id(sid: u64) -> Result<(u64, u16), Error>
+    ensures {
+        elim result [
+          | Ok parts ↦
+              (parts.0 ≡ specs.short_id_lsb sid)
+              × (parts.1 ≡ specs.short_id_msb sid)
+              × (parts.0 ≤ 4294967295)
+          | Err err ↦ (specs.is_compact_error err ≡ true) × (281474976710655 < sid)
+        ]
+    }
+{
+    if sid > SHORT_TXID_MASK {
+        return Err(Error::Malformed);
+    }
+    let lsb = sid % SHORT_TXID_LO_MOD;
+    let msb = (sid / SHORT_TXID_LO_MOD) as u16;
+    Ok((lsb, msb))
+}
+
+/// Returns true when `total` is within Flux's compact block transaction bounds (`1..=20_000`).
+#[total]
+pub fn is_valid_block_tx_count(total: usize) -> bool
+    ensures { result ≡ specs.block_tx_count_ok total }
+{
+    total > 0 && total <= MAX_BLOCK_TX_COUNT
+}
+
+/// Reliable pre-allocation bound checking `count` items of `item_bytes` fit in `remaining`.
+#[total]
+pub fn fits_items(count: usize, item_bytes: usize, remaining: usize) -> bool
+    requires { 0 < item_bytes }
+    ensures { result ≡ specs.fits_items count item_bytes remaining }
+{
+    count <= remaining / item_bytes
+}
+
+/// Resolves one differentially encoded prefilled transaction index into its bounded
+/// absolute slot in `0..total_count`, enforcing `slot <= 65_535` and `slot <= short_count + prefilled_pos`.
+#[total]
+pub fn next_prefilled_index(
+    next_min: usize,
+    diff_index: u16,
+    short_count: usize,
+    prefilled_pos: usize,
+    total_count: usize,
+) -> Option<u16>
+    ensures {
+        result ≡ specs.prefilled_step next_min diff_index short_count prefilled_pos total_count
+    }
+{
+    let Some(slot) = next_min.checked_add(diff_index as usize) else {
+        return None;
+    };
+    let limit = short_count.saturating_add(prefilled_pos);
+    if slot > MAX_INDEX || slot > limit || slot >= total_count {
+        return None;
+    }
+    Some(slot as u16)
+}
+
+/// Computes the wire differential index from `next_min` to an ascending `abs_index`.
+#[total]
+pub fn differential_index(next_min: usize, abs_index: u16) -> Option<u16>
+    ensures { result ≡ specs.diff_index next_min abs_index }
+{
+    let target = abs_index as usize;
+    if target < next_min {
+        return None;
+    }
+    Some((target - next_min) as u16)
+}
+
+#[cfg(test)]
+mod tests;

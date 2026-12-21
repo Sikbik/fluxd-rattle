@@ -1,0 +1,462 @@
+//! Serial and `std::thread::join` parallel probing engine for one block.
+//!
+//! Enforces same-block duplicate txid rejection, pre-block BIP30 via
+//! `next_outpoint_for_txid(id, 0)`, deduplicated non-same-block spend probing,
+//! explicit extra-script-byte capping with checked direct-read fallback,
+//! deterministic error priority, and immutable generation fencing.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use block::Block;
+use outcome::Error;
+use utxo::{Coin, OutPoint, UtxoTable, UtxoView};
+
+use crate::rules::{
+    BIP30_PARALLEL_THRESHOLD, Limits, MAX_SPLIT_DEPTH, SPEND_PARALLEL_THRESHOLD, Stats,
+    can_split, combine_ordered, generation_matches, prioritize_phases, remaining_budget,
+    script_fits, should_join_both, split_budget,
+};
+
+const CHILD_SPLIT_DEPTH: u8 = 1;
+
+#[derive(Drop)]
+pub(crate) enum CoinProbe {
+    /// Pre-block coin existed, passed monetary range, and fit in the remaining
+    /// extra script byte budget.
+    Cached(Coin),
+    /// Pre-block coin existed and passed monetary range, but exceeded the extra
+    /// script byte cap or allocation budget; caller falls back to direct reads.
+    Fallback,
+    /// Pre-block coin did not exist (never stored as a negative cache entry).
+    Missing,
+}
+
+pub(crate) trait ProbeSource: UtxoView + Sync {
+    fn probe_coin(
+        &self,
+        outpoint: &OutPoint,
+        remaining_script_bytes: usize,
+    ) -> Result<CoinProbe, Error>;
+}
+
+#[total]
+pub(crate) fn clone_coin(coin: &Coin) -> Result<Coin, Error> {
+    let mut script = Vec::new();
+    if script
+        .try_extend_from_copies(coin.script_pubkey.as_slice())
+        .is_err()
+    {
+        return Err(Error::Temporary);
+    }
+    Ok(Coin::new(coin.value, script, coin.height, coin.coinbase))
+}
+
+impl ProbeSource for UtxoTable {
+    fn probe_coin(
+        &self,
+        outpoint: &OutPoint,
+        remaining_script_bytes: usize,
+    ) -> Result<CoinProbe, Error> {
+        let Some(coin) = self.get(outpoint) else {
+            return Ok(CoinProbe::Missing);
+        };
+        if !utxo::money_range(coin.value) {
+            return Err(Error::Corrupt);
+        }
+        let script_len = coin.script_pubkey.len();
+        if script_len > remaining_script_bytes {
+            return Ok(CoinProbe::Fallback);
+        }
+        match clone_coin(coin) {
+            Ok(cloned) => Ok(CoinProbe::Cached(cloned)),
+            Err(_) => Ok(CoinProbe::Fallback),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Plan {
+    txids: Vec<[u8; 32]>,
+    spend_keys: Vec<OutPoint>,
+    same_block_inputs: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bip30Outcome {
+    result: Result<(), Error>,
+    spawned: usize,
+}
+
+#[derive(Drop)]
+struct SpendShard {
+    entries: Vec<(OutPoint, Coin)>,
+    cached_script_bytes: usize,
+    fallback_spends: usize,
+    missing_spends: usize,
+    spawned: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct PreparedState {
+    pub(crate) generation: u64,
+    pub(crate) spends: BTreeMap<OutPoint, Coin>,
+    pub(crate) stats: Stats,
+}
+
+fn build_plan(block: &Block<'_>) -> Result<Plan, Error> {
+    let txs = block.transactions();
+    let Some((_, rest_txs)) = txs.split_first() else {
+        return Err(Error::Invalid);
+    };
+
+    let mut seen_txids: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut txids: Vec<[u8; 32]> = Vec::new();
+    if txids.try_reserve_exact(txs.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for tx in txs.iter() {
+        let is_new = seen_txids.try_put(tx.id).map_err(|_| Error::Temporary)?;
+        if !is_new {
+            return Err(Error::Invalid);
+        }
+        if txids.try_push(tx.id).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    let mut seen_spends: BTreeSet<OutPoint> = BTreeSet::new();
+    let mut spend_keys: Vec<OutPoint> = Vec::new();
+    let mut same_block_inputs: usize = 0;
+    for tx in rest_txs.iter() {
+        if tx.coinbase {
+            continue;
+        }
+        for input in tx.inputs.as_slice() {
+            if seen_txids.contains(&input.prevout.hash) {
+                same_block_inputs = same_block_inputs.checked_add(1).ok_or(Error::Limit)?;
+                continue;
+            }
+            let point = OutPoint::new(input.prevout.hash, input.prevout.index);
+            let is_new = seen_spends.try_put(point).map_err(|_| Error::Temporary)?;
+            if is_new && spend_keys.try_push(point).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+
+    Ok(Plan {
+        txids,
+        spend_keys,
+        same_block_inputs,
+    })
+}
+
+fn check_one_bip30<V: ProbeSource>(base: &V, txid: &[u8; 32]) -> Result<(), Error> {
+    match base.next_outpoint_for_txid(txid, 0)? {
+        Some(found) => {
+            if found.txid != *txid {
+                return Err(Error::Corrupt);
+            }
+            Err(Error::Invalid)
+        }
+        None => Ok(()),
+    }
+}
+
+fn check_bip30_serial<V: ProbeSource>(base: &V, txids: &[[u8; 32]]) -> Result<(), Error> {
+    for txid in txids.iter() {
+        check_one_bip30(base, txid)?;
+    }
+    Ok(())
+}
+
+fn check_bip30_range<V: ProbeSource>(
+    base: &V,
+    txids: &[[u8; 32]],
+    depth: u8,
+) -> Bip30Outcome {
+    if !can_split(txids.len(), BIP30_PARALLEL_THRESHOLD, depth) {
+        return Bip30Outcome {
+            result: check_bip30_serial(base, txids),
+            spawned: 0,
+        };
+    }
+    let Some(next_depth) = depth.checked_sub(1) else {
+        return Bip30Outcome {
+            result: check_bip30_serial(base, txids),
+            spawned: 0,
+        };
+    };
+    let mid = txids.len() / 2;
+    let Some((left, right)) = txids.split_at_checked(mid) else {
+        return Bip30Outcome {
+            result: check_bip30_serial(base, txids),
+            spawned: 0,
+        };
+    };
+    let (left_out, right_out) = std::thread::join(
+        || check_bip30_range(base, left, next_depth),
+        || check_bip30_range(base, right, next_depth),
+    );
+    let spawned = 1usize
+        .saturating_add(left_out.spawned)
+        .saturating_add(right_out.spawned);
+    Bip30Outcome {
+        result: combine_ordered(left_out.result, right_out.result),
+        spawned,
+    }
+}
+
+fn probe_spends_serial<V: ProbeSource>(
+    base: &V,
+    keys: &[OutPoint],
+    budget: usize,
+) -> Result<SpendShard, Error> {
+    let mut entries: Vec<(OutPoint, Coin)> = Vec::new();
+    let mut used_script_bytes: usize = 0;
+    let mut fallback_spends: usize = 0;
+    let mut missing_spends: usize = 0;
+
+    for point in keys.iter() {
+        let remaining = remaining_budget(budget, used_script_bytes);
+        match base.probe_coin(point, remaining)? {
+            CoinProbe::Cached(coin) => {
+                let script_len = coin.script_pubkey.len();
+                if script_fits(used_script_bytes, script_len, budget) {
+                    if entries.try_push((*point, coin)).is_ok() {
+                        used_script_bytes = used_script_bytes.saturating_add(script_len);
+                    } else {
+                        fallback_spends = fallback_spends.saturating_add(1);
+                    }
+                } else {
+                    fallback_spends = fallback_spends.saturating_add(1);
+                }
+            }
+            CoinProbe::Fallback => {
+                fallback_spends = fallback_spends.saturating_add(1);
+            }
+            CoinProbe::Missing => {
+                missing_spends = missing_spends.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(SpendShard {
+        entries,
+        cached_script_bytes: used_script_bytes,
+        fallback_spends,
+        missing_spends,
+        spawned: 0,
+    })
+}
+
+fn merge_spend_shards(
+    left: Result<SpendShard, Error>,
+    right: Result<SpendShard, Error>,
+) -> Result<SpendShard, Error> {
+    let SpendShard {
+        entries: mut left_entries,
+        cached_script_bytes: mut cached_script_bytes,
+        fallback_spends: left_fallback,
+        missing_spends: left_missing,
+        spawned: left_spawned,
+    } = left?;
+    let SpendShard {
+        entries: right_entries,
+        cached_script_bytes: _,
+        fallback_spends: right_fallback,
+        missing_spends: right_missing,
+        spawned: right_spawned,
+    } = right?;
+    let mut fallback_spends = left_fallback.saturating_add(right_fallback);
+    for (point, coin) in right_entries {
+        let script_len = coin.script_pubkey.len();
+        if left_entries.try_push((point, coin)).is_ok() {
+            cached_script_bytes = cached_script_bytes.saturating_add(script_len);
+        } else {
+            fallback_spends = fallback_spends.saturating_add(1);
+        }
+    }
+    Ok(SpendShard {
+        entries: left_entries,
+        cached_script_bytes,
+        fallback_spends,
+        missing_spends: left_missing.saturating_add(right_missing),
+        spawned: 1usize
+            .saturating_add(left_spawned)
+            .saturating_add(right_spawned),
+    })
+}
+
+fn probe_spends_range<V: ProbeSource>(
+    base: &V,
+    keys: &[OutPoint],
+    budget: usize,
+    depth: u8,
+) -> Result<SpendShard, Error> {
+    if !can_split(keys.len(), SPEND_PARALLEL_THRESHOLD, depth) {
+        return probe_spends_serial(base, keys, budget);
+    }
+    let Some(next_depth) = depth.checked_sub(1) else {
+        return probe_spends_serial(base, keys, budget);
+    };
+    let mid = keys.len() / 2;
+    let Some((left_keys, right_keys)) = keys.split_at_checked(mid) else {
+        return probe_spends_serial(base, keys, budget);
+    };
+    let (left_budget, right_budget) = split_budget(budget);
+    let (left_res, right_res) = std::thread::join(
+        || probe_spends_range(base, left_keys, left_budget, next_depth),
+        || probe_spends_range(base, right_keys, right_budget, next_depth),
+    );
+    merge_spend_shards(left_res, right_res)
+}
+
+fn collect_spends_map(
+    entries: Vec<(OutPoint, Coin)>,
+    initial_fallback: usize,
+) -> (BTreeMap<OutPoint, Coin>, usize, usize) {
+    let mut map: BTreeMap<OutPoint, Coin> = BTreeMap::new();
+    let mut cached_script_bytes: usize = 0;
+    let mut fallback_spends = initial_fallback;
+    for (point, coin) in entries {
+        let script_len = coin.script_pubkey.len();
+        match map.try_put(point, coin) {
+            Ok(None) => {
+                cached_script_bytes = cached_script_bytes.saturating_add(script_len);
+            }
+            Ok(Some(replaced)) => {
+                cached_script_bytes = cached_script_bytes
+                    .saturating_sub(replaced.script_pubkey.len())
+                    .saturating_add(script_len);
+            }
+            Err(_) => {
+                fallback_spends = fallback_spends.saturating_add(1);
+            }
+        }
+    }
+    (map, cached_script_bytes, fallback_spends)
+}
+
+pub(crate) fn run_engine<V: ProbeSource>(
+    base: &V,
+    block: &Block<'_>,
+    limits: Limits,
+    allow_parallel: bool,
+) -> Result<PreparedState, Error> {
+    let plan = build_plan(block)?;
+    let generation = base.generation();
+    let bip30_count = plan.txids.len();
+    let spend_count = plan.spend_keys.len();
+
+    let (bip30_res, spend_res, spawned) = if allow_parallel
+        && should_join_both(bip30_count, spend_count)
+    {
+        let txids_slice = plan.txids.as_slice();
+        let spends_slice = plan.spend_keys.as_slice();
+        let (bip30_out, spend_out) = std::thread::join(
+            || check_bip30_range(base, txids_slice, CHILD_SPLIT_DEPTH),
+            || probe_spends_range(base, spends_slice, limits.max_script_bytes, CHILD_SPLIT_DEPTH),
+        );
+        let spend_spawned = match &spend_out {
+            Ok(shard) => shard.spawned,
+            Err(_) => 0,
+        };
+        let total_spawned = 1usize
+            .saturating_add(bip30_out.spawned)
+            .saturating_add(spend_spawned);
+        (bip30_out.result, spend_out, total_spawned)
+    } else {
+        let depth = if allow_parallel { MAX_SPLIT_DEPTH } else { 0 };
+        let bip30_out = check_bip30_range(base, plan.txids.as_slice(), depth);
+        let after_bip30_same = generation_matches(generation, base.generation());
+        prioritize_phases(after_bip30_same, bip30_out.result, Ok(()))?;
+
+        let spend_out = probe_spends_range(
+            base,
+            plan.spend_keys.as_slice(),
+            limits.max_script_bytes,
+            depth,
+        );
+        let spend_spawned = match &spend_out {
+            Ok(shard) => shard.spawned,
+            Err(_) => 0,
+        };
+        let total_spawned = bip30_out.spawned.saturating_add(spend_spawned);
+        (Ok(()), spend_out, total_spawned)
+    };
+
+    let still_same = generation_matches(generation, base.generation());
+    let spend_status = match &spend_res {
+        Ok(_) => Ok(()),
+        Err(err) => Err(*err),
+    };
+    prioritize_phases(still_same, bip30_res, spend_status)?;
+
+    let SpendShard {
+        entries,
+        cached_script_bytes: _,
+        fallback_spends: initial_fallback,
+        missing_spends,
+        spawned: _,
+    } = spend_res?;
+    let (spends, cached_script_bytes, fallback_spends) =
+        collect_spends_map(entries, initial_fallback);
+    let cached_spends = spends.len();
+
+    Ok(PreparedState {
+        generation,
+        spends,
+        stats: Stats {
+            bip30_probes: bip30_count,
+            spend_probes: spend_count,
+            cached_spends,
+            fallback_spends,
+            missing_spends,
+            same_block_inputs: plan.same_block_inputs,
+            cached_script_bytes,
+            spawned_threads: spawned,
+        },
+    })
+}
+
+/// Checked read through positive pre-block probes with direct fallback on misses
+/// and strict generation fencing (never serves a stale positive or negative read).
+#[total]
+pub(crate) fn lookup_coin<V: UtxoView>(
+    base: &V,
+    pinned_generation: u64,
+    spends: &BTreeMap<OutPoint, Coin>,
+    outpoint: &OutPoint,
+) -> Result<Option<Coin>, Error> {
+    if !generation_matches(pinned_generation, base.generation()) {
+        return Err(Error::Stale);
+    }
+    if let Some(coin) = spends.get(outpoint) {
+        if !utxo::money_range(coin.value) {
+            return Err(Error::Corrupt);
+        }
+        return Ok(Some(clone_coin(coin)?));
+    }
+    let direct = base.get_coin(outpoint)?;
+    if let Some(coin) = direct.as_ref() {
+        if !utxo::money_range(coin.value) {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(direct)
+}
+
+/// Checked pre-block BIP30 outpoint scan bound to the pinned generation.
+#[total]
+pub(crate) fn lookup_next_outpoint<V: UtxoView>(
+    base: &V,
+    pinned_generation: u64,
+    txid: &[u8; 32],
+    start_index: u32,
+) -> Result<Option<OutPoint>, Error> {
+    if !generation_matches(pinned_generation, base.generation()) {
+        return Err(Error::Stale);
+    }
+    base.next_outpoint_for_txid(txid, start_index)
+}

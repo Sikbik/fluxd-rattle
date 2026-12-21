@@ -1,0 +1,4475 @@
+//! Bounded block download planning and reservation bookkeeping.
+//!
+//! Tracks exact block identity `(generation, height, hash)`, per-peer and
+//! global byte/block reservations, missing-parent frontier priority, gap byte
+//! reservation, deadlines, `notfound` exclusions, reassignments, stale
+//! deliveries, adaptive multi-peer chunk sizing, work stealing, progress-aware
+//! speculative tail hedges, quiet-tip pacing, and writer backpressure.
+//! Aggregate in-flight budgets are independent of single-message P2P transport
+//! frame caps (such as 2 MiB or 4 MiB) while every individual block remains
+//! bounded by `params::MAX_BLOCK_BYTES`.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use outcome::Error;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type PeerId = u64;
+pub type BlockHash = [u8; 32];
+pub type Generation = u64;
+pub type Ticks = u64;
+
+/// Reference 2 MiB budget value (matches C++ fluxd MAX_PROTOCOL_MESSAGE_LENGTH).
+/// Exposed for sizing experiments only; aggregate in-flight budgets are independent
+/// of transport frame caps.
+pub const TWO_MIB: usize = 2_097_152;
+
+/// Reference 4 MiB budget value (matches fluxd-rust MAX_PAYLOAD_SIZE).
+/// Exposed for sizing experiments only; aggregate in-flight budgets are independent
+/// of transport frame caps.
+pub const FOUR_MIB: usize = 4_194_304;
+
+/// Default height window ahead of the next block to connect (C++ BLOCK_DOWNLOAD_WINDOW).
+pub const DEFAULT_WINDOW_SPAN: u32 = 8_192;
+
+/// Default per-peer in-flight block cap (C++ MAX_BLOCKS_IN_TRANSIT_PER_PEER).
+pub const DEFAULT_MAX_IN_FLIGHT_PER_PEER_BLOCKS: usize = 128;
+
+/// Maximum per-block `notfound` peer exclusions retained in one generation.
+pub const MAX_EXCLUDED_PEERS_PER_BLOCK: usize = 16;
+
+/// Minimum chunk size for multi-peer adaptive work stealing (matches fluxd-rust MIN_ADAPTIVE_CHUNK).
+pub const MIN_ADAPTIVE_CHUNK: usize = 16;
+
+/// Default concurrent request batches pipelined per peer (matches fluxd-rust DEFAULT_INFLIGHT_PER_PEER).
+pub const DEFAULT_INFLIGHT_CHUNKS_PER_PEER: usize = 2;
+
+/// Default upper bound on total concurrent speculative tail hedges across the scheduler.
+pub const DEFAULT_MAX_CONCURRENT_HEDGES: usize = 32;
+
+/// Throughput floor in bytes/s below which a lagging peer may be classified as chronically slow
+/// (matches fluxd-rust SLOW_PEER_MIN_BPS = 128 KiB/s).
+pub const SLOW_PEER_MIN_BPS: u64 = 131_072;
+
+/// Default idle polling interval in ticks for quiet-tip cache release (matches fluxd-rust IDLE_SLEEP_SECS).
+pub const DEFAULT_IDLE_SLEEP_TICKS: u64 = 2;
+
+/// Default IBD durability batch byte budget (32 MiB, matches fluxd-rust DEFAULT_IBD_BATCH_MB).
+pub const DEFAULT_IBD_BATCH_BYTES: usize = 33_554_432;
+
+/// Minimum ordered block batch size for bulk IBD batching (matches fluxd-rust IBD_BATCH_MIN_BLOCKS).
+pub const IBD_BATCH_MIN_BLOCKS: usize = 8;
+
+/// Bounded scheduler configuration.
+///
+/// Byte budgets are local memory and concurrency controls, independent of
+/// single-message transport frame limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Global cap on `in_flight_bytes + buffered_bytes`.
+    pub max_total_bytes: usize,
+    /// Bytes reserved inside `max_buffered_bytes` (and `max_total_bytes`) for the
+    /// earliest missing parent so out-of-order arrivals cannot deadlock the frontier.
+    pub gap_reserve_bytes: usize,
+    /// Global cap on downloaded bodies buffered while waiting for ordered connection.
+    pub max_buffered_bytes: usize,
+    /// Global cap on buffered block count awaiting ordered connection.
+    pub max_buffered_blocks: usize,
+    /// Global cap on concurrently in-flight block requests across all peers.
+    pub max_global_in_flight_blocks: usize,
+    /// Per-peer cap on concurrently in-flight block requests.
+    pub max_in_flight_per_peer_blocks: usize,
+    /// Initial dynamic block window per peer (`1..=max_in_flight_per_peer_blocks`).
+    pub initial_peer_window_blocks: usize,
+    /// Per-peer cap on concurrently in-flight reserved bytes.
+    pub max_in_flight_per_peer_bytes: usize,
+    /// Maximum height distance ahead of `next_connect_height` eligible for download.
+    pub max_window_span: u32,
+    /// Writer backlog block count at or above which new assignments pause.
+    pub max_writer_backlog_blocks: usize,
+    /// Writer backlog byte count at or above which new assignments pause.
+    pub max_writer_backlog_bytes: usize,
+    /// Timeout duration in caller-supplied ticks before an assignment expires.
+    pub request_timeout_ticks: u64,
+    /// Delivery RTT above which a peer's dynamic window shrinks instead of growing.
+    pub slow_delivery_ticks: u64,
+    /// Cooldown ticks during which a peer that timed out on a block yields to others.
+    pub reassign_cooldown_ticks: u64,
+    /// Maximum tracked block entries across pending, in-flight, and buffered states.
+    pub max_tracked_blocks: usize,
+    /// Maximum registered peers.
+    pub max_peers: usize,
+}
+
+/// Separate policy controlling speculative tail hedges and multi-peer adaptive chunking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HedgePolicy {
+    /// Minimum ticks without progress by a primary peer before another peer may hedge its block.
+    pub hedge_delay_ticks: u64,
+    /// Separate global cap on concurrently active speculative hedges (`0..=max_global_in_flight_blocks / 2`).
+    pub max_concurrent_hedges: usize,
+    /// Pipelined request batches per peer used by `adaptive_chunk_size` (`>= 1`).
+    pub inflight_chunks_per_peer: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockState {
+    Pending,
+    InFlight,
+    Buffered,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assignment {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub reserved_bytes: usize,
+    pub assigned_at: u64,
+    pub deadline: u64,
+    pub attempt: u32,
+    pub is_frontier: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpiredAssignment {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub reserved_bytes: usize,
+    pub attempt: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryOutcome {
+    pub generation: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub buffered_bytes: usize,
+    pub rtt_ticks: u64,
+    pub ready_to_connect: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyBlock {
+    pub generation: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub buffered_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerSnapshot {
+    pub id: u64,
+    pub best_height: u32,
+    pub window_blocks: usize,
+    pub in_flight_blocks: usize,
+    pub in_flight_bytes: usize,
+    pub useful_bytes: usize,
+    pub delivered_blocks: u64,
+    pub timeouts: u32,
+    pub notfound_count: u32,
+    pub last_rtt_ticks: u64,
+    pub ewma_rtt_ticks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSnapshot {
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub state: BlockState,
+    pub estimated_bytes: usize,
+    pub reserved_bytes: usize,
+    pub buffered_bytes: usize,
+    pub assigned_peer: Option<u64>,
+    pub assigned_at: u64,
+    pub deadline: u64,
+    pub attempt: u32,
+    pub reassignments: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HedgeSnapshot {
+    pub peer: u64,
+    pub assigned_at: u64,
+    pub deadline: u64,
+    pub reserved_bytes: usize,
+    pub attempt: u32,
+}
+
+/// Snapshot of active scheduler reservations and frontier cursor.
+///
+/// `next_connect_height` tracks only the scheduling frontier (advanced by
+/// `mark_connected`, `mark_connected_batch`, and `release_staged_batch`) and never
+/// grants chain or committed authority. Staged scratch-spool progress is exposed
+/// independently via `Scheduler::staged_blocks` and `Scheduler::staged_bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerStats {
+    pub generation: u64,
+    pub next_connect_height: u32,
+    pub tracked_blocks: usize,
+    pub pending_blocks: usize,
+    pub in_flight_blocks: usize,
+    pub in_flight_bytes: usize,
+    pub buffered_blocks: usize,
+    pub buffered_bytes: usize,
+    pub total_reserved_bytes: usize,
+    pub writer_backlog_blocks: usize,
+    pub writer_backlog_bytes: usize,
+    pub writer_saturated: bool,
+    pub peer_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HedgeStats {
+    pub active_hedges: usize,
+    pub max_concurrent_hedges: usize,
+    pub hedges_scheduled: u64,
+    pub hedges_cancelled: u64,
+    pub hedges_won: u64,
+    pub hedges_promoted: u64,
+}
+
+/// Flush progression state for deterministic quiet-tip trimming (matches `fluxd-rust` `sync_pacing.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleFlushState {
+    Rotated(usize),
+    Deferred,
+    Idle,
+}
+
+/// Tracks whether the applied chain tip has remained unchanged and idle long enough
+/// to trim transient IBD caches (matches `fluxd-rust` `sync_pacing::QuietTip`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuietTip {
+    observed_height: Option<u32>,
+    observed_at: u64,
+    awaiting_flush: bool,
+}
+
+impl QuietTip {
+    pub fn new() -> QuietTip {
+        QuietTip {
+            observed_height: None,
+            observed_at: 0,
+            awaiting_flush: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.observed_height = None;
+        self.observed_at = 0;
+        self.awaiting_flush = false;
+    }
+
+    /// Requests a single trim after a sequence of flush rotations finishes.
+    pub fn trim_after_flush(&mut self, progress: IdleFlushState) -> bool {
+        match progress {
+            IdleFlushState::Rotated(_) => {
+                self.awaiting_flush = true;
+                false
+            }
+            IdleFlushState::Deferred => false,
+            IdleFlushState::Idle => {
+                let should_trim = self.awaiting_flush;
+                self.awaiting_flush = false;
+                should_trim
+            }
+        }
+    }
+
+    /// True only after the same applied height has stayed non-busy for at least
+    /// `2 * idle_interval_ticks`.
+    pub fn ready(
+        &mut self,
+        height: u32,
+        busy: bool,
+        now: u64,
+        idle_interval_ticks: u64,
+    ) -> bool {
+        if busy {
+            self.observed_height = None;
+            self.observed_at = 0;
+            return false;
+        }
+        if self.observed_height == Some(height) {
+            return quiet_tip_elapsed(now, self.observed_at, idle_interval_ticks);
+        }
+        self.observed_height = Some(height);
+        self.observed_at = now;
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrontierMetrics {
+    frontier_height: Option<u32>,
+    frontier_pending: bool,
+    frontier_reserve_bytes: usize,
+    non_frontier_in_flight_heights: usize,
+    non_frontier_in_flight_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HedgeFlight {
+    peer: u64,
+    assigned_at: u64,
+    deadline: u64,
+    reserved_bytes: usize,
+    attempt: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlightSnapshot {
+    hash: [u8; 32],
+    state: BlockState,
+    primary_peer: Option<u64>,
+    primary_assigned_at: u64,
+    primary_deadline: u64,
+    primary_reserved: usize,
+    hedge: Option<HedgeFlight>,
+}
+
+/// Secondary index key ordering active flights by `(deadline, height, slot)`
+/// where `slot == 0` is primary and `slot == 1` is hedge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DeadlineKey {
+    deadline: u64,
+    height: u32,
+    slot: u8,
+}
+
+/// Priority key for single-pass hedge selection: frontier (`rank = 0`) before
+/// non-frontier (`rank = 1`), then oldest `progress_at`, then lowest `height`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HedgeCandidate {
+    rank: u8,
+    progress_at: u64,
+    height: u32,
+}
+
+/// Exact delivery attribution and undo metadata bound to a `BlockState::Buffered` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferedCredit {
+    peer: u64,
+    actual_bytes: usize,
+    prev_delivered_blocks: u64,
+    prev_last_rtt_ticks: u64,
+    prev_ewma_rtt_ticks: u64,
+    prev_window_blocks: usize,
+    prev_last_progress_at: u64,
+}
+
+#[derive(Debug, Drop)]
+struct BlockEntry {
+    height: u32,
+    hash: [u8; 32],
+    state: BlockState,
+    estimated_bytes: usize,
+    reserved_bytes: usize,
+    buffered_bytes: usize,
+    assigned_peer: Option<u64>,
+    assigned_at: u64,
+    last_progress_at: u64,
+    deadline: u64,
+    attempt: u32,
+    primary_attempt: u32,
+    reassignments: u32,
+    last_timeout_peer: Option<u64>,
+    timeout_avoid_until: u64,
+    last_hedge_timeout_peer: Option<u64>,
+    hedge_timeout_avoid_until: u64,
+    excluded_peers: Vec<u64>,
+    hedge: Option<HedgeFlight>,
+    buffered_credit: Option<BufferedCredit>,
+}
+
+#[derive(Drop)]
+struct PeerState {
+    id: u64,
+    best_height: u32,
+    window_blocks: usize,
+    in_flight_blocks: usize,
+    in_flight_bytes: usize,
+    useful_bytes: usize,
+    delivered_blocks: u64,
+    timeouts: u32,
+    notfound_count: u32,
+    rejected_deliveries: u32,
+    last_rtt_ticks: u64,
+    ewma_rtt_ticks: u64,
+    last_progress_at: u64,
+    flight_heights: BTreeSet<u32>,
+    excluded_heights: BTreeSet<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedReleaseBatch {
+    next_height: u32,
+    batch_blocks: usize,
+    batch_bytes: usize,
+    new_buffered_blocks: usize,
+    new_buffered_bytes: usize,
+}
+
+/// Bounded block download scheduler with exact per-peer, global, and hedged accounting.
+#[derive(Drop)]
+pub struct Scheduler {
+    config: Config,
+    hedge_policy: HedgePolicy,
+    generation: u64,
+    generation_start_height: u32,
+    next_connect_height: u32,
+    entries: BTreeMap<u32, BlockEntry>,
+    active_hashes: BTreeSet<[u8; 32]>,
+    pending_heights: BTreeSet<u32>,
+    in_flight_heights: BTreeSet<u32>,
+    buffered_heights: BTreeSet<u32>,
+    deadlines: BTreeSet<DeadlineKey>,
+    peers: Vec<PeerState>,
+    in_flight_blocks: usize,
+    in_flight_bytes: usize,
+    active_hedges: usize,
+    buffered_blocks: usize,
+    buffered_bytes: usize,
+    connected_blocks: usize,
+    staged_blocks: usize,
+    staged_bytes: usize,
+    writer_backlog_blocks: usize,
+    writer_backlog_bytes: usize,
+    hedges_scheduled: u64,
+    hedges_cancelled: u64,
+    hedges_won: u64,
+    hedges_promoted: u64,
+}
+
+// ---- Proved core scheduling rules
+
+/// Checks `used + add <= limit` without integer overflow.
+#[total]
+pub fn fits_budget(used: usize, add: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits_budget used add limit }
+{
+    if used > limit {
+        return false;
+    }
+    add <= limit - used
+}
+
+/// Checks `in_flight + buffered + add <= limit` without integer overflow.
+#[total]
+pub fn fits_total_budget(in_flight: usize, buffered: usize, add: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits_total in_flight buffered add limit }
+{
+    if in_flight > limit {
+        return false;
+    }
+    let after_in_flight = limit - in_flight;
+    if buffered > after_in_flight {
+        return false;
+    }
+    add <= after_in_flight - buffered
+}
+
+/// Effective byte reserve protecting the earliest missing parent.
+#[total]
+pub fn effective_gap_reserve(gap_reserve: usize, pending_frontier_bytes: usize) -> usize
+    ensures { result ≡ specs.effective_gap gap_reserve pending_frontier_bytes }
+{
+    gap_reserve.max(pending_frontier_bytes)
+}
+
+/// Maximum buffered + non-frontier in-flight bytes available to lookahead blocks.
+#[total]
+pub fn lookahead_byte_limit(
+    max_buffered_bytes: usize,
+    gap_reserve: usize,
+    pending_frontier_bytes: usize,
+) -> usize
+    ensures { result ≡ specs.lookahead_limit max_buffered_bytes gap_reserve pending_frontier_bytes }
+{
+    let reserve = effective_gap_reserve(gap_reserve, pending_frontier_bytes);
+    max_buffered_bytes.saturating_sub(reserve)
+}
+
+/// Byte admission rule for the earliest missing parent (frontier block).
+#[total]
+pub fn can_admit_frontier_bytes(
+    in_flight_bytes: usize,
+    buffered_bytes: usize,
+    add_bytes: usize,
+    max_total_bytes: usize,
+    max_buffered_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_frontier_bytes
+            in_flight_bytes buffered_bytes add_bytes max_total_bytes max_buffered_bytes
+    }
+{
+    if !params::block_length_allowed(add_bytes) {
+        return false;
+    }
+    if !fits_total_budget(in_flight_bytes, buffered_bytes, add_bytes, max_total_bytes) {
+        return false;
+    }
+    fits_budget(buffered_bytes, add_bytes, max_buffered_bytes)
+}
+
+/// Byte admission rule for a non-frontier lookahead block, preserving the gap reserve.
+#[total]
+pub fn can_admit_lookahead_bytes(
+    in_flight_bytes: usize,
+    non_frontier_in_flight_bytes: usize,
+    buffered_bytes: usize,
+    add_bytes: usize,
+    max_total_bytes: usize,
+    max_buffered_bytes: usize,
+    gap_reserve_bytes: usize,
+    pending_frontier_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_lookahead_bytes
+            in_flight_bytes non_frontier_in_flight_bytes buffered_bytes add_bytes
+            max_total_bytes max_buffered_bytes gap_reserve_bytes pending_frontier_bytes
+    }
+{
+    if !can_admit_frontier_bytes(
+        in_flight_bytes,
+        buffered_bytes,
+        add_bytes,
+        max_total_bytes,
+        max_buffered_bytes,
+    ) {
+        return false;
+    }
+    let limit = lookahead_byte_limit(
+        max_buffered_bytes,
+        gap_reserve_bytes,
+        pending_frontier_bytes,
+    );
+    fits_total_budget(non_frontier_in_flight_bytes, buffered_bytes, add_bytes, limit)
+}
+
+/// Buffer-slot admission for a lookahead block, reserving at least one slot for the frontier.
+#[total]
+pub fn can_admit_lookahead_slot(
+    buffered_blocks: usize,
+    non_frontier_in_flight_blocks: usize,
+    max_buffered_blocks: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_lookahead_slot
+            buffered_blocks non_frontier_in_flight_blocks max_buffered_blocks
+    }
+{
+    if max_buffered_blocks <= 1 {
+        return false;
+    }
+    let lookahead_cap = max_buffered_blocks - 1;
+    if buffered_blocks >= lookahead_cap {
+        return false;
+    }
+    non_frontier_in_flight_blocks < lookahead_cap - buffered_blocks
+}
+
+/// True when the writer queue has reached or exceeded its block or byte ceiling.
+#[total]
+pub fn writer_is_saturated(
+    backlog_blocks: usize,
+    max_backlog_blocks: usize,
+    backlog_bytes: usize,
+    max_backlog_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.writer_saturated
+            backlog_blocks max_backlog_blocks backlog_bytes max_backlog_bytes
+    }
+{
+    backlog_blocks >= max_backlog_blocks || backlog_bytes >= max_backlog_bytes
+}
+
+/// Scales a peer's block window under writer backpressure: halves at 50% backlog,
+/// pauses completely at 100% backlog.
+#[total]
+pub fn effective_peer_window(
+    peer_window: usize,
+    backlog_blocks: usize,
+    max_backlog_blocks: usize,
+    backlog_bytes: usize,
+    max_backlog_bytes: usize,
+) -> usize
+    ensures {
+        result ≡ specs.effective_window
+            peer_window backlog_blocks max_backlog_blocks backlog_bytes max_backlog_bytes
+    }
+{
+    if peer_window == 0 {
+        return 0;
+    }
+    if writer_is_saturated(
+        backlog_blocks,
+        max_backlog_blocks,
+        backlog_bytes,
+        max_backlog_bytes,
+    ) {
+        return 0;
+    }
+    if (backlog_blocks > 0 && backlog_blocks >= max_backlog_blocks / 2)
+        || (backlog_bytes > 0 && backlog_bytes >= max_backlog_bytes / 2)
+    {
+        return (peer_window / 2).max(1);
+    }
+    peer_window
+}
+
+/// Adjusts a peer's dynamic block window after an accepted block delivery.
+#[total]
+pub fn adjust_window_on_delivery(
+    window: usize,
+    max_window: usize,
+    rtt_ticks: u64,
+    slow_threshold_ticks: u64,
+) -> usize
+    ensures { result ≡ specs.window_on_delivery window max_window rtt_ticks slow_threshold_ticks }
+{
+    if max_window == 0 {
+        return 0;
+    }
+    if rtt_ticks <= slow_threshold_ticks {
+        if window < max_window {
+            return window + 1;
+        }
+        return max_window;
+    }
+    (window / 2).max(1).min(max_window)
+}
+
+/// Halves a peer's dynamic block window (with a floor of 1) after timeout or `notfound`.
+#[total]
+pub fn shrink_window_on_failure(window: usize, max_window: usize) -> usize
+    ensures { result ≡ specs.window_on_failure window max_window }
+{
+    if max_window == 0 {
+        return 0;
+    }
+    (window / 2).max(1).min(max_window)
+}
+
+/// Computes an overflow-safe 3/4 + 1/4 smoothed delivery RTT in ticks.
+#[total]
+pub fn update_ewma_rtt(prev_ewma: u64, sample_rtt: u64, is_first: bool) -> u64
+    ensures { result ≡ specs.ewma_rtt prev_ewma sample_rtt is_first }
+{
+    if is_first {
+        return sample_rtt;
+    }
+    let kept = prev_ewma.saturating_sub(prev_ewma / 4);
+    kept.saturating_add(sample_rtt / 4)
+}
+
+/// Inclusive deadline check: expired when `now >= deadline`.
+#[total]
+pub fn deadline_expired(now: u64, deadline: u64) -> bool
+    ensures { result ≡ specs.is_expired now deadline }
+{
+    now >= deadline
+}
+
+/// Checks `next_connect_height <= height` and `height - next_connect_height <= max_window_span`.
+#[total]
+pub fn height_in_window(height: u32, next_connect_height: u32, max_window_span: u32) -> bool
+    ensures { result ≡ specs.in_height_window height next_connect_height max_window_span }
+{
+    if height < next_connect_height {
+        return false;
+    }
+    height - next_connect_height <= max_window_span
+}
+
+#[total]
+pub fn byte_budgets_valid(
+    max_total_bytes: usize,
+    gap_reserve_bytes: usize,
+    max_buffered_bytes: usize,
+    max_in_flight_per_peer_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.byte_budgets_valid
+            max_total_bytes gap_reserve_bytes max_buffered_bytes max_in_flight_per_peer_bytes
+    }
+{
+    max_total_bytes > 0
+        && max_buffered_bytes > 0
+        && max_buffered_bytes <= max_total_bytes
+        && gap_reserve_bytes <= max_buffered_bytes
+        && max_in_flight_per_peer_bytes > 0
+        && max_in_flight_per_peer_bytes <= max_total_bytes
+}
+
+#[total]
+pub fn block_windows_valid(
+    max_buffered_blocks: usize,
+    max_global_in_flight_blocks: usize,
+    max_in_flight_per_peer_blocks: usize,
+    initial_peer_window_blocks: usize,
+) -> bool
+    ensures {
+        result ≡ specs.block_windows_valid
+            max_buffered_blocks max_global_in_flight_blocks
+            max_in_flight_per_peer_blocks initial_peer_window_blocks
+    }
+{
+    max_buffered_blocks > 0
+        && max_global_in_flight_blocks > 0
+        && max_in_flight_per_peer_blocks > 0
+        && max_in_flight_per_peer_blocks <= max_global_in_flight_blocks
+        && initial_peer_window_blocks > 0
+        && initial_peer_window_blocks <= max_in_flight_per_peer_blocks
+}
+
+#[total]
+pub fn bounds_valid(
+    max_writer_backlog_blocks: usize,
+    max_writer_backlog_bytes: usize,
+    request_timeout_ticks: u64,
+    max_tracked_blocks: usize,
+    max_peers: usize,
+) -> bool
+    ensures {
+        result ≡ specs.bounds_valid
+            max_writer_backlog_blocks max_writer_backlog_bytes
+            request_timeout_ticks max_tracked_blocks max_peers
+    }
+{
+    max_writer_backlog_blocks > 0
+        && max_writer_backlog_bytes > 0
+        && request_timeout_ticks > 0
+        && max_tracked_blocks > 0
+        && max_peers > 0
+}
+
+#[total]
+pub fn config_is_valid(config: &Config) -> bool
+    ensures {
+        result ≡ specs.config_valid
+            config.now.max_total_bytes
+            config.now.gap_reserve_bytes
+            config.now.max_buffered_bytes
+            config.now.max_buffered_blocks
+            config.now.max_global_in_flight_blocks
+            config.now.max_in_flight_per_peer_blocks
+            config.now.initial_peer_window_blocks
+            config.now.max_in_flight_per_peer_bytes
+            config.now.max_writer_backlog_blocks
+            config.now.max_writer_backlog_bytes
+            config.now.request_timeout_ticks
+            config.now.max_tracked_blocks
+            config.now.max_peers
+    }
+{
+    byte_budgets_valid(
+        config.max_total_bytes,
+        config.gap_reserve_bytes,
+        config.max_buffered_bytes,
+        config.max_in_flight_per_peer_bytes,
+    ) && block_windows_valid(
+        config.max_buffered_blocks,
+        config.max_global_in_flight_blocks,
+        config.max_in_flight_per_peer_blocks,
+        config.initial_peer_window_blocks,
+    ) && bounds_valid(
+        config.max_writer_backlog_blocks,
+        config.max_writer_backlog_bytes,
+        config.request_timeout_ticks,
+        config.max_tracked_blocks,
+        config.max_peers,
+    )
+}
+
+/// Computes an overflow-safe nimble chunk size for multi-peer work stealing,
+/// matching `fluxd-rust` `adaptive_chunk_size`.
+#[total]
+pub fn adaptive_chunk_size(
+    remaining: usize,
+    peer_count: usize,
+    inflight_per_peer: usize,
+    getdata_batch: usize,
+) -> usize
+    ensures {
+        result ≡ specs.adaptive_chunk remaining peer_count inflight_per_peer getdata_batch
+    }
+{
+    let max_chunk = getdata_batch.max(1);
+    if peer_count <= 1 || remaining <= MIN_ADAPTIVE_CHUNK {
+        return max_chunk;
+    }
+    let per_peer = inflight_per_peer.max(1);
+    let min_chunk = MIN_ADAPTIVE_CHUNK.min(max_chunk);
+    let share = ((remaining / peer_count) / per_peer) / 2;
+    share.max(min_chunk).min(max_chunk)
+}
+
+/// Flags a chronically slow peer (< 128 KiB/s and < 15% of median when median > 128 KiB/s),
+/// matching `fluxd-rust` `is_chronically_slow_peer` in exact integer arithmetic.
+#[total]
+pub fn is_chronically_slow_peer(bps: u64, median_bps: u64) -> bool
+    ensures { result ≡ specs.slow_peer bps median_bps }
+{
+    if median_bps <= SLOW_PEER_MIN_BPS || bps == 0 || bps >= SLOW_PEER_MIN_BPS {
+        return false;
+    }
+    // For bps < 131_072, bps * 20 <= 2_621_420 < 873_814 * 3 = 2_621_442, avoiding u64 overflow.
+    if median_bps >= 873_814 {
+        return true;
+    }
+    bps * 20 < median_bps * 3
+}
+
+/// True when at least `hedge_delay_ticks` have elapsed since `last_progress` without overflow.
+#[total]
+pub fn hedge_delay_elapsed(now: u64, last_progress: u64, hedge_delay_ticks: u64) -> bool
+    ensures { result ≡ specs.hedge_delay_ready now last_progress hedge_delay_ticks }
+{
+    if now < last_progress {
+        return false;
+    }
+    now - last_progress >= hedge_delay_ticks
+}
+
+/// Derives a bounded default progress-stall hedge delay in ticks from `Config` timings.
+#[total]
+pub fn default_hedge_delay_ticks(request_timeout_ticks: u64, slow_delivery_ticks: u64) -> u64
+    ensures { result ≡ specs.default_hedge_delay request_timeout_ticks slow_delivery_ticks }
+{
+    if slow_delivery_ticks > 0 && slow_delivery_ticks < request_timeout_ticks {
+        return (slow_delivery_ticks / 2).max(1);
+    }
+    (request_timeout_ticks / 4).max(1)
+}
+
+/// Derives a bounded default total cap on concurrent hedges (`<= max_global_in_flight_blocks / 2`).
+#[total]
+pub fn default_max_concurrent_hedges(max_global_in_flight_blocks: usize) -> usize
+    ensures { result ≡ specs.default_max_hedges max_global_in_flight_blocks }
+{
+    if max_global_in_flight_blocks < 2 {
+        return 0;
+    }
+    (max_global_in_flight_blocks / 4)
+        .max(1)
+        .min(DEFAULT_MAX_CONCURRENT_HEDGES)
+}
+
+/// Validates that `max_concurrent_hedges * 2 <= max_global_in_flight_blocks`.
+#[total]
+pub fn hedge_cap_valid(max_concurrent_hedges: usize, max_global_in_flight_blocks: usize) -> bool
+    ensures { result ≡ specs.hedge_cap_valid max_concurrent_hedges max_global_in_flight_blocks }
+{
+    max_concurrent_hedges <= max_global_in_flight_blocks / 2
+}
+
+/// Slot admission rule for a speculative hedge: enforces the separate concurrent hedge cap,
+/// global in-flight slot cap, and preserves a global slot for a pending frontier block.
+#[total]
+pub fn can_admit_hedge_slots(
+    active_hedges: usize,
+    max_concurrent_hedges: usize,
+    in_flight_blocks: usize,
+    max_global_in_flight_blocks: usize,
+    is_frontier: bool,
+    pending_frontier_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_hedge_slots
+            active_hedges max_concurrent_hedges in_flight_blocks max_global_in_flight_blocks
+            is_frontier pending_frontier_bytes
+    }
+{
+    if active_hedges >= max_concurrent_hedges {
+        return false;
+    }
+    if !fits_budget(in_flight_blocks, 1, max_global_in_flight_blocks) {
+        return false;
+    }
+    if !is_frontier && pending_frontier_bytes > 0 {
+        return fits_budget(in_flight_blocks, 2, max_global_in_flight_blocks);
+    }
+    true
+}
+
+/// True when the applied tip has stayed unchanged and idle for at least `2 * idle_interval_ticks`.
+#[total]
+pub fn quiet_tip_elapsed(now: u64, since: u64, idle_interval_ticks: u64) -> bool
+    ensures { result ≡ specs.quiet_elapsed now since idle_interval_ticks }
+{
+    if now < since {
+        return false;
+    }
+    let elapsed = now - since;
+    if idle_interval_ticks > elapsed {
+        return false;
+    }
+    elapsed - idle_interval_ticks >= idle_interval_ticks
+}
+
+/// True when header/download pacing has room to enqueue more work without exceeding tracked count,
+/// aggregate byte budget, or writer backpressure (matches `sync_pacing::wait_for_room`).
+#[total]
+pub fn window_has_room(
+    tracked_blocks: usize,
+    max_tracked_blocks: usize,
+    in_flight_bytes: usize,
+    buffered_bytes: usize,
+    max_total_bytes: usize,
+    writer_saturated: bool,
+) -> bool
+    ensures {
+        result ≡ specs.window_room
+            tracked_blocks max_tracked_blocks in_flight_bytes buffered_bytes
+            max_total_bytes writer_saturated
+    }
+{
+    if writer_saturated {
+        return false;
+    }
+    tracked_blocks < max_tracked_blocks
+        && fits_total_budget(in_flight_bytes, buffered_bytes, 1, max_total_bytes)
+}
+
+/// True when header/download pacing has room for at least `add_bytes` of additional
+/// reservation without exceeding tracked count, byte budget, or writer backpressure.
+#[total]
+pub fn window_has_room_for_bytes(
+    tracked_blocks: usize,
+    max_tracked_blocks: usize,
+    in_flight_bytes: usize,
+    buffered_bytes: usize,
+    add_bytes: usize,
+    max_total_bytes: usize,
+    writer_saturated: bool,
+) -> bool
+    ensures {
+        result ≡ specs.window_room_bytes
+            tracked_blocks max_tracked_blocks in_flight_bytes buffered_bytes
+            add_bytes max_total_bytes writer_saturated
+    }
+{
+    if writer_saturated {
+        return false;
+    }
+    tracked_blocks < max_tracked_blocks
+        && params::block_length_allowed(add_bytes)
+        && fits_total_budget(in_flight_bytes, buffered_bytes, add_bytes, max_total_bytes)
+}
+
+/// Global in-flight slot admission rule for a primary block assignment:
+/// enforces `max_global_in_flight_blocks` and preserves one global slot
+/// for a pending frontier block against lookahead assignments.
+#[total]
+pub fn can_admit_primary_slots(
+    in_flight_blocks: usize,
+    max_global_in_flight_blocks: usize,
+    is_frontier: bool,
+    frontier_pending: bool,
+) -> bool
+    ensures {
+        result ≡ specs.admit_primary_slots
+            in_flight_blocks max_global_in_flight_blocks is_frontier frontier_pending
+    }
+{
+    if !fits_budget(in_flight_blocks, 1, max_global_in_flight_blocks) {
+        return false;
+    }
+    if !is_frontier && frontier_pending {
+        return fits_budget(in_flight_blocks, 2, max_global_in_flight_blocks);
+    }
+    true
+}
+
+/// Delivery admission rule for the earliest missing parent (frontier block).
+#[total]
+pub fn can_admit_frontier_delivery(
+    remaining_in_flight_bytes: usize,
+    buffered_bytes: usize,
+    buffered_blocks: usize,
+    actual_bytes: usize,
+    max_total_bytes: usize,
+    max_buffered_bytes: usize,
+    max_buffered_blocks: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_frontier_delivery
+            remaining_in_flight_bytes buffered_bytes buffered_blocks actual_bytes
+            max_total_bytes max_buffered_bytes max_buffered_blocks
+    }
+{
+    can_admit_frontier_bytes(
+        remaining_in_flight_bytes,
+        buffered_bytes,
+        actual_bytes,
+        max_total_bytes,
+        max_buffered_bytes,
+    ) && fits_budget(buffered_blocks, 1, max_buffered_blocks)
+}
+
+/// Delivery admission rule for a non-frontier lookahead block, preserving both
+/// committed and buffered byte and slot reserves for the missing frontier.
+#[total]
+pub fn can_admit_lookahead_delivery(
+    remaining_in_flight_bytes: usize,
+    remaining_non_frontier_bytes: usize,
+    buffered_bytes: usize,
+    remaining_non_frontier_heights: usize,
+    buffered_blocks: usize,
+    actual_bytes: usize,
+    max_total_bytes: usize,
+    max_buffered_bytes: usize,
+    max_buffered_blocks: usize,
+    gap_reserve_bytes: usize,
+    frontier_reserve_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.admit_lookahead_delivery
+            remaining_in_flight_bytes remaining_non_frontier_bytes buffered_bytes
+            remaining_non_frontier_heights buffered_blocks actual_bytes
+            max_total_bytes max_buffered_bytes max_buffered_blocks
+            gap_reserve_bytes frontier_reserve_bytes
+    }
+{
+    if !can_admit_frontier_delivery(
+        remaining_in_flight_bytes,
+        buffered_bytes,
+        buffered_blocks,
+        actual_bytes,
+        max_total_bytes,
+        max_buffered_bytes,
+        max_buffered_blocks,
+    ) {
+        return false;
+    }
+    let limit = lookahead_byte_limit(
+        max_buffered_bytes,
+        gap_reserve_bytes,
+        frontier_reserve_bytes,
+    );
+    if !fits_total_budget(remaining_non_frontier_bytes, buffered_bytes, actual_bytes, limit) {
+        return false;
+    }
+    can_admit_lookahead_slot(
+        buffered_blocks,
+        remaining_non_frontier_heights,
+        max_buffered_blocks,
+    )
+}
+
+/// Computes reliability tier for peer selection when `in_flight_blocks` is tied:
+/// `0` = proven clean, `1` = untested clean, `2` = proven with timeout/`notfound`,
+/// `3` = proven with rejected delivery, `4` = untested failing.
+#[total]
+pub fn peer_reliability_tier(
+    delivered_blocks: u64,
+    total_failures: u64,
+    rejected_deliveries: u32,
+) -> u8
+    ensures { result ≡ specs.peer_tier delivered_blocks total_failures rejected_deliveries }
+{
+    if delivered_blocks > 0 {
+        if rejected_deliveries > 0 {
+            return 3;
+        }
+        if total_failures == 0 {
+            return 0;
+        }
+        return 2;
+    }
+    if total_failures == 0 {
+        return 1;
+    }
+    4
+}
+
+#[total]
+fn peer_rank_tuple_better(
+    cand_in_flight: usize,
+    cand_tier: u8,
+    cand_rejected: u32,
+    cand_failures: u64,
+    cand_ewma_rtt: u64,
+    cand_id: u64,
+    cur_in_flight: usize,
+    cur_tier: u8,
+    cur_rejected: u32,
+    cur_failures: u64,
+    cur_ewma_rtt: u64,
+    cur_id: u64,
+) -> bool
+    ensures {
+        result ≡ specs.peer_rank_tuple
+            cand_in_flight cand_tier cand_rejected cand_failures cand_ewma_rtt cand_id
+            cur_in_flight cur_tier cur_rejected cur_failures cur_ewma_rtt cur_id
+    }
+{
+    if cand_in_flight != cur_in_flight {
+        return cand_in_flight < cur_in_flight;
+    }
+    if cand_tier != cur_tier {
+        return cand_tier < cur_tier;
+    }
+    if cand_rejected != cur_rejected {
+        return cand_rejected < cur_rejected;
+    }
+    if cand_failures != cur_failures {
+        return cand_failures < cur_failures;
+    }
+    if cand_ewma_rtt != cur_ewma_rtt {
+        return cand_ewma_rtt < cur_ewma_rtt;
+    }
+    cand_id < cur_id
+}
+
+/// Strict lexicographic peer assignment preference: lowest in-flight load, then
+/// reliability tier, rejected deliveries, total failures, EWMA RTT, and peer ID.
+#[total]
+pub fn peer_rank_better(
+    cand_in_flight: usize,
+    cand_delivered: u64,
+    cand_ewma_rtt: u64,
+    cand_failures: u64,
+    cand_rejected: u32,
+    cand_id: u64,
+    cur_in_flight: usize,
+    cur_delivered: u64,
+    cur_ewma_rtt: u64,
+    cur_failures: u64,
+    cur_rejected: u32,
+    cur_id: u64,
+) -> bool
+    ensures {
+        result ≡ specs.peer_rank_better
+            cand_in_flight cand_delivered cand_ewma_rtt cand_failures cand_rejected cand_id
+            cur_in_flight cur_delivered cur_ewma_rtt cur_failures cur_rejected cur_id
+    }
+{
+    let cand_tier = peer_reliability_tier(cand_delivered, cand_failures, cand_rejected);
+    let cur_tier = peer_reliability_tier(cur_delivered, cur_failures, cur_rejected);
+    peer_rank_tuple_better(
+        cand_in_flight,
+        cand_tier,
+        cand_rejected,
+        cand_failures,
+        cand_ewma_rtt,
+        cand_id,
+        cur_in_flight,
+        cur_tier,
+        cur_rejected,
+        cur_failures,
+        cur_ewma_rtt,
+        cur_id,
+    )
+}
+
+/// Verifies exact hedge lifecycle conservation (`scheduled == active + promoted + cancelled`
+/// and `won <= cancelled`) without overflow.
+#[total]
+pub fn hedge_counts_conserved(
+    scheduled: u64,
+    active: usize,
+    promoted: u64,
+    cancelled: u64,
+    won: u64,
+) -> bool
+    ensures { result ≡ specs.hedge_conserved scheduled active promoted cancelled won }
+{
+    if won > cancelled {
+        return false;
+    }
+    let active_u64 = active as u64;
+    if active_u64 > scheduled {
+        return false;
+    }
+    let after_active = scheduled - active_u64;
+    if promoted > after_active {
+        return false;
+    }
+    cancelled == after_active - promoted
+}
+
+/// Checks that a ready-prefix batch budget allows at least one block and one byte.
+#[total]
+pub fn batch_budget_valid(max_blocks: usize, max_bytes: usize) -> bool
+    ensures { result ≡ specs.batch_budget_valid max_blocks max_bytes }
+{
+    max_blocks > 0 && max_bytes > 0
+}
+
+/// True when an ordered batch qualifies for Rust-style bulk IBD batching
+/// (`max_batch_bytes > 0 && batch_len >= IBD_BATCH_MIN_BLOCKS`).
+#[total]
+pub fn use_ibd_batch_mode(batch_len: usize, max_batch_bytes: usize) -> bool
+    ensures { result ≡ specs.ibd_batch_mode batch_len max_batch_bytes }
+{
+    max_batch_bytes > 0 && batch_len >= IBD_BATCH_MIN_BLOCKS
+}
+
+/// Checks whether a buffered block with `add_bytes` actual bytes fits into a
+/// ready prefix bounded by `max_blocks` and `max_bytes` without overflow.
+#[total]
+pub fn can_extend_ready_batch(
+    batch_blocks: usize,
+    batch_bytes: usize,
+    add_bytes: usize,
+    max_blocks: usize,
+    max_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.extend_ready_batch batch_blocks batch_bytes add_bytes max_blocks max_bytes
+    }
+{
+    batch_budget_valid(max_blocks, max_bytes)
+        && params::block_length_allowed(add_bytes)
+        && fits_budget(batch_blocks, 1, max_blocks)
+        && fits_budget(batch_bytes, add_bytes, max_bytes)
+}
+
+/// Checks that a non-empty ordered batch of length `batch_len` starting at
+/// `next_connect_height` advances `next_connect_height` without `u32` overflow.
+#[total]
+pub fn batch_height_range_valid(next_connect_height: u32, batch_len: usize) -> bool
+    ensures { result ≡ specs.batch_height_range next_connect_height batch_len }
+{
+    if batch_len == 0 {
+        return false;
+    }
+    let headroom = (u32::MAX - next_connect_height) as usize;
+    batch_len <= headroom
+}
+
+/// Checks that draining `batch_blocks` blocks and `batch_bytes` actual bytes from
+/// `(next_connect_height, buffered_blocks, buffered_bytes)` is non-empty and cannot
+/// overflow `next_connect_height` or underflow buffered counters.
+#[total]
+pub fn can_release_connected_batch(
+    next_connect_height: u32,
+    buffered_blocks: usize,
+    buffered_bytes: usize,
+    batch_blocks: usize,
+    batch_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.batch_release_fits
+            next_connect_height buffered_blocks buffered_bytes batch_blocks batch_bytes
+    }
+{
+    batch_height_range_valid(next_connect_height, batch_blocks)
+        && batch_blocks <= buffered_blocks
+        && batch_bytes <= buffered_bytes
+}
+
+/// Verifies exact active-generation scheduling frontier conservation:
+/// `start_height + connected_blocks + staged_blocks == next_height` and
+/// `staged_blocks <= staged_bytes <= staged_blocks * params::MAX_BLOCK_BYTES`
+/// without integer overflow.
+#[total]
+pub fn frontier_counts_conserved(
+    start_height: u32,
+    next_height: u32,
+    connected_blocks: usize,
+    staged_blocks: usize,
+    staged_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.frontier_conserved
+            start_height next_height connected_blocks staged_blocks staged_bytes
+    }
+{
+    if next_height < start_height {
+        return false;
+    }
+    let advanced = (next_height - start_height) as usize;
+    if connected_blocks > advanced {
+        return false;
+    }
+    if staged_blocks != advanced - connected_blocks {
+        return false;
+    }
+    if staged_bytes < staged_blocks {
+        return false;
+    }
+    staged_bytes <= staged_blocks * params::MAX_BLOCK_BYTES
+}
+
+/// Checks that releasing `batch_blocks` blocks and `batch_bytes` actual bytes
+/// to a caller-owned scratch spool is non-empty, fits buffered counters and
+/// `u32` frontier headroom, obeys consensus per-block byte bounds, and preserves
+/// active-generation frontier conservation without advancing connected counts.
+#[total]
+pub fn can_release_staged_batch(
+    start_height: u32,
+    next_connect_height: u32,
+    connected_blocks: usize,
+    staged_blocks: usize,
+    staged_bytes: usize,
+    buffered_blocks: usize,
+    buffered_bytes: usize,
+    batch_blocks: usize,
+    batch_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.staged_release_fits
+            start_height next_connect_height connected_blocks staged_blocks staged_bytes
+            buffered_blocks buffered_bytes batch_blocks batch_bytes
+    }
+{
+    if !can_release_connected_batch(
+        next_connect_height,
+        buffered_blocks,
+        buffered_bytes,
+        batch_blocks,
+        batch_bytes,
+    ) {
+        return false;
+    }
+    if !frontier_counts_conserved(
+        start_height,
+        next_connect_height,
+        connected_blocks,
+        staged_blocks,
+        staged_bytes,
+    ) {
+        return false;
+    }
+    if batch_bytes < batch_blocks {
+        return false;
+    }
+    batch_bytes <= batch_blocks * params::MAX_BLOCK_BYTES
+}
+
+/// True when a registered peer advertises at least `height` and is not permanently
+/// excluded for that height via `notfound` or rejected delivery.
+#[total]
+fn supplier_eligible_for_height(height: u32, peer_best_height: u32, excluded: bool) -> bool
+    ensures { result ≡ specs.supplier_eligible height peer_best_height excluded }
+{
+    height <= peer_best_height && !excluded
+}
+
+/// Returns the future tick at which a peer's active timeout cooldown(s) on a block
+/// finish, or `None` when the peer is not currently cooling down at `now`.
+#[total]
+fn peer_cooldown_deadline(
+    now: u64,
+    matches_primary: bool,
+    primary_until: u64,
+    matches_hedge: bool,
+    hedge_until: u64,
+) -> Option<u64>
+    ensures {
+        result ≡ specs.peer_cooldown_deadline
+            now matches_primary primary_until matches_hedge hedge_until
+    }
+{
+    let primary_active = matches_primary && now < primary_until;
+    let hedge_active = matches_hedge && now < hedge_until;
+    if primary_active && hedge_active {
+        return Some(primary_until.max(hedge_until));
+    }
+    if primary_active {
+        return Some(primary_until);
+    }
+    if hedge_active {
+        return Some(hedge_until);
+    }
+    None
+}
+
+/// Keeps the earlier of an optional accumulated retry deadline and a candidate deadline.
+#[total]
+fn min_retry_deadline(current: Option<u64>, candidate: u64) -> u64
+    ensures { result ≡ specs.min_retry_deadline current candidate }
+{
+    match current {
+        Some(best) => best.min(candidate),
+        None => candidate,
+    }
+}
+
+/// Remaining primary chunk slots after an optional prioritized frontier hedge,
+/// never exceeding `chunk_limit`.
+#[total]
+fn primary_slots_after_frontier_hedge(chunk_limit: usize, hedged_frontier: bool) -> usize
+    ensures { result ≡ specs.primary_slots_after_hedge chunk_limit hedged_frontier }
+{
+    if hedged_frontier {
+        chunk_limit.saturating_sub(1)
+    } else {
+        chunk_limit
+    }
+}
+
+/// True when an in-flight frontier height has genuinely lagged (`now > last_progress`
+/// and `now - last_progress >= hedge_delay_ticks`), so hedging it preempts later
+/// pending lookahead. Equals `hedge_delay_elapsed` for any `hedge_delay_ticks >= 1`,
+/// while keeping same-tick parallel dispatch distinct when `hedge_delay_ticks == 0`.
+#[total]
+fn frontier_hedge_preempts_pending(
+    now: u64,
+    last_progress: u64,
+    hedge_delay_ticks: u64,
+) -> bool
+    ensures { result ≡ specs.frontier_hedge_preempts now last_progress hedge_delay_ticks }
+{
+    hedge_delay_elapsed(now, last_progress, hedge_delay_ticks.max(1))
+}
+
+/// True when an in-flight frontier height has no active hedge, sits inside the active
+/// height window, has stalled past `hedge_delay_ticks`, and fits concurrent hedge and
+/// global in-flight slot limits (ignoring global byte/buffer pressure).
+#[total]
+fn frontier_hedge_ready(
+    peer_count: usize,
+    is_in_flight: bool,
+    has_hedge: bool,
+    height: u32,
+    next_connect_height: u32,
+    max_window_span: u32,
+    now: u64,
+    last_progress_at: u64,
+    hedge_delay_ticks: u64,
+    active_hedges: usize,
+    max_concurrent_hedges: usize,
+    in_flight_blocks: usize,
+    max_global_in_flight_blocks: usize,
+) -> bool
+    ensures {
+        result ≡ specs.frontier_hedge_ready
+            peer_count is_in_flight has_hedge height next_connect_height max_window_span
+            now last_progress_at hedge_delay_ticks active_hedges max_concurrent_hedges
+            in_flight_blocks max_global_in_flight_blocks
+    }
+{
+    peer_count > 1
+        && is_in_flight
+        && !has_hedge
+        && height_in_window(height, next_connect_height, max_window_span)
+        && hedge_delay_elapsed(now, last_progress_at, hedge_delay_ticks)
+        && can_admit_hedge_slots(
+            active_hedges,
+            max_concurrent_hedges,
+            in_flight_blocks,
+            max_global_in_flight_blocks,
+            true,
+            0,
+        )
+}
+
+/// True when a candidate peer distinct from `primary_peer` can hedge `height` under
+/// advertised height, exclusions, timeout cooldown, effective window (including writer
+/// backpressure), and per-peer byte cap.
+#[total]
+fn peer_eligible_for_hedge(
+    peer_id: u64,
+    primary_peer: u64,
+    height: u32,
+    peer_best_height: u32,
+    excluded: bool,
+    in_cooldown: bool,
+    peer_in_flight_blocks: usize,
+    peer_block_limit: usize,
+    peer_in_flight_bytes: usize,
+    flight_bytes: usize,
+    max_in_flight_per_peer_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.peer_eligible_for_hedge
+            peer_id primary_peer height peer_best_height excluded in_cooldown
+            peer_in_flight_blocks peer_block_limit peer_in_flight_bytes flight_bytes
+            max_in_flight_per_peer_bytes
+    }
+{
+    peer_id != primary_peer
+        && supplier_eligible_for_height(height, peer_best_height, excluded)
+        && !in_cooldown
+        && fits_budget(peer_in_flight_blocks, 1, peer_block_limit)
+        && fits_budget(peer_in_flight_bytes, flight_bytes, max_in_flight_per_peer_bytes)
+}
+
+// ---- Helpers
+
+fn default_hedge_policy(config: &Config) -> HedgePolicy {
+    HedgePolicy {
+        hedge_delay_ticks: default_hedge_delay_ticks(
+            config.request_timeout_ticks,
+            config.slow_delivery_ticks,
+        ),
+        max_concurrent_hedges: default_max_concurrent_hedges(config.max_global_in_flight_blocks),
+        inflight_chunks_per_peer: DEFAULT_INFLIGHT_CHUNKS_PER_PEER,
+    }
+}
+
+fn hedge_policy_valid_for_config(policy: &HedgePolicy, config: &Config) -> bool {
+    policy.inflight_chunks_per_peer > 0
+        && hedge_cap_valid(policy.max_concurrent_hedges, config.max_global_in_flight_blocks)
+}
+
+fn peer_is_excluded(excluded: &[u64], peer_id: u64) -> bool {
+    for i in 0..excluded.len() {
+        if let Some(id) = excluded.get(i) {
+            if *id == peer_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn remove_excluded_peer(excluded: &mut Vec<u64>, peer_id: u64) -> bool {
+    let mut found_idx: Option<usize> = None;
+    for i in 0..excluded.len() {
+        if let Some(id) = excluded.as_slice().get(i) {
+            if *id == peer_id {
+                found_idx = Some(i);
+                break;
+            }
+        }
+    }
+    if let Some(idx) = found_idx {
+        if idx < excluded.len() {
+            let _ = excluded.remove(idx);
+            return true;
+        }
+    }
+    false
+}
+
+fn peer_cooldown_until(entry: &BlockEntry, peer_id: u64, now: u64) -> Option<u64> {
+    peer_cooldown_deadline(
+        now,
+        entry.last_timeout_peer == Some(peer_id),
+        entry.timeout_avoid_until,
+        entry.last_hedge_timeout_peer == Some(peer_id),
+        entry.hedge_timeout_avoid_until,
+    )
+}
+
+fn peer_in_timeout_cooldown(entry: &BlockEntry, peer_id: u64, now: u64) -> bool {
+    peer_cooldown_until(entry, peer_id, now).is_some()
+}
+
+fn peer_total_failures(peer: &PeerState) -> u64 {
+    (peer.timeouts as u64)
+        .saturating_add(peer.notfound_count as u64)
+        .saturating_add(peer.rejected_deliveries as u64)
+}
+
+fn peer_better_for_assignment(candidate: &PeerState, current: &PeerState) -> bool {
+    peer_rank_better(
+        candidate.in_flight_blocks,
+        candidate.delivered_blocks,
+        candidate.ewma_rtt_ticks,
+        peer_total_failures(candidate),
+        candidate.rejected_deliveries,
+        candidate.id,
+        current.in_flight_blocks,
+        current.delivered_blocks,
+        current.ewma_rtt_ticks,
+        peer_total_failures(current),
+        current.rejected_deliveries,
+        current.id,
+    )
+}
+
+fn promote_hedge_to_primary(entry: &mut BlockEntry, hedge: HedgeFlight) {
+    entry.state = BlockState::InFlight;
+    entry.assigned_peer = Some(hedge.peer);
+    entry.assigned_at = hedge.assigned_at;
+    entry.last_progress_at = hedge.assigned_at;
+    entry.deadline = hedge.deadline;
+    entry.reserved_bytes = hedge.reserved_bytes;
+    entry.primary_attempt = hedge.attempt;
+    entry.hedge = None;
+}
+
+fn clear_entry_to_pending(entry: &mut BlockEntry) {
+    entry.state = BlockState::Pending;
+    entry.assigned_peer = None;
+    entry.assigned_at = 0;
+    entry.last_progress_at = 0;
+    entry.deadline = 0;
+    entry.reserved_bytes = 0;
+    entry.primary_attempt = 0;
+    entry.hedge = None;
+    entry.buffered_credit = None;
+}
+
+// ---- Scheduler implementation
+
+impl Scheduler {
+    /// Creates a new bounded scheduler starting at generation 1 and `initial_height`.
+    pub fn new(config: Config, initial_height: u32) -> Result<Scheduler, Error> {
+        if !config_is_valid(&config) {
+            return Err(Error::Limit);
+        }
+        let hedge_policy = default_hedge_policy(&config);
+        Ok(Scheduler {
+            config,
+            hedge_policy,
+            generation: 1,
+            generation_start_height: initial_height,
+            next_connect_height: initial_height,
+            entries: BTreeMap::new(),
+            active_hashes: BTreeSet::new(),
+            pending_heights: BTreeSet::new(),
+            in_flight_heights: BTreeSet::new(),
+            buffered_heights: BTreeSet::new(),
+            deadlines: BTreeSet::new(),
+            peers: Vec::new(),
+            in_flight_blocks: 0,
+            in_flight_bytes: 0,
+            active_hedges: 0,
+            buffered_blocks: 0,
+            buffered_bytes: 0,
+            connected_blocks: 0,
+            staged_blocks: 0,
+            staged_bytes: 0,
+            writer_backlog_blocks: 0,
+            writer_backlog_bytes: 0,
+            hedges_scheduled: 0,
+            hedges_cancelled: 0,
+            hedges_won: 0,
+            hedges_promoted: 0,
+        })
+    }
+
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    pub fn hedge_policy(&self) -> HedgePolicy {
+        self.hedge_policy
+    }
+
+    /// Updates the speculative hedge and adaptive chunk policy without breaking active invariants.
+    pub fn set_hedge_policy(&mut self, policy: HedgePolicy) -> Result<(), Error> {
+        if !hedge_policy_valid_for_config(&policy, &self.config)
+            || policy.max_concurrent_hedges < self.active_hedges
+        {
+            return Err(Error::Limit);
+        }
+        self.hedge_policy = policy;
+        Ok(())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn next_connect_height(&self) -> u32 {
+        self.next_connect_height
+    }
+
+    /// Independent count of buffered blocks released to a caller-owned scratch spool
+    /// in the active generation via `release_staged_batch`. Never counted as connected
+    /// progress and confers no chain authority; resets to zero on `reset_generation`.
+    pub fn staged_blocks(&self) -> usize {
+        self.staged_blocks
+    }
+
+    /// Independent sum of actual buffered block bytes released to a caller-owned
+    /// scratch spool in the active generation via `release_staged_batch`. Never
+    /// counted as connected progress; resets to zero on `reset_generation`.
+    pub fn staged_bytes(&self) -> usize {
+        self.staged_bytes
+    }
+
+    pub fn writer_saturated(&self) -> bool {
+        writer_is_saturated(
+            self.writer_backlog_blocks,
+            self.config.max_writer_backlog_blocks,
+            self.writer_backlog_bytes,
+            self.config.max_writer_backlog_bytes,
+        )
+    }
+
+    /// True when header/download pacing has room for more tracked work.
+    pub fn has_window_room(&self) -> bool {
+        window_has_room(
+            self.entries.len(),
+            self.config.max_tracked_blocks,
+            self.in_flight_bytes,
+            self.buffered_bytes,
+            self.config.max_total_bytes,
+            self.writer_saturated(),
+        )
+    }
+
+    /// True when header/download pacing has room for at least `estimated_bytes` of
+    /// additional reservation under tracked count, aggregate bytes, and writer backlog.
+    pub fn has_window_room_for(&self, estimated_bytes: usize) -> bool {
+        window_has_room_for_bytes(
+            self.entries.len(),
+            self.config.max_tracked_blocks,
+            self.in_flight_bytes,
+            self.buffered_bytes,
+            estimated_bytes,
+            self.config.max_total_bytes,
+            self.writer_saturated(),
+        )
+    }
+
+    /// Number of distinct block heights currently in `BlockState::InFlight`
+    /// (excluding duplicate hedge slots, i.e., `in_flight_blocks - active_hedges`).
+    pub fn in_flight_heights_count(&self) -> usize {
+        self.in_flight_heights.len()
+    }
+
+    /// Exact winning `PeerId` currently attributed to a `BlockState::Buffered` height.
+    pub fn buffered_peer(&self, height: u32) -> Option<u64> {
+        let entry = self.entries.get(&height)?;
+        if entry.state != BlockState::Buffered {
+            return None;
+        }
+        Some(entry.buffered_credit?.peer)
+    }
+
+    /// Updates observed writer backlog for backpressure throttling.
+    pub fn set_writer_backlog(&mut self, pending_blocks: usize, pending_bytes: usize) {
+        self.writer_backlog_blocks = pending_blocks;
+        self.writer_backlog_bytes = pending_bytes;
+    }
+
+    /// Registers a peer or updates its advertised best height if already present.
+    pub fn register_peer(&mut self, peer_id: u64, best_height: u32) -> Result<(), Error> {
+        if let Some(idx) = self.find_peer_index(peer_id) {
+            if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+                peer.best_height = best_height;
+            }
+            return Ok(());
+        }
+        if self.peers.len() >= self.config.max_peers {
+            return Err(Error::Limit);
+        }
+        self.peers.push(PeerState {
+            id: peer_id,
+            best_height,
+            window_blocks: self.config.initial_peer_window_blocks,
+            in_flight_blocks: 0,
+            in_flight_bytes: 0,
+            useful_bytes: 0,
+            delivered_blocks: 0,
+            timeouts: 0,
+            notfound_count: 0,
+            rejected_deliveries: 0,
+            last_rtt_ticks: 0,
+            ewma_rtt_ticks: 0,
+            last_progress_at: 0,
+            flight_heights: BTreeSet::new(),
+            excluded_heights: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
+    /// Updates the best height advertised by an already-registered peer.
+    pub fn update_peer_height(&mut self, peer_id: u64, best_height: u32) -> Result<(), Error> {
+        let Some(idx) = self.find_peer_index(peer_id) else {
+            return Err(Error::Incomplete);
+        };
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.best_height = best_height;
+        }
+        Ok(())
+    }
+
+    /// Disconnects a peer, prunes its per-block exclusions, and releases all of its
+    /// primary and hedge in-flight assignments. When a disconnected primary has an
+    /// active hedge, that hedge is promoted to primary without returning the block to
+    /// `Pending`.
+    pub fn remove_peer(&mut self, peer_id: u64) -> usize {
+        let Some(peer_idx) = self.find_peer_index(peer_id) else {
+            return 0;
+        };
+        let mut flight_heights = Vec::new();
+        let mut excluded_heights = Vec::new();
+        if let Some(peer) = self.peers.as_slice().get(peer_idx) {
+            for height_ref in peer.flight_heights.iter() {
+                flight_heights.push(*height_ref);
+            }
+            for height_ref in peer.excluded_heights.iter() {
+                excluded_heights.push(*height_ref);
+            }
+        }
+        for i in 0..excluded_heights.len() {
+            let Some(height_ref) = excluded_heights.as_slice().get(i) else {
+                continue;
+            };
+            if let Some(entry) = self.entries.get_mut(height_ref) {
+                let _ = remove_excluded_peer(&mut entry.excluded_peers, peer_id);
+            }
+        }
+
+        let mut released: usize = 0;
+        for i in 0..flight_heights.len() {
+            let Some(height_ref) = flight_heights.as_slice().get(i) else {
+                continue;
+            };
+            let height = *height_ref;
+            let mut released_bytes: usize = 0;
+            let mut move_to_pending = false;
+            let mut dec_hedge = false;
+            let mut promoted = false;
+            let mut cancelled_hedge = false;
+            let mut did_release = false;
+            let mut remove_primary_dl: Option<DeadlineKey> = None;
+            let mut remove_hedge_dl: Option<DeadlineKey> = None;
+            let mut insert_primary_dl: Option<DeadlineKey> = None;
+
+            if let Some(entry) = self.entries.get_mut(&height) {
+                if entry.state == BlockState::InFlight {
+                    if entry.assigned_peer == Some(peer_id) {
+                        released_bytes = entry.reserved_bytes;
+                        remove_primary_dl = Some(DeadlineKey {
+                            deadline: entry.deadline,
+                            height,
+                            slot: 0,
+                        });
+                        entry.reassignments = entry.reassignments.saturating_add(1);
+                        if let Some(hedge) = entry.hedge {
+                            remove_hedge_dl = Some(DeadlineKey {
+                                deadline: hedge.deadline,
+                                height,
+                                slot: 1,
+                            });
+                            insert_primary_dl = Some(DeadlineKey {
+                                deadline: hedge.deadline,
+                                height,
+                                slot: 0,
+                            });
+                            promote_hedge_to_primary(entry, hedge);
+                            dec_hedge = true;
+                            promoted = true;
+                        } else {
+                            clear_entry_to_pending(entry);
+                            move_to_pending = true;
+                        }
+                        did_release = true;
+                    } else if let Some(hedge) = entry.hedge {
+                        if hedge.peer == peer_id {
+                            released_bytes = hedge.reserved_bytes;
+                            remove_hedge_dl = Some(DeadlineKey {
+                                deadline: hedge.deadline,
+                                height,
+                                slot: 1,
+                            });
+                            entry.hedge = None;
+                            dec_hedge = true;
+                            cancelled_hedge = true;
+                            did_release = true;
+                        }
+                    }
+                }
+            }
+            if did_release {
+                if let Some(dk) = remove_primary_dl {
+                    let _ = self.deadlines.remove(&dk);
+                }
+                if let Some(dk) = remove_hedge_dl {
+                    let _ = self.deadlines.remove(&dk);
+                }
+                if let Some(dk) = insert_primary_dl {
+                    let _ = self.deadlines.insert(dk);
+                }
+                if move_to_pending {
+                    let _ = self.in_flight_heights.remove(&height);
+                    let _ = self.pending_heights.insert(height);
+                }
+                if dec_hedge {
+                    self.active_hedges = self.active_hedges.saturating_sub(1);
+                }
+                if promoted {
+                    self.hedges_promoted = self.hedges_promoted.saturating_add(1);
+                }
+                if cancelled_hedge {
+                    self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+                }
+                self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(released_bytes);
+                released = released.saturating_add(1);
+            }
+        }
+        if peer_idx < self.peers.len() {
+            let _ = self.peers.swap_remove(peer_idx);
+        }
+        released
+    }
+
+    /// Enqueues a target `(height, hash)` in the active generation with an initial byte estimate.
+    ///
+    /// Returns `Ok(true)` when newly inserted, `Ok(false)` when the identical `(height, hash)` is
+    /// already tracked, `Err(Error::Stale)` if below `next_connect_height` or conflicting with an
+    /// existing hash in this generation, and `Err(Error::Limit)` on invalid size or queue capacity.
+    pub fn enqueue(
+        &mut self,
+        height: u32,
+        hash: [u8; 32],
+        estimated_bytes: usize,
+    ) -> Result<bool, Error> {
+        if !params::block_length_allowed(estimated_bytes)
+            || estimated_bytes > self.config.max_buffered_bytes
+            || estimated_bytes > self.config.max_in_flight_per_peer_bytes
+        {
+            return Err(Error::Limit);
+        }
+        if height < self.next_connect_height {
+            return Err(Error::Stale);
+        }
+        if let Some(existing) = self.entries.get(&height) {
+            if existing.hash == hash {
+                return Ok(false);
+            }
+            return Err(Error::Stale);
+        }
+        if self.active_hashes.contains(&hash) {
+            return Err(Error::Stale);
+        }
+        if self.entries.len() >= self.config.max_tracked_blocks {
+            return Err(Error::Limit);
+        }
+        let _ = self.entries.insert(
+            height,
+            BlockEntry {
+                height,
+                hash,
+                state: BlockState::Pending,
+                estimated_bytes,
+                reserved_bytes: 0,
+                buffered_bytes: 0,
+                assigned_peer: None,
+                assigned_at: 0,
+                last_progress_at: 0,
+                deadline: 0,
+                attempt: 0,
+                primary_attempt: 0,
+                reassignments: 0,
+                last_timeout_peer: None,
+                timeout_avoid_until: 0,
+                last_hedge_timeout_peer: None,
+                hedge_timeout_avoid_until: 0,
+                excluded_peers: Vec::new(),
+                hedge: None,
+                buffered_credit: None,
+            },
+        );
+        let _ = self.active_hashes.insert(hash);
+        let _ = self.pending_heights.insert(height);
+        Ok(true)
+    }
+
+    /// Advances the active generation (for a branch switch or reorg), clearing all prior
+    /// entries, active hedges, and in-flight/buffered reservations while keeping peer metrics.
+    pub fn reset_generation(&mut self, new_next_connect_height: u32) -> Result<u64, Error> {
+        let Some(next_gen) = self.generation.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        self.generation = next_gen;
+        self.generation_start_height = new_next_connect_height;
+        self.next_connect_height = new_next_connect_height;
+        self.entries.clear();
+        self.active_hashes.clear();
+        self.pending_heights.clear();
+        self.in_flight_heights.clear();
+        self.buffered_heights.clear();
+        self.deadlines.clear();
+        self.hedges_cancelled = self
+            .hedges_cancelled
+            .saturating_add(self.active_hedges as u64);
+        self.in_flight_blocks = 0;
+        self.in_flight_bytes = 0;
+        self.active_hedges = 0;
+        self.buffered_blocks = 0;
+        self.buffered_bytes = 0;
+        self.connected_blocks = 0;
+        self.staged_blocks = 0;
+        self.staged_bytes = 0;
+        let peer_len = self.peers.len();
+        for i in 0..peer_len {
+            if let Some(peer) = self.peers.as_mut_slice().get_mut(i) {
+                peer.in_flight_blocks = 0;
+                peer.in_flight_bytes = 0;
+                peer.last_progress_at = 0;
+                peer.flight_heights.clear();
+                peer.excluded_heights.clear();
+            }
+        }
+        Ok(self.generation)
+    }
+
+    /// Lowest height among tracked entries that are still `Pending` or `InFlight`.
+    pub fn earliest_missing_height(&self) -> Option<u32> {
+        let pending_min = self.pending_heights.first().copied();
+        let flight_min = self.in_flight_heights.first().copied();
+        match (pending_min, flight_min) {
+            (Some(p), Some(f)) => Some(p.min(f)),
+            (Some(p), None) => Some(p),
+            (None, Some(f)) => Some(f),
+            (None, None) => None,
+        }
+    }
+
+    /// True when the earliest missing height is `InFlight`, has no outstanding hedge,
+    /// has stalled past `hedge_delay_ticks`, fits hedge and global in-flight slots,
+    /// and has another eligible registered peer (accounting for height, exclusions,
+    /// timeout cooldown, effective window, and per-peer byte cap), while ignoring
+    /// global byte/buffer pressure so a driver can evict buffered lookahead if needed.
+    pub fn frontier_hedge_due(&self, now: u64) -> bool {
+        let Some(fh) = self.earliest_missing_height() else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(&fh) else {
+            return false;
+        };
+        let Some(primary_peer) = entry.assigned_peer else {
+            return false;
+        };
+        if !frontier_hedge_ready(
+            self.peers.len(),
+            entry.state == BlockState::InFlight,
+            entry.hedge.is_some(),
+            entry.height,
+            self.next_connect_height,
+            self.config.max_window_span,
+            now,
+            entry.last_progress_at,
+            self.hedge_policy.hedge_delay_ticks,
+            self.active_hedges,
+            self.hedge_policy.max_concurrent_hedges,
+            self.in_flight_blocks,
+            self.config.max_global_in_flight_blocks,
+        ) {
+            return false;
+        }
+        let flight_bytes = self.flight_bytes_for_entry(entry.estimated_bytes, true);
+        for p_idx in 0..self.peers.len() {
+            let Some(peer) = self.peers.as_slice().get(p_idx) else {
+                continue;
+            };
+            let eff_window = effective_peer_window(
+                peer.window_blocks,
+                self.writer_backlog_blocks,
+                self.config.max_writer_backlog_blocks,
+                self.writer_backlog_bytes,
+                self.config.max_writer_backlog_bytes,
+            );
+            let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+            if peer_eligible_for_hedge(
+                peer.id,
+                primary_peer,
+                entry.height,
+                peer.best_height,
+                peer_is_excluded(entry.excluded_peers.as_slice(), peer.id),
+                peer_in_timeout_cooldown(entry, peer.id, now),
+                peer.in_flight_blocks,
+                peer_block_limit,
+                peer.in_flight_bytes,
+                flight_bytes,
+                self.config.max_in_flight_per_peer_bytes,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the earliest future timeout-cooldown deadline at which an otherwise
+    /// eligible registered supplier can retry a `Pending` earliest missing height.
+    ///
+    /// Returns `None` when no earliest missing height is `Pending`, when it lies
+    /// outside `max_window_span`, when no registered peer can supply it (including
+    /// permanent `notfound` or rejected-delivery exclusions), or when at least one
+    /// eligible supplier is already available at `now`.
+    pub fn frontier_retry_at(&self, now: u64) -> Option<u64> {
+        let fh = self.earliest_missing_height()?;
+        let entry = self.entries.get(&fh)?;
+        if entry.state != BlockState::Pending {
+            return None;
+        }
+        if !height_in_window(
+            entry.height,
+            self.next_connect_height,
+            self.config.max_window_span,
+        ) {
+            return None;
+        }
+        let mut earliest: Option<u64> = None;
+        for p_idx in 0..self.peers.len() {
+            let Some(peer) = self.peers.as_slice().get(p_idx) else {
+                continue;
+            };
+            if !supplier_eligible_for_height(
+                entry.height,
+                peer.best_height,
+                peer_is_excluded(entry.excluded_peers.as_slice(), peer.id),
+            ) {
+                continue;
+            }
+            match peer_cooldown_until(entry, peer.id, now) {
+                None => return None,
+                Some(until) => {
+                    earliest = Some(min_retry_deadline(earliest, until));
+                }
+            }
+        }
+        earliest
+    }
+
+    /// Plans up to `max_items` unhedged primary block assignments for one specific peer,
+    /// prioritizing the lowest eligible height (earliest missing parent first).
+    pub fn plan_for_peer(
+        &mut self,
+        peer_id: u64,
+        now: u64,
+        max_items: usize,
+    ) -> Result<Vec<Assignment>, Error> {
+        let Some(peer_idx) = self.find_peer_index(peer_id) else {
+            return Err(Error::Incomplete);
+        };
+        let mut planned = Vec::new();
+        let mut min_height: Option<u32> = None;
+        for _ in 0..max_items {
+            let metrics = self.frontier_metrics();
+            let chosen = self.pick_entry_for_peer_from(peer_idx, now, metrics, min_height);
+            let Some((height, is_frontier)) = chosen else {
+                break;
+            };
+            if let Some(assignment) = self.assign_entry(height, peer_idx, now, is_frontier) {
+                planned.push(assignment);
+                match height.checked_add(1) {
+                    Some(next_h) => min_height = Some(next_h),
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(planned)
+    }
+
+    /// Plans up to `max_items` block assignments for one specific peer using adaptive
+    /// multi-peer chunk sizing, shared-queue work stealing, and progress-aware
+    /// speculative tail hedging.
+    ///
+    /// Drop-in replacement for `plan_for_peer`: preserves frontier reserve, per-peer
+    /// and aggregate byte/slot caps, deadlines, generation isolation, `notfound`
+    /// exclusions, and writer backpressure.
+    pub fn plan_download(
+        &mut self,
+        peer_id: u64,
+        now: u64,
+        max_items: usize,
+    ) -> Result<Vec<Assignment>, Error> {
+        let Some(peer_idx) = self.find_peer_index(peer_id) else {
+            return Err(Error::Incomplete);
+        };
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+
+        let remaining = self.pending_heights.len();
+        let chunk_limit = adaptive_chunk_size(
+            remaining,
+            self.peers.len(),
+            self.hedge_policy.inflight_chunks_per_peer,
+            max_items,
+        )
+        .min(max_items);
+
+        let mut planned = Vec::new();
+        let mut hedged_frontier = false;
+        let initial_metrics = self.frontier_metrics();
+        if let Some(fh) = initial_metrics.frontier_height {
+            if let Some((is_frontier, progress_at)) =
+                self.can_hedge_entry_to_peer(fh, peer_idx, now, initial_metrics)
+            {
+                if is_frontier
+                    && frontier_hedge_preempts_pending(
+                        now,
+                        progress_at,
+                        self.hedge_policy.hedge_delay_ticks,
+                    )
+                {
+                    if let Some(assignment) = self.assign_hedge(fh, peer_idx, now, true) {
+                        planned.push(assignment);
+                        hedged_frontier = true;
+                    }
+                }
+            }
+        }
+
+        let primary_slots = primary_slots_after_frontier_hedge(chunk_limit, hedged_frontier);
+        let mut assigned_primary = false;
+        let mut min_height: Option<u32> = None;
+        for _ in 0..primary_slots {
+            let metrics = self.frontier_metrics();
+            let chosen = self.pick_entry_for_peer_from(peer_idx, now, metrics, min_height);
+            let Some((height, is_frontier)) = chosen else {
+                break;
+            };
+            if let Some(assignment) = self.assign_entry(height, peer_idx, now, is_frontier) {
+                planned.push(assignment);
+                assigned_primary = true;
+                match height.checked_add(1) {
+                    Some(next_h) => min_height = Some(next_h),
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        if assigned_primary {
+            return Ok(planned);
+        }
+
+        self.plan_hedges_for_peer(peer_idx, now, max_items, &mut planned);
+        Ok(planned)
+    }
+
+    /// Plans up to `max_items` unhedged assignments across all registered peers.
+    /// Always assigns the earliest missing parent first, then distributes concurrent
+    /// lookahead blocks across peers by lowest in-flight count, reliability, and RTT.
+    pub fn plan_round(&mut self, now: u64, max_items: usize) -> Vec<Assignment> {
+        let mut planned = Vec::new();
+        let mut min_height: Option<u32> = None;
+        for _ in 0..max_items {
+            let metrics = self.frontier_metrics();
+            let chosen = self.pick_global_pair_from(now, metrics, min_height);
+            let Some((height, peer_idx, is_frontier)) = chosen else {
+                break;
+            };
+            if let Some(assignment) = self.assign_entry(height, peer_idx, now, is_frontier) {
+                planned.push(assignment);
+                match height.checked_add(1) {
+                    Some(next_h) => min_height = Some(next_h),
+                    None => break,
+                }
+            } else {
+                break;
+            }
+        }
+        planned
+    }
+
+    /// Expires every primary and hedge in-flight assignment whose `deadline <= now`,
+    /// releasing byte reservations, shrinking timed-out peers' windows, promoting any
+    /// still-live hedge when its primary expires, and returning unhedged entries to `Pending`.
+    pub fn expire_deadlines(&mut self, now: u64) -> Vec<ExpiredAssignment> {
+        let Some(first) = self.deadlines.first() else {
+            return Vec::new();
+        };
+        if !deadline_expired(now, first.deadline) {
+            return Vec::new();
+        }
+        let mut due_heights = BTreeSet::new();
+        for key in self.deadlines.iter() {
+            if !deadline_expired(now, key.deadline) {
+                break;
+            }
+            let _ = due_heights.insert(key.height);
+        }
+        let mut expired = Vec::new();
+        for height_ref in due_heights.iter() {
+            self.expire_height_at(*height_ref, now, &mut expired);
+        }
+        expired
+    }
+
+    /// Handles a peer's `notfound` response for its active primary or hedge in-flight assignment.
+    /// Releases reservations, excludes that peer for this block in the current generation,
+    /// promotes any active hedge if the primary reported `notfound`, and otherwise returns the
+    /// block to `Pending` for immediate reassignment.
+    pub fn record_notfound(
+        &mut self,
+        peer_id: u64,
+        generation: u64,
+        height: u32,
+        hash: [u8; 32],
+    ) -> Result<(), Error> {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        let Some(flight) = self.entry_flight_info(height) else {
+            return Err(Error::Stale);
+        };
+        if flight.hash != hash || flight.state != BlockState::InFlight {
+            return Err(Error::Stale);
+        }
+
+        if flight.primary_peer == Some(peer_id) {
+            let mut move_to_pending = false;
+            let mut promoted = false;
+            let mut remove_hedge_dl: Option<DeadlineKey> = None;
+            let mut insert_primary_dl: Option<DeadlineKey> = None;
+            if let Some(entry) = self.entries.get_mut(&height) {
+                entry.reassignments = entry.reassignments.saturating_add(1);
+                if let Some(hedge) = entry.hedge {
+                    remove_hedge_dl = Some(DeadlineKey {
+                        deadline: hedge.deadline,
+                        height,
+                        slot: 1,
+                    });
+                    insert_primary_dl = Some(DeadlineKey {
+                        deadline: hedge.deadline,
+                        height,
+                        slot: 0,
+                    });
+                    promote_hedge_to_primary(entry, hedge);
+                    promoted = true;
+                } else {
+                    clear_entry_to_pending(entry);
+                    move_to_pending = true;
+                }
+            }
+            let _ = self.deadlines.remove(&DeadlineKey {
+                deadline: flight.primary_deadline,
+                height,
+                slot: 0,
+            });
+            if let Some(dk) = remove_hedge_dl {
+                let _ = self.deadlines.remove(&dk);
+            }
+            if let Some(dk) = insert_primary_dl {
+                let _ = self.deadlines.insert(dk);
+            }
+            if move_to_pending {
+                let _ = self.in_flight_heights.remove(&height);
+                let _ = self.pending_heights.insert(height);
+            }
+            if promoted {
+                self.active_hedges = self.active_hedges.saturating_sub(1);
+                self.hedges_promoted = self.hedges_promoted.saturating_add(1);
+            }
+            self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(flight.primary_reserved);
+            self.record_peer_notfound(peer_id, height, flight.primary_reserved);
+            self.exclude_peer_for_height(height, peer_id);
+            return Ok(());
+        }
+
+        if let Some(hedge) = flight.hedge {
+            if hedge.peer == peer_id {
+                if let Some(entry) = self.entries.get_mut(&height) {
+                    entry.hedge = None;
+                }
+                let _ = self.deadlines.remove(&DeadlineKey {
+                    deadline: hedge.deadline,
+                    height,
+                    slot: 1,
+                });
+                self.active_hedges = self.active_hedges.saturating_sub(1);
+                self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+                self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(hedge.reserved_bytes);
+                self.record_peer_notfound(peer_id, height, hedge.reserved_bytes);
+                self.exclude_peer_for_height(height, peer_id);
+                return Ok(());
+            }
+        }
+
+        Err(Error::Stale)
+    }
+
+    /// Records delivery of an exact block body from its active primary or hedge peer
+    /// in the active generation.
+    ///
+    /// Rejects stale generations, wrong hashes, unassigned/reassigned peers, and duplicate
+    /// deliveries with `Err(Error::Stale)` without mutating state. Rejects zero or
+    /// `> params::MAX_BLOCK_BYTES` lengths with `Err(Error::Limit)` without mutating state.
+    /// Cancels and refunds any competing primary/hedge flight exactly once on first admission.
+    /// If `actual_bytes` exceeds the reserved estimate and would overflow global, buffer, or
+    /// lookahead commitment limits, releases all reservations for this height, raises its
+    /// estimate up to `actual_bytes.min(max_buffered_bytes)`, returns it to `Pending`, and
+    /// returns `Err(Error::Limit)`.
+    pub fn record_delivery(
+        &mut self,
+        peer_id: u64,
+        generation: u64,
+        height: u32,
+        hash: [u8; 32],
+        actual_bytes: usize,
+        now: u64,
+    ) -> Result<DeliveryOutcome, Error> {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if !params::block_length_allowed(actual_bytes) {
+            return Err(Error::Limit);
+        }
+        let Some(flight) = self.entry_flight_info(height) else {
+            return Err(Error::Stale);
+        };
+        if flight.hash != hash || flight.state != BlockState::InFlight {
+            return Err(Error::Stale);
+        }
+        let Some(primary_peer) = flight.primary_peer else {
+            return Err(Error::Stale);
+        };
+
+        let (winner_assigned_at, winner_reserved, loser, winner_was_hedge) =
+            if primary_peer == peer_id {
+                let loser = match flight.hedge {
+                    Some(h) => Some((h.peer, h.reserved_bytes)),
+                    None => None,
+                };
+                (
+                    flight.primary_assigned_at,
+                    flight.primary_reserved,
+                    loser,
+                    false,
+                )
+            } else {
+                let Some(h) = flight.hedge else {
+                    return Err(Error::Stale);
+                };
+                if h.peer != peer_id {
+                    return Err(Error::Stale);
+                }
+                (
+                    h.assigned_at,
+                    h.reserved_bytes,
+                    Some((primary_peer, flight.primary_reserved)),
+                    true,
+                )
+            };
+
+        let had_hedge = flight.hedge.is_some();
+        let released_slots: usize = if had_hedge { 2 } else { 1 };
+        let hedge_reserved: usize = match flight.hedge {
+            Some(h) => h.reserved_bytes,
+            None => 0,
+        };
+        let total_released_bytes = flight.primary_reserved.saturating_add(hedge_reserved);
+        let remaining_in_flight = self.in_flight_bytes.saturating_sub(total_released_bytes);
+
+        let metrics = self.frontier_metrics();
+        let is_frontier = metrics.frontier_height == Some(height);
+        if !self.delivery_fits_limits(
+            remaining_in_flight,
+            total_released_bytes,
+            actual_bytes,
+            is_frontier,
+            metrics,
+        ) {
+            self.rollback_oversized_delivery(
+                height,
+                primary_peer,
+                flight.primary_deadline,
+                flight.primary_reserved,
+                flight.hedge,
+                remaining_in_flight,
+                actual_bytes,
+            );
+            return Err(Error::Limit);
+        }
+
+        let _ = self.deadlines.remove(&DeadlineKey {
+            deadline: flight.primary_deadline,
+            height,
+            slot: 0,
+        });
+        if let Some(h) = flight.hedge {
+            let _ = self.deadlines.remove(&DeadlineKey {
+                deadline: h.deadline,
+                height,
+                slot: 1,
+            });
+        }
+        let rtt_ticks = now.saturating_sub(winner_assigned_at);
+        let credit =
+            self.record_peer_delivery(peer_id, height, winner_reserved, actual_bytes, rtt_ticks, now);
+        if let Some((loser_peer, loser_reserved)) = loser {
+            self.release_peer_flight_only(loser_peer, height, loser_reserved);
+        }
+
+        if let Some(entry) = self.entries.get_mut(&height) {
+            entry.state = BlockState::Buffered;
+            entry.assigned_peer = None;
+            entry.assigned_at = 0;
+            entry.last_progress_at = 0;
+            entry.deadline = 0;
+            entry.reserved_bytes = 0;
+            entry.primary_attempt = 0;
+            entry.hedge = None;
+            entry.buffered_bytes = actual_bytes;
+            entry.buffered_credit = Some(credit);
+        }
+        let _ = self.in_flight_heights.remove(&height);
+        let _ = self.buffered_heights.insert(height);
+        self.in_flight_blocks = self.in_flight_blocks.saturating_sub(released_slots);
+        self.in_flight_bytes = remaining_in_flight;
+        if had_hedge {
+            self.active_hedges = self.active_hedges.saturating_sub(1);
+            self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+            if winner_was_hedge {
+                self.hedges_won = self.hedges_won.saturating_add(1);
+            }
+        }
+        self.buffered_blocks = self.buffered_blocks.saturating_add(1);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(actual_bytes);
+
+        Ok(DeliveryOutcome {
+            generation: self.generation,
+            height,
+            hash,
+            buffered_bytes: actual_bytes,
+            rtt_ticks,
+            ready_to_connect: height == self.next_connect_height,
+        })
+    }
+
+    /// Undoes a previously buffered block delivery after downstream decoding or validation
+    /// fails, returning only that height to `Pending` without advancing `next_connect_height`
+    /// or discarding other buffered/in-flight work.
+    ///
+    /// Strictly binds rejection to the active generation, height, hash, `BlockState::Buffered`,
+    /// and actual winning `peer`. Returns `Err(Error::Stale)` without mutating state on any
+    /// mismatch or duplicate rejection. Reverses the winning peer's delivery credit, shrinks
+    /// its window, records a rejected delivery penalty, and excludes only that bad peer for
+    /// `height` in the current generation.
+    pub fn reject_buffered(
+        &mut self,
+        generation: u64,
+        height: u32,
+        hash: [u8; 32],
+        peer: u64,
+    ) -> Result<(), Error> {
+        if generation != self.generation || height < self.next_connect_height {
+            return Err(Error::Stale);
+        }
+        let Some(entry) = self.entries.get(&height) else {
+            return Err(Error::Stale);
+        };
+        if entry.hash != hash || entry.state != BlockState::Buffered {
+            return Err(Error::Stale);
+        }
+        let Some(credit) = entry.buffered_credit else {
+            return Err(Error::Stale);
+        };
+        if credit.peer != peer {
+            return Err(Error::Stale);
+        }
+        let freed_bytes = entry.buffered_bytes;
+
+        if let Some(entry_mut) = self.entries.get_mut(&height) {
+            clear_entry_to_pending(entry_mut);
+            entry_mut.buffered_bytes = 0;
+            entry_mut.reassignments = entry_mut.reassignments.saturating_add(1);
+        }
+        let _ = self.buffered_heights.remove(&height);
+        let _ = self.pending_heights.insert(height);
+        self.buffered_blocks = self.buffered_blocks.saturating_sub(1);
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(freed_bytes);
+        self.undo_peer_bad_delivery(credit);
+        self.exclude_peer_for_height(height, peer);
+        Ok(())
+    }
+
+    /// Evicts the highest `BlockState::Buffered` lookahead entry strictly above
+    /// `earliest_missing_height()` back to `Pending`, freeing its buffer slot and bytes
+    /// so the caller can drop its buffered payload and unblock an underestimated or
+    /// rejected frontier without resetting the generation.
+    ///
+    /// Never evicts the frontier or any ready block at/below the frontier, and never
+    /// penalizes or excludes the peer that delivered the evicted lookahead block.
+    pub fn evict_buffered_lookahead(&mut self) -> Option<ReadyBlock> {
+        let fh = self.earliest_missing_height()?;
+        let target = self.buffered_heights.last().copied()?;
+        if target <= fh {
+            return None;
+        }
+        let (hash, freed_bytes) = {
+            let entry = self.entries.get(&target)?;
+            if entry.state != BlockState::Buffered {
+                return None;
+            }
+            (entry.hash, entry.buffered_bytes)
+        };
+        if let Some(entry) = self.entries.get_mut(&target) {
+            clear_entry_to_pending(entry);
+            entry.buffered_bytes = 0;
+        }
+        let _ = self.buffered_heights.remove(&target);
+        let _ = self.pending_heights.insert(target);
+        self.buffered_blocks = self.buffered_blocks.saturating_sub(1);
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(freed_bytes);
+        Some(ReadyBlock {
+            generation: self.generation,
+            height: target,
+            hash,
+            buffered_bytes: freed_bytes,
+        })
+    }
+
+    /// Returns the buffered block at `next_connect_height` if it is ready for ordered connection.
+    pub fn next_ready(&self) -> Option<ReadyBlock> {
+        let entry = self.entries.get(&self.next_connect_height)?;
+        if entry.state != BlockState::Buffered {
+            return None;
+        }
+        Some(ReadyBlock {
+            generation: self.generation,
+            height: entry.height,
+            hash: entry.hash,
+            buffered_bytes: entry.buffered_bytes,
+        })
+    }
+
+    /// Returns the maximal contiguous `BlockState::Buffered` prefix starting at
+    /// `next_connect_height`, bounded by `max_blocks` and cumulative actual
+    /// `buffered_bytes <= max_bytes`.
+    ///
+    /// Returns `Ok(Vec::new())` when no buffered block is ready at `next_connect_height`.
+    /// Returns `Err(Error::Limit)` when `max_blocks == 0`, `max_bytes == 0`, the ready
+    /// head block alone exceeds `max_bytes`, or advancing past a ready head block at
+    /// `u32::MAX` would overflow `u32`.
+    pub fn ready_prefix(
+        &self,
+        max_blocks: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<ReadyBlock>, Error> {
+        if !batch_budget_valid(max_blocks, max_bytes) {
+            return Err(Error::Limit);
+        }
+        let mut out = Vec::new();
+        let mut expected_height = self.next_connect_height;
+        let mut total_bytes: usize = 0;
+
+        for (key_ref, entry) in self.entries.range(self.next_connect_height..) {
+            if out.len() >= max_blocks {
+                break;
+            }
+            let key_height = *key_ref;
+            if key_height != expected_height || entry.state != BlockState::Buffered {
+                break;
+            }
+            if !self.buffered_entry_intact(key_height, entry) {
+                return Err(Error::Corrupt);
+            }
+            let Some(next_height) = expected_height.checked_add(1) else {
+                if out.is_empty() {
+                    return Err(Error::Limit);
+                }
+                break;
+            };
+            if !can_extend_ready_batch(
+                out.len(),
+                total_bytes,
+                entry.buffered_bytes,
+                max_blocks,
+                max_bytes,
+            ) {
+                if out.is_empty() {
+                    return Err(Error::Limit);
+                }
+                break;
+            }
+            let Some(next_bytes) = total_bytes.checked_add(entry.buffered_bytes) else {
+                return Err(Error::Limit);
+            };
+            if out
+                .try_push(ReadyBlock {
+                    generation: self.generation,
+                    height: entry.height,
+                    hash: entry.hash,
+                    buffered_bytes: entry.buffered_bytes,
+                })
+                .is_err()
+            {
+                return Err(Error::Temporary);
+            }
+            total_bytes = next_bytes;
+            expected_height = next_height;
+        }
+        Ok(out)
+    }
+
+    /// Drains the buffered block at `next_connect_height` after ordered connection,
+    /// freeing its buffered byte reservation and advancing `next_connect_height`.
+    pub fn mark_connected(
+        &mut self,
+        generation: u64,
+        height: u32,
+        hash: [u8; 32],
+    ) -> Result<usize, Error> {
+        if generation != self.generation {
+            return Err(Error::Stale);
+        }
+        if height < self.next_connect_height {
+            return Err(Error::Stale);
+        }
+        if height > self.next_connect_height {
+            return Err(Error::Incomplete);
+        }
+        let mut entry_hash = [0u8; 32];
+        let mut entry_state = BlockState::Pending;
+        let mut freed_bytes: usize = 0;
+        let mut found = false;
+        let mut excluded_peers = Vec::new();
+        if let Some(entry) = self.entries.get(&height) {
+            entry_hash = entry.hash;
+            entry_state = entry.state;
+            freed_bytes = entry.buffered_bytes;
+            for i in 0..entry.excluded_peers.len() {
+                if let Some(id_ref) = entry.excluded_peers.as_slice().get(i) {
+                    excluded_peers.push(*id_ref);
+                }
+            }
+            found = true;
+        }
+        if !found {
+            return Err(Error::Incomplete);
+        }
+        if entry_hash != hash {
+            return Err(Error::Stale);
+        }
+        if entry_state != BlockState::Buffered {
+            return Err(Error::Incomplete);
+        }
+        let Some(next_height) = self.next_connect_height.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_connected) = self.connected_blocks.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        if !frontier_counts_conserved(
+            self.generation_start_height,
+            next_height,
+            next_connected,
+            self.staged_blocks,
+            self.staged_bytes,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        for i in 0..excluded_peers.len() {
+            if let Some(ex_id) = excluded_peers.as_slice().get(i) {
+                if let Some(p_idx) = self.find_peer_index(*ex_id) {
+                    if let Some(peer) = self.peers.as_mut_slice().get_mut(p_idx) {
+                        let _ = peer.excluded_heights.remove(&height);
+                    }
+                }
+            }
+        }
+        let _ = self.entries.remove(&height);
+        let _ = self.active_hashes.remove(&hash);
+        let _ = self.pending_heights.remove(&height);
+        let _ = self.in_flight_heights.remove(&height);
+        let _ = self.buffered_heights.remove(&height);
+        self.buffered_blocks = self.buffered_blocks.saturating_sub(1);
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(freed_bytes);
+        self.next_connect_height = next_height;
+        self.connected_blocks = next_connected;
+        Ok(freed_bytes)
+    }
+
+    /// Atomically drains an ordered contiguous prefix of buffered blocks starting at
+    /// `next_connect_height` after durable ordered publication.
+    ///
+    /// Validates the entire slice (non-empty, active generation, strictly contiguous
+    /// heights from `next_connect_height`, current `BlockState::Buffered` membership,
+    /// exact hash and actual `buffered_bytes`, and checked height/counter arithmetic)
+    /// before releasing any entry. On any error, leaves scheduler state untouched.
+    pub fn mark_connected_batch(&mut self, ordered: &[ReadyBlock]) -> Result<(), Error> {
+        let verified = self.validate_ready_prefix_batch(ordered)?;
+        let Some(next_connected) = self.connected_blocks.checked_add(verified.batch_blocks) else {
+            return Err(Error::Corrupt);
+        };
+        if !frontier_counts_conserved(
+            self.generation_start_height,
+            verified.next_height,
+            next_connected,
+            self.staged_blocks,
+            self.staged_bytes,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        self.commit_ready_prefix_release(ordered, verified);
+        self.connected_blocks = next_connected;
+        Ok(())
+    }
+
+    /// Atomically releases an ordered contiguous prefix of buffered blocks starting at
+    /// `next_connect_height` after the caller has safely copied those bodies into a
+    /// local scratch spool (such as an alternative branch spool).
+    ///
+    /// Shares the exact read-only prefix validation and atomic release mechanics of
+    /// `mark_connected_batch`: checks non-emptiness, active generation, contiguous
+    /// heights from `next_connect_height`, `BlockState::Buffered` integrity, exact
+    /// hash and actual `buffered_bytes`, and checked frontier/buffer/staged arithmetic
+    /// before mutating state.
+    ///
+    /// Advances only the scheduling frontier (`next_connect_height`), releases
+    /// associated buffered entries and per-height peer exclusions, and records the
+    /// released blocks and bytes in the independent staged counters (`staged_blocks`
+    /// and `staged_bytes`). Never grants chain or committed authority and never counts
+    /// staged progress as connected. On any error, leaves scheduler state untouched.
+    pub fn release_staged_batch(&mut self, ordered: &[ReadyBlock]) -> Result<(), Error> {
+        let verified = self.validate_ready_prefix_batch(ordered)?;
+        if !can_release_staged_batch(
+            self.generation_start_height,
+            self.next_connect_height,
+            self.connected_blocks,
+            self.staged_blocks,
+            self.staged_bytes,
+            self.buffered_blocks,
+            self.buffered_bytes,
+            verified.batch_blocks,
+            verified.batch_bytes,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        let Some(next_staged_blocks) = self.staged_blocks.checked_add(verified.batch_blocks) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(next_staged_bytes) = self.staged_bytes.checked_add(verified.batch_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        if !frontier_counts_conserved(
+            self.generation_start_height,
+            verified.next_height,
+            self.connected_blocks,
+            next_staged_blocks,
+            next_staged_bytes,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        self.commit_ready_prefix_release(ordered, verified);
+        self.staged_blocks = next_staged_blocks;
+        self.staged_bytes = next_staged_bytes;
+        Ok(())
+    }
+
+    pub fn peer_snapshot(&self, peer_id: u64) -> Option<PeerSnapshot> {
+        let idx = self.find_peer_index(peer_id)?;
+        let peer = self.peers.as_slice().get(idx)?;
+        Some(PeerSnapshot {
+            id: peer.id,
+            best_height: peer.best_height,
+            window_blocks: peer.window_blocks,
+            in_flight_blocks: peer.in_flight_blocks,
+            in_flight_bytes: peer.in_flight_bytes,
+            useful_bytes: peer.useful_bytes,
+            delivered_blocks: peer.delivered_blocks,
+            timeouts: peer.timeouts,
+            notfound_count: peer.notfound_count,
+            last_rtt_ticks: peer.last_rtt_ticks,
+            ewma_rtt_ticks: peer.ewma_rtt_ticks,
+        })
+    }
+
+    pub fn block_snapshot(&self, height: u32) -> Option<BlockSnapshot> {
+        let entry = self.entries.get(&height)?;
+        Some(BlockSnapshot {
+            height: entry.height,
+            hash: entry.hash,
+            state: entry.state,
+            estimated_bytes: entry.estimated_bytes,
+            reserved_bytes: entry.reserved_bytes,
+            buffered_bytes: entry.buffered_bytes,
+            assigned_peer: entry.assigned_peer,
+            assigned_at: entry.assigned_at,
+            deadline: entry.deadline,
+            attempt: entry.attempt,
+            reassignments: entry.reassignments,
+        })
+    }
+
+    pub fn hedge_snapshot(&self, height: u32) -> Option<HedgeSnapshot> {
+        let entry = self.entries.get(&height)?;
+        let hedge = entry.hedge?;
+        Some(HedgeSnapshot {
+            peer: hedge.peer,
+            assigned_at: hedge.assigned_at,
+            deadline: hedge.deadline,
+            reserved_bytes: hedge.reserved_bytes,
+            attempt: hedge.attempt,
+        })
+    }
+
+    pub fn stats(&self) -> SchedulerStats {
+        SchedulerStats {
+            generation: self.generation,
+            next_connect_height: self.next_connect_height,
+            tracked_blocks: self.entries.len(),
+            pending_blocks: self.pending_heights.len(),
+            in_flight_blocks: self.in_flight_blocks,
+            in_flight_bytes: self.in_flight_bytes,
+            buffered_blocks: self.buffered_blocks,
+            buffered_bytes: self.buffered_bytes,
+            total_reserved_bytes: self.in_flight_bytes.saturating_add(self.buffered_bytes),
+            writer_backlog_blocks: self.writer_backlog_blocks,
+            writer_backlog_bytes: self.writer_backlog_bytes,
+            writer_saturated: self.writer_saturated(),
+            peer_count: self.peers.len(),
+        }
+    }
+
+    pub fn hedge_stats(&self) -> HedgeStats {
+        HedgeStats {
+            active_hedges: self.active_hedges,
+            max_concurrent_hedges: self.hedge_policy.max_concurrent_hedges,
+            hedges_scheduled: self.hedges_scheduled,
+            hedges_cancelled: self.hedges_cancelled,
+            hedges_won: self.hedges_won,
+            hedges_promoted: self.hedges_promoted,
+        }
+    }
+
+    /// Recomputes and checks every per-peer, global, hedged, exclusion, and index invariant.
+    pub fn verify_accounting(&self) -> bool {
+        if !config_is_valid(&self.config)
+            || !hedge_policy_valid_for_config(&self.hedge_policy, &self.config)
+        {
+            return false;
+        }
+        if self.entries.len() > self.config.max_tracked_blocks
+            || self.peers.len() > self.config.max_peers
+            || self.active_hashes.len() != self.entries.len()
+        {
+            return false;
+        }
+        let (entries_ok, excluded_pairs) = self.verify_entries_accounting();
+        if !entries_ok {
+            return false;
+        }
+        if !self.verify_peers_accounting(excluded_pairs) {
+            return false;
+        }
+        self.active_hedges <= self.hedge_policy.max_concurrent_hedges
+            && self.in_flight_blocks <= self.config.max_global_in_flight_blocks
+            && self.buffered_blocks <= self.config.max_buffered_blocks
+            && self.buffered_bytes <= self.config.max_buffered_bytes
+            && fits_budget(
+                self.in_flight_bytes,
+                self.buffered_bytes,
+                self.config.max_total_bytes,
+            )
+            && hedge_counts_conserved(
+                self.hedges_scheduled,
+                self.active_hedges,
+                self.hedges_promoted,
+                self.hedges_cancelled,
+                self.hedges_won,
+            )
+            && frontier_counts_conserved(
+                self.generation_start_height,
+                self.next_connect_height,
+                self.connected_blocks,
+                self.staged_blocks,
+                self.staged_bytes,
+            )
+    }
+
+    // ---- Internal helpers
+
+    fn validate_ready_prefix_batch(
+        &self,
+        ordered: &[ReadyBlock],
+    ) -> Result<VerifiedReleaseBatch, Error> {
+        if ordered.is_empty() {
+            return Err(Error::Limit);
+        }
+
+        // Phase 1: full read-only validation of every item and all arithmetic.
+        let mut expected_height = self.next_connect_height;
+        let mut total_bytes: usize = 0;
+
+        for i in 0..ordered.len() {
+            let Some(item) = ordered.get(i) else {
+                return Err(Error::Corrupt);
+            };
+            if item.generation != self.generation {
+                return Err(Error::Stale);
+            }
+            if item.height < expected_height {
+                return Err(Error::Stale);
+            }
+            if item.height > expected_height {
+                return Err(Error::Incomplete);
+            }
+            if !params::block_length_allowed(item.buffered_bytes) {
+                return Err(Error::Limit);
+            }
+            let Some(entry) = self.entries.get(&item.height) else {
+                return Err(Error::Incomplete);
+            };
+            if entry.hash != item.hash {
+                return Err(Error::Stale);
+            }
+            if entry.state != BlockState::Buffered {
+                return Err(Error::Incomplete);
+            }
+            if !self.buffered_entry_intact(item.height, entry) {
+                return Err(Error::Corrupt);
+            }
+            if entry.buffered_bytes != item.buffered_bytes {
+                return Err(Error::Stale);
+            }
+            let Some(next_height) = expected_height.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            let Some(next_bytes) = total_bytes.checked_add(item.buffered_bytes) else {
+                return Err(Error::Limit);
+            };
+            expected_height = next_height;
+            total_bytes = next_bytes;
+        }
+
+        if !can_release_connected_batch(
+            self.next_connect_height,
+            self.buffered_blocks,
+            self.buffered_bytes,
+            ordered.len(),
+            total_bytes,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        let Some(new_buffered_blocks) = self.buffered_blocks.checked_sub(ordered.len()) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_buffered_bytes) = self.buffered_bytes.checked_sub(total_bytes) else {
+            return Err(Error::Corrupt);
+        };
+
+        Ok(VerifiedReleaseBatch {
+            next_height: expected_height,
+            batch_blocks: ordered.len(),
+            batch_bytes: total_bytes,
+            new_buffered_blocks,
+            new_buffered_bytes,
+        })
+    }
+
+    fn commit_ready_prefix_release(
+        &mut self,
+        ordered: &[ReadyBlock],
+        verified: VerifiedReleaseBatch,
+    ) {
+        // Phase 2: infallible, allocation-free release of every validated entry.
+        for i in 0..ordered.len() {
+            if let Some(item) = ordered.get(i) {
+                let height = item.height;
+                let hash = item.hash;
+                if let Some(entry) = self.entries.remove(&height) {
+                    for ei in 0..entry.excluded_peers.len() {
+                        if let Some(ex_id) = entry.excluded_peers.as_slice().get(ei) {
+                            if let Some(p_idx) = self.find_peer_index(*ex_id) {
+                                if let Some(peer) = self.peers.as_mut_slice().get_mut(p_idx) {
+                                    let _ = peer.excluded_heights.remove(&height);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = self.active_hashes.remove(&hash);
+                let _ = self.pending_heights.remove(&height);
+                let _ = self.in_flight_heights.remove(&height);
+                let _ = self.buffered_heights.remove(&height);
+            }
+        }
+        self.buffered_blocks = verified.new_buffered_blocks;
+        self.buffered_bytes = verified.new_buffered_bytes;
+        self.next_connect_height = verified.next_height;
+    }
+
+    fn buffered_entry_intact(&self, key_height: u32, entry: &BlockEntry) -> bool {
+        let Some(credit) = entry.buffered_credit else {
+            return false;
+        };
+        entry.height == key_height
+            && entry.state == BlockState::Buffered
+            && entry.assigned_peer.is_none()
+            && entry.hedge.is_none()
+            && entry.reserved_bytes == 0
+            && entry.last_progress_at == 0
+            && params::block_length_allowed(entry.buffered_bytes)
+            && credit.actual_bytes == entry.buffered_bytes
+            && !self.pending_heights.contains(&key_height)
+            && !self.in_flight_heights.contains(&key_height)
+            && self.buffered_heights.contains(&key_height)
+            && self.active_hashes.contains(&entry.hash)
+    }
+
+    fn verify_entries_accounting(&self) -> (bool, usize) {
+        let mut sum_pending_entries: usize = 0;
+        let mut sum_in_flight_entries: usize = 0;
+        let mut sum_flight_blocks: usize = 0;
+        let mut sum_flight_bytes: usize = 0;
+        let mut sum_hedges: usize = 0;
+        let mut sum_buf_blocks: usize = 0;
+        let mut sum_buf_bytes: usize = 0;
+        let mut sum_excluded_pairs: usize = 0;
+
+        for (key_ref, entry) in self.entries.iter() {
+            if entry.height != *key_ref
+                || entry.height < self.next_connect_height
+                || !params::block_length_allowed(entry.estimated_bytes)
+                || entry.estimated_bytes > self.config.max_buffered_bytes
+                || !self.active_hashes.contains(&entry.hash)
+                || entry.excluded_peers.len() > MAX_EXCLUDED_PEERS_PER_BLOCK
+            {
+                return (false, 0);
+            }
+            for ei in 0..entry.excluded_peers.len() {
+                let Some(ex_id_ref) = entry.excluded_peers.as_slice().get(ei) else {
+                    return (false, 0);
+                };
+                let ex_id = *ex_id_ref;
+                for ej in 0..ei {
+                    if let Some(prev_ex) = entry.excluded_peers.as_slice().get(ej) {
+                        if *prev_ex == ex_id {
+                            return (false, 0);
+                        }
+                    }
+                }
+                let Some(p_idx) = self.find_peer_index(ex_id) else {
+                    return (false, 0);
+                };
+                let Some(peer) = self.peers.as_slice().get(p_idx) else {
+                    return (false, 0);
+                };
+                if !peer.excluded_heights.contains(&entry.height) {
+                    return (false, 0);
+                }
+                let Some(next_ex) = sum_excluded_pairs.checked_add(1) else {
+                    return (false, 0);
+                };
+                sum_excluded_pairs = next_ex;
+            }
+            match entry.state {
+                BlockState::Pending => {
+                    if entry.assigned_peer.is_some()
+                        || entry.hedge.is_some()
+                        || entry.reserved_bytes != 0
+                        || entry.buffered_bytes != 0
+                        || entry.buffered_credit.is_some()
+                        || entry.last_progress_at != 0
+                        || !self.pending_heights.contains(&entry.height)
+                        || self.in_flight_heights.contains(&entry.height)
+                        || self.buffered_heights.contains(&entry.height)
+                    {
+                        return (false, 0);
+                    }
+                    let Some(next_p) = sum_pending_entries.checked_add(1) else {
+                        return (false, 0);
+                    };
+                    sum_pending_entries = next_p;
+                }
+                BlockState::InFlight => {
+                    let Some(primary_peer) = entry.assigned_peer else {
+                        return (false, 0);
+                    };
+                    if self.find_peer_index(primary_peer).is_none()
+                        || !params::block_length_allowed(entry.reserved_bytes)
+                        || entry.reserved_bytes > self.config.max_in_flight_per_peer_bytes
+                        || entry.buffered_bytes != 0
+                        || entry.buffered_credit.is_some()
+                        || entry.last_progress_at < entry.assigned_at
+                        || self.pending_heights.contains(&entry.height)
+                        || !self.in_flight_heights.contains(&entry.height)
+                        || self.buffered_heights.contains(&entry.height)
+                        || !self.deadlines.contains(&DeadlineKey {
+                            deadline: entry.deadline,
+                            height: entry.height,
+                            slot: 0,
+                        })
+                    {
+                        return (false, 0);
+                    }
+                    let Some(next_ife) = sum_in_flight_entries.checked_add(1) else {
+                        return (false, 0);
+                    };
+                    let Some(next_fb) = sum_flight_blocks.checked_add(1) else {
+                        return (false, 0);
+                    };
+                    let Some(next_fbytes) = sum_flight_bytes.checked_add(entry.reserved_bytes)
+                    else {
+                        return (false, 0);
+                    };
+                    sum_in_flight_entries = next_ife;
+                    sum_flight_blocks = next_fb;
+                    sum_flight_bytes = next_fbytes;
+
+                    if let Some(hedge) = entry.hedge {
+                        if hedge.peer == primary_peer
+                            || self.find_peer_index(hedge.peer).is_none()
+                            || !params::block_length_allowed(hedge.reserved_bytes)
+                            || hedge.reserved_bytes > self.config.max_in_flight_per_peer_bytes
+                            || !self.deadlines.contains(&DeadlineKey {
+                                deadline: hedge.deadline,
+                                height: entry.height,
+                                slot: 1,
+                            })
+                        {
+                            return (false, 0);
+                        }
+                        let Some(next_h) = sum_hedges.checked_add(1) else {
+                            return (false, 0);
+                        };
+                        let Some(next_hfb) = sum_flight_blocks.checked_add(1) else {
+                            return (false, 0);
+                        };
+                        let Some(next_hfbytes) =
+                            sum_flight_bytes.checked_add(hedge.reserved_bytes)
+                        else {
+                            return (false, 0);
+                        };
+                        sum_hedges = next_h;
+                        sum_flight_blocks = next_hfb;
+                        sum_flight_bytes = next_hfbytes;
+                    }
+                }
+                BlockState::Buffered => {
+                    let Some(credit) = entry.buffered_credit else {
+                        return (false, 0);
+                    };
+                    if entry.assigned_peer.is_some()
+                        || entry.hedge.is_some()
+                        || entry.reserved_bytes != 0
+                        || entry.last_progress_at != 0
+                        || !params::block_length_allowed(entry.buffered_bytes)
+                        || credit.actual_bytes != entry.buffered_bytes
+                        || self.pending_heights.contains(&entry.height)
+                        || self.in_flight_heights.contains(&entry.height)
+                        || !self.buffered_heights.contains(&entry.height)
+                    {
+                        return (false, 0);
+                    }
+                    let Some(next_bb) = sum_buf_blocks.checked_add(1) else {
+                        return (false, 0);
+                    };
+                    let Some(next_bbytes) = sum_buf_bytes.checked_add(entry.buffered_bytes) else {
+                        return (false, 0);
+                    };
+                    sum_buf_blocks = next_bb;
+                    sum_buf_bytes = next_bbytes;
+                }
+            }
+        }
+
+        let ok = sum_pending_entries == self.pending_heights.len()
+            && sum_in_flight_entries == self.in_flight_heights.len()
+            && sum_flight_blocks == self.in_flight_blocks
+            && sum_flight_blocks == self.deadlines.len()
+            && sum_in_flight_entries.checked_add(sum_hedges) == Some(self.in_flight_blocks)
+            && sum_flight_bytes == self.in_flight_bytes
+            && sum_hedges == self.active_hedges
+            && sum_buf_blocks == self.buffered_blocks
+            && sum_buf_blocks == self.buffered_heights.len()
+            && sum_buf_bytes == self.buffered_bytes;
+        (ok, sum_excluded_pairs)
+    }
+
+    fn verify_peers_accounting(&self, expected_excluded_pairs: usize) -> bool {
+        let mut total_peer_blocks: usize = 0;
+        let mut total_peer_bytes: usize = 0;
+        let mut total_peer_excluded: usize = 0;
+        for i in 0..self.peers.len() {
+            let Some(peer) = self.peers.as_slice().get(i) else {
+                return false;
+            };
+            for j in 0..i {
+                if let Some(prev) = self.peers.as_slice().get(j) {
+                    if prev.id == peer.id {
+                        return false;
+                    }
+                }
+            }
+            if peer.window_blocks == 0
+                || peer.window_blocks > self.config.max_in_flight_per_peer_blocks
+                || peer.in_flight_blocks > self.config.max_in_flight_per_peer_blocks
+                || peer.in_flight_bytes > self.config.max_in_flight_per_peer_bytes
+                || peer.flight_heights.len() != peer.in_flight_blocks
+            {
+                return false;
+            }
+            for h_ref in peer.flight_heights.iter() {
+                let Some(entry) = self.entries.get(h_ref) else {
+                    return false;
+                };
+                if entry.state != BlockState::InFlight {
+                    return false;
+                }
+                let is_primary = entry.assigned_peer == Some(peer.id);
+                let is_hedge = match entry.hedge {
+                    Some(h) => h.peer == peer.id,
+                    None => false,
+                };
+                if is_primary == is_hedge {
+                    return false;
+                }
+            }
+            for h_ref in peer.excluded_heights.iter() {
+                let Some(entry) = self.entries.get(h_ref) else {
+                    return false;
+                };
+                if !peer_is_excluded(entry.excluded_peers.as_slice(), peer.id) {
+                    return false;
+                }
+            }
+            let (entry_blocks, entry_bytes) = self.sum_entries_for_peer(peer.id);
+            if entry_blocks != peer.in_flight_blocks || entry_bytes != peer.in_flight_bytes {
+                return false;
+            }
+            let Some(next_pb) = total_peer_blocks.checked_add(peer.in_flight_blocks) else {
+                return false;
+            };
+            let Some(next_pbytes) = total_peer_bytes.checked_add(peer.in_flight_bytes) else {
+                return false;
+            };
+            let Some(next_ex) = total_peer_excluded.checked_add(peer.excluded_heights.len()) else {
+                return false;
+            };
+            total_peer_blocks = next_pb;
+            total_peer_bytes = next_pbytes;
+            total_peer_excluded = next_ex;
+        }
+        total_peer_blocks == self.in_flight_blocks
+            && total_peer_bytes == self.in_flight_bytes
+            && total_peer_excluded == expected_excluded_pairs
+    }
+
+    fn sum_entries_for_peer(&self, peer_id: u64) -> (usize, usize) {
+        let mut blocks: usize = 0;
+        let mut bytes: usize = 0;
+        for height_ref in self.in_flight_heights.iter() {
+            let height = *height_ref;
+            if let Some(entry) = self.entries.get(&height) {
+                if entry.state == BlockState::InFlight {
+                    if entry.assigned_peer == Some(peer_id) {
+                        blocks = blocks.saturating_add(1);
+                        bytes = bytes.saturating_add(entry.reserved_bytes);
+                    }
+                    if let Some(hedge) = entry.hedge {
+                        if hedge.peer == peer_id {
+                            blocks = blocks.saturating_add(1);
+                            bytes = bytes.saturating_add(hedge.reserved_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        (blocks, bytes)
+    }
+
+    fn find_peer_index(&self, peer_id: u64) -> Option<usize> {
+        for i in 0..self.peers.len() {
+            if let Some(peer) = self.peers.as_slice().get(i) {
+                if peer.id == peer_id {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn exclude_peer_for_height(&mut self, height: u32, peer_id: u64) {
+        if self.find_peer_index(peer_id).is_none() {
+            return;
+        }
+        let mut evicted: Option<u64> = None;
+        let mut inserted = false;
+        if let Some(entry) = self.entries.get_mut(&height) {
+            if !peer_is_excluded(entry.excluded_peers.as_slice(), peer_id) {
+                if entry.excluded_peers.len() >= MAX_EXCLUDED_PEERS_PER_BLOCK
+                    && !entry.excluded_peers.is_empty()
+                {
+                    evicted = Some(entry.excluded_peers.remove(0));
+                }
+                entry.excluded_peers.push(peer_id);
+                inserted = true;
+            }
+        }
+        if let Some(evicted_id) = evicted {
+            if let Some(ev_idx) = self.find_peer_index(evicted_id) {
+                if let Some(ev_peer) = self.peers.as_mut_slice().get_mut(ev_idx) {
+                    let _ = ev_peer.excluded_heights.remove(&height);
+                }
+            }
+        }
+        if inserted {
+            if let Some(p_idx) = self.find_peer_index(peer_id) {
+                if let Some(peer) = self.peers.as_mut_slice().get_mut(p_idx) {
+                    let _ = peer.excluded_heights.insert(height);
+                }
+            }
+        }
+    }
+
+    fn entry_flight_info(&self, height: u32) -> Option<FlightSnapshot> {
+        let entry = self.entries.get(&height)?;
+        Some(FlightSnapshot {
+            hash: entry.hash,
+            state: entry.state,
+            primary_peer: entry.assigned_peer,
+            primary_assigned_at: entry.assigned_at,
+            primary_deadline: entry.deadline,
+            primary_reserved: entry.reserved_bytes,
+            hedge: entry.hedge,
+        })
+    }
+
+    fn expire_height_at(&mut self, height: u32, now: u64, expired: &mut Vec<ExpiredAssignment>) {
+        let mut primary_info: Option<(u64, [u8; 32], usize, u32, u64)> = None;
+        let mut hedge_info: Option<(u64, [u8; 32], usize, u32, u64)> = None;
+        let mut surviving_hedge: Option<HedgeFlight> = None;
+
+        if let Some(entry) = self.entries.get(&height) {
+            if entry.state != BlockState::InFlight {
+                return;
+            }
+            if deadline_expired(now, entry.deadline) {
+                if let Some(p_peer) = entry.assigned_peer {
+                    primary_info = Some((
+                        p_peer,
+                        entry.hash,
+                        entry.reserved_bytes,
+                        entry.primary_attempt,
+                        entry.deadline,
+                    ));
+                }
+            }
+            if let Some(h) = entry.hedge {
+                if deadline_expired(now, h.deadline) {
+                    hedge_info =
+                        Some((h.peer, entry.hash, h.reserved_bytes, h.attempt, h.deadline));
+                } else {
+                    surviving_hedge = Some(h);
+                }
+            }
+        }
+        if primary_info.is_none() && hedge_info.is_none() {
+            return;
+        }
+
+        let cooldown_until = now.saturating_add(self.config.reassign_cooldown_ticks);
+        let mut move_to_pending = false;
+        let mut dec_hedge = false;
+        let mut promoted = false;
+        let mut cancelled_hedge = false;
+        let mut remove_primary_dl: Option<DeadlineKey> = None;
+        let mut remove_hedge_dl: Option<DeadlineKey> = None;
+        let mut insert_primary_dl: Option<DeadlineKey> = None;
+
+        if let Some(entry) = self.entries.get_mut(&height) {
+            match (primary_info, hedge_info) {
+                (Some((p_peer, _, _, _, p_dl)), Some((h_peer, _, _, _, h_dl))) => {
+                    remove_primary_dl = Some(DeadlineKey {
+                        deadline: p_dl,
+                        height,
+                        slot: 0,
+                    });
+                    remove_hedge_dl = Some(DeadlineKey {
+                        deadline: h_dl,
+                        height,
+                        slot: 1,
+                    });
+                    clear_entry_to_pending(entry);
+                    entry.reassignments = entry.reassignments.saturating_add(1);
+                    entry.last_timeout_peer = Some(p_peer);
+                    entry.timeout_avoid_until = cooldown_until;
+                    entry.last_hedge_timeout_peer = Some(h_peer);
+                    entry.hedge_timeout_avoid_until = cooldown_until;
+                    move_to_pending = true;
+                    dec_hedge = true;
+                    cancelled_hedge = true;
+                }
+                (Some((p_peer, _, _, _, p_dl)), None) => {
+                    remove_primary_dl = Some(DeadlineKey {
+                        deadline: p_dl,
+                        height,
+                        slot: 0,
+                    });
+                    entry.reassignments = entry.reassignments.saturating_add(1);
+                    if let Some(prev_peer) = entry.last_timeout_peer {
+                        if prev_peer != p_peer
+                            && now < entry.timeout_avoid_until
+                            && (now >= entry.hedge_timeout_avoid_until
+                                || entry.last_hedge_timeout_peer == Some(prev_peer)
+                                || entry.timeout_avoid_until > entry.hedge_timeout_avoid_until)
+                        {
+                            entry.last_hedge_timeout_peer = Some(prev_peer);
+                            entry.hedge_timeout_avoid_until = entry.timeout_avoid_until;
+                        }
+                    }
+                    entry.last_timeout_peer = Some(p_peer);
+                    entry.timeout_avoid_until = cooldown_until;
+                    if let Some(h) = surviving_hedge {
+                        remove_hedge_dl = Some(DeadlineKey {
+                            deadline: h.deadline,
+                            height,
+                            slot: 1,
+                        });
+                        insert_primary_dl = Some(DeadlineKey {
+                            deadline: h.deadline,
+                            height,
+                            slot: 0,
+                        });
+                        promote_hedge_to_primary(entry, h);
+                        dec_hedge = true;
+                        promoted = true;
+                    } else {
+                        clear_entry_to_pending(entry);
+                        move_to_pending = true;
+                    }
+                }
+                (None, Some((h_peer, _, _, _, h_dl))) => {
+                    remove_hedge_dl = Some(DeadlineKey {
+                        deadline: h_dl,
+                        height,
+                        slot: 1,
+                    });
+                    entry.hedge = None;
+                    entry.last_hedge_timeout_peer = Some(h_peer);
+                    entry.hedge_timeout_avoid_until = cooldown_until;
+                    dec_hedge = true;
+                    cancelled_hedge = true;
+                }
+                (None, None) => {}
+            }
+        }
+
+        if let Some(dk) = remove_primary_dl {
+            let _ = self.deadlines.remove(&dk);
+        }
+        if let Some(dk) = remove_hedge_dl {
+            let _ = self.deadlines.remove(&dk);
+        }
+        if let Some(dk) = insert_primary_dl {
+            let _ = self.deadlines.insert(dk);
+        }
+        if move_to_pending {
+            let _ = self.in_flight_heights.remove(&height);
+            let _ = self.pending_heights.insert(height);
+        }
+        if dec_hedge {
+            self.active_hedges = self.active_hedges.saturating_sub(1);
+        }
+        if promoted {
+            self.hedges_promoted = self.hedges_promoted.saturating_add(1);
+        }
+        if cancelled_hedge {
+            self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+        }
+        if let Some((p_peer, hash, reserved_bytes, attempt, _)) = primary_info {
+            self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(reserved_bytes);
+            self.record_peer_timeout(p_peer, height, reserved_bytes);
+            expired.push(ExpiredAssignment {
+                generation: self.generation,
+                peer: p_peer,
+                height,
+                hash,
+                reserved_bytes,
+                attempt,
+            });
+        }
+        if let Some((h_peer, hash, reserved_bytes, attempt, _)) = hedge_info {
+            self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+            self.in_flight_bytes = self.in_flight_bytes.saturating_sub(reserved_bytes);
+            self.record_peer_timeout(h_peer, height, reserved_bytes);
+            expired.push(ExpiredAssignment {
+                generation: self.generation,
+                peer: h_peer,
+                height,
+                hash,
+                reserved_bytes,
+                attempt,
+            });
+        }
+    }
+
+    fn frontier_metrics(&self) -> FrontierMetrics {
+        let frontier_height = self.earliest_missing_height();
+        let Some(fh) = frontier_height else {
+            return FrontierMetrics {
+                frontier_height: None,
+                frontier_pending: false,
+                frontier_reserve_bytes: 0,
+                non_frontier_in_flight_heights: 0,
+                non_frontier_in_flight_bytes: 0,
+            };
+        };
+        let mut frontier_pending = false;
+        let mut frontier_reserve_bytes: usize = 0;
+        let mut frontier_in_flight_heights: usize = 0;
+        let mut frontier_in_flight_bytes: usize = 0;
+        if let Some(entry) = self.entries.get(&fh) {
+            if entry.state == BlockState::Pending {
+                frontier_pending = true;
+                frontier_reserve_bytes = entry.estimated_bytes;
+            } else if entry.state == BlockState::InFlight {
+                frontier_reserve_bytes = entry.estimated_bytes.max(entry.reserved_bytes);
+                frontier_in_flight_heights = 1;
+                frontier_in_flight_bytes = entry.reserved_bytes;
+                if let Some(hedge) = entry.hedge {
+                    frontier_in_flight_bytes =
+                        frontier_in_flight_bytes.saturating_add(hedge.reserved_bytes);
+                }
+            }
+        }
+        FrontierMetrics {
+            frontier_height,
+            frontier_pending,
+            frontier_reserve_bytes,
+            non_frontier_in_flight_heights: self
+                .in_flight_heights
+                .len()
+                .saturating_sub(frontier_in_flight_heights),
+            non_frontier_in_flight_bytes: self
+                .in_flight_bytes
+                .saturating_sub(frontier_in_flight_bytes),
+        }
+    }
+
+    fn flight_bytes_for_entry(&self, estimated_bytes: usize, is_frontier: bool) -> usize {
+        if is_frontier {
+            estimated_bytes.min(self.config.max_in_flight_per_peer_bytes)
+        } else {
+            estimated_bytes
+        }
+    }
+
+    fn can_assign_entry_to_peer(
+        &self,
+        height: u32,
+        peer_idx: usize,
+        now: u64,
+        metrics: FrontierMetrics,
+    ) -> Option<bool> {
+        let entry = self.entries.get(&height)?;
+        let peer = self.peers.as_slice().get(peer_idx)?;
+        if entry.state != BlockState::Pending {
+            return None;
+        }
+        if entry.height > peer.best_height {
+            return None;
+        }
+        if !height_in_window(
+            entry.height,
+            self.next_connect_height,
+            self.config.max_window_span,
+        ) {
+            return None;
+        }
+        if peer_is_excluded(entry.excluded_peers.as_slice(), peer.id) {
+            return None;
+        }
+        if peer_in_timeout_cooldown(entry, peer.id, now) {
+            return None;
+        }
+
+        let is_frontier = metrics.frontier_height == Some(entry.height);
+        if !can_admit_primary_slots(
+            self.in_flight_blocks,
+            self.config.max_global_in_flight_blocks,
+            is_frontier,
+            metrics.frontier_pending,
+        ) {
+            return None;
+        }
+
+        let eff_window = effective_peer_window(
+            peer.window_blocks,
+            self.writer_backlog_blocks,
+            self.config.max_writer_backlog_blocks,
+            self.writer_backlog_bytes,
+            self.config.max_writer_backlog_bytes,
+        );
+        let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+        if !fits_budget(peer.in_flight_blocks, 1, peer_block_limit) {
+            return None;
+        }
+        let flight_bytes = self.flight_bytes_for_entry(entry.estimated_bytes, is_frontier);
+        if !fits_budget(
+            peer.in_flight_bytes,
+            flight_bytes,
+            self.config.max_in_flight_per_peer_bytes,
+        ) {
+            return None;
+        }
+
+        if !self.global_budget_allows(entry.estimated_bytes, is_frontier, false, metrics) {
+            return None;
+        }
+        Some(is_frontier)
+    }
+
+    fn can_hedge_entry_to_peer(
+        &self,
+        height: u32,
+        peer_idx: usize,
+        now: u64,
+        metrics: FrontierMetrics,
+    ) -> Option<(bool, u64)> {
+        if self.peers.len() <= 1 {
+            return None;
+        }
+        let entry = self.entries.get(&height)?;
+        let peer = self.peers.as_slice().get(peer_idx)?;
+        if entry.state != BlockState::InFlight || entry.hedge.is_some() {
+            return None;
+        }
+        let primary_peer = entry.assigned_peer?;
+        if !height_in_window(
+            entry.height,
+            self.next_connect_height,
+            self.config.max_window_span,
+        ) {
+            return None;
+        }
+
+        let progress_at = entry.last_progress_at;
+        if !hedge_delay_elapsed(now, progress_at, self.hedge_policy.hedge_delay_ticks) {
+            return None;
+        }
+
+        let is_frontier = metrics.frontier_height == Some(entry.height);
+        let eff_window = effective_peer_window(
+            peer.window_blocks,
+            self.writer_backlog_blocks,
+            self.config.max_writer_backlog_blocks,
+            self.writer_backlog_bytes,
+            self.config.max_writer_backlog_bytes,
+        );
+        let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+        let flight_bytes = self.flight_bytes_for_entry(entry.estimated_bytes, is_frontier);
+        if !peer_eligible_for_hedge(
+            peer.id,
+            primary_peer,
+            entry.height,
+            peer.best_height,
+            peer_is_excluded(entry.excluded_peers.as_slice(), peer.id),
+            peer_in_timeout_cooldown(entry, peer.id, now),
+            peer.in_flight_blocks,
+            peer_block_limit,
+            peer.in_flight_bytes,
+            flight_bytes,
+            self.config.max_in_flight_per_peer_bytes,
+        ) {
+            return None;
+        }
+
+        let pending_frontier_flag = if metrics.frontier_pending {
+            metrics.frontier_reserve_bytes
+        } else {
+            0
+        };
+        if !can_admit_hedge_slots(
+            self.active_hedges,
+            self.hedge_policy.max_concurrent_hedges,
+            self.in_flight_blocks,
+            self.config.max_global_in_flight_blocks,
+            is_frontier,
+            pending_frontier_flag,
+        ) {
+            return None;
+        }
+        if !self.global_budget_allows(entry.estimated_bytes, is_frontier, true, metrics) {
+            return None;
+        }
+        Some((is_frontier, progress_at))
+    }
+
+    fn global_budget_allows(
+        &self,
+        add_bytes: usize,
+        is_frontier: bool,
+        is_hedge: bool,
+        metrics: FrontierMetrics,
+    ) -> bool {
+        if is_frontier {
+            return fits_budget(self.buffered_blocks, 1, self.config.max_buffered_blocks)
+                && can_admit_frontier_bytes(
+                    self.in_flight_bytes,
+                    self.buffered_bytes,
+                    add_bytes,
+                    self.config.max_total_bytes,
+                    self.config.max_buffered_bytes,
+                );
+        }
+        let slot_ok = if is_hedge {
+            self.config.max_buffered_blocks > 1
+                && fits_budget(
+                    self.buffered_blocks,
+                    metrics.non_frontier_in_flight_heights,
+                    self.config.max_buffered_blocks.saturating_sub(1),
+                )
+        } else {
+            can_admit_lookahead_slot(
+                self.buffered_blocks,
+                metrics.non_frontier_in_flight_heights,
+                self.config.max_buffered_blocks,
+            )
+        };
+        slot_ok
+            && can_admit_lookahead_bytes(
+                self.in_flight_bytes,
+                metrics.non_frontier_in_flight_bytes,
+                self.buffered_bytes,
+                add_bytes,
+                self.config.max_total_bytes,
+                self.config.max_buffered_bytes,
+                self.config.gap_reserve_bytes,
+                metrics.frontier_reserve_bytes,
+            )
+    }
+
+    fn lookahead_open(&self, metrics: FrontierMetrics) -> bool {
+        if !can_admit_primary_slots(
+            self.in_flight_blocks,
+            self.config.max_global_in_flight_blocks,
+            false,
+            metrics.frontier_pending,
+        ) {
+            return false;
+        }
+        if !can_admit_lookahead_slot(
+            self.buffered_blocks,
+            metrics.non_frontier_in_flight_heights,
+            self.config.max_buffered_blocks,
+        ) {
+            return false;
+        }
+        let limit = lookahead_byte_limit(
+            self.config.max_buffered_bytes,
+            self.config.gap_reserve_bytes,
+            metrics.frontier_reserve_bytes,
+        );
+        fits_total_budget(
+            metrics.non_frontier_in_flight_bytes,
+            self.buffered_bytes,
+            1,
+            limit,
+        )
+    }
+
+    fn delivery_fits_limits(
+        &self,
+        remaining_in_flight: usize,
+        total_released_bytes: usize,
+        actual_bytes: usize,
+        is_frontier: bool,
+        metrics: FrontierMetrics,
+    ) -> bool {
+        if is_frontier {
+            return can_admit_frontier_delivery(
+                remaining_in_flight,
+                self.buffered_bytes,
+                self.buffered_blocks,
+                actual_bytes,
+                self.config.max_total_bytes,
+                self.config.max_buffered_bytes,
+                self.config.max_buffered_blocks,
+            );
+        }
+        let remaining_non_frontier_bytes = metrics
+            .non_frontier_in_flight_bytes
+            .saturating_sub(total_released_bytes);
+        let remaining_non_frontier_heights =
+            metrics.non_frontier_in_flight_heights.saturating_sub(1);
+        can_admit_lookahead_delivery(
+            remaining_in_flight,
+            remaining_non_frontier_bytes,
+            self.buffered_bytes,
+            remaining_non_frontier_heights,
+            self.buffered_blocks,
+            actual_bytes,
+            self.config.max_total_bytes,
+            self.config.max_buffered_bytes,
+            self.config.max_buffered_blocks,
+            self.config.gap_reserve_bytes,
+            metrics.frontier_reserve_bytes,
+        )
+    }
+
+    fn rollback_oversized_delivery(
+        &mut self,
+        height: u32,
+        primary_peer: u64,
+        primary_deadline: u64,
+        primary_reserved: usize,
+        hedge: Option<HedgeFlight>,
+        remaining_in_flight: usize,
+        actual_bytes: usize,
+    ) {
+        let updated_estimate = actual_bytes.min(self.config.max_buffered_bytes);
+        if let Some(entry) = self.entries.get_mut(&height) {
+            clear_entry_to_pending(entry);
+            entry.estimated_bytes = entry.estimated_bytes.max(updated_estimate);
+            entry.reassignments = entry.reassignments.saturating_add(1);
+        }
+        let _ = self.deadlines.remove(&DeadlineKey {
+            deadline: primary_deadline,
+            height,
+            slot: 0,
+        });
+        if let Some(h) = hedge {
+            let _ = self.deadlines.remove(&DeadlineKey {
+                deadline: h.deadline,
+                height,
+                slot: 1,
+            });
+        }
+        let _ = self.in_flight_heights.remove(&height);
+        let _ = self.pending_heights.insert(height);
+        let released_slots: usize = if hedge.is_some() { 2 } else { 1 };
+        self.in_flight_blocks = self.in_flight_blocks.saturating_sub(released_slots);
+        self.in_flight_bytes = remaining_in_flight;
+        self.release_peer_flight_only(primary_peer, height, primary_reserved);
+        if let Some(h) = hedge {
+            self.active_hedges = self.active_hedges.saturating_sub(1);
+            self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+            self.release_peer_flight_only(h.peer, height, h.reserved_bytes);
+        }
+    }
+
+    fn pick_entry_for_peer_from(
+        &self,
+        peer_idx: usize,
+        now: u64,
+        metrics: FrontierMetrics,
+        min_height: Option<u32>,
+    ) -> Option<(u32, bool)> {
+        let peer = self.peers.as_slice().get(peer_idx)?;
+        let eff_window = effective_peer_window(
+            peer.window_blocks,
+            self.writer_backlog_blocks,
+            self.config.max_writer_backlog_blocks,
+            self.writer_backlog_bytes,
+            self.config.max_writer_backlog_bytes,
+        );
+        let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+        if !fits_budget(peer.in_flight_blocks, 1, peer_block_limit)
+            || !fits_budget(self.in_flight_blocks, 1, self.config.max_global_in_flight_blocks)
+        {
+            return None;
+        }
+        let start_height = match min_height {
+            Some(h) => h.max(self.next_connect_height),
+            None => self.next_connect_height,
+        };
+        if !self.lookahead_open(metrics) {
+            let fh = metrics.frontier_height?;
+            if fh < start_height {
+                return None;
+            }
+            let is_frontier = self.can_assign_entry_to_peer(fh, peer_idx, now, metrics)?;
+            return Some((fh, is_frontier));
+        }
+
+        let window_end = self
+            .next_connect_height
+            .saturating_add(self.config.max_window_span);
+        let height_cap = window_end.min(peer.best_height);
+        if height_cap < start_height {
+            return None;
+        }
+        for height_ref in self.pending_heights.range(start_height..) {
+            let height = *height_ref;
+            if height > height_cap {
+                break;
+            }
+            if let Some(is_frontier) = self.can_assign_entry_to_peer(height, peer_idx, now, metrics)
+            {
+                return Some((height, is_frontier));
+            }
+        }
+        None
+    }
+
+    fn collect_hedge_candidates(
+        &self,
+        peer_idx: usize,
+        now: u64,
+        metrics: FrontierMetrics,
+    ) -> BTreeSet<HedgeCandidate> {
+        let mut candidates = BTreeSet::new();
+        if self.peers.len() <= 1 || self.active_hedges >= self.hedge_policy.max_concurrent_hedges {
+            return candidates;
+        }
+        let Some(peer) = self.peers.as_slice().get(peer_idx) else {
+            return candidates;
+        };
+        let eff_window = effective_peer_window(
+            peer.window_blocks,
+            self.writer_backlog_blocks,
+            self.config.max_writer_backlog_blocks,
+            self.writer_backlog_bytes,
+            self.config.max_writer_backlog_bytes,
+        );
+        let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+        if !fits_budget(peer.in_flight_blocks, 1, peer_block_limit)
+            || !fits_budget(self.in_flight_blocks, 1, self.config.max_global_in_flight_blocks)
+        {
+            return candidates;
+        }
+
+        for height_ref in self.in_flight_heights.iter() {
+            let height = *height_ref;
+            if let Some((is_frontier, progress_at)) =
+                self.can_hedge_entry_to_peer(height, peer_idx, now, metrics)
+            {
+                let rank: u8 = if is_frontier { 0 } else { 1 };
+                let _ = candidates.insert(HedgeCandidate {
+                    rank,
+                    progress_at,
+                    height,
+                });
+            }
+        }
+        candidates
+    }
+
+    fn plan_hedges_for_peer(
+        &mut self,
+        peer_idx: usize,
+        now: u64,
+        max_items: usize,
+        planned: &mut Vec<Assignment>,
+    ) {
+        if planned.len() >= max_items
+            || self.peers.len() <= 1
+            || self.hedge_policy.max_concurrent_hedges == 0
+            || self.active_hedges >= self.hedge_policy.max_concurrent_hedges
+        {
+            return;
+        }
+        let metrics = self.frontier_metrics();
+        let candidates = self.collect_hedge_candidates(peer_idx, now, metrics);
+        for cand in candidates.iter() {
+            if planned.len() >= max_items
+                || self.active_hedges >= self.hedge_policy.max_concurrent_hedges
+            {
+                break;
+            }
+            let cur_metrics = self.frontier_metrics();
+            let Some((is_frontier, _)) =
+                self.can_hedge_entry_to_peer(cand.height, peer_idx, now, cur_metrics)
+            else {
+                continue;
+            };
+            if let Some(assignment) = self.assign_hedge(cand.height, peer_idx, now, is_frontier) {
+                planned.push(assignment);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn pick_best_peer_for_height(
+        &self,
+        height: u32,
+        now: u64,
+        metrics: FrontierMetrics,
+    ) -> Option<(usize, bool)> {
+        let entry = self.entries.get(&height)?;
+        if entry.state != BlockState::Pending {
+            return None;
+        }
+        if !height_in_window(
+            entry.height,
+            self.next_connect_height,
+            self.config.max_window_span,
+        ) {
+            return None;
+        }
+        let is_frontier = metrics.frontier_height == Some(entry.height);
+        if !can_admit_primary_slots(
+            self.in_flight_blocks,
+            self.config.max_global_in_flight_blocks,
+            is_frontier,
+            metrics.frontier_pending,
+        ) {
+            return None;
+        }
+        if !self.global_budget_allows(entry.estimated_bytes, is_frontier, false, metrics) {
+            return None;
+        }
+        let flight_bytes = self.flight_bytes_for_entry(entry.estimated_bytes, is_frontier);
+
+        let mut best_peer: Option<usize> = None;
+        for p_idx in 0..self.peers.len() {
+            let Some(peer) = self.peers.as_slice().get(p_idx) else {
+                continue;
+            };
+            if entry.height > peer.best_height {
+                continue;
+            }
+            if peer_is_excluded(entry.excluded_peers.as_slice(), peer.id) {
+                continue;
+            }
+            if peer_in_timeout_cooldown(entry, peer.id, now) {
+                continue;
+            }
+            let eff_window = effective_peer_window(
+                peer.window_blocks,
+                self.writer_backlog_blocks,
+                self.config.max_writer_backlog_blocks,
+                self.writer_backlog_bytes,
+                self.config.max_writer_backlog_bytes,
+            );
+            let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
+            if !fits_budget(peer.in_flight_blocks, 1, peer_block_limit) {
+                continue;
+            }
+            if !fits_budget(
+                peer.in_flight_bytes,
+                flight_bytes,
+                self.config.max_in_flight_per_peer_bytes,
+            ) {
+                continue;
+            }
+            let take = match best_peer {
+                None => true,
+                Some(cur_p_idx) => match self.peers.as_slice().get(cur_p_idx) {
+                    Some(cur) => peer_better_for_assignment(peer, cur),
+                    None => false,
+                },
+            };
+            if take {
+                best_peer = Some(p_idx);
+            }
+        }
+        let p_idx = best_peer?;
+        Some((p_idx, is_frontier))
+    }
+
+    fn pick_global_pair_from(
+        &self,
+        now: u64,
+        metrics: FrontierMetrics,
+        min_height: Option<u32>,
+    ) -> Option<(u32, usize, bool)> {
+        if self.peers.is_empty()
+            || self.writer_saturated()
+            || !fits_budget(self.in_flight_blocks, 1, self.config.max_global_in_flight_blocks)
+        {
+            return None;
+        }
+        let start_height = match min_height {
+            Some(h) => h.max(self.next_connect_height),
+            None => self.next_connect_height,
+        };
+        if !self.lookahead_open(metrics) {
+            let fh = metrics.frontier_height?;
+            if fh < start_height {
+                return None;
+            }
+            let (p_idx, is_frontier) = self.pick_best_peer_for_height(fh, now, metrics)?;
+            return Some((fh, p_idx, is_frontier));
+        }
+
+        let window_end = self
+            .next_connect_height
+            .saturating_add(self.config.max_window_span);
+        if window_end < start_height {
+            return None;
+        }
+        for height_ref in self.pending_heights.range(start_height..) {
+            let height = *height_ref;
+            if height > window_end {
+                break;
+            }
+            if let Some((p_idx, is_frontier)) =
+                self.pick_best_peer_for_height(height, now, metrics)
+            {
+                return Some((height, p_idx, is_frontier));
+            }
+        }
+        None
+    }
+
+    fn assign_entry(
+        &mut self,
+        height: u32,
+        peer_idx: usize,
+        now: u64,
+        is_frontier: bool,
+    ) -> Option<Assignment> {
+        let peer_id = match self.peers.as_slice().get(peer_idx) {
+            Some(peer) => peer.id,
+            None => return None,
+        };
+        let deadline = now.saturating_add(self.config.request_timeout_ticks);
+        let max_per_peer_bytes = self.config.max_in_flight_per_peer_bytes;
+        let mut hash = [0u8; 32];
+        let mut reserved_bytes: usize = 0;
+        let mut attempt: u32 = 0;
+        let mut ok = false;
+
+        if let Some(entry) = self.entries.get_mut(&height) {
+            if entry.state == BlockState::Pending {
+                let next_attempt = entry.attempt.saturating_add(1);
+                let bytes = if is_frontier {
+                    entry.estimated_bytes.min(max_per_peer_bytes)
+                } else {
+                    entry.estimated_bytes
+                };
+                entry.state = BlockState::InFlight;
+                entry.assigned_peer = Some(peer_id);
+                entry.assigned_at = now;
+                entry.last_progress_at = now;
+                entry.deadline = deadline;
+                entry.reserved_bytes = bytes;
+                entry.attempt = next_attempt;
+                entry.primary_attempt = next_attempt;
+                entry.hedge = None;
+                entry.buffered_credit = None;
+                hash = entry.hash;
+                reserved_bytes = bytes;
+                attempt = next_attempt;
+                ok = true;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let _ = self.pending_heights.remove(&height);
+        let _ = self.in_flight_heights.insert(height);
+        let _ = self.deadlines.insert(DeadlineKey {
+            deadline,
+            height,
+            slot: 0,
+        });
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(peer_idx) {
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_add(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_add(reserved_bytes);
+            let _ = peer.flight_heights.insert(height);
+        }
+        self.in_flight_blocks = self.in_flight_blocks.saturating_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(reserved_bytes);
+
+        Some(Assignment {
+            generation: self.generation,
+            peer: peer_id,
+            height,
+            hash,
+            reserved_bytes,
+            assigned_at: now,
+            deadline,
+            attempt,
+            is_frontier,
+        })
+    }
+
+    fn assign_hedge(
+        &mut self,
+        height: u32,
+        peer_idx: usize,
+        now: u64,
+        is_frontier: bool,
+    ) -> Option<Assignment> {
+        let peer_id = match self.peers.as_slice().get(peer_idx) {
+            Some(peer) => peer.id,
+            None => return None,
+        };
+        let deadline = now.saturating_add(self.config.request_timeout_ticks);
+        let max_per_peer_bytes = self.config.max_in_flight_per_peer_bytes;
+        let mut hash = [0u8; 32];
+        let mut reserved_bytes: usize = 0;
+        let mut attempt: u32 = 0;
+        let mut ok = false;
+
+        if let Some(entry) = self.entries.get_mut(&height) {
+            if entry.state == BlockState::InFlight
+                && entry.assigned_peer != Some(peer_id)
+                && entry.hedge.is_none()
+            {
+                let next_attempt = entry.attempt.saturating_add(1);
+                let bytes = if is_frontier {
+                    entry.estimated_bytes.min(max_per_peer_bytes)
+                } else {
+                    entry.estimated_bytes
+                };
+                entry.attempt = next_attempt;
+                entry.hedge = Some(HedgeFlight {
+                    peer: peer_id,
+                    assigned_at: now,
+                    deadline,
+                    reserved_bytes: bytes,
+                    attempt: next_attempt,
+                });
+                hash = entry.hash;
+                reserved_bytes = bytes;
+                attempt = next_attempt;
+                ok = true;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let _ = self.deadlines.insert(DeadlineKey {
+            deadline,
+            height,
+            slot: 1,
+        });
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(peer_idx) {
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_add(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_add(reserved_bytes);
+            let _ = peer.flight_heights.insert(height);
+        }
+        self.in_flight_blocks = self.in_flight_blocks.saturating_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(reserved_bytes);
+        self.active_hedges = self.active_hedges.saturating_add(1);
+        self.hedges_scheduled = self.hedges_scheduled.saturating_add(1);
+
+        Some(Assignment {
+            generation: self.generation,
+            peer: peer_id,
+            height,
+            hash,
+            reserved_bytes,
+            assigned_at: now,
+            deadline,
+            attempt,
+            is_frontier,
+        })
+    }
+
+    fn record_peer_timeout(&mut self, peer_id: u64, height: u32, reserved_bytes: usize) {
+        let Some(idx) = self.find_peer_index(peer_id) else {
+            return;
+        };
+        let max_win = self.config.max_in_flight_per_peer_blocks;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_sub(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
+            let _ = peer.flight_heights.remove(&height);
+            peer.timeouts = peer.timeouts.saturating_add(1);
+            peer.window_blocks = shrink_window_on_failure(peer.window_blocks, max_win);
+        }
+    }
+
+    fn record_peer_notfound(&mut self, peer_id: u64, height: u32, reserved_bytes: usize) {
+        let Some(idx) = self.find_peer_index(peer_id) else {
+            return;
+        };
+        let max_win = self.config.max_in_flight_per_peer_blocks;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_sub(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
+            let _ = peer.flight_heights.remove(&height);
+            peer.notfound_count = peer.notfound_count.saturating_add(1);
+            peer.window_blocks = shrink_window_on_failure(peer.window_blocks, max_win);
+        }
+    }
+
+    fn release_peer_flight_only(&mut self, peer_id: u64, height: u32, reserved_bytes: usize) {
+        let Some(idx) = self.find_peer_index(peer_id) else {
+            return;
+        };
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_sub(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
+            let _ = peer.flight_heights.remove(&height);
+        }
+    }
+
+    fn advance_peer_higher_progress(
+        &mut self,
+        peer_idx: usize,
+        delivered_height: u32,
+        now: u64,
+    ) {
+        let Some(start_height) = delivered_height.checked_add(1) else {
+            return;
+        };
+        let Some(peer) = self.peers.as_slice().get(peer_idx) else {
+            return;
+        };
+        let peer_id = peer.id;
+        for height_ref in peer.flight_heights.range(start_height..) {
+            let h = *height_ref;
+            if let Some(entry) = self.entries.get_mut(&h) {
+                if entry.state == BlockState::InFlight && entry.assigned_peer == Some(peer_id) {
+                    entry.last_progress_at = entry.last_progress_at.max(now);
+                }
+            }
+        }
+    }
+
+    fn record_peer_delivery(
+        &mut self,
+        peer_id: u64,
+        height: u32,
+        reserved_bytes: usize,
+        actual_bytes: usize,
+        rtt_ticks: u64,
+        now: u64,
+    ) -> BufferedCredit {
+        let mut credit = BufferedCredit {
+            peer: peer_id,
+            actual_bytes,
+            prev_delivered_blocks: 0,
+            prev_last_rtt_ticks: 0,
+            prev_ewma_rtt_ticks: 0,
+            prev_window_blocks: self.config.initial_peer_window_blocks,
+            prev_last_progress_at: 0,
+        };
+        let Some(idx) = self.find_peer_index(peer_id) else {
+            return credit;
+        };
+        let max_win = self.config.max_in_flight_per_peer_blocks;
+        let slow_threshold = self.config.slow_delivery_ticks;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            credit.prev_delivered_blocks = peer.delivered_blocks;
+            credit.prev_last_rtt_ticks = peer.last_rtt_ticks;
+            credit.prev_ewma_rtt_ticks = peer.ewma_rtt_ticks;
+            credit.prev_window_blocks = peer.window_blocks;
+            credit.prev_last_progress_at = peer.last_progress_at;
+
+            let is_first = peer.delivered_blocks == 0;
+            peer.in_flight_blocks = peer.in_flight_blocks.saturating_sub(1);
+            peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
+            let _ = peer.flight_heights.remove(&height);
+            peer.useful_bytes = peer.useful_bytes.saturating_add(actual_bytes);
+            peer.last_rtt_ticks = rtt_ticks;
+            peer.ewma_rtt_ticks = update_ewma_rtt(peer.ewma_rtt_ticks, rtt_ticks, is_first);
+            peer.delivered_blocks = peer.delivered_blocks.saturating_add(1);
+            peer.last_progress_at = peer.last_progress_at.max(now);
+            peer.window_blocks =
+                adjust_window_on_delivery(peer.window_blocks, max_win, rtt_ticks, slow_threshold);
+        }
+        self.advance_peer_higher_progress(idx, height, now);
+        credit
+    }
+
+    fn undo_peer_bad_delivery(&mut self, credit: BufferedCredit) {
+        let Some(idx) = self.find_peer_index(credit.peer) else {
+            return;
+        };
+        let max_win = self.config.max_in_flight_per_peer_blocks;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.useful_bytes = peer.useful_bytes.saturating_sub(credit.actual_bytes);
+            peer.delivered_blocks = peer.delivered_blocks.saturating_sub(1);
+            let no_later_delivery = peer.delivered_blocks == credit.prev_delivered_blocks;
+            if peer.delivered_blocks == 0 {
+                peer.last_rtt_ticks = 0;
+                peer.ewma_rtt_ticks = 0;
+                peer.last_progress_at = 0;
+            } else if no_later_delivery {
+                peer.last_rtt_ticks = credit.prev_last_rtt_ticks;
+                peer.ewma_rtt_ticks = credit.prev_ewma_rtt_ticks;
+                peer.last_progress_at = credit.prev_last_progress_at;
+            }
+            let base_window = if no_later_delivery {
+                credit.prev_window_blocks
+            } else {
+                peer.window_blocks
+            };
+            peer.window_blocks = shrink_window_on_failure(base_window, max_win);
+            peer.rejected_deliveries = peer.rejected_deliveries.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,321 @@
+//! Stateless compact block slot planning and fail-closed candidate block assembly.
+//!
+//! No mempool is consulted and no output is promoted to validated chain state.
+//! Missing transactions, short-ID collisions, hash mismatches, or short-ID
+//! mismatches fail closed before mutating caller buffers.
+
+use outcome::Error;
+
+use super::{
+    BlockTransactions, CompactBlock, CompactPlan, LayoutStatus, MAX_BLOCK_TX_COUNT, MAX_INDEX,
+    ShortSlot, is_valid_block_tx_count, short_txid,
+};
+
+/// Returns true when `short_txids` contains any duplicate short identifier.
+/// Uses deterministic O(n log n) sorting with no hash-bucket attack surface.
+#[total]
+pub fn has_duplicate_short_id(short_txids: &[u64]) -> Result<bool, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_compact_error err ≡ true
+        ]
+    }
+{
+    if short_txids.len() < 2 {
+        return Ok(false);
+    }
+    let mut sorted: Vec<u64> = Vec::new();
+    match sorted.try_reserve_exact(short_txids.len()) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    match sorted.try_extend_from_copies(short_txids) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    sorted.as_mut_slice().sort_unstable();
+    let mut has_prev = false;
+    let mut prev: u64 = 0;
+    for &sid in sorted.as_slice() {
+        if has_prev && sid == prev {
+            return Ok(true);
+        }
+        prev = sid;
+        has_prev = true;
+    }
+    Ok(false)
+}
+
+/// Resolves a decoded `CompactBlock` into bounded prefilled and missing slots
+/// without mempool lookups. Duplicate short txids yield `LayoutStatus::CollisionFallback`.
+#[total]
+pub fn plan_compact_block(cb: &CompactBlock<'_>) -> Result<CompactPlan, Error>
+    ensures {
+        elim result [
+          | Ok plan ↦ (1 ≤ plan.total_tx_count) × (plan.total_tx_count ≤ 20000)
+          | Err err ↦ specs.is_compact_error err ≡ true
+        ]
+    }
+{
+    let short_count = cb.short_txids.len();
+    let pre_count = cb.prefilled_txn.len();
+    let Some(total) = short_count.checked_add(pre_count) else {
+        return Err(Error::Limit);
+    };
+    if total == 0 {
+        return Err(Error::Malformed);
+    }
+    if !is_valid_block_tx_count(total) {
+        return Err(Error::Limit);
+    }
+
+    let mut next_min: usize = 0;
+    for pre in cb.prefilled_txn.as_slice() {
+        let abs = pre.abs_index as usize;
+        if abs < next_min || abs >= total {
+            return Err(Error::Malformed);
+        }
+        let Some(updated) = abs.checked_add(1) else {
+            return Err(Error::Malformed);
+        };
+        next_min = updated;
+    }
+
+    if has_duplicate_short_id(cb.short_txids.as_slice())? {
+        return Ok(CompactPlan {
+            block_hash: cb.header.id,
+            total_tx_count: total,
+            missing_indexes: Vec::new(),
+            short_slots: Vec::new(),
+            status: LayoutStatus::CollisionFallback,
+        });
+    }
+
+    let mut short_slots: Vec<ShortSlot> = Vec::new();
+    match short_slots.try_reserve_exact(short_count) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    let mut missing_indexes: Vec<u16> = Vec::new();
+    match missing_indexes.try_reserve_exact(short_count) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+
+    let mut pre_cursor: usize = 0;
+    let mut short_cursor: usize = 0;
+    for slot in 0..total {
+        let is_prefilled = match cb.prefilled_txn.as_slice().get(pre_cursor) {
+            Some(pre) => (pre.abs_index as usize) == slot,
+            None => false,
+        };
+        if is_prefilled {
+            let Some(next_pre) = pre_cursor.checked_add(1) else {
+                return Err(Error::Malformed);
+            };
+            pre_cursor = next_pre;
+        } else {
+            let Some(&sid) = cb.short_txids.as_slice().get(short_cursor) else {
+                return Err(Error::Malformed);
+            };
+            if slot > MAX_INDEX {
+                return Err(Error::Limit);
+            }
+            let abs_index = slot as u16;
+            match short_slots.try_push(ShortSlot {
+                abs_index,
+                short_id: sid,
+            }) {
+                Ok(()) => {}
+                Err(_) => return Err(Error::Temporary),
+            }
+            match missing_indexes.try_push(abs_index) {
+                Ok(()) => {}
+                Err(_) => return Err(Error::Temporary),
+            }
+            let Some(next_short) = short_cursor.checked_add(1) else {
+                return Err(Error::Malformed);
+            };
+            short_cursor = next_short;
+        }
+    }
+
+    if pre_cursor != pre_count
+        || short_cursor != short_count
+        || missing_indexes.len() != short_count
+        || short_slots.len() != short_count
+    {
+        return Err(Error::Malformed);
+    }
+
+    let status = if missing_indexes.is_empty() {
+        LayoutStatus::Complete
+    } else {
+        LayoutStatus::MissingTransactions
+    };
+
+    Ok(CompactPlan {
+        block_hash: cb.header.id,
+        total_tx_count: total,
+        missing_indexes,
+        short_slots,
+        status,
+    })
+}
+
+/// Assembles unvalidated candidate raw block bytes from a `CompactBlock` and an optional
+/// `BlockTransactions` response into `out`.
+///
+/// Fails closed before mutating `out` on:
+/// - short-ID collisions (`Error::Malformed`),
+/// - missing `blocktxn` or fewer supplied transactions than missing slots (`Error::Incomplete`),
+/// - excess transactions, wrong `block_hash`, or short-ID mismatch (`Error::Malformed`),
+/// - candidate raw block exceeding `params::MAX_BLOCK_BYTES` (`Error::Limit`).
+///
+/// Output bytes are strictly an unvalidated candidate block and must still pass
+/// full block decoding and consensus verification before any state advancement.
+#[total]
+pub fn assemble_raw_block(
+    cb: &CompactBlock<'_>,
+    response: Option<&BlockTransactions<'_>>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ (specs.is_compact_error err ≡ true) × (out.new ≡ out.old)
+        ]
+    }
+{
+    let plan = plan_compact_block(cb)?;
+    match plan.status {
+        LayoutStatus::CollisionFallback => return Err(Error::Malformed),
+        LayoutStatus::Complete | LayoutStatus::MissingTransactions => {}
+    }
+    let Some(header_raw) = cb.header_bytes() else {
+        return Err(Error::Malformed);
+    };
+    let missing_count = plan.short_slots.len();
+    if missing_count > 0 {
+        let Some(resp) = response else {
+            return Err(Error::Incomplete);
+        };
+        if resp.block_hash != cb.header.id {
+            return Err(Error::Malformed);
+        }
+        if resp.txn.len() < missing_count {
+            return Err(Error::Incomplete);
+        }
+        if resp.txn.len() > missing_count {
+            return Err(Error::Malformed);
+        }
+    } else if let Some(resp) = response {
+        if resp.block_hash != cb.header.id || !resp.txn.is_empty() {
+            return Err(Error::Malformed);
+        }
+    }
+
+    let keys = cb.short_id_keys()?;
+    let Some(mut assembled_bytes) = header_raw
+        .len()
+        .checked_add(header::compact_size_len(plan.total_tx_count))
+    else {
+        return Err(Error::Limit);
+    };
+    if assembled_bytes > params::MAX_BLOCK_BYTES {
+        return Err(Error::Limit);
+    }
+
+    let mut pre_cursor: usize = 0;
+    let mut resp_cursor: usize = 0;
+    for slot in 0..plan.total_tx_count {
+        let is_prefilled = match cb.prefilled_txn.as_slice().get(pre_cursor) {
+            Some(pre) => (pre.abs_index as usize) == slot,
+            None => false,
+        };
+        if is_prefilled {
+            let Some(tx_raw) = cb.prefilled_tx_bytes(pre_cursor) else {
+                return Err(Error::Malformed);
+            };
+            let Some(next_bytes) = assembled_bytes.checked_add(tx_raw.len()) else {
+                return Err(Error::Limit);
+            };
+            if next_bytes > params::MAX_BLOCK_BYTES {
+                return Err(Error::Limit);
+            }
+            assembled_bytes = next_bytes;
+            let Some(next_pre) = pre_cursor.checked_add(1) else {
+                return Err(Error::Malformed);
+            };
+            pre_cursor = next_pre;
+        } else {
+            let Some(resp) = response else {
+                return Err(Error::Incomplete);
+            };
+            let Some(expected_slot) = plan.short_slots.as_slice().get(resp_cursor) else {
+                return Err(Error::Malformed);
+            };
+            if (expected_slot.abs_index as usize) != slot {
+                return Err(Error::Malformed);
+            }
+            let Some(tx) = resp.txn.as_slice().get(resp_cursor) else {
+                return Err(Error::Incomplete);
+            };
+            if short_txid(keys, &tx.id) != expected_slot.short_id {
+                return Err(Error::Malformed);
+            }
+            let Some(tx_raw) = resp.tx_bytes(resp_cursor) else {
+                return Err(Error::Malformed);
+            };
+            let Some(next_bytes) = assembled_bytes.checked_add(tx_raw.len()) else {
+                return Err(Error::Limit);
+            };
+            if next_bytes > params::MAX_BLOCK_BYTES {
+                return Err(Error::Limit);
+            }
+            assembled_bytes = next_bytes;
+            let Some(next_resp) = resp_cursor.checked_add(1) else {
+                return Err(Error::Malformed);
+            };
+            resp_cursor = next_resp;
+        }
+    }
+
+    if pre_cursor != cb.prefilled_txn.len()
+        || resp_cursor != missing_count
+        || plan.total_tx_count > MAX_BLOCK_TX_COUNT
+    {
+        return Err(Error::Malformed);
+    }
+
+    match out.try_reserve_exact(assembled_bytes) {
+        Ok(()) => {}
+        Err(_) => return Err(Error::Temporary),
+    }
+    out.extend_from_bytes(header_raw);
+    wire::put_compact(out, plan.total_tx_count as u64);
+
+    let mut write_pre: usize = 0;
+    let mut write_resp: usize = 0;
+    for slot in 0..plan.total_tx_count {
+        let is_prefilled = match cb.prefilled_txn.as_slice().get(write_pre) {
+            Some(pre) => (pre.abs_index as usize) == slot,
+            None => false,
+        };
+        if is_prefilled {
+            if let Some(tx_raw) = cb.prefilled_tx_bytes(write_pre) {
+                out.extend_from_bytes(tx_raw);
+            }
+            write_pre = write_pre.saturating_add(1);
+        } else {
+            if let Some(resp) = response {
+                if let Some(tx_raw) = resp.tx_bytes(write_resp) {
+                    out.extend_from_bytes(tx_raw);
+                }
+            }
+            write_resp = write_resp.saturating_add(1);
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,1023 @@
+//! Validated multi-layer disk opening and bounded O(K) K-way cursor merge
+//! primitives over `coinfile::DiskRun` and `coinfile::LoadedPage` with explicit
+//! pre-allocation aggregate resident page RAM accounting.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinfile::{DiskRun, LoadedPage, OwnedEntry, RunPaths};
+use coinpage::{
+    EntryKind, EntryView, IndexLowerBound, MIN_INDEX_BYTES, RunIdentity, compare_outpoint,
+    txid_gap_skippable,
+};
+use outcome::Error;
+use utxo::OutPoint;
+
+use crate::rules::{
+    LayerDescriptor, LayerLimits, SnapshotIdentity, check_aggregate_index_bytes,
+    check_aggregate_page_bytes, check_full_scan_bound, check_layer_continuity,
+    check_layer_membership, check_layer_order_pair, check_manifest_binding,
+    check_receipt_consistency, check_stack_coverage, check_total_page_bytes_limit,
+    checked_add_u64, checked_add_usize, checked_sub_u64, checked_sub_usize, min_usize,
+    paths_disjoint,
+};
+
+/// One opened, receipt-verified immutable disk run layer inside a `DiskSnapshot`.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct OpenedLayer {
+    pub(crate) paths: RunPaths,
+    pub(crate) run: DiskRun,
+    pub(crate) filter: Option<coinfilter::RunFilter>,
+    pub(crate) base_generation: u64,
+}
+
+/// Validated stack of opened immutable disk runs ready for `DiskSnapshot` or totals recompute.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct ValidatedLayers {
+    pub(crate) layers: Vec<OpenedLayer>,
+    pub(crate) resident_index_bytes: usize,
+    pub(crate) total_input_entries: u64,
+    pub(crate) total_pages: u64,
+    pub(crate) total_page_bytes: u64,
+    pub(crate) min_live: u64,
+    pub(crate) max_live: u64,
+    pub(crate) min_live_value: u64,
+    pub(crate) max_live_value: u64,
+}
+
+/// One resolved owned entry yielded by a K-way disk cursor merge step.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub(crate) struct MergedOwned {
+    pub(crate) entry: OwnedEntry,
+    pub(crate) shadowed: u64,
+}
+
+/// Zero-copy key and value summary yielded by a K-way disk cursor merge step
+/// (avoids copying script bytes during BIP30 txid scans and totals recompute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MergedMeta {
+    pub(crate) outpoint: OutPoint,
+    pub(crate) coin_value: Option<i64>,
+    pub(crate) shadowed: u64,
+}
+
+#[unconfined]
+fn reserve_opened_layers(out: &mut Vec<OpenedLayer>, additional: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[unconfined]
+fn push_opened_layer(out: &mut Vec<OpenedLayer>, layer: OpenedLayer) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(layer) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+/// Tracks live resident `LoadedPage` bytes across simultaneous per-run cursors
+/// against explicit per-page (`max_page_bytes`) and aggregate (`max_total_page_bytes`)
+/// ceilings before every page allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageBudget {
+    used_bytes: usize,
+    max_page_bytes: usize,
+    max_total_page_bytes: usize,
+    verified_pages: u64,
+    verified_page_bytes: u64,
+}
+
+impl PageBudget {
+    #[total]
+    pub(crate) fn new(
+        max_page_bytes: usize,
+        max_total_page_bytes: usize,
+    ) -> Result<PageBudget, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_total_page_bytes_limit(max_page_bytes, max_total_page_bytes)?;
+        Ok(PageBudget {
+            used_bytes: 0,
+            max_page_bytes,
+            max_total_page_bytes,
+            verified_pages: 0,
+            verified_page_bytes: 0,
+        })
+    }
+
+    #[total]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[total]
+    pub(crate) fn max_total_page_bytes(&self) -> usize {
+        self.max_total_page_bytes
+    }
+
+    #[total]
+    pub(crate) fn verified_pages(&self) -> u64 {
+        self.verified_pages
+    }
+
+    #[total]
+    pub(crate) fn verified_page_bytes(&self) -> u64 {
+        self.verified_page_bytes
+    }
+
+    #[total]
+    pub(crate) fn check_fit(&self, next_page_bytes: u32) -> Result<usize, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        check_aggregate_page_bytes(
+            self.used_bytes,
+            next_page_bytes,
+            self.max_page_bytes,
+            self.max_total_page_bytes,
+        )
+    }
+
+    #[total]
+    pub(crate) fn commit(&mut self, next_used: usize, page_bytes: usize) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if next_used > self.max_total_page_bytes {
+            return Err(Error::Limit);
+        }
+        let next_pages = checked_add_u64(self.verified_pages, 1, Error::Corrupt)?;
+        let next_bytes =
+            checked_add_u64(self.verified_page_bytes, page_bytes as u64, Error::Corrupt)?;
+        self.used_bytes = next_used;
+        self.verified_pages = next_pages;
+        self.verified_page_bytes = next_bytes;
+        Ok(())
+    }
+
+    #[total]
+    pub(crate) fn release(&mut self, page_bytes: usize) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.used_bytes = checked_sub_usize(self.used_bytes, page_bytes, Error::Corrupt)?;
+        Ok(())
+    }
+}
+
+/// Budget-tracked sorted cursor over one `DiskRun`, retaining either one verified
+/// `LoadedPage` or (when opened via `from_start_batched`) a small bounded sequential
+/// prefetch queue (<= 8 pages) strictly checked against `PageBudget` BEFORE allocation.
+#[derive(Drop)]
+pub(crate) struct LayerCursor<'a> {
+    run: &'a DiskRun,
+    expected: RunIdentity,
+    page_idx: usize,
+    page_count: usize,
+    page: Option<LoadedPage>,
+    page_bytes: usize,
+    slot_idx: usize,
+    txid_bound: Option<[u8; 32]>,
+    batch_prefetch: bool,
+    prefetch: Vec<Option<LoadedPage>>,
+    prefetch_pos: usize,
+}
+
+impl<'a> LayerCursor<'a> {
+    #[total]
+    fn empty(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        txid_bound: Option<[u8; 32]>,
+    ) -> LayerCursor<'a> {
+        let page_count = run.page_count();
+        LayerCursor {
+            run,
+            expected,
+            page_idx: page_count,
+            page_count,
+            page: None,
+            page_bytes: 0,
+            slot_idx: 0,
+            txid_bound,
+            batch_prefetch: false,
+            prefetch: Vec::new(),
+            prefetch_pos: 0,
+        }
+    }
+
+    #[total]
+    fn exhaust(&mut self, budget: &mut PageBudget) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let mut released = self.page_bytes;
+        self.page = None;
+        self.page_bytes = 0;
+        for slot in self.prefetch.iter_mut() {
+            if let Some(p) = slot.take() {
+                released = checked_add_usize(released, p.bytes().len(), Error::Corrupt)?;
+            }
+        }
+        self.prefetch.clear();
+        self.prefetch_pos = 0;
+        self.page_idx = self.page_count;
+        self.slot_idx = 0;
+        if released > 0 {
+            budget.release(released)?;
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn load_sequential_batch(
+        run: &'a DiskRun,
+        expected: &RunIdentity,
+        start_page: usize,
+        page_count: usize,
+        budget: &mut PageBudget,
+        allow_batch: bool,
+    ) -> Result<(LoadedPage, usize, Vec<Option<LoadedPage>>), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let first_idx = run.entry_at(start_page)?;
+        if (first_idx.page_no as usize) != start_page {
+            return Err(Error::Corrupt);
+        }
+        let max_total = budget.max_total_page_bytes();
+        let half_limit = max_total / 2;
+        if !allow_batch || max_total < 1_048_576 || start_page + 1 >= page_count {
+            let next_used = budget.check_fit(first_idx.byte_len)?;
+            let loaded = run.load_page(expected, &first_idx)?;
+            let page_bytes = first_idx.byte_len as usize;
+            if loaded.bytes().len() != page_bytes || loaded.entry_count() == 0 {
+                return Err(Error::Corrupt);
+            }
+            budget.commit(next_used, page_bytes)?;
+            return Ok((loaded, page_bytes, Vec::new()));
+        }
+
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(8).is_err() {
+            return Err(Error::Temporary);
+        }
+        let first_used = budget.check_fit(first_idx.byte_len)?;
+        if entries.try_push(first_idx).is_err() {
+            return Err(Error::Temporary);
+        }
+        let mut proj_used = first_used;
+        let rem_pages = checked_sub_usize(page_count, start_page, Error::Corrupt)?;
+        let cap = if rem_pages > 8 { 8usize } else { rem_pages };
+        for l in 1usize..cap {
+            let p = checked_add_usize(start_page, l, Error::Corrupt)?;
+            let pe = run.entry_at(p)?;
+            if (pe.page_no as usize) != p {
+                break;
+            }
+            let Ok(cand_used) = check_aggregate_page_bytes(
+                proj_used,
+                pe.byte_len,
+                budget.max_page_bytes,
+                half_limit,
+            ) else {
+                break;
+            };
+            if entries.try_push(pe).is_err() {
+                break;
+            }
+            proj_used = cand_used;
+        }
+
+        let loaded_vec = run.load_pages_batch(expected, entries.as_slice())?;
+        if loaded_vec.is_empty() || loaded_vec.len() > entries.len() {
+            return Err(Error::Corrupt);
+        }
+        for i in 0usize..loaded_vec.len() {
+            let expected_len = entries[i].byte_len as usize;
+            if loaded_vec[i].bytes().len() != expected_len || loaded_vec[i].entry_count() == 0 {
+                return Err(Error::Corrupt);
+            }
+        }
+        let mut iter = loaded_vec.into_iter();
+        let Some(first_loaded) = iter.next() else {
+            return Err(Error::Corrupt);
+        };
+        let first_bytes = first_loaded.bytes().len();
+        let first_commit = budget.check_fit(entries[0].byte_len)?;
+        budget.commit(first_commit, first_bytes)?;
+        let mut prefetch: Vec<Option<LoadedPage>> = Vec::new();
+        let mut idx = 1usize;
+        for next_loaded in iter {
+            let Some(pe) = entries.as_slice().get(idx) else {
+                for q in prefetch.iter_mut() {
+                    if let Some(p) = q.take() {
+                        let _ = budget.release(p.bytes().len());
+                    }
+                }
+                let _ = budget.release(first_bytes);
+                return Err(Error::Corrupt);
+            };
+            let next_bytes = next_loaded.bytes().len();
+            let next_commit = budget.check_fit(pe.byte_len)?;
+            budget.commit(next_commit, next_bytes)?;
+            if prefetch.try_push(Some(next_loaded)).is_err() {
+                // Release already-committed tail if push fails.
+                let _ = budget.release(next_bytes);
+                for q in prefetch.iter_mut() {
+                    if let Some(p) = q.take() {
+                        let _ = budget.release(p.bytes().len());
+                    }
+                }
+                let _ = budget.release(first_bytes);
+                return Err(Error::Temporary);
+            }
+            idx = checked_add_usize(idx, 1, Error::Corrupt)?;
+        }
+        Ok((first_loaded, first_bytes, prefetch))
+    }
+
+    /// Position a budgeted cursor at entry 0 of page 0 (or exhausted if the run is empty).
+    #[unconfined]
+    pub(crate) fn from_start(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        LayerCursor::from_start_mode(run, expected, budget, false)
+    }
+
+    /// Position a budgeted cursor at entry 0 of page 0 with bounded 8-page AVX2
+    /// sequential prefetch for full-run compaction and verification passes.
+    #[unconfined]
+    pub(crate) fn from_start_batched(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        LayerCursor::from_start_mode(run, expected, budget, true)
+    }
+
+    #[unconfined]
+    fn from_start_mode(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        budget: &mut PageBudget,
+        batch_prefetch: bool,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        run.verify_expected(&expected)?;
+        let page_count = run.page_count();
+        if page_count == 0 {
+            return Ok(LayerCursor::empty(run, expected, None));
+        }
+        let (loaded, page_bytes, prefetch) = LayerCursor::load_sequential_batch(
+            run,
+            &expected,
+            0,
+            page_count,
+            budget,
+            batch_prefetch,
+        )?;
+        Ok(LayerCursor {
+            run,
+            expected,
+            page_idx: 0,
+            page_count,
+            page: Some(loaded),
+            page_bytes,
+            slot_idx: 0,
+            txid_bound: None,
+            batch_prefetch,
+            prefetch,
+            prefetch_pos: 0,
+        })
+    }
+
+    /// Position a budgeted cursor at the smallest entry `>= target` (optionally restricted
+    /// to entries matching `txid_bound`), checking validated page size BEFORE loading.
+    #[unconfined]
+    pub(crate) fn seek_lower_bound(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        target: &OutPoint,
+        txid_bound: Option<[u8; 32]>,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let located = match txid_bound {
+            Some(tx) => {
+                if target.txid != tx {
+                    return Err(Error::Malformed);
+                }
+                run.locate_txid_lower_bound(&expected, &tx, target.index)?
+            }
+            None => run.locate_lower_bound(&expected, target)?,
+        };
+        let (entry, in_gap) = match located {
+            IndexLowerBound::Absent(_) => {
+                return Ok(LayerCursor::empty(run, expected, txid_bound));
+            }
+            IndexLowerBound::Page { entry, in_gap } => (entry, in_gap),
+        };
+        let page_count = run.page_count();
+        let page_idx = entry.page_no as usize;
+        if page_idx >= page_count {
+            return Err(Error::Corrupt);
+        }
+        let next_used = budget.check_fit(entry.byte_len)?;
+        let loaded = run.load_page(&expected, &entry)?;
+        let page_bytes = entry.byte_len as usize;
+        if loaded.bytes().len() != page_bytes || loaded.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let slot_idx = if in_gap {
+            0
+        } else {
+            loaded.lower_bound_index(target)?
+        };
+        if slot_idx >= loaded.entry_count() {
+            return Err(Error::Corrupt);
+        }
+        let key = loaded.key_at(slot_idx)?;
+        if compare_outpoint(&key, target).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = txid_bound {
+            if key.txid != tx {
+                return Ok(LayerCursor::empty(run, expected, txid_bound));
+            }
+        }
+        budget.commit(next_used, page_bytes)?;
+        Ok(LayerCursor {
+            run,
+            expected,
+            page_idx,
+            page_count,
+            page: Some(loaded),
+            page_bytes,
+            slot_idx,
+            txid_bound,
+            batch_prefetch: false,
+            prefetch: Vec::new(),
+            prefetch_pos: 0,
+        })
+    }
+
+    #[unconfined]
+    pub(crate) fn seek_txid_lower_bound(
+        run: &'a DiskRun,
+        expected: RunIdentity,
+        txid: &[u8; 32],
+        start_index: u32,
+        budget: &mut PageBudget,
+    ) -> Result<LayerCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let target = OutPoint::new(*txid, start_index);
+        LayerCursor::seek_lower_bound(run, expected, &target, Some(*txid), budget)
+    }
+
+    #[total]
+    pub(crate) fn is_active(&self) -> bool {
+        self.page.is_some()
+    }
+
+    #[total]
+    pub(crate) fn current_key(&self) -> Result<Option<OutPoint>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.key_at(self.slot_idx)?))
+    }
+
+    #[total]
+    pub(crate) fn current_view(&self) -> Result<Option<EntryView<'_>>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.entry_at(self.slot_idx)?))
+    }
+
+    #[total]
+    pub(crate) fn current_owned(&self) -> Result<Option<OwnedEntry>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(page) = self.page.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(page.owned_entry_at(self.slot_idx)?))
+    }
+
+    /// Advance by one entry, dropping the old `LoadedPage` and releasing its bytes
+    /// from `budget` BEFORE checking and allocating any next page.
+    #[unconfined]
+    pub(crate) fn advance(&mut self, budget: &mut PageBudget) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (prev_key, entry_count) = match self.page.as_ref() {
+            Some(page) => (page.key_at(self.slot_idx)?, page.entry_count()),
+            None => return Ok(()),
+        };
+        let next_slot = checked_add_usize(self.slot_idx, 1, Error::Corrupt)?;
+        if next_slot < entry_count {
+            let next_key = match self.page.as_ref() {
+                Some(page) => page.key_at(next_slot)?,
+                None => return Err(Error::Corrupt),
+            };
+            if !compare_outpoint(&prev_key, &next_key).is_lt() {
+                return Err(Error::Corrupt);
+            }
+            if let Some(tx) = self.txid_bound {
+                if next_key.txid != tx {
+                    self.exhaust(budget)?;
+                    return Ok(());
+                }
+            }
+            self.slot_idx = next_slot;
+            return Ok(());
+        }
+
+        let next_page = checked_add_usize(self.page_idx, 1, Error::Corrupt)?;
+        if self.batch_prefetch && self.txid_bound.is_none() && self.prefetch_pos < self.prefetch.len() {
+            let released = self.page_bytes;
+            self.page = None;
+            self.page_bytes = 0;
+            if released > 0 {
+                budget.release(released)?;
+            }
+            if next_page >= self.page_count {
+                self.exhaust(budget)?;
+                return Ok(());
+            }
+            let Some(loaded) = self.prefetch[self.prefetch_pos].take() else {
+                self.exhaust(budget)?;
+                return Err(Error::Corrupt);
+            };
+            self.prefetch_pos = checked_add_usize(self.prefetch_pos, 1, Error::Corrupt)?;
+            if self.prefetch_pos == self.prefetch.len() {
+                self.prefetch.clear();
+                self.prefetch_pos = 0;
+            }
+            let next_page_bytes = loaded.bytes().len();
+            if loaded.entry_count() == 0 {
+                let _ = budget.release(next_page_bytes);
+                self.exhaust(budget)?;
+                return Err(Error::Corrupt);
+            }
+            let next_key = loaded.key_at(0)?;
+            if !compare_outpoint(&prev_key, &next_key).is_lt() {
+                let _ = budget.release(next_page_bytes);
+                self.exhaust(budget)?;
+                return Err(Error::Corrupt);
+            }
+            self.page_idx = next_page;
+            self.page = Some(loaded);
+            self.page_bytes = next_page_bytes;
+            self.slot_idx = 0;
+            return Ok(());
+        }
+
+        self.exhaust(budget)?;
+        if next_page >= self.page_count {
+            return Ok(());
+        }
+        if self.batch_prefetch && self.txid_bound.is_none() {
+            let (loaded, next_page_bytes, prefetch) = LayerCursor::load_sequential_batch(
+                self.run,
+                &self.expected,
+                next_page,
+                self.page_count,
+                budget,
+                true,
+            )?;
+            let next_key = loaded.key_at(0)?;
+            if !compare_outpoint(&prev_key, &next_key).is_lt() {
+                let mut rel = next_page_bytes;
+                for q in prefetch.iter() {
+                    if let Some(p) = q.as_ref() {
+                        rel = checked_add_usize(rel, p.bytes().len(), Error::Corrupt)?;
+                    }
+                }
+                let _ = budget.release(rel);
+                return Err(Error::Corrupt);
+            }
+            self.page_idx = next_page;
+            self.page = Some(loaded);
+            self.page_bytes = next_page_bytes;
+            self.prefetch = prefetch;
+            self.prefetch_pos = 0;
+            self.slot_idx = 0;
+            return Ok(());
+        }
+
+        let next_idx = self.run.entry_at(next_page)?;
+        if (next_idx.page_no as usize) != next_page {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_idx.min_key.txid < tx {
+                return Err(Error::Corrupt);
+            }
+            if txid_gap_skippable(next_idx.min_key.txid > tx) {
+                return Ok(());
+            }
+        }
+        let next_used = budget.check_fit(next_idx.byte_len)?;
+        let loaded = self.run.load_page(&self.expected, &next_idx)?;
+        let next_page_bytes = next_idx.byte_len as usize;
+        if loaded.bytes().len() != next_page_bytes || loaded.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let next_key = loaded.key_at(0)?;
+        if !compare_outpoint(&prev_key, &next_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_key.txid != tx {
+                return Ok(());
+            }
+        }
+        budget.commit(next_used, next_page_bytes)?;
+        self.page_idx = next_page;
+        self.page = Some(loaded);
+        self.page_bytes = next_page_bytes;
+        self.slot_idx = 0;
+        Ok(())
+    }
+}
+
+#[total]
+pub(crate) fn reserve_cursors<'a>(
+    out: &mut Vec<LayerCursor<'a>>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn push_cursor<'a>(
+    out: &mut Vec<LayerCursor<'a>>,
+    cursor: LayerCursor<'a>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(cursor) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+/// Validate manifest metadata, branch/generation/run-ID pins, gap-free continuity,
+/// receipt self-consistency and aggregate index budget, then open each backing
+/// `coinfile::DiskRun` on disk without loading any coin pages.
+#[unconfined]
+pub(crate) fn open_validated_layers(
+    expected: &SnapshotIdentity,
+    manifest_identity: &SnapshotIdentity,
+    descriptors: &[LayerDescriptor],
+    limits: LayerLimits,
+    max_total_page_bytes: usize,
+) -> Result<ValidatedLayers, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_total_page_bytes_limit(limits.max_page_bytes, max_total_page_bytes)?;
+    check_manifest_binding(
+        manifest_identity.is_mainnet(),
+        expected.is_mainnet(),
+        manifest_identity.is_branch_nonzero(),
+        expected.is_branch_nonzero(),
+        manifest_identity.branch == expected.branch,
+        manifest_identity.generation,
+        expected.generation,
+    )?;
+    if descriptors.len() > limits.max_runs {
+        return Err(Error::Limit);
+    }
+
+    // Phase 1: pre-validate every manifest descriptor, ordering, continuity,
+    // path disjointness and aggregate index byte budget before opening any file.
+    let mut planned_index_bytes: usize = 0;
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+
+    for i in 0..descriptors.len() {
+        let Some(cur) = descriptors.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let cur_id = cur.identity();
+        check_layer_membership(
+            cur_id.is_mainnet(),
+            manifest_identity.is_mainnet(),
+            cur.branch != [0u8; 32],
+            cur.branch == manifest_identity.branch,
+            cur.base_generation,
+            cur_id.generation,
+            manifest_identity.generation,
+        )?;
+        if i == 0 {
+            newest_gen = cur_id.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev) = descriptors.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_layer_continuity(prev.base_generation, cur_id.generation)?;
+        }
+        oldest_base_gen = cur.base_generation;
+
+        for prev_idx in 0..i {
+            let Some(prev) = descriptors.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.identity();
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                cur_id.generation,
+                cur_id.run_id,
+            )?;
+            if !paths_disjoint(&prev.paths, &cur.paths) {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        check_receipt_consistency(&cur.receipt, limits.max_index_bytes)?;
+        planned_index_bytes = check_aggregate_index_bytes(
+            planned_index_bytes,
+            cur.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+    }
+
+    check_stack_coverage(
+        descriptors.len(),
+        manifest_identity.generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+
+    // Phase 2: open each DiskRun pinned to its receipt expectation and bounded
+    // by the remaining aggregate resident index budget (zero coin pages read).
+    let mut opened = Vec::new();
+    reserve_opened_layers(&mut opened, descriptors.len())?;
+
+    let mut used_index_bytes: usize = 0;
+    let mut total_input_entries: u64 = 0;
+    let mut total_pages: u64 = 0;
+    let mut total_page_bytes: u64 = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..descriptors.len() {
+        let Some(desc) = descriptors.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let rem_budget = checked_sub_usize(limits.max_total_index_bytes, used_index_bytes, Error::Limit)?;
+        let open_index_cap = min_usize(limits.max_index_bytes, rem_budget);
+        if open_index_cap < MIN_INDEX_BYTES {
+            return Err(Error::Limit);
+        }
+
+        let disk_run = DiskRun::open_checked(
+            &desc.paths,
+            desc.receipt.expectation(),
+            limits.max_page_bytes,
+            open_index_cap,
+        )?;
+        if disk_run.receipt() != desc.receipt {
+            return Err(Error::Corrupt);
+        }
+        used_index_bytes = check_aggregate_index_bytes(
+            used_index_bytes,
+            disk_run.index_file_bytes(),
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+
+        let hdr = disk_run.index_header();
+        if (disk_run.page_count() as u64) != (hdr.page_count as u64)
+            || disk_run.pages_file_bytes() != hdr.total_page_bytes
+        {
+            return Err(Error::Corrupt);
+        }
+        let live_val_u64 = match u64::try_from(hdr.total_live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if hdr.total_live == 0 && live_val_u64 != 0 {
+            return Err(Error::Corrupt);
+        }
+        if i == 0 {
+            min_live = hdr.total_live;
+            min_live_value = live_val_u64;
+        }
+        total_input_entries =
+            checked_add_u64(total_input_entries, hdr.total_entries, Error::Corrupt)?;
+        total_pages = checked_add_u64(total_pages, hdr.page_count as u64, Error::Corrupt)?;
+        total_page_bytes =
+            checked_add_u64(total_page_bytes, hdr.total_page_bytes, Error::Corrupt)?;
+        max_live = checked_add_u64(max_live, hdr.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+
+        push_opened_layer(
+            &mut opened,
+            OpenedLayer {
+                paths: desc.paths.clone(),
+                run: disk_run,
+                filter: None,
+                base_generation: desc.base_generation,
+            },
+        )?;
+    }
+
+    if used_index_bytes != planned_index_bytes {
+        return Err(Error::Corrupt);
+    }
+    if max_live == 0 && max_live_value != 0 {
+        return Err(Error::Corrupt);
+    }
+    let _ = check_full_scan_bound(total_input_entries)?;
+
+    Ok(ValidatedLayers {
+        layers: opened,
+        resident_index_bytes: used_index_bytes,
+        total_input_entries,
+        total_pages,
+        total_page_bytes,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    })
+}
+
+#[total]
+pub(crate) fn has_active_cursor(cursors: &[LayerCursor<'_>]) -> bool {
+    for i in 0..cursors.len() {
+        if let Some(cursor) = cursors.get(i) {
+            if cursor.is_active() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find the smallest canonical `OutPoint` currently positioned across newest-to-oldest
+/// cursors. Ties keep the lowest layer index (newest run wins).
+#[total]
+pub(crate) fn find_min_cursor(
+    cursors: &[LayerCursor<'_>],
+) -> Result<Option<(usize, OutPoint)>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut best: Option<(usize, OutPoint)> = None;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(key) = cursor.current_key()? {
+            match best {
+                None => {
+                    best = Some((layer, key));
+                }
+                Some((_, cur_best)) => {
+                    if compare_outpoint(&key, &cur_best).is_lt() {
+                        best = Some((layer, key));
+                    }
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Advance every cursor positioned on `winner_key`, returning the number of
+/// shadowed older duplicates (`matched - 1`).
+#[unconfined]
+pub(crate) fn advance_matching_cursors(
+    cursors: &mut [LayerCursor<'_>],
+    budget: &mut PageBudget,
+    winner_key: &OutPoint,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut matched: u64 = 0;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get_mut(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(key) = cursor.current_key()? {
+            if key == *winner_key {
+                cursor.advance(budget)?;
+                matched = checked_add_u64(matched, 1, Error::Corrupt)?;
+            }
+        }
+    }
+    if matched == 0 {
+        return Err(Error::Corrupt);
+    }
+    checked_sub_u64(matched, 1, Error::Corrupt)
+}
+
+/// Resolve and materialize the next minimum canonical `OutPoint` across newest-to-oldest
+/// disk cursors, advancing every cursor holding that key in lockstep.
+#[unconfined]
+pub(crate) fn merge_next_owned(
+    cursors: &mut Vec<LayerCursor<'_>>,
+    budget: &mut PageBudget,
+    last_key: &mut Option<OutPoint>,
+) -> Result<Option<MergedOwned>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some((winner_layer, winner_key)) = find_min_cursor(cursors.as_slice())? else {
+        return Ok(None);
+    };
+    if let Some(prev) = *last_key {
+        if !compare_outpoint(&prev, &winner_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let entry = {
+        let Some(cursor) = cursors.as_slice().get(winner_layer) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(owned) = cursor.current_owned()? else {
+            return Err(Error::Corrupt);
+        };
+        if owned.outpoint != winner_key {
+            return Err(Error::Corrupt);
+        }
+        owned
+    };
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), budget, &winner_key)?;
+    *last_key = Some(winner_key);
+    Ok(Some(MergedOwned { entry, shadowed }))
+}
+
+/// Resolve the next minimum canonical `OutPoint` and optional coin value without
+/// allocating script bytes, advancing every cursor holding that key in lockstep.
+#[unconfined]
+pub(crate) fn merge_next_meta(
+    cursors: &mut Vec<LayerCursor<'_>>,
+    budget: &mut PageBudget,
+    last_key: &mut Option<OutPoint>,
+) -> Result<Option<MergedMeta>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some((winner_layer, winner_key)) = find_min_cursor(cursors.as_slice())? else {
+        return Ok(None);
+    };
+    if let Some(prev) = *last_key {
+        if !compare_outpoint(&prev, &winner_key).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let coin_value = {
+        let Some(cursor) = cursors.as_slice().get(winner_layer) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(ev) = cursor.current_view()? else {
+            return Err(Error::Corrupt);
+        };
+        if ev.outpoint != winner_key {
+            return Err(Error::Corrupt);
+        }
+        match ev.kind {
+            EntryKind::Coin(coin) => Some(coin.value),
+            EntryKind::Tombstone => None,
+        }
+    };
+    let shadowed = advance_matching_cursors(cursors.as_mut_slice(), budget, &winner_key)?;
+    *last_key = Some(winner_key);
+    Ok(Some(MergedMeta {
+        outpoint: winner_key,
+        coin_value,
+        shadowed,
+    }))
+}

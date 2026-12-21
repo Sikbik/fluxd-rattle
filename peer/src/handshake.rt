@@ -1,0 +1,900 @@
+//! Outbound Flux mainnet handshake and session protocol state machine.
+//!
+//! Enforces outbound no-services `version`, `verack` sequencing, self-connection
+//! rejection, duplicate `version`/`verack` rejection, unsupported and stale
+//! protocol rejection, `ping`/`pong` nonce tracking, and protocol-gated
+//! `cmpheaders`/`sendheaders` admission. Never performs socket I/O or chain
+//! state advancement.
+
+use framing::Command;
+use outcome::Error;
+
+use super::{
+    DEFAULT_USER_AGENT, EncodedMessage, HandshakeConfig, HandshakePhase, LOCAL_SERVICES,
+    MAX_LOCAL_NONCES, MAX_START_HEIGHT, MAX_SUBVERSION_BYTES, NetAddr, OutboundSession,
+    PROTOCOL_VERSION, PeerInfo, RejectReason, SessionEvent, StepOutcome, VersionPayload,
+    check_peer_protocol, cmpheaders_negotiated, copy_bytes, decode_cmpheaders_payload,
+    decode_getdata_blocks, decode_getheaders_payload, decode_headers_payload, decode_inv_blocks,
+    decode_notfound_blocks, decode_ping_payload, decode_pong_payload, decode_sendcmpct_payload,
+    decode_sendheaders_payload, decode_verack_payload, decode_version_payload,
+    encode_outbound_version_payload, getaddr_message, getdata_blocks_message,
+    getdata_cmpct_blocks_message, getheaders_message, is_local_nonce_valid, is_self_connection,
+    low_bandwidth_sendcmpct_message, notfound_blocks_message, notfound_cmpct_blocks_message,
+    peer_sendcmpct_activates, peer_wire_error, ping_message, pong_message, pong_nonce_matches,
+    required_peer_protocol, sendaddrv2_message, sendcmpct_protocol_supported, sendheaders_message,
+    verack_message,
+};
+
+impl HandshakeConfig {
+    /// Builds a default outbound handshake configuration with zero local services,
+    /// `DEFAULT_USER_AGENT`, and `min_peer_protocol = required_peer_protocol(local_height)`.
+    #[total]
+    pub fn new(
+        local_nonce: u64,
+        local_height: u32,
+        timestamp: i64,
+        addr_recv: NetAddr,
+    ) -> HandshakeConfig {
+        HandshakeConfig {
+            local_nonce,
+            local_height,
+            min_peer_protocol: required_peer_protocol(local_height),
+            timestamp,
+            addr_recv,
+            addr_from: NetAddr::unspecified(),
+            user_agent: copy_bytes(DEFAULT_USER_AGENT),
+            extra_local_nonces: Vec::new(),
+        }
+    }
+
+    #[total]
+    pub fn with_user_agent(mut self, user_agent: &[u8]) -> HandshakeConfig {
+        self.user_agent = copy_bytes(user_agent);
+        self
+    }
+
+    #[total]
+    pub fn with_addr_from(mut self, addr_from: NetAddr) -> HandshakeConfig {
+        self.addr_from = addr_from;
+        self
+    }
+
+    #[total]
+    pub fn with_min_protocol(mut self, min_peer_protocol: i32) -> HandshakeConfig {
+        self.min_peer_protocol = min_peer_protocol;
+        self
+    }
+
+    #[total]
+    pub fn with_extra_local_nonces(mut self, nonces: &[u64]) -> HandshakeConfig {
+        let mut copy = Vec::with_capacity(nonces.len());
+        for &n in nonces {
+            copy.push(n);
+        }
+        self.extra_local_nonces = copy;
+        self
+    }
+}
+
+#[total]
+fn matches_any_local_nonce(local_nonce: u64, extra: &[u64], remote_nonce: u64) -> bool {
+    if is_self_connection(local_nonce, remote_nonce) {
+        return true;
+    }
+    for &known in extra {
+        if is_self_connection(known, remote_nonce) {
+            return true;
+        }
+    }
+    false
+}
+
+impl OutboundSession {
+    /// Validates `config`, creates a new outbound session in `HandshakePhase::AwaitingVersion`,
+    /// and returns the outbound `version` message (zero services advertised, `relay = false`).
+    #[total]
+    pub fn start(config: &HandshakeConfig) -> Result<(OutboundSession, EncodedMessage), Error>
+        ensures {
+            elim result [
+              | Ok pair ↦
+                  (specs.is_version_command pair.1.command ≡ true)
+                  × (length pair.1.payload ≤ 344)
+                  × (pair.0.local_wants_addrv2 ≡ false)
+                  × (pair.0.peer_sendcmpct_proto_ok ≡ false)
+                  × (pair.0.local_sendcmpct_sent ≡ false)
+                  × (pair.0.peer_supports_compact ≡ false)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        if !is_local_nonce_valid(config.local_nonce) {
+            return Err(Error::Malformed);
+        }
+        if config.local_height > MAX_START_HEIGHT {
+            return Err(Error::Limit);
+        }
+        if config.addr_from.services != LOCAL_SERVICES {
+            return Err(Error::Malformed);
+        }
+        if config.user_agent.len() > MAX_SUBVERSION_BYTES {
+            return Err(Error::Limit);
+        }
+        if config.extra_local_nonces.len() > MAX_LOCAL_NONCES {
+            return Err(Error::Limit);
+        }
+        for &n in config.extra_local_nonces.as_slice() {
+            if !is_local_nonce_valid(n) {
+                return Err(Error::Malformed);
+            }
+        }
+        let epoch_min = required_peer_protocol(config.local_height);
+        let min_peer_protocol = if config.min_peer_protocol > epoch_min {
+            config.min_peer_protocol
+        } else {
+            epoch_min
+        };
+        let version_msg = VersionPayload {
+            protocol_version: PROTOCOL_VERSION,
+            services: LOCAL_SERVICES,
+            timestamp: config.timestamp,
+            addr_recv: config.addr_recv,
+            addr_from: config.addr_from.without_services(),
+            nonce: config.local_nonce,
+            user_agent: copy_bytes(config.user_agent.as_slice()),
+            start_height: config.local_height.cast_signed(),
+            relay: false,
+        };
+        let mut payload = Vec::new();
+        encode_outbound_version_payload(&version_msg, &mut payload)?;
+        if payload.len() > framing::MAX_VERSION_PAYLOAD_BYTES {
+            return Err(Error::Limit);
+        }
+        let mut extra = Vec::with_capacity(config.extra_local_nonces.len());
+        for &n in config.extra_local_nonces.as_slice() {
+            extra.push(n);
+        }
+        let session = OutboundSession {
+            phase: HandshakePhase::AwaitingVersion,
+            rejection: None,
+            local_nonce: config.local_nonce,
+            extra_local_nonces: extra,
+            local_height: config.local_height,
+            min_peer_protocol,
+            peer_info: None,
+            pending_ping: None,
+            local_wants_addrv2: false,
+            peer_sendcmpct_proto_ok: false,
+            local_sendcmpct_sent: false,
+            peer_supports_compact: false,
+        };
+        Ok((
+            session,
+            EncodedMessage {
+                command: Command::Version,
+                payload,
+            },
+        ))
+    }
+
+    #[total]
+    pub fn phase(&self) -> HandshakePhase {
+        self.phase
+    }
+
+    #[total]
+    pub fn is_ready(&self) -> bool {
+        match self.phase {
+            HandshakePhase::Ready => true,
+            HandshakePhase::AwaitingVersion
+            | HandshakePhase::AwaitingVerack
+            | HandshakePhase::Rejected => false,
+        }
+    }
+
+    #[total]
+    pub fn is_rejected(&self) -> bool {
+        match self.phase {
+            HandshakePhase::Rejected => true,
+            HandshakePhase::AwaitingVersion
+            | HandshakePhase::AwaitingVerack
+            | HandshakePhase::Ready => false,
+        }
+    }
+
+    #[total]
+    pub fn rejection(&self) -> Option<RejectReason> {
+        self.rejection
+    }
+
+    #[total]
+    pub fn peer_info(&self) -> Option<&PeerInfo> {
+        self.peer_info.as_ref()
+    }
+
+    #[total]
+    pub fn cmpheaders_negotiated(&self) -> bool {
+        match self.peer_info.as_ref() {
+            Some(info) => info.cmpheaders_negotiated,
+            None => false,
+        }
+    }
+
+    /// Returns true when the remote peer sent `sendaddrv2` after `version` and before `verack`
+    /// (indicating the peer wants to receive BIP 155 `addrv2` messages).
+    #[total]
+    pub fn peer_wants_addrv2(&self) -> bool {
+        match self.peer_info.as_ref() {
+            Some(info) => info.peer_wants_addrv2,
+            None => false,
+        }
+    }
+
+    /// Returns true when our local side opted into BIP 155 by building outbound `sendaddrv2`
+    /// after `version` and before handshake completion.
+    #[total]
+    pub fn local_wants_addrv2(&self) -> bool
+        ensures { result ≡ self.now.local_wants_addrv2 }
+    {
+        self.local_wants_addrv2
+    }
+
+    /// Returns true after a remote `>= 170_021` peer sends a valid Flux BIP 152 version 1
+    /// `sendcmpct` message in `Ready`. Negotiated separately from `cmpheaders_negotiated()`.
+    #[total]
+    pub fn peer_supports_compact(&self) -> bool
+        ensures { result ≡ self.now.peer_supports_compact }
+    {
+        self.peer_supports_compact
+    }
+
+    /// Returns true when our local side has already built its one-shot low-bandwidth v1
+    /// `sendcmpct` message after handshake completion.
+    #[total]
+    pub fn local_sendcmpct_sent(&self) -> bool
+        ensures { result ≡ self.now.local_sendcmpct_sent }
+    {
+        self.local_sendcmpct_sent
+    }
+
+    #[total]
+    pub fn pending_ping(&self) -> Option<u64> {
+        self.pending_ping
+    }
+
+    #[total]
+    pub fn local_nonce(&self) -> u64 {
+        self.local_nonce
+    }
+
+    #[total]
+    pub fn local_height(&self) -> u32 {
+        self.local_height
+    }
+
+    #[total]
+    pub fn min_peer_protocol(&self) -> i32 {
+        self.min_peer_protocol
+    }
+
+    /// Recheck long-lived peers when the verified active tip crosses an
+    /// upgrade. A remote start height never raises our own active height.
+    #[total]
+    pub fn update_local_height(&mut self, height: u32) -> Result<(), Error> {
+        if self.is_rejected() { return Err(Error::Stale); }
+        if height > MAX_START_HEIGHT { return Err(Error::Limit); }
+        self.local_height = height;
+        let required = required_peer_protocol(height);
+        if required > self.min_peer_protocol {
+            self.min_peer_protocol = required;
+        }
+        if let Some(info) = &self.peer_info {
+            if info.protocol_version < self.min_peer_protocol {
+                self.phase = HandshakePhase::Rejected;
+                self.rejection = Some(RejectReason::StaleProtocol);
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn reject(&mut self, reason: RejectReason, err: Error) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊥
+              | Err out_err ↦
+                  (specs.is_peer_error out_err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+            ]
+        }
+    {
+        self.phase = HandshakePhase::Rejected;
+        self.rejection = Some(reason);
+        Err(peer_wire_error(err))
+    }
+
+    #[total]
+    fn require_ready(&self) -> Result<(), Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ specs.is_ready_phase self.now.phase ≡ true
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (specs.is_ready_phase self.now.phase ≡ false)
+            ]
+        }
+    {
+        match self.phase {
+            HandshakePhase::Ready => Ok(()),
+            HandshakePhase::Rejected => Err(Error::Stale),
+            HandshakePhase::AwaitingVersion => Err(Error::Malformed),
+            HandshakePhase::AwaitingVerack => Err(Error::Malformed),
+        }
+    }
+
+    /// Processes a decoded `framing::Frame` against the outbound session state.
+    #[total]
+    pub fn on_frame(&mut self, frame: &framing::Frame<'_>) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦
+                  (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+            ]
+        }
+    {
+        self.on_message(frame.header.command, frame.payload)
+    }
+
+    /// Processes an inbound `(command, payload)` pair against the outbound session state.
+    #[total]
+    pub fn on_message(&mut self, command: Command, payload: &[u8]) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦
+                  (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+            ]
+        }
+    {
+        match self.phase {
+            HandshakePhase::Rejected => Err(Error::Stale),
+            HandshakePhase::AwaitingVersion => self.step_awaiting_version(command, payload),
+            HandshakePhase::AwaitingVerack => self.step_awaiting_verack(command, payload),
+            HandshakePhase::Ready => self.step_ready(command, payload),
+        }
+    }
+
+    #[total]
+    fn step_awaiting_version(
+        &mut self,
+        command: Command,
+        payload: &[u8],
+    ) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦
+                  (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+            ]
+        }
+    {
+        match command {
+            Command::Version => {}
+            _ => return self.reject(RejectReason::OutOfOrder, Error::Malformed),
+        }
+        let ver = match decode_version_payload(payload) {
+            Ok(v) => v,
+            Err(err) => return self.reject(RejectReason::InvalidPayload, err),
+        };
+        if matches_any_local_nonce(
+            self.local_nonce,
+            self.extra_local_nonces.as_slice(),
+            ver.nonce,
+        ) {
+            return self.reject(RejectReason::SelfConnection, Error::Malformed);
+        }
+        match check_peer_protocol(ver.protocol_version, self.min_peer_protocol) {
+            Ok(()) => {}
+            Err(Error::Unsupported) => {
+                return self.reject(RejectReason::UnsupportedProtocol, Error::Unsupported);
+            }
+            Err(Error::Stale) => {
+                return self.reject(RejectReason::StaleProtocol, Error::Stale);
+            }
+            Err(err) => return self.reject(RejectReason::UnsupportedProtocol, err),
+        }
+        if ver.services & super::NODE_NETWORK == 0 {
+            return self.reject(RejectReason::MissingBlockService, Error::Unsupported);
+        }
+        let VersionPayload {
+            protocol_version,
+            services,
+            timestamp,
+            addr_recv,
+            addr_from,
+            nonce,
+            user_agent,
+            start_height,
+            relay,
+        } = ver;
+        let negotiated = cmpheaders_negotiated(protocol_version);
+        self.peer_sendcmpct_proto_ok = sendcmpct_protocol_supported(protocol_version);
+        self.peer_info = Some(PeerInfo {
+            protocol_version,
+            services,
+            timestamp,
+            addr_recv,
+            addr_from,
+            nonce,
+            user_agent,
+            start_height,
+            relay,
+            cmpheaders_negotiated: negotiated,
+            sendheaders_negotiated: negotiated,
+            peer_prefers_headers: false,
+            peer_wants_addrv2: false,
+        });
+        self.phase = HandshakePhase::AwaitingVerack;
+        Ok(StepOutcome {
+            event: SessionEvent::VersionAccepted,
+            reply: Some(verack_message()),
+        })
+    }
+
+    #[total]
+    fn notice(command: Command, payload: &[u8]) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        framing::check_sync_payload(command, payload).map_err(peer_wire_error)?;
+        Ok(StepOutcome { event: SessionEvent::Notice(command), reply: None })
+    }
+
+    #[total]
+    fn step_awaiting_verack(
+        &mut self,
+        command: Command,
+        payload: &[u8],
+    ) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦
+                  (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+            ]
+        }
+    {
+        match command {
+            Command::Version => self.reject(RejectReason::DuplicateVersion, Error::Malformed),
+            Command::Verack => {
+                if let Err(err) = decode_verack_payload(payload) {
+                    return self.reject(RejectReason::InvalidPayload, err);
+                }
+                self.phase = HandshakePhase::Ready;
+                Ok(StepOutcome {
+                    event: SessionEvent::HandshakeReady,
+                    reply: None,
+                })
+            }
+            Command::Ping => {
+                let nonce = match decode_ping_payload(payload) {
+                    Ok(n) => n,
+                    Err(err) => return self.reject(RejectReason::InvalidPayload, err),
+                };
+                Ok(StepOutcome {
+                    event: SessionEvent::PingReceived(nonce),
+                    reply: Some(pong_message(nonce)),
+                })
+            }
+            Command::SendAddrV2 => {
+                let outcome = Self::notice(command, payload)?;
+                if let Some(info) = self.peer_info.as_mut() {
+                    info.peer_wants_addrv2 = true;
+                }
+                Ok(outcome)
+            }
+            Command::Addr | Command::Alert | Command::Reject => Self::notice(command, payload),
+            Command::Pong
+            | Command::SendHeaders
+            | Command::SendCmpct
+            | Command::FeeFilter
+            | Command::GetAddr
+            | Command::AddrV2
+            | Command::Inv
+            | Command::GetData
+            | Command::NotFound
+            | Command::GetHeaders
+            | Command::Headers
+            | Command::CmpHeaders
+            | Command::Block
+            | Command::CmpctBlock
+            | Command::GetBlockTxn
+            | Command::BlockTxn => self.reject(RejectReason::OutOfOrder, Error::Malformed),
+        }
+    }
+
+    #[total]
+    fn step_ready(&mut self, command: Command, payload: &[u8]) -> Result<StepOutcome, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦
+                  (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ self.old.local_wants_addrv2)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+            ]
+        }
+    {
+        match command {
+            Command::Version => self.reject(RejectReason::DuplicateVersion, Error::Malformed),
+            Command::Verack => self.reject(RejectReason::DuplicateVerack, Error::Malformed),
+            Command::Ping => {
+                let nonce = decode_ping_payload(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::PingReceived(nonce),
+                    reply: Some(pong_message(nonce)),
+                })
+            }
+            Command::Pong => {
+                let nonce = decode_pong_payload(payload)?;
+                if !pong_nonce_matches(self.pending_ping, nonce) {
+                    return Err(Error::Stale);
+                }
+                self.pending_ping = None;
+                Ok(StepOutcome {
+                    event: SessionEvent::PongMatched(nonce),
+                    reply: None,
+                })
+            }
+            Command::SendHeaders => {
+                decode_sendheaders_payload(payload)?;
+                if !self.cmpheaders_negotiated() {
+                    return Err(Error::Unsupported);
+                }
+                if let Some(info) = self.peer_info.as_mut() {
+                    info.peer_prefers_headers = true;
+                }
+                Ok(StepOutcome {
+                    event: SessionEvent::SendHeadersReceived,
+                    reply: None,
+                })
+            }
+            Command::Inv => {
+                let hashes = decode_inv_blocks(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::InvBlocks(hashes),
+                    reply: None,
+                })
+            }
+            Command::GetData => {
+                let hashes = decode_getdata_blocks(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::GetDataBlocks(hashes),
+                    reply: None,
+                })
+            }
+            Command::NotFound => {
+                let hashes = decode_notfound_blocks(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::NotFoundBlocks(hashes),
+                    reply: None,
+                })
+            }
+            Command::GetHeaders => {
+                let req = decode_getheaders_payload(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::GetHeaders(req),
+                    reply: None,
+                })
+            }
+            Command::Headers => {
+                let batch = decode_headers_payload(payload)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::Headers(batch),
+                    reply: None,
+                })
+            }
+            Command::CmpHeaders => {
+                if !self.cmpheaders_negotiated() {
+                    return self.reject(RejectReason::UnnegotiatedCmpHeaders, Error::Unsupported);
+                }
+                let batch = decode_cmpheaders_payload(payload, true)?;
+                Ok(StepOutcome {
+                    event: SessionEvent::CmpHeaders(batch),
+                    reply: None,
+                })
+            }
+            Command::Block => {
+                framing::check_sync_payload(command, payload).map_err(peer_wire_error)?;
+                Ok(StepOutcome { event: SessionEvent::BlockPayload, reply: None })
+            }
+            Command::SendCmpct => {
+                let msg = decode_sendcmpct_payload(payload)?;
+                if peer_sendcmpct_activates(
+                    self.phase,
+                    self.peer_sendcmpct_proto_ok,
+                    msg.version,
+                ) {
+                    self.peer_supports_compact = true;
+                }
+                Ok(StepOutcome {
+                    event: SessionEvent::Notice(Command::SendCmpct),
+                    reply: None,
+                })
+            }
+            Command::GetAddr
+            | Command::Addr
+            | Command::AddrV2
+            | Command::SendAddrV2
+            | Command::FeeFilter
+            | Command::Alert
+            | Command::Reject
+            | Command::CmpctBlock
+            | Command::GetBlockTxn
+            | Command::BlockTxn => Self::notice(command, payload),
+        }
+    }
+
+    // ---- Handshake opt-in and post-handshake outbound message builders
+
+    /// Opt-in BIP 155 negotiation builder for transport callers to invoke immediately
+    /// after `VersionAccepted` (in `HandshakePhase::AwaitingVerack`) and before writing
+    /// the `verack` reply. Succeeds at most once per handshake and records our local
+    /// request independently of whether the remote peer sent `sendaddrv2`.
+    #[total]
+    pub fn build_sendaddrv2(&mut self) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_sendaddrv2_command msg.command ≡ true)
+                  × (length msg.payload ≡ 0)
+                  × (specs.can_build_sendaddrv2 self.old.phase self.old.local_wants_addrv2 ≡ true)
+                  × (self.new.local_wants_addrv2 ≡ true)
+                  × (self.new.local_sendcmpct_sent ≡ self.old.local_sendcmpct_sent)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+                  × (self.new.phase ≡ self.old.phase)
+                  × (self.new.peer_info ≡ self.old.peer_info)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new ≡ self.old)
+            ]
+        }
+    {
+        match self.phase {
+            HandshakePhase::AwaitingVerack => {
+                if self.local_wants_addrv2 {
+                    return Err(Error::Limit);
+                }
+                self.local_wants_addrv2 = true;
+                Ok(sendaddrv2_message())
+            }
+            HandshakePhase::AwaitingVersion => Err(Error::Malformed),
+            HandshakePhase::Ready => Err(Error::Stale),
+            HandshakePhase::Rejected => Err(Error::Stale),
+        }
+    }
+
+    /// Builds an outbound `getaddr` message once handshake is `Ready`.
+    /// Peer-supplied `addr` or `addrv2` responses remain untrusted notices until
+    /// filtered by discovery policy.
+    #[total]
+    pub fn build_getaddr(&self) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_getaddr_command msg.command ≡ true)
+                  × (length msg.payload ≡ 0)
+                  × (specs.can_build_getaddr self.now.phase ≡ true)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        Ok(getaddr_message())
+    }
+
+    /// Opt-in low-bandwidth Flux BIP 152 `sendcmpct` (`high_bandwidth = false`, `version = 1`)
+    /// builder. Succeeds at most once per session, strictly after `Ready`, for a peer with
+    /// protocol `>= 170_021`. Sending our local announcement never sets `peer_supports_compact`
+    /// and never assumes we serve compact blocks.
+    #[total]
+    pub fn build_sendcmpct(&mut self) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_sendcmpct_command msg.command ≡ true)
+                  × (length msg.payload ≡ 9)
+                  × (msg.payload ≡ specs.low_bandwidth_sendcmpct_bytes)
+                  × (specs.can_build_sendcmpct
+                      self.old.phase
+                      self.old.peer_sendcmpct_proto_ok
+                      self.old.local_sendcmpct_sent
+                      ≡ true)
+                  × (self.new.local_sendcmpct_sent ≡ true)
+                  × (self.new.peer_supports_compact ≡ self.old.peer_supports_compact)
+                  × (self.new.phase ≡ self.old.phase)
+                  × (self.new.peer_info ≡ self.old.peer_info)
+              | Err err ↦
+                  (specs.is_peer_error err ≡ true)
+                  × (self.new ≡ self.old)
+            ]
+        }
+    {
+        match self.phase {
+            HandshakePhase::Ready => {
+                if !self.peer_sendcmpct_proto_ok {
+                    return Err(Error::Unsupported);
+                }
+                if self.local_sendcmpct_sent {
+                    return Err(Error::Limit);
+                }
+                self.local_sendcmpct_sent = true;
+                Ok(low_bandwidth_sendcmpct_message())
+            }
+            HandshakePhase::AwaitingVersion => Err(Error::Malformed),
+            HandshakePhase::AwaitingVerack => Err(Error::Malformed),
+            HandshakePhase::Rejected => Err(Error::Stale),
+        }
+    }
+
+    /// Starts an outbound `ping` once handshake is `Ready`.
+    /// Rejects `nonce == 0` (`Error::Malformed`) and overlapping pings (`Error::Limit`).
+    #[total]
+    pub fn build_ping(&mut self, nonce: u64) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦ (specs.is_ping_command msg.command ≡ true) × (length msg.payload ≡ 8)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        if nonce == 0 {
+            return Err(Error::Malformed);
+        }
+        if self.pending_ping.is_some() {
+            return Err(Error::Limit);
+        }
+        self.pending_ping = Some(nonce);
+        Ok(ping_message(nonce))
+    }
+
+    /// Builds an outbound `sendheaders` message when handshake is `Ready` and
+    /// peer negotiated protocol `>= 170_021`.
+    #[total]
+    pub fn build_sendheaders(&self) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_sendheaders_command msg.command ≡ true)
+                  × (length msg.payload ≡ 0)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        if !self.cmpheaders_negotiated() {
+            return Err(Error::Unsupported);
+        }
+        Ok(sendheaders_message())
+    }
+
+    /// Builds an outbound `getheaders` locator message once handshake is `Ready`.
+    #[total]
+    pub fn build_getheaders(
+        &self,
+        locator: &[[u8; 32]],
+        stop_hash: [u8; 32],
+    ) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_getheaders_command msg.command ≡ true)
+                  × (length locator.now ≤ 128)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        getheaders_message(locator, stop_hash)
+    }
+
+    /// Builds an outbound block `getdata` message once handshake is `Ready`.
+    #[total]
+    pub fn build_getdata_blocks(&self, hashes: &[[u8; 32]]) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦ (specs.is_getdata_command msg.command ≡ true) × (length hashes.now ≤ 50000)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        getdata_blocks_message(hashes)
+    }
+
+    /// Builds an outbound block `notfound` message once handshake is `Ready`.
+    #[total]
+    pub fn build_notfound_blocks(&self, hashes: &[[u8; 32]]) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_notfound_command msg.command ≡ true)
+                  × (length hashes.now ≤ 50000)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        notfound_blocks_message(hashes)
+    }
+
+    /// Builds an outbound compact-block `getdata` message (`INV_TYPE_CMPCT_BLOCK = 11`)
+    /// once handshake is `Ready` and the remote peer sent a valid version 1 `sendcmpct`.
+    #[total]
+    pub fn build_getdata_cmpct_blocks(&self, hashes: &[[u8; 32]]) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_getdata_command msg.command ≡ true)
+                  × (length hashes.now ≤ 50000)
+                  × (specs.can_build_getdata_cmpct self.now.phase self.now.peer_supports_compact
+                      ≡ true)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        if !self.peer_supports_compact {
+            return Err(Error::Unsupported);
+        }
+        getdata_cmpct_blocks_message(hashes)
+    }
+
+    /// Builds an outbound compact-block `notfound` message (`INV_TYPE_CMPCT_BLOCK = 11`)
+    /// once handshake is `Ready`, without assuming compact block serving is supported.
+    #[total]
+    pub fn build_notfound_cmpct_blocks(&self, hashes: &[[u8; 32]]) -> Result<EncodedMessage, Error>
+        ensures {
+            elim result [
+              | Ok msg ↦
+                  (specs.is_notfound_command msg.command ≡ true)
+                  × (length hashes.now ≤ 50000)
+                  × (specs.is_ready_phase self.now.phase ≡ true)
+              | Err err ↦ specs.is_peer_error err ≡ true
+            ]
+        }
+    {
+        self.require_ready()?;
+        notfound_cmpct_blocks_message(hashes)
+    }
+}

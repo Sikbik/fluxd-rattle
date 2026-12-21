@@ -1,0 +1,551 @@
+//! Shared run-stack validation, zero-copy per-run page cursor, and bounded
+//! K-way sorted merge primitives (O(K) memory, at most one open page per run).
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use coinpage::{
+    EntryKind, EntryView, IndexLowerBound, PageExpectation, PageView, RunView, compare_outpoint,
+    txid_gap_skippable,
+};
+use outcome::Error;
+use utxo::{OutPoint, UtxoTotals};
+
+use crate::rules::{
+    RunInput, SnapshotIdentity, SnapshotLimits, check_run_continuity, check_run_membership,
+    check_run_order_pair, check_run_span, check_stack_coverage, checked_add_live_value,
+    checked_add_u64, checked_add_usize, checked_sub_u64, checked_sub_usize,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenedRun<'a> {
+    pub(crate) view: RunView<'a>,
+    pub(crate) base_generation: u64,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub(crate) struct ValidatedRuns<'a> {
+    pub(crate) layers: Vec<OpenedRun<'a>>,
+    pub(crate) newest_gen: u64,
+    pub(crate) oldest_base_gen: u64,
+    pub(crate) total_input_entries: u64,
+    pub(crate) min_live: u64,
+    pub(crate) max_live: u64,
+    pub(crate) min_live_value: u64,
+    pub(crate) max_live_value: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunCursor<'a> {
+    run: RunView<'a>,
+    page_idx: usize,
+    page_count: usize,
+    current_page: Option<PageView<'a>>,
+    slot_idx: usize,
+    current: Option<EntryView<'a>>,
+    txid_bound: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MergeStep<'a> {
+    pub(crate) entry: EntryView<'a>,
+    pub(crate) shadowed: u64,
+}
+
+#[total]
+pub(crate) fn reserve_opened_runs<'a>(
+    out: &mut Vec<OpenedRun<'a>>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn push_opened_run<'a>(
+    out: &mut Vec<OpenedRun<'a>>,
+    layer: OpenedRun<'a>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(layer) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn reserve_cursors<'a>(
+    out: &mut Vec<RunCursor<'a>>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn push_cursor<'a>(
+    out: &mut Vec<RunCursor<'a>>,
+    cursor: RunCursor<'a>,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(cursor) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+/// Validate and open a newest-to-oldest stack of immutable runs under one mainnet
+/// branch and generation ceiling, checking checksums, ordering, distinct run IDs,
+/// non-inverted generation spans, and exact adjacent generation continuity.
+///
+/// When `require_full_stack` is `true`, also verifies full coverage from base
+/// generation `0` up to `identity.generation` and rejects empty stacks when
+/// `identity.generation > 0`.
+#[total]
+pub(crate) fn open_validated_runs<'a>(
+    identity: &SnapshotIdentity,
+    inputs: &[RunInput<'a>],
+    limits: SnapshotLimits,
+    reject_run_id: Option<u64>,
+    require_full_stack: bool,
+) -> Result<ValidatedRuns<'a>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    if !identity.is_mainnet() {
+        return Err(Error::Unsupported);
+    }
+    if !identity.is_branch_nonzero() {
+        return Err(Error::Malformed);
+    }
+    if inputs.len() > limits.max_runs {
+        return Err(Error::Limit);
+    }
+
+    let mut layers = Vec::new();
+    reserve_opened_runs(&mut layers, inputs.len())?;
+
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+    let mut total_input_entries: u64 = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..inputs.len() {
+        let Some(input) = inputs.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        check_run_membership(
+            input.identity.is_mainnet(),
+            identity.is_mainnet(),
+            input.branch != [0u8; 32],
+            input.branch == identity.branch,
+            input.identity.generation,
+            identity.generation,
+        )?;
+        check_run_span(input.base_generation, input.identity.generation)?;
+        if let Some(forbidden) = reject_run_id {
+            if input.identity.run_id == forbidden {
+                return Err(Error::Malformed);
+            }
+        }
+        if i == 0 {
+            newest_gen = input.identity.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev_layer) = layers.as_slice().get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_run_continuity(prev_layer.base_generation, input.identity.generation)?;
+        }
+        for prev_idx in 0..layers.len() {
+            let Some(prev_layer) = layers.as_slice().get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev_layer.view.expected();
+            check_run_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                input.identity.generation,
+                input.identity.run_id,
+            )?;
+        }
+
+        let view = RunView::open_checked(
+            input.identity,
+            input.index_bytes,
+            input.pages_bytes,
+            limits.max_page_bytes,
+            limits.max_index_bytes,
+        )?;
+        if view.index().checksum() != input.index_checksum {
+            return Err(Error::Corrupt);
+        }
+
+        let hdr = view.index().header();
+        let live_val_u64 = match u64::try_from(hdr.total_live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if i == 0 {
+            min_live = hdr.total_live;
+            min_live_value = live_val_u64;
+        }
+        oldest_base_gen = input.base_generation;
+        total_input_entries =
+            checked_add_u64(total_input_entries, hdr.total_entries, Error::Corrupt)?;
+        max_live = checked_add_u64(max_live, hdr.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+        push_opened_run(
+            &mut layers,
+            OpenedRun {
+                view,
+                base_generation: input.base_generation,
+            },
+        )?;
+    }
+
+    if require_full_stack {
+        check_stack_coverage(
+            layers.len(),
+            identity.generation,
+            newest_gen,
+            oldest_base_gen,
+        )?;
+    }
+
+    Ok(ValidatedRuns {
+        layers,
+        newest_gen,
+        oldest_base_gen,
+        total_input_entries,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    })
+}
+
+impl<'a> RunCursor<'a> {
+    #[total]
+    fn empty(run: RunView<'a>, txid_bound: Option<[u8; 32]>) -> RunCursor<'a> {
+        let page_count = run.index().page_count();
+        RunCursor {
+            run,
+            page_idx: page_count,
+            page_count,
+            current_page: None,
+            slot_idx: 0,
+            current: None,
+            txid_bound,
+        }
+    }
+
+    #[total]
+    fn exhaust(&mut self) {
+        self.page_idx = self.page_count;
+        self.current_page = None;
+        self.slot_idx = 0;
+        self.current = None;
+    }
+
+    /// Position a zero-copy cursor at entry 0 of page 0 (or exhausted if the run is empty).
+    #[total]
+    pub(crate) fn from_start(run: RunView<'a>) -> Result<RunCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let expected = run.expected();
+        run.index().verify_expected(&expected)?;
+        let page_count = run.index().page_count();
+        if page_count == 0 {
+            return Ok(RunCursor::empty(run, None));
+        }
+        let first_idx = run.index().entry_at(0)?;
+        if first_idx.page_no != 0 {
+            return Err(Error::Corrupt);
+        }
+        let page = run.open_page(&expected, &first_idx)?;
+        if page.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let ev = page.entry_at(0)?;
+        Ok(RunCursor {
+            run,
+            page_idx: 0,
+            page_count,
+            current_page: Some(page),
+            slot_idx: 0,
+            current: Some(ev),
+            txid_bound: None,
+        })
+    }
+
+    /// Position a zero-copy cursor at the smallest entry `>= target` (optionally restricted to `txid_bound`).
+    #[total]
+    pub(crate) fn seek_lower_bound(
+        run: RunView<'a>,
+        target: &OutPoint,
+        txid_bound: Option<[u8; 32]>,
+    ) -> Result<RunCursor<'a>, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let expected = run.expected();
+        let located = match txid_bound {
+            Some(tx) => {
+                if target.txid != tx {
+                    return Err(Error::Malformed);
+                }
+                run.index().locate_txid_lower_bound(&expected, &tx, target.index)?
+            }
+            None => run.index().locate_lower_bound(&expected, target)?,
+        };
+        let (entry, in_gap) = match located {
+            IndexLowerBound::Absent(_) => return Ok(RunCursor::empty(run, txid_bound)),
+            IndexLowerBound::Page { entry, in_gap } => (entry, in_gap),
+        };
+        let page_count = run.index().page_count();
+        let page_idx = entry.page_no as usize;
+        if page_idx >= page_count {
+            return Err(Error::Corrupt);
+        }
+        let page = run.open_page(&expected, &entry)?;
+        let page_expect = PageExpectation::from_index_entry(expected, &entry);
+        let slot_idx = if in_gap {
+            0
+        } else {
+            page.lower_bound_index(&page_expect, target)?
+        };
+        if slot_idx >= page.entry_count() {
+            return Err(Error::Corrupt);
+        }
+        let ev = page.entry_at(slot_idx)?;
+        if compare_outpoint(&ev.outpoint, target).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = txid_bound {
+            if ev.outpoint.txid != tx {
+                return Ok(RunCursor::empty(run, txid_bound));
+            }
+        }
+        Ok(RunCursor {
+            run,
+            page_idx,
+            page_count,
+            current_page: Some(page),
+            slot_idx,
+            current: Some(ev),
+            txid_bound,
+        })
+    }
+
+    #[total]
+    pub(crate) fn is_active(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Advance this cursor by one entry, seamlessly crossing verified page boundaries
+    /// while checking strict canonical key monotonicity and early txid short-circuiting.
+    #[total]
+    pub(crate) fn advance(&mut self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let Some(prev_ev) = self.current else {
+            return Ok(());
+        };
+        let Some(page) = self.current_page else {
+            return Err(Error::Corrupt);
+        };
+        let next_slot = checked_add_usize(self.slot_idx, 1, Error::Corrupt)?;
+        if next_slot < page.entry_count() {
+            let next_ev = page.entry_at(next_slot)?;
+            if !compare_outpoint(&prev_ev.outpoint, &next_ev.outpoint).is_lt() {
+                return Err(Error::Corrupt);
+            }
+            if let Some(tx) = self.txid_bound {
+                if next_ev.outpoint.txid != tx {
+                    self.exhaust();
+                    return Ok(());
+                }
+            }
+            self.slot_idx = next_slot;
+            self.current = Some(next_ev);
+            return Ok(());
+        }
+
+        let next_page = checked_add_usize(self.page_idx, 1, Error::Corrupt)?;
+        if next_page >= self.page_count {
+            self.exhaust();
+            return Ok(());
+        }
+        let expected = self.run.expected();
+        let next_idx = self.run.index().entry_at(next_page)?;
+        if (next_idx.page_no as usize) != next_page {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_idx.min_key.txid < tx {
+                return Err(Error::Corrupt);
+            }
+            if txid_gap_skippable(next_idx.min_key.txid > tx) {
+                self.exhaust();
+                return Ok(());
+            }
+        }
+        let next_page_view = self.run.open_page(&expected, &next_idx)?;
+        if next_page_view.entry_count() == 0 {
+            return Err(Error::Corrupt);
+        }
+        let next_ev = next_page_view.entry_at(0)?;
+        if !compare_outpoint(&prev_ev.outpoint, &next_ev.outpoint).is_lt() {
+            return Err(Error::Corrupt);
+        }
+        if let Some(tx) = self.txid_bound {
+            if next_ev.outpoint.txid != tx {
+                self.exhaust();
+                return Ok(());
+            }
+        }
+        self.page_idx = next_page;
+        self.current_page = Some(next_page_view);
+        self.slot_idx = 0;
+        self.current = Some(next_ev);
+        Ok(())
+    }
+}
+
+#[total]
+pub(crate) fn has_active_cursor(cursors: &[RunCursor<'_>]) -> bool {
+    for i in 0..cursors.len() {
+        if let Some(cursor) = cursors.get(i) {
+            if cursor.is_active() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the next minimum canonical `OutPoint` across newest-to-oldest `cursors`.
+///
+/// The lowest layer index (newest run) wins ties; every cursor holding that key
+/// advances so all shadowed older entries are consumed together.
+#[total]
+pub(crate) fn merge_next_entry<'a>(
+    cursors: &mut [RunCursor<'a>],
+    last_key: &mut Option<OutPoint>,
+) -> Result<Option<MergeStep<'a>>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut best_entry: Option<EntryView<'a>> = None;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(ev) = cursor.current {
+            match best_entry {
+                None => {
+                    best_entry = Some(ev);
+                }
+                Some(cur_best) => {
+                    if compare_outpoint(&ev.outpoint, &cur_best.outpoint).is_lt() {
+                        best_entry = Some(ev);
+                    }
+                }
+            }
+        }
+    }
+    let Some(winner) = best_entry else {
+        return Ok(None);
+    };
+    if let Some(prev) = *last_key {
+        if !compare_outpoint(&prev, &winner.outpoint).is_lt() {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    let mut matched: u64 = 0;
+    for layer in 0..cursors.len() {
+        let Some(cursor) = cursors.get_mut(layer) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(ev) = cursor.current {
+            if ev.outpoint == winner.outpoint {
+                cursor.advance()?;
+                matched = checked_add_u64(matched, 1, Error::Corrupt)?;
+            }
+        }
+    }
+    if matched == 0 {
+        return Err(Error::Corrupt);
+    }
+    let shadowed = checked_sub_u64(matched, 1, Error::Corrupt)?;
+    *last_key = Some(winner.outpoint);
+    Ok(Some(MergeStep {
+        entry: winner,
+        shadowed,
+    }))
+}
+
+/// Stream across all verified runs in O(K) RAM to compute exact merged live UTXO totals.
+#[total]
+pub(crate) fn stream_exact_totals<'a>(
+    layers: &[OpenedRun<'a>],
+    total_input_entries: u64,
+) -> Result<UtxoTotals, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut cursors = Vec::new();
+    reserve_cursors(&mut cursors, layers.len())?;
+    for i in 0..layers.len() {
+        let Some(layer) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        push_cursor(&mut cursors, RunCursor::from_start(layer.view)?)?;
+    }
+
+    let budget = match usize::try_from(total_input_entries) {
+        Ok(n) => n,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let steps = checked_add_usize(budget, 1, Error::Corrupt)?;
+    let mut last_key: Option<OutPoint> = None;
+    let mut seen_entries: u64 = 0;
+    let mut live_count: u64 = 0;
+    let mut live_value: i64 = 0;
+
+    for _ in 0..steps {
+        match merge_next_entry(cursors.as_mut_slice(), &mut last_key)? {
+            None => {
+                if seen_entries != total_input_entries {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(UtxoTotals {
+                    count: live_count,
+                    total_value: live_value,
+                });
+            }
+            Some(step) => {
+                let consumed = checked_add_u64(1, step.shadowed, Error::Corrupt)?;
+                seen_entries = checked_add_u64(seen_entries, consumed, Error::Corrupt)?;
+                if let EntryKind::Coin(coin) = step.entry.kind {
+                    live_count = checked_add_u64(live_count, 1, Error::Corrupt)?;
+                    live_value = checked_add_live_value(live_value, coin.value)?;
+                }
+            }
+        }
+    }
+    Err(Error::Corrupt)
+}

@@ -1,0 +1,1437 @@
+//! Consensus transaction signature preimages and hashes for verification only.
+//!
+//! Implements Flux legacy Sprout double-SHA256 sighash (v1 and v2+ PHGR
+//! JoinSplits), Overwinter v3 (ZIP 143) BLAKE2b-256 sighash and Sapling v4
+//! (ZIP 243) BLAKE2b-256 sighash, matching pinned Flux C++ v9.1.0
+//! (`src/script/interpreter.cpp`) and `fluxd-rust` (`crates/script/src/sighash.rs`).
+//!
+//! Scope limits:
+//! - Verification digests only. No signing, key generation, script execution or
+//!   ECDSA/Ed25519/RedJubjub signature verification is performed here.
+//! - FluxNode v5 and v6 transactions use separate non-script signing preimages
+//!   and always fail closed with `Error::Unsupported`.
+//! - Unknown transaction versions, unknown overwintered version group IDs and
+//!   mismatched or out-of-bounds transaction extents fail closed.
+#![targets("x86_64-linux")]
+
+use block::BoundTx;
+use digest::Sha256;
+use outcome::Error;
+use transaction::{OutPoint, Section, Span, Transaction, TxOut};
+
+pub const SIGHASH_ALL: u32 = 0x01;
+pub const SIGHASH_NONE: u32 = 0x02;
+pub const SIGHASH_SINGLE: u32 = 0x03;
+pub const SIGHASH_ANYONECANPAY: u32 = 0x80;
+
+pub const PERSONALIZATION_LEN: usize = 16;
+pub const SPEND_SIGHASH_PREFIX_BYTES: usize = 320;
+
+const PREVOUTS_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'P', b'r', b'e',
+    b'v', b'o', b'u', b't', b'H', b'a', b's', b'h',
+];
+const SEQUENCE_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'S', b'e', b'q',
+    b'u', b'e', b'n', b'c', b'H', b'a', b's', b'h',
+];
+const OUTPUTS_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'O', b'u', b't',
+    b'p', b'u', b't', b's', b'H', b'a', b's', b'h',
+];
+const JOINSPLITS_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'J', b'S', b'p',
+    b'l', b'i', b't', b's', b'H', b'a', b's', b'h',
+];
+const SHIELDED_SPENDS_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'S', b'S', b'p',
+    b'e', b'n', b'd', b's', b'H', b'a', b's', b'h',
+];
+const SHIELDED_OUTPUTS_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'S', b'O', b'u',
+    b't', b'p', b'u', b't', b'H', b'a', b's', b'h',
+];
+
+const NULL_TXOUT_BYTES: [u8; 9] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+const ZERO_JOINSPLIT_SIG: [u8; 64] = [0u8; 64];
+
+/// Consensus signature-hash algorithm version for a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SigVersion {
+    /// Legacy pre-Overwinter double-SHA256 preimage (v1 transparent, v2+ PHGR JoinSplits).
+    Sprout,
+    /// Overwinter v3 (ZIP 143) BLAKE2b-256 preimage.
+    Overwinter,
+    /// Sapling v4 (ZIP 243) BLAKE2b-256 preimage.
+    Sapling,
+}
+
+/// Precomputed ZIP 143 / ZIP 243 transaction-wide sighash component digests,
+/// bound by immutable borrow to one `Transaction` view and its exact underlying bytes.
+///
+/// Reusing `Precomputed` across repeated transparent input checks reduces
+/// Overwinter and Sapling hashing work from O(N^2) to O(N) while preventing
+/// reuse with different or mutated bytes. For legacy Sprout transactions,
+/// `Precomputed::new` validates the transaction extents once and stores zeroed
+/// ZIP 143/243 fields while dispatching `Precomputed::signature_hash` to the
+/// Sprout preimage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Precomputed<'a> {
+    raw: &'a [u8],
+    tx: &'a Transaction,
+    sig_version: SigVersion,
+    hash_prevouts: [u8; 32],
+    hash_sequence: [u8; 32],
+    hash_outputs: [u8; 32],
+    hash_joinsplits: [u8; 32],
+    hash_shielded_spends: [u8; 32],
+    hash_shielded_outputs: [u8; 32],
+}
+
+impl<'a> Precomputed<'a> {
+    /// Validate transaction extents against `raw` and precompute ZIP 143/243
+    /// transaction-wide component digests bound to `(raw, tx)`.
+    pub fn new(raw: &'a [u8], tx: &'a Transaction) -> Result<Precomputed<'a>, Error> {
+        let sig_version = validate_tx(raw, tx)?;
+        Self::from_validated(raw, tx, sig_version)
+    }
+
+    /// Precompute ZIP 143/243 transaction-wide component digests for a transaction
+    /// already bound to its immutable full-block bytes by `block::decode`.
+    ///
+    /// Uses `block::BoundTx`'s sealed binding guarantee to avoid re-decoding
+    /// `raw[tx.start..tx.end]`, while enforcing format classification, buffer
+    /// bounds, metadata invariants, and component digest calculation identically
+    /// to `Precomputed::new`.
+    pub fn from_bound(bound: BoundTx<'a>) -> Result<Precomputed<'a>, Error> {
+        let raw = bound.raw();
+        let tx = bound.tx();
+        let sig_version = validate_bound_tx(raw, tx)?;
+        Self::from_validated(raw, tx, sig_version)
+    }
+
+    fn from_validated(
+        raw: &'a [u8],
+        tx: &'a Transaction,
+        sig_version: SigVersion,
+    ) -> Result<Precomputed<'a>, Error> {
+        let zero = [0u8; 32];
+        match sig_version {
+            SigVersion::Sprout => Ok(Precomputed {
+                raw,
+                tx,
+                sig_version,
+                hash_prevouts: zero,
+                hash_sequence: zero,
+                hash_outputs: zero,
+                hash_joinsplits: zero,
+                hash_shielded_spends: zero,
+                hash_shielded_outputs: zero,
+            }),
+            SigVersion::Overwinter => {
+                let hp = hash_prevouts(tx)?;
+                let hs = hash_sequence(tx)?;
+                let ho = hash_outputs_all(raw, tx)?;
+                let hj = hash_joinsplits(raw, tx, false)?;
+                Ok(Precomputed {
+                    raw,
+                    tx,
+                    sig_version,
+                    hash_prevouts: hp,
+                    hash_sequence: hs,
+                    hash_outputs: ho,
+                    hash_joinsplits: hj,
+                    hash_shielded_spends: zero,
+                    hash_shielded_outputs: zero,
+                })
+            }
+            SigVersion::Sapling => {
+                let hp = hash_prevouts(tx)?;
+                let hs = hash_sequence(tx)?;
+                let ho = hash_outputs_all(raw, tx)?;
+                let hj = hash_joinsplits(raw, tx, true)?;
+                let hss = hash_shielded_spends(raw, tx)?;
+                let hso = hash_shielded_outputs(raw, tx)?;
+                Ok(Precomputed {
+                    raw,
+                    tx,
+                    sig_version,
+                    hash_prevouts: hp,
+                    hash_sequence: hs,
+                    hash_outputs: ho,
+                    hash_joinsplits: hj,
+                    hash_shielded_spends: hss,
+                    hash_shielded_outputs: hso,
+                })
+            }
+        }
+    }
+
+    pub fn sig_version(&self) -> SigVersion {
+        self.sig_version
+    }
+
+    #[total]
+    pub fn hash_prevouts(&self) -> [u8; 32] { self.hash_prevouts }
+
+    #[total]
+    pub fn hash_sequence(&self) -> [u8; 32] { self.hash_sequence }
+
+    #[total]
+    pub fn hash_outputs(&self) -> [u8; 32] { self.hash_outputs }
+
+    #[total]
+    pub fn hash_joinsplits(&self) -> [u8; 32] { self.hash_joinsplits }
+
+    #[total]
+    pub fn hash_shielded_spends(&self) -> [u8; 32] { self.hash_shielded_spends }
+
+    #[total]
+    pub fn hash_shielded_outputs(&self) -> [u8; 32] { self.hash_shielded_outputs }
+
+    /// Compute the consensus signature hash for one transparent input (`Some(idx)`)
+    /// or shielded signature context (`None`) using the bound bytes and cached digests.
+    pub fn signature_hash(
+        &self,
+        input_index: Option<usize>,
+        script_code: &[u8],
+        amount: i64,
+        hash_type: u32,
+        branch_id: u32,
+    ) -> Result<[u8; 32], Error> {
+        match self.sig_version {
+            SigVersion::Sprout => {
+                signature_hash_sprout(self.raw, self.tx, input_index, script_code, hash_type, &[])
+            }
+            SigVersion::Overwinter => signature_hash_zip(
+                self.raw,
+                self.tx,
+                false,
+                Some(self),
+                input_index,
+                script_code,
+                amount,
+                hash_type,
+                branch_id,
+            ),
+            SigVersion::Sapling => signature_hash_zip(
+                self.raw,
+                self.tx,
+                true,
+                Some(self),
+                input_index,
+                script_code,
+                amount,
+                hash_type,
+                branch_id,
+            ),
+        }
+    }
+}
+
+/// Low five bits (`hash_type & 0x1f`) of the 32-bit sighash type.
+#[total]
+pub fn base_type(hash_type: u32) -> u32
+    ensures { result ≡ specs.base_type hash_type }
+{
+    hash_type % 32
+}
+
+/// Whether `SIGHASH_ANYONECANPAY` (`0x80`) is set on `hash_type`.
+#[total]
+pub fn has_anyone_can_pay(hash_type: u32) -> bool
+    ensures { result ≡ specs.anyone_can_pay hash_type }
+{
+    (hash_type / 128) % 2 == 1
+}
+
+/// Whether the base sighash type is `SIGHASH_NONE`.
+#[total]
+pub fn is_hash_none(hash_type: u32) -> bool
+    ensures { result ≡ specs.is_hash_none hash_type }
+{
+    base_type(hash_type) == SIGHASH_NONE
+}
+
+/// Whether the base sighash type is `SIGHASH_SINGLE`.
+#[total]
+pub fn is_hash_single(hash_type: u32) -> bool
+    ensures { result ≡ specs.is_hash_single hash_type }
+{
+    base_type(hash_type) == SIGHASH_SINGLE
+}
+
+#[total]
+fn format_code(overwintered: bool, version: u32, group_id: u32, is_fluxnode: bool) -> u8
+    ensures { result ≡ specs.sighash_format overwintered version group_id is_fluxnode }
+{
+    if is_fluxnode {
+        return 0;
+    }
+    if overwintered {
+        if version == 3 {
+            if group_id == transaction::OVERWINTER_VERSION_GROUP_ID {
+                return 3;
+            }
+            return 0;
+        }
+        if version == 4 {
+            if group_id == transaction::SAPLING_VERSION_GROUP_ID {
+                return 4;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    if version == 0 {
+        return 0;
+    }
+    if version == transaction::FLUXNODE_TX_VERSION {
+        return 0;
+    }
+    if version == transaction::FLUXNODE_TX_UPGRADEABLE_VERSION {
+        return 0;
+    }
+    if version >= 0x8000_0000 {
+        return 0;
+    }
+    if version == 1 {
+        return 1;
+    }
+    2
+}
+
+fn classify_tx(tx: &Transaction) -> Result<(u8, SigVersion), Error> {
+    let code = format_code(
+        tx.overwintered,
+        tx.version,
+        tx.version_group_id,
+        tx.is_fluxnode(),
+    );
+    if code == 1 || code == 2 {
+        return Ok((code, SigVersion::Sprout));
+    }
+    if code == 3 {
+        return Ok((code, SigVersion::Overwinter));
+    }
+    if code == 4 {
+        return Ok((code, SigVersion::Sapling));
+    }
+    Err(Error::Unsupported)
+}
+
+/// Classify a decoded transaction into its sighash algorithm, failing closed on
+/// FluxNode transactions and unknown or malformed version headers.
+pub fn sig_version(tx: &Transaction) -> Result<SigVersion, Error> {
+    let (_, ver) = classify_tx(tx)?;
+    Ok(ver)
+}
+
+/// Reconstruct the 4-byte little-endian transaction header word (`fOverwintered << 31 | version`).
+#[total]
+pub fn tx_header(overwintered: bool, version: u32) -> u32
+    requires { version < 2147483648 }
+    ensures { result ≡ specs.tx_header overwintered version }
+{
+    if overwintered {
+        version + 0x8000_0000
+    } else {
+        version
+    }
+}
+
+/// Build the 16-byte ZIP 143/243 personalization `"ZcashSigHash" || le32(branch_id)`.
+#[total]
+pub fn sighash_personalization(branch_id: u32) -> [u8; 16] {
+    let b = branch_id.to_le_bytes();
+    [
+        b'Z', b'c', b'a', b's', b'h', b'S', b'i', b'g',
+        b'H', b'a', b's', b'h', b[0], b[1], b[2], b[3],
+    ]
+}
+
+/// Whether ZIP 143/243 hashes prevouts (false yields 32 zero bytes).
+#[total]
+pub fn zip_uses_prevouts(hash_type: u32) -> bool
+    ensures { result ≡ specs.zip_uses_prevouts hash_type }
+{
+    if has_anyone_can_pay(hash_type) {
+        false
+    } else {
+        true
+    }
+}
+
+/// Whether ZIP 143/243 hashes sequences (false yields 32 zero bytes).
+#[total]
+pub fn zip_uses_sequence(hash_type: u32) -> bool
+    ensures { result ≡ specs.zip_uses_sequence hash_type }
+{
+    if has_anyone_can_pay(hash_type) {
+        return false;
+    }
+    if is_hash_single(hash_type) {
+        return false;
+    }
+    if is_hash_none(hash_type) {
+        return false;
+    }
+    true
+}
+
+/// ZIP 143/243 `hashOutputs` selector:
+/// `0` = 32 zero bytes, `1` = single output at `input_idx`, `2` = all outputs.
+#[total]
+pub fn zip_outputs_mode(
+    hash_type: u32,
+    has_input: bool,
+    input_idx: usize,
+    output_len: usize,
+) -> u8
+    ensures { result ≡ specs.zip_outputs_mode hash_type has_input input_idx output_len }
+{
+    if is_hash_none(hash_type) {
+        return 0;
+    }
+    if is_hash_single(hash_type) {
+        if has_input {
+            if input_idx < output_len {
+                return 1;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    2
+}
+
+#[total]
+pub fn sprout_inputs_allowed(hash_type: u32, has_input: bool) -> bool
+    ensures { result ≡ specs.sprout_inputs_allowed hash_type has_input }
+{
+    if has_anyone_can_pay(hash_type) {
+        has_input
+    } else {
+        true
+    }
+}
+
+#[total]
+pub fn sprout_outputs_allowed(
+    hash_type: u32,
+    has_input: bool,
+    input_idx: usize,
+    vout_len: usize,
+) -> bool
+    ensures { result ≡ specs.sprout_outputs_allowed hash_type has_input input_idx vout_len }
+{
+    if is_hash_single(hash_type) {
+        if has_input {
+            input_idx < vout_len
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+#[total]
+pub fn sprout_input_count(hash_type: u32, vin_len: usize) -> usize
+    ensures { result ≡ specs.sprout_input_count hash_type vin_len }
+{
+    if has_anyone_can_pay(hash_type) {
+        1
+    } else {
+        vin_len
+    }
+}
+
+#[total]
+pub fn sprout_output_count(hash_type: u32, input_idx: usize, vout_len: usize) -> usize
+    ensures exact { result ≡ specs.sprout_output_count hash_type input_idx vout_len }
+    ensures bound { result ≤ vout_len }
+{
+    if is_hash_none(hash_type) {
+        return 0;
+    }
+    if is_hash_single(hash_type) {
+        if input_idx < vout_len {
+            return input_idx + 1;
+        }
+        return 0;
+    }
+    vout_len
+}
+
+#[total]
+pub fn sprout_zero_sequence(hash_type: u32, is_signing: bool) -> bool
+    ensures { result ≡ specs.sprout_zero_sequence hash_type is_signing }
+{
+    if is_signing {
+        return false;
+    }
+    if is_hash_single(hash_type) {
+        return true;
+    }
+    is_hash_none(hash_type)
+}
+
+#[total]
+pub fn sprout_blank_output(hash_type: u32, is_matching: bool) -> bool
+    ensures { result ≡ specs.sprout_blank_output hash_type is_matching }
+{
+    if is_hash_single(hash_type) {
+        if is_matching {
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
+#[total]
+pub fn sprout_includes_joinsplits(version: u32) -> bool
+    ensures { result ≡ specs.sprout_includes_joinsplits version }
+{
+    version >= 2
+}
+
+#[total]
+fn joinsplit_item_bytes(sapling: bool) -> usize
+    ensures { result ≡ specs.joinsplit_item_bytes sapling }
+{
+    if sapling {
+        transaction::JOINSPLIT_GROTH_BYTES
+    } else {
+        transaction::JOINSPLIT_PHGR_BYTES
+    }
+}
+
+#[total]
+fn zip_preimage_base_len(sapling: bool) -> usize
+    ensures { result ≡ specs.zip_preimage_base_len sapling }
+{
+    if sapling {
+        220
+    } else {
+        148
+    }
+}
+
+/// Compute the consensus signature hash in raw digest/wire byte order.
+///
+/// - `raw` is the original immutable buffer addressed by `tx`'s absolute byte offsets.
+/// - `input_index` is `Some(i)` for transparent input `i`, or `None` for JoinSplit
+///   and Sapling spend/binding signature contexts (`NOT_AN_INPUT`).
+/// - `script_code` is serialized verbatim (Flux does not strip `OP_CODESEPARATOR`).
+/// - `amount` is the spent transparent output value in integer zatoshis (used by
+///   ZIP 143/243 when `input_index` is `Some`; ignored by Sprout and when `None`).
+/// - `branch_id` is the consensus branch ID (used by ZIP 143/243; ignored by Sprout).
+pub fn signature_hash(
+    raw: &[u8],
+    tx: &Transaction,
+    input_index: Option<usize>,
+    script_code: &[u8],
+    amount: i64,
+    hash_type: u32,
+    branch_id: u32,
+) -> Result<[u8; 32], Error> {
+    let ver = validate_tx(raw, tx)?;
+    match ver {
+        SigVersion::Sprout => signature_hash_sprout(raw, tx, input_index, script_code, hash_type, &[]),
+        SigVersion::Overwinter => signature_hash_zip(
+            raw,
+            tx,
+            false,
+            None,
+            input_index,
+            script_code,
+            amount,
+            hash_type,
+            branch_id,
+        ),
+        SigVersion::Sapling => signature_hash_zip(
+            raw,
+            tx,
+            true,
+            None,
+            input_index,
+            script_code,
+            amount,
+            hash_type,
+            branch_id,
+        ),
+    }
+}
+
+fn push_bytes(out: &mut Vec<u8>, slice: &[u8]) -> Result<(), Error> {
+    if out.try_extend_from_copies(slice).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn push_compact(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    if out.try_reserve_exact(9).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, value);
+    Ok(())
+}
+
+fn push_outpoint(out: &mut Vec<u8>, outpoint: OutPoint) -> Result<(), Error> {
+    push_bytes(out, outpoint.hash.as_slice())?;
+    push_bytes(out, outpoint.index.to_le_bytes().as_slice())
+}
+
+fn push_var_bytes(out: &mut Vec<u8>, slice: &[u8]) -> Result<(), Error> {
+    push_compact(out, slice.len() as u64)?;
+    push_bytes(out, slice)
+}
+
+#[total]
+fn hash_compact_stack(hasher: &mut Sha256, value: u64) {
+    if value < 0xfd {
+        let b = [value as u8];
+        hasher.update(b.as_slice());
+    } else if value <= 0xffff {
+        let le = (value as u16).to_le_bytes();
+        let b = [0xfdu8, le[0], le[1]];
+        hasher.update(b.as_slice());
+    } else if value <= 0xffff_ffff {
+        let le = (value as u32).to_le_bytes();
+        let b = [0xfeu8, le[0], le[1], le[2], le[3]];
+        hasher.update(b.as_slice());
+    } else {
+        let le = value.to_le_bytes();
+        let b = [0xffu8, le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7]];
+        hasher.update(b.as_slice());
+    }
+}
+
+#[total]
+fn compact_encoded_len(value: u64) -> usize {
+    if value < 0xfd {
+        1
+    } else if value <= 0xffff {
+        3
+    } else if value <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+fn blake2b_256(data: &[u8], person: &[u8; 16]) -> Result<[u8; 32], Error> {
+    let mut out = [0u8; 32];
+    blake::blake2b(data, person, out.as_mut_slice())?;
+    Ok(out)
+}
+
+#[total]
+fn check_tx_bounds(start: usize, end: usize, raw_len: usize) -> Result<(), Error>
+    ensures { result ≡ specs.check_tx_bounds start end raw_len }
+{
+    if start >= end {
+        return Err(Error::Malformed);
+    }
+    if end > raw_len {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+#[total]
+fn span_in_tx_valid(
+    tx_start: usize,
+    tx_end: usize,
+    raw_len: usize,
+    span_start: usize,
+    span_end: usize,
+) -> bool
+    ensures { result ≡ specs.span_in_tx_ok tx_start tx_end raw_len span_start span_end }
+{
+    tx_start <= span_start && span_start <= span_end && span_end <= tx_end && tx_end <= raw_len
+}
+
+#[total]
+fn joinsplit_auth_valid(js_count: usize, has_pk: bool, has_sig: bool) -> bool
+    ensures { result ≡ specs.joinsplit_auth_ok js_count has_pk has_sig }
+{
+    if js_count > 0 {
+        has_pk && has_sig
+    } else {
+        !has_pk && !has_sig
+    }
+}
+
+#[total]
+fn sapling_binding_valid(sapling: bool, spends: usize, outputs: usize, has_bsig: bool) -> bool
+    ensures { result ≡ specs.sapling_binding_ok sapling spends outputs has_bsig }
+{
+    if sapling {
+        if spends > 0 || outputs > 0 {
+            has_bsig
+        } else {
+            !has_bsig
+        }
+    } else {
+        spends == 0 && outputs == 0 && !has_bsig
+    }
+}
+
+#[total]
+fn format_metadata_valid(code: u8, group_id: u32, js_count: usize, js_groth: bool) -> bool
+    ensures { result ≡ specs.format_metadata_ok code group_id js_count js_groth }
+{
+    if code == 1 {
+        return group_id == 0 && js_count == 0 && !js_groth;
+    }
+    if code == 2 {
+        return group_id == 0 && !js_groth;
+    }
+    if code == 3 {
+        return !js_groth;
+    }
+    if code == 4 {
+        return js_groth;
+    }
+    false
+}
+
+fn span_in_tx<'a>(raw: &'a [u8], tx: &Transaction, span: Span) -> Result<&'a [u8], Error> {
+    if !span_in_tx_valid(tx.start, tx.end, raw.len(), span.start, span.end) {
+        return Err(Error::Malformed);
+    }
+    raw.get(span.start..span.end).ok_or(Error::Malformed)
+}
+
+fn section_in_tx<'a>(
+    raw: &'a [u8],
+    tx: &Transaction,
+    section: Section,
+    item_bytes: usize,
+) -> Result<&'a [u8], Error> {
+    if !span_in_tx_valid(tx.start, tx.end, raw.len(), section.start, section.end) {
+        return Err(Error::Malformed);
+    }
+    let expected = section.count.checked_mul(item_bytes).ok_or(Error::Limit)?;
+    let actual = section.end.checked_sub(section.start).ok_or(Error::Malformed)?;
+    if actual != expected {
+        return Err(Error::Malformed);
+    }
+    raw.get(section.start..section.end).ok_or(Error::Malformed)
+}
+
+// Classify first so unsupported transaction formats stay distinguishable.
+// The shared decoder binds input and output order, lock time, expiry, value
+// balance, all absolute spans and the transaction ID to these exact bytes.
+fn validate_tx(raw: &[u8], tx: &Transaction) -> Result<SigVersion, Error> {
+    let ver = sig_version(tx)?;
+    transaction::bound_prefix(raw, tx)?;
+    Ok(ver)
+}
+
+// Sealed `block::BoundTx` guarantees `tx` was decoded directly from `raw` by
+// `block::decode`, avoiding re-decoding `raw[tx.start..tx.end]`. Format
+// classification, buffer bounds, and O(1) section/header metadata invariants
+// remain enforced fail-closed.
+fn validate_bound_tx(raw: &[u8], tx: &Transaction) -> Result<SigVersion, Error> {
+    let (code, ver) = classify_tx(tx)?;
+    check_tx_bounds(tx.start, tx.end, raw.len())?;
+    let sh = tx.shielded;
+    let sapling = code == 4;
+    if !format_metadata_valid(code, tx.version_group_id, sh.joinsplits.count, sh.joinsplit_groth)
+        || !joinsplit_auth_valid(
+            sh.joinsplits.count,
+            sh.joinsplit_pubkey.is_some(),
+            sh.joinsplit_sig.is_some(),
+        )
+        || !sapling_binding_valid(
+            sapling,
+            sh.spends.count,
+            sh.outputs.count,
+            sh.binding_sig.is_some(),
+        )
+    {
+        return Err(Error::Malformed);
+    }
+    Ok(ver)
+}
+
+fn hash_prevouts(tx: &Transaction) -> Result<[u8; 32], Error> {
+    let total = tx.inputs.len().checked_mul(36).ok_or(Error::Limit)?;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        return Err(Error::Temporary);
+    }
+    for input in tx.inputs.as_slice() {
+        push_outpoint(&mut buf, input.prevout)?;
+    }
+    blake2b_256(buf.as_slice(), &PREVOUTS_PERSONALIZATION)
+}
+
+fn hash_sequence(tx: &Transaction) -> Result<[u8; 32], Error> {
+    let total = tx.inputs.len().checked_mul(4).ok_or(Error::Limit)?;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        return Err(Error::Temporary);
+    }
+    for input in tx.inputs.as_slice() {
+        push_bytes(&mut buf, input.sequence.to_le_bytes().as_slice())?;
+    }
+    blake2b_256(buf.as_slice(), &SEQUENCE_PERSONALIZATION)
+}
+
+fn outputs_contiguous_span(tx: &Transaction) -> Option<Span> {
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut has_any = false;
+    for output in tx.outputs.as_slice() {
+        if !has_any {
+            start = output.start;
+            end = output.end;
+            has_any = true;
+        } else {
+            if output.start != end {
+                return None;
+            }
+            end = output.end;
+        }
+    }
+    if !has_any {
+        return None;
+    }
+    Some(Span { start, end })
+}
+
+fn hash_outputs_all(raw: &[u8], tx: &Transaction) -> Result<[u8; 32], Error> {
+    if tx.outputs.is_empty() {
+        return blake2b_256(&[], &OUTPUTS_PERSONALIZATION);
+    }
+    if let Some(span) = outputs_contiguous_span(tx) {
+        let slice = span_in_tx(raw, tx, span)?;
+        return blake2b_256(slice, &OUTPUTS_PERSONALIZATION);
+    }
+    let mut buf = Vec::new();
+    for output in tx.outputs.as_slice() {
+        let out_bytes = span_in_tx(raw, tx, Span { start: output.start, end: output.end })?;
+        push_bytes(&mut buf, out_bytes)?;
+    }
+    blake2b_256(buf.as_slice(), &OUTPUTS_PERSONALIZATION)
+}
+
+fn hash_outputs_single(raw: &[u8], tx: &Transaction, output: &TxOut) -> Result<[u8; 32], Error> {
+    let slice = span_in_tx(raw, tx, Span { start: output.start, end: output.end })?;
+    blake2b_256(slice, &OUTPUTS_PERSONALIZATION)
+}
+
+fn hash_joinsplits(raw: &[u8], tx: &Transaction, sapling: bool) -> Result<[u8; 32], Error> {
+    if tx.shielded.joinsplits.count == 0 {
+        return Ok([0u8; 32]);
+    }
+    let js_item_bytes = joinsplit_item_bytes(sapling);
+    let js_bytes = section_in_tx(raw, tx, tx.shielded.joinsplits, js_item_bytes)?;
+    let pk_span = tx.shielded.joinsplit_pubkey.ok_or(Error::Malformed)?;
+    let pk_bytes = span_in_tx(raw, tx, pk_span)?;
+    if pk_bytes.len() != transaction::JOINSPLIT_PUBKEY_BYTES {
+        return Err(Error::Malformed);
+    }
+    if tx.shielded.joinsplits.end == pk_span.start {
+        let combined = span_in_tx(
+            raw,
+            tx,
+            Span {
+                start: tx.shielded.joinsplits.start,
+                end: pk_span.end,
+            },
+        )?;
+        return blake2b_256(combined, &JOINSPLITS_PERSONALIZATION);
+    }
+    let total = js_bytes.len().checked_add(pk_bytes.len()).ok_or(Error::Limit)?;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        return Err(Error::Temporary);
+    }
+    push_bytes(&mut buf, js_bytes)?;
+    push_bytes(&mut buf, pk_bytes)?;
+    blake2b_256(buf.as_slice(), &JOINSPLITS_PERSONALIZATION)
+}
+
+fn hash_shielded_spends(raw: &[u8], tx: &Transaction) -> Result<[u8; 32], Error> {
+    if tx.shielded.spends.count == 0 {
+        return Ok([0u8; 32]);
+    }
+    let spends_bytes =
+        section_in_tx(raw, tx, tx.shielded.spends, transaction::SPEND_DESCRIPTION_BYTES)?;
+    let (chunks, tail) = spends_bytes.as_chunks::<384>();
+    if !tail.is_empty() || chunks.len() != tx.shielded.spends.count {
+        return Err(Error::Malformed);
+    }
+    let total = chunks
+        .len()
+        .checked_mul(SPEND_SIGHASH_PREFIX_BYTES)
+        .ok_or(Error::Limit)?;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(total).is_err() {
+        return Err(Error::Temporary);
+    }
+    for chunk in chunks {
+        let prefix = chunk
+            .as_slice()
+            .get(..SPEND_SIGHASH_PREFIX_BYTES)
+            .ok_or(Error::Corrupt)?;
+        push_bytes(&mut buf, prefix)?;
+    }
+    blake2b_256(buf.as_slice(), &SHIELDED_SPENDS_PERSONALIZATION)
+}
+
+fn hash_shielded_outputs(raw: &[u8], tx: &Transaction) -> Result<[u8; 32], Error> {
+    if tx.shielded.outputs.count == 0 {
+        return Ok([0u8; 32]);
+    }
+    let outputs_bytes =
+        section_in_tx(raw, tx, tx.shielded.outputs, transaction::OUTPUT_DESCRIPTION_BYTES)?;
+    blake2b_256(outputs_bytes, &SHIELDED_OUTPUTS_PERSONALIZATION)
+}
+
+// For a legacy SIGHASH_ALL input, every preceding input is serialized
+// with its own prevout, a zero script length and its original sequence.
+// Save the exact incremental hash every 16 inputs of a large transaction.
+// No signing input, scriptCode, output, JoinSplit or hash type is cached.
+const STRIDE: usize = 16;
+
+#[total]
+fn checkpoint_count(n: usize) -> usize
+    ensures { result ≡ specs.checkpoint_count n }
+    ensures { result ≤ 4095 }
+{
+    if n < 32 || n > 65_536 { return 0; }
+    (n - 1) / STRIDE
+}
+
+#[total]
+fn checkpoint_slot(hash_type: u32, has_input: bool, target: usize) -> usize
+    ensures { result ≡ specs.checkpoint_slot hash_type has_input target }
+    ensures { result * 16 ≤ target }
+    ensures { (result ≢ 0) → hash_type ≡ 1 }
+{
+    if hash_type != SIGHASH_ALL || !has_input { return 0; }
+    target / STRIDE
+}
+
+fn write_blank_input(hasher: &mut Sha256, input: &transaction::TxIn) {
+    hasher.update(input.prevout.hash.as_slice());
+    hasher.update(input.prevout.index.to_le_bytes().as_slice());
+    hasher.update(&[0u8]);
+    hasher.update(input.sequence.to_le_bytes().as_slice());
+}
+
+const BLANK_INPUT_BYTES: usize = 41;
+const MAX_BLANK_TAIL_BYTES: usize = 262_144;
+
+fn build_sprout_blank_tail(raw: &[u8], tx: &Transaction) -> Result<Vec<u8>, Error> {
+    let input_count = tx.inputs.len();
+    if input_count < 2 {
+        return Ok(Vec::new());
+    }
+    let mut total_len = input_count.checked_mul(BLANK_INPUT_BYTES).ok_or(Error::Limit)?;
+    total_len = total_len
+        .checked_add(compact_encoded_len(tx.outputs.len() as u64))
+        .ok_or(Error::Limit)?;
+    for output in tx.outputs.as_slice() {
+        let out_bytes = span_in_tx(raw, tx, Span { start: output.start, end: output.end })?;
+        total_len = total_len.checked_add(out_bytes.len()).ok_or(Error::Limit)?;
+    }
+    total_len = total_len.checked_add(4).ok_or(Error::Limit)?;
+    if sprout_includes_joinsplits(tx.version) {
+        let js_count = tx.shielded.joinsplits.count;
+        total_len = total_len
+            .checked_add(compact_encoded_len(js_count as u64))
+            .ok_or(Error::Limit)?;
+        if js_count > 0 {
+            let js_bytes =
+                section_in_tx(raw, tx, tx.shielded.joinsplits, transaction::JOINSPLIT_PHGR_BYTES)?;
+            let pk_span = tx.shielded.joinsplit_pubkey.ok_or(Error::Malformed)?;
+            let pk_bytes = span_in_tx(raw, tx, pk_span)?;
+            if pk_bytes.len() != transaction::JOINSPLIT_PUBKEY_BYTES {
+                return Err(Error::Malformed);
+            }
+            total_len = total_len
+                .checked_add(js_bytes.len())
+                .and_then(|n| n.checked_add(pk_bytes.len()))
+                .and_then(|n| n.checked_add(ZERO_JOINSPLIT_SIG.len()))
+                .ok_or(Error::Limit)?;
+        }
+    }
+    total_len = total_len.checked_add(4).ok_or(Error::Limit)?;
+    if total_len > MAX_BLANK_TAIL_BYTES {
+        return Err(Error::Limit);
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len).map_err(|_| Error::Temporary)?;
+    for input in tx.inputs.as_slice() {
+        push_bytes(&mut out, input.prevout.hash.as_slice())?;
+        push_bytes(&mut out, input.prevout.index.to_le_bytes().as_slice())?;
+        push_bytes(&mut out, &[0u8])?;
+        push_bytes(&mut out, input.sequence.to_le_bytes().as_slice())?;
+    }
+    push_compact(&mut out, tx.outputs.len() as u64)?;
+    for output in tx.outputs.as_slice() {
+        let out_bytes = span_in_tx(raw, tx, Span { start: output.start, end: output.end })?;
+        push_bytes(&mut out, out_bytes)?;
+    }
+    push_bytes(&mut out, tx.lock_time.to_le_bytes().as_slice())?;
+    if sprout_includes_joinsplits(tx.version) {
+        let js_count = tx.shielded.joinsplits.count;
+        push_compact(&mut out, js_count as u64)?;
+        if js_count > 0 {
+            let js_bytes =
+                section_in_tx(raw, tx, tx.shielded.joinsplits, transaction::JOINSPLIT_PHGR_BYTES)?;
+            let pk_span = tx.shielded.joinsplit_pubkey.ok_or(Error::Malformed)?;
+            let pk_bytes = span_in_tx(raw, tx, pk_span)?;
+            if pk_bytes.len() != transaction::JOINSPLIT_PUBKEY_BYTES {
+                return Err(Error::Malformed);
+            }
+            push_bytes(&mut out, js_bytes)?;
+            push_bytes(&mut out, pk_bytes)?;
+            push_bytes(&mut out, ZERO_JOINSPLIT_SIG.as_slice())?;
+        }
+    }
+    push_bytes(&mut out, SIGHASH_ALL.to_le_bytes().as_slice())?;
+    if out.len() != total_len {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+fn collect_prefixes(tx: &Transaction) -> Result<Vec<Sha256>, Error> {
+    let mut prefixes = Vec::new();
+    let count = checkpoint_count(tx.inputs.len());
+    if count == 0 { return Ok(prefixes); }
+    prefixes.try_reserve_exact(count).map_err(|_| Error::Temporary)?;
+    let mut h = Sha256::new();
+    h.update(tx.version.to_le_bytes().as_slice());
+    hash_compact_stack(&mut h, tx.inputs.len() as u64);
+    for (i, input) in tx.inputs.iter().enumerate() {
+        write_blank_input(&mut h, input);
+        if i % STRIDE == STRIDE - 1 {
+            prefixes.try_push(h).map_err(|_| Error::Temporary)?;
+            if prefixes.len() == count { break; }
+        }
+    }
+    if prefixes.len() != count { return Err(Error::Corrupt); }
+    Ok(prefixes)
+}
+
+/// One immutable precomputation and its private, optional SHA-256 prefixes.
+/// No externally supplied checkpoint can enter the verification path.
+#[derive(Drop)]
+pub struct InputCache<'p, 'a> {
+    pre: &'p Precomputed<'a>,
+    prefixes: Vec<Sha256>,
+    blank_tail: Vec<u8>,
+}
+
+impl<'p, 'a> InputCache<'p, 'a> {
+    pub fn direct(pre: &'p Precomputed<'a>) -> Self {
+        Self { pre, prefixes: Vec::new(), blank_tail: Vec::new() }
+    }
+
+    pub fn new(pre: &'p Precomputed<'a>) -> Self {
+        if pre.sig_version == SigVersion::Sprout {
+            // An optional allocation failure leaves the ordinary hashing
+            // path intact. No partial table is ever used.
+            let prefixes = collect_prefixes(pre.tx).unwrap_or_else(|_| Vec::new());
+            let blank_tail = build_sprout_blank_tail(pre.raw, pre.tx).unwrap_or_else(|_| Vec::new());
+            return Self { pre, prefixes, blank_tail };
+        }
+        Self::direct(pre)
+    }
+
+    fn sprout_prefix_at(&self, target: usize) -> Option<Sha256> {
+        let mut h = Sha256::new();
+        let slot = checkpoint_slot(SIGHASH_ALL, true, target);
+        let start = if slot > 0 && slot <= self.prefixes.len() {
+            h = *self.prefixes.get(slot - 1)?;
+            slot.checked_mul(STRIDE)?
+        } else {
+            h.update(self.pre.tx.version.to_le_bytes().as_slice());
+            hash_compact_stack(&mut h, self.pre.tx.inputs.len() as u64);
+            0
+        };
+        if start < target {
+            let start_off = start.checked_mul(BLANK_INPUT_BYTES)?;
+            let target_off = target.checked_mul(BLANK_INPUT_BYTES)?;
+            h.update(self.blank_tail.as_slice().get(start_off..target_off)?);
+        }
+        Some(h)
+    }
+
+    /// Computes `2..=8` consecutive legacy Sprout `SIGHASH_ALL` digests for
+    /// inputs `base..base+count` in parallel using proved 8-way AVX2 SHA-256
+    /// over their shared suffix (padding unused lanes with lane 0).
+    /// Returns `None` for non-Sprout transactions, `count` outside `2..=8`,
+    /// out-of-range slices, mismatched `script_code` lengths, or when the
+    /// optional tail buffer is absent.
+    pub fn signature_hashes_sprout_all_up_to_8(
+        &self,
+        base: usize,
+        script_codes: &[&[u8]],
+    ) -> Option<[[u8; 32]; 8]> {
+        let count = script_codes.len();
+        if count < 2 || count > 8 || self.pre.sig_version != SigVersion::Sprout || self.blank_tail.is_empty() {
+            return None;
+        }
+        let end = base.checked_add(count)?;
+        if end > self.pre.tx.inputs.len() {
+            return None;
+        }
+        let script_len = script_codes[0].len();
+        for l in 1usize..count {
+            if script_codes[l].len() != script_len {
+                return None;
+            }
+        }
+        let base_off = base.checked_mul(BLANK_INPUT_BYTES)?;
+        let end_off = end.checked_mul(BLANK_INPUT_BYTES)?;
+        let tail_all = self.blank_tail.as_slice();
+        let shared_tail = tail_all.get(end_off..)?;
+        let h_base = self.sprout_prefix_at(base)?;
+        let mut hashers = [h_base; 8];
+        for l in 0usize..count {
+            let cur_off = base_off.checked_add(l.checked_mul(BLANK_INPUT_BYTES)?)?;
+            let seq_start = cur_off.checked_add(37)?;
+            let next_off = cur_off.checked_add(BLANK_INPUT_BYTES)?;
+            if l > 0 {
+                hashers[l].update(tail_all.get(base_off..cur_off)?);
+            }
+            hashers[l].update(tail_all.get(cur_off..cur_off.checked_add(36)?)?);
+            hash_compact_stack(&mut hashers[l], script_codes[l].len() as u64);
+            hashers[l].update(script_codes[l]);
+            hashers[l].update(tail_all.get(seq_start..next_off)?);
+            if l + 1 < count {
+                hashers[l].update(tail_all.get(next_off..end_off)?);
+            }
+        }
+        for l in count..8usize {
+            hashers[l] = hashers[0];
+        }
+        Some(Sha256::finalize_shared_double_8x(hashers, shared_tail))
+    }
+
+    /// Computes 8 consecutive legacy Sprout `SIGHASH_ALL` digests for inputs
+    /// `base..base+8` in parallel using proved 8-way AVX2 SHA-256 over their
+    /// shared suffix. Returns `None` for non-Sprout transactions, out-of-range
+    /// slices, mismatched `script_code` lengths, or when the optional tail
+    /// buffer is absent.
+    pub fn signature_hashes_sprout_all_8(
+        &self,
+        base: usize,
+        script_codes: [&[u8]; 8],
+    ) -> Option<[[u8; 32]; 8]> {
+        self.signature_hashes_sprout_all_up_to_8(base, script_codes.as_slice())
+    }
+
+    pub fn signature_hash(
+        &self, input_index: Option<usize>, script_code: &[u8],
+        amount: i64, hash_type: u32, branch_id: u32,
+    ) -> Result<[u8; 32], Error> {
+        if self.pre.sig_version == SigVersion::Sprout {
+            if hash_type == SIGHASH_ALL && !self.blank_tail.is_empty() {
+                if let Some(target) = input_index {
+                    if target < self.pre.tx.inputs.len() {
+                        if let Some(mut h) = self.sprout_prefix_at(target) {
+                            let tail_all = self.blank_tail.as_slice();
+                            if let Some(cur_off) = target.checked_mul(BLANK_INPUT_BYTES) {
+                                if let (Some(prev_end), Some(seq_start), Some(next_off)) = (
+                                    cur_off.checked_add(36),
+                                    cur_off.checked_add(37),
+                                    cur_off.checked_add(BLANK_INPUT_BYTES),
+                                ) {
+                                    if let (Some(prev_bytes), Some(seq_bytes), Some(rest_bytes)) = (
+                                        tail_all.get(cur_off..prev_end),
+                                        tail_all.get(seq_start..next_off),
+                                        tail_all.get(next_off..),
+                                    ) {
+                                        h.update(prev_bytes);
+                                        hash_compact_stack(&mut h, script_code.len() as u64);
+                                        h.update(script_code);
+                                        h.update(seq_bytes);
+                                        h.update(rest_bytes);
+                                        return Ok(h.finalize_double());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.prefixes.is_empty() {
+                return signature_hash_sprout(
+                    self.pre.raw, self.pre.tx, input_index, script_code, hash_type,
+                    self.prefixes.as_slice(),
+                );
+            }
+        }
+        self.pre.signature_hash(input_index, script_code, amount, hash_type, branch_id)
+    }
+}
+
+fn signature_hash_sprout(
+    raw: &[u8],
+    tx: &Transaction,
+    input_index: Option<usize>,
+    script_code: &[u8],
+    hash_type: u32,
+    prefixes: &[Sha256],
+) -> Result<[u8; 32], Error> {
+    let (has_input, target_input) = match input_index {
+        Some(idx) => {
+            if idx >= tx.inputs.len() {
+                return Err(Error::Invalid);
+            }
+            (true, idx)
+        }
+        None => (false, 0),
+    };
+    if !sprout_inputs_allowed(hash_type, has_input) {
+        return Err(Error::Invalid);
+    }
+    if !sprout_outputs_allowed(hash_type, has_input, target_input, tx.outputs.len()) {
+        return Err(Error::Invalid);
+    }
+
+    let anyone_can_pay = has_anyone_can_pay(hash_type);
+    let mut hasher = Sha256::new();
+
+    let input_count = sprout_input_count(hash_type, tx.inputs.len());
+    let slot = checkpoint_slot(hash_type, has_input, target_input);
+    let start = if slot > 0 && slot <= prefixes.len() {
+        hasher = *prefixes.get(slot - 1).ok_or(Error::Corrupt)?;
+        slot.checked_mul(STRIDE).ok_or(Error::Corrupt)?
+    } else {
+        hasher.update(tx.version.to_le_bytes().as_slice());
+        hash_compact_stack(&mut hasher, input_count as u64);
+        0
+    };
+    for idx in start..input_count {
+        let actual_index = if anyone_can_pay { target_input } else { idx };
+        let input = tx.inputs.as_slice().get(actual_index).ok_or(Error::Invalid)?;
+        hasher.update(input.prevout.hash.as_slice());
+        hasher.update(input.prevout.index.to_le_bytes().as_slice());
+
+        let is_signing = has_input && target_input == actual_index;
+        if is_signing {
+            hash_compact_stack(&mut hasher, script_code.len() as u64);
+            hasher.update(script_code);
+        } else {
+            let empty_script = [0u8; 1];
+            hasher.update(empty_script.as_slice());
+        }
+
+        if sprout_zero_sequence(hash_type, is_signing) {
+            let zero_seq = [0u8; 4];
+            hasher.update(zero_seq.as_slice());
+        } else {
+            hasher.update(input.sequence.to_le_bytes().as_slice());
+        }
+    }
+
+    let output_count = sprout_output_count(hash_type, target_input, tx.outputs.len());
+    hash_compact_stack(&mut hasher, output_count as u64);
+    for idx in 0usize..output_count {
+        let is_matching = has_input && target_input == idx;
+        if sprout_blank_output(hash_type, is_matching) {
+            hasher.update(NULL_TXOUT_BYTES.as_slice());
+        } else {
+            let output = tx.outputs.as_slice().get(idx).ok_or(Error::Invalid)?;
+            let out_bytes = span_in_tx(raw, tx, Span { start: output.start, end: output.end })?;
+            hasher.update(out_bytes);
+        }
+    }
+
+    hasher.update(tx.lock_time.to_le_bytes().as_slice());
+
+    if sprout_includes_joinsplits(tx.version) {
+        let js_count = tx.shielded.joinsplits.count;
+        hash_compact_stack(&mut hasher, js_count as u64);
+        if js_count > 0 {
+            let js_bytes =
+                section_in_tx(raw, tx, tx.shielded.joinsplits, transaction::JOINSPLIT_PHGR_BYTES)?;
+            let pk_span = tx.shielded.joinsplit_pubkey.ok_or(Error::Malformed)?;
+            let pk_bytes = span_in_tx(raw, tx, pk_span)?;
+            if pk_bytes.len() != transaction::JOINSPLIT_PUBKEY_BYTES {
+                return Err(Error::Malformed);
+            }
+            hasher.update(js_bytes);
+            hasher.update(pk_bytes);
+            hasher.update(ZERO_JOINSPLIT_SIG.as_slice());
+        }
+    }
+
+    hasher.update(hash_type.to_le_bytes().as_slice());
+    Ok(hasher.finalize_double())
+}
+
+fn signature_hash_zip<'a>(
+    raw: &[u8],
+    tx: &Transaction,
+    sapling: bool,
+    cached: Option<&Precomputed<'a>>,
+    input_index: Option<usize>,
+    script_code: &[u8],
+    amount: i64,
+    hash_type: u32,
+    branch_id: u32,
+) -> Result<[u8; 32], Error> {
+    let (has_input, in_idx) = match input_index {
+        Some(idx) => {
+            if idx >= tx.inputs.len() {
+                return Err(Error::Invalid);
+            }
+            (true, idx)
+        }
+        None => (false, 0),
+    };
+
+    let hp = if zip_uses_prevouts(hash_type) {
+        match cached {
+            Some(c) => c.hash_prevouts,
+            None => hash_prevouts(tx)?,
+        }
+    } else {
+        [0u8; 32]
+    };
+
+    let hs = if zip_uses_sequence(hash_type) {
+        match cached {
+            Some(c) => c.hash_sequence,
+            None => hash_sequence(tx)?,
+        }
+    } else {
+        [0u8; 32]
+    };
+
+    let out_mode = zip_outputs_mode(hash_type, has_input, in_idx, tx.outputs.len());
+    let ho = if out_mode == 2 {
+        match cached {
+            Some(c) => c.hash_outputs,
+            None => hash_outputs_all(raw, tx)?,
+        }
+    } else if out_mode == 1 {
+        let output = tx.outputs.as_slice().get(in_idx).ok_or(Error::Corrupt)?;
+        hash_outputs_single(raw, tx, output)?
+    } else {
+        [0u8; 32]
+    };
+
+    let hj = if tx.shielded.joinsplits.count > 0 {
+        match cached {
+            Some(c) => c.hash_joinsplits,
+            None => hash_joinsplits(raw, tx, sapling)?,
+        }
+    } else {
+        [0u8; 32]
+    };
+
+    let hss = if sapling && tx.shielded.spends.count > 0 {
+        match cached {
+            Some(c) => c.hash_shielded_spends,
+            None => hash_shielded_spends(raw, tx)?,
+        }
+    } else {
+        [0u8; 32]
+    };
+
+    let hso = if sapling && tx.shielded.outputs.count > 0 {
+        match cached {
+            Some(c) => c.hash_shielded_outputs,
+            None => hash_shielded_outputs(raw, tx)?,
+        }
+    } else {
+        [0u8; 32]
+    };
+
+    finalize_zip_sighash(
+        tx,
+        sapling,
+        hp,
+        hs,
+        ho,
+        hj,
+        hss,
+        hso,
+        input_index,
+        script_code,
+        amount,
+        hash_type,
+        branch_id,
+    )
+}
+
+fn finalize_zip_sighash(
+    tx: &Transaction,
+    sapling: bool,
+    hp: [u8; 32],
+    hs: [u8; 32],
+    ho: [u8; 32],
+    hj: [u8; 32],
+    hss: [u8; 32],
+    hso: [u8; 32],
+    input_index: Option<usize>,
+    script_code: &[u8],
+    amount: i64,
+    hash_type: u32,
+    branch_id: u32,
+) -> Result<[u8; 32], Error> {
+    if tx.version >= 0x8000_0000 {
+        return Err(Error::Unsupported);
+    }
+    let header = tx_header(tx.overwintered, tx.version);
+    let base_len = zip_preimage_base_len(sapling);
+    let extra_len = match input_index {
+        Some(_) => script_code.len().checked_add(57).ok_or(Error::Limit)?,
+        None => 0,
+    };
+    let cap = base_len.checked_add(extra_len).ok_or(Error::Limit)?;
+    let mut preimage = Vec::new();
+    if preimage.try_reserve_exact(cap).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    push_bytes(&mut preimage, header.to_le_bytes().as_slice())?;
+    push_bytes(&mut preimage, tx.version_group_id.to_le_bytes().as_slice())?;
+    push_bytes(&mut preimage, hp.as_slice())?;
+    push_bytes(&mut preimage, hs.as_slice())?;
+    push_bytes(&mut preimage, ho.as_slice())?;
+    push_bytes(&mut preimage, hj.as_slice())?;
+    if sapling {
+        push_bytes(&mut preimage, hss.as_slice())?;
+        push_bytes(&mut preimage, hso.as_slice())?;
+    }
+    push_bytes(&mut preimage, tx.lock_time.to_le_bytes().as_slice())?;
+    push_bytes(&mut preimage, tx.expiry_height.to_le_bytes().as_slice())?;
+    if sapling {
+        push_bytes(&mut preimage, tx.shielded.value_balance.to_le_bytes().as_slice())?;
+    }
+    push_bytes(&mut preimage, hash_type.to_le_bytes().as_slice())?;
+
+    if let Some(index) = input_index {
+        let input = tx.inputs.as_slice().get(index).ok_or(Error::Invalid)?;
+        push_outpoint(&mut preimage, input.prevout)?;
+        push_var_bytes(&mut preimage, script_code)?;
+        push_bytes(&mut preimage, amount.to_le_bytes().as_slice())?;
+        push_bytes(&mut preimage, input.sequence.to_le_bytes().as_slice())?;
+    }
+
+    let person = sighash_personalization(branch_id);
+    blake2b_256(preimage.as_slice(), &person)
+}
+
+#[cfg(test)]
+mod tests;

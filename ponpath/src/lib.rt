@@ -1,0 +1,802 @@
+//! Single bounded candidate path for downloader planning across a PoW-to-PoN
+//! or all-PoN fork, mirroring pinned `fluxd-rust` d8c2e40 reorg acquisition.
+//!
+//! Scope and trust boundaries:
+//! - Anchors on a checked vertex in `fork::Graph`, retains any checked PoW
+//!   prefix oldest-first, and appends PoN headers checked by
+//!   `poncheck::check_candidate` (framing, timing, retarget nBits, and target
+//!   only; NO operator lookup or cryptographic signature verification).
+//! - Untrusted PoN candidate headers never enter `fork::Graph` and never
+//!   authorize chain work, fork selection, storage, or publication.
+//! - `worth_fetching` strictly compares estimated fixed-increment (`2^40`)
+//!   potential to the captured connected tip work solely to guide downloads.
+//! - Bounded to `MAX_PATH_LEN` (8,192) total headers and active-tip reorg depth
+//!   (40 / 5,000), maintaining a rolling 61-header newest-first window in place
+//!   without full-path cloning per step. Failed `push` leaves state unchanged.
+//! - `lookup` and `locator_from` provide bounded O(log len) read-only queries
+//!   over `parent().header` and every retained PoW-prefix and PoN-suffix
+//!   ancestor (including interior cursors on non-winning forks) without
+//!   granting checked PoN, chainwork, or publication authority.
+#![targets("x86_64-linux")]
+
+use fork::{Graph, Vertex};
+use history::Ancestor;
+use outcome::Error;
+use std::collections::BTreeMap;
+
+/// Maximum total candidate path length (checked PoW prefix plus PoN suffix),
+/// matching `fork::MAX_CANDIDATES` and `archive::MAX_BATCH_BLOCKS`.
+pub const MAX_PATH_LEN: usize = 8_192;
+
+/// Rolling newest-first ancestor window capacity (`connect::WINDOW = 61`).
+pub const WINDOW: usize = 61;
+
+/// Maximum locator hashes accepted by `locator`, matching `fork::Graph::locator`.
+pub const MAX_LOCATOR_HASHES: usize = 128;
+
+// ---- Proved scalar boundary and work comparison rules
+
+/// True when a path of length `len` still has room for at least one more header.
+#[total]
+pub fn path_fits(len: usize) -> bool
+    ensures { result ≡ specs.path_fits len }
+{
+    len < MAX_PATH_LEN
+}
+
+/// True when a candidate path length is within the 8,192-header cap.
+#[total]
+pub fn path_len_allowed(len: usize) -> bool
+    ensures { result ≡ specs.path_len_allowed len }
+{
+    len <= MAX_PATH_LEN
+}
+
+/// True when a newest-first rolling ancestor window length is in `1..=61`.
+#[total]
+pub fn window_len_valid(len: usize) -> bool
+    ensures { result ≡ specs.window_len_valid len }
+{
+    len > 0 && len <= WINDOW
+}
+
+/// Resulting rolling window length after prepending one header.
+#[total]
+pub fn next_window_len(len: usize) -> usize
+    ensures { result ≡ specs.next_window_len len }
+{
+    if len < WINDOW {
+        len + 1
+    } else {
+        WINDOW
+    }
+}
+
+/// Active-tip reorganization depth check (40 / 5,000 / 40) against a fork parent height.
+#[total]
+pub fn reorg_parent_allowed(active_tip: u32, parent_height: u32) -> bool
+    ensures { result ≡ specs.reorg_parent_allowed active_tip parent_height }
+{
+    params::parent_within_window(active_tip, parent_height)
+}
+
+/// True when a locator height list count is in `1..=128`.
+#[total]
+pub fn locator_count_valid(len: usize) -> bool
+    ensures { result ≡ specs.locator_count_valid len }
+{
+    len > 0 && len <= MAX_LOCATOR_HASHES
+}
+
+/// True when consecutive locator heights are strictly descending (`next < prev`).
+#[total]
+pub fn locator_step_valid(prev: u32, next: u32) -> bool
+    ensures { result ≡ specs.locator_step_valid prev next }
+{
+    next < prev
+}
+
+/// True when `height` falls inside the candidate path strictly above `base_height`.
+#[total]
+pub fn height_in_upper_path(base_height: u32, height: u32, path_len: usize) -> bool
+    ensures { result ≡ specs.height_in_upper_path base_height height path_len }
+{
+    height > base_height && (height.saturating_sub(base_height) as usize) <= path_len
+}
+
+/// True when `cursor_height` lies on the retained candidate path (at `base_height`
+/// or within `1..=path_len` above it) under the 8,192-header cap.
+#[total]
+fn cursor_height_valid(base_height: u32, cursor_height: u32, path_len: usize) -> bool
+    ensures { result ≡ specs.cursor_height_valid base_height cursor_height path_len }
+{
+    path_len <= MAX_PATH_LEN
+        && base_height <= cursor_height
+        && (cursor_height.saturating_sub(base_height) as usize) <= path_len
+}
+
+/// True when `entry_height` matches retained path slot `idx` strictly above `base_height`.
+#[total]
+fn path_entry_valid(
+    base_height: u32,
+    entry_height: u32,
+    idx: usize,
+    path_len: usize,
+) -> bool
+    ensures { result ≡ specs.path_entry_valid base_height entry_height idx path_len }
+{
+    path_len <= MAX_PATH_LEN
+        && idx < path_len
+        && base_height < entry_height
+        && (entry_height.saturating_sub(base_height) as usize).saturating_sub(1) == idx
+}
+
+/// True when a locator height does not exceed the selected cursor height.
+#[total]
+fn locator_height_allowed(cursor_height: u32, height: u32) -> bool
+    ensures { result ≡ specs.locator_height_allowed cursor_height height }
+{
+    height <= cursor_height
+}
+
+/// True when `height` lies strictly above `base_height` and at or below a valid `cursor_height`.
+#[total]
+fn height_in_cursor_upper_path(
+    base_height: u32,
+    cursor_height: u32,
+    height: u32,
+    path_len: usize,
+) -> bool
+    ensures {
+        result ≡ specs.height_in_cursor_upper_path base_height cursor_height height path_len
+    }
+{
+    cursor_height_valid(base_height, cursor_height, path_len)
+        && base_height < height
+        && height <= cursor_height
+}
+
+/// True when committing `committed` leading entries from a candidate path of
+/// length `path_len` with `pow_prefix_len` PoW entries stays within bounds and
+/// leaves only PoN entries in the remaining suffix.
+#[total]
+pub fn advance_prefix_valid(
+    path_len: usize,
+    pow_prefix_len: usize,
+    committed: usize,
+) -> bool
+    ensures { result ≡ specs.advance_prefix_valid path_len pow_prefix_len committed }
+    ensures { result ≡ true → 0 < committed }
+    ensures { result ≡ true → committed ≤ path_len }
+    ensures { result ≡ true → pow_prefix_len ≤ committed }
+    ensures { result ≡ true → path_len - committed < 8192 }
+{
+    path_len <= MAX_PATH_LEN
+        && committed > 0
+        && committed <= path_len
+        && pow_prefix_len <= committed
+}
+
+/// Strict 256-bit comparison (`captured_tip_work < estimated_work`).
+#[total]
+pub fn worth_fetching_work(captured_tip_work: &[u8; 32], estimated_work: &[u8; 32]) -> bool
+    ensures { result ≡ specs.strictly_greater_work captured_tip_work.now estimated_work.now }
+{
+    chainwork::cmp_lt(captured_tip_work, estimated_work)
+}
+
+// ---- Internal structural helpers
+
+fn ancestor_eq(a: Ancestor, b: Ancestor) -> bool {
+    a.height == b.height
+        && a.id == b.id
+        && a.prev == b.prev
+        && a.time == b.time
+        && a.bits == b.bits
+}
+
+fn vertex_eq(a: Vertex, b: Vertex) -> bool {
+    ancestor_eq(a.header, b.header) && a.work == b.work
+}
+
+/// Non-cryptographic framing and signature wire-length check for a decoded PoN header.
+/// Enforces non-null collateral and non-empty wire bounds so tampered excluded signatures
+/// return `Error::Malformed` rather than silently validating or poisoning hashes.
+fn check_pon_framing(raw: &[u8], decoded: &header::Header) -> Result<(), Error> {
+    if decoded.version < header::PON_VERSION {
+        return Err(Error::Invalid);
+    }
+    let Some(col) = decoded.collateral() else {
+        return Err(Error::Invalid);
+    };
+    let collateral = pon::Collateral {
+        hash: col.hash,
+        index: col.index,
+    };
+    if collateral.is_null() {
+        return Err(Error::Invalid);
+    }
+    let Some(sig_bytes) = decoded.extra_bytes(raw) else {
+        return Err(Error::Malformed);
+    };
+    if pon::is_emergency_collateral(collateral) {
+        let _ = pon::inspect_emergency_multisig_payload(
+            sig_bytes,
+            pon::EMERGENCY_MIN_SIGNATURES,
+            pon::EMERGENCY_KEY_COUNT,
+        )?;
+        Ok(())
+    } else {
+        pon::check_signature_payload_bounds(decoded.version, collateral, sig_bytes.len())
+    }
+}
+
+/// Check newest-first contiguity of an ancestor window starting at `tip`.
+fn verify_window(window: &[Ancestor], tip: Ancestor) -> Result<(), Error> {
+    if !window_len_valid(window.len()) {
+        return Err(Error::Corrupt);
+    }
+    let first = *window.first().ok_or(Error::Corrupt)?;
+    if !ancestor_eq(first, tip) {
+        return Err(Error::Corrupt);
+    }
+    let mut expected_id = first.id;
+    let mut expected_height = first.height;
+    let mut is_first = true;
+    for &anc in window {
+        if is_first {
+            is_first = false;
+        } else {
+            expected_height = expected_height.checked_sub(1).ok_or(Error::Corrupt)?;
+        }
+        if anc.id != expected_id || anc.height != expected_height {
+            return Err(Error::Corrupt);
+        }
+        if anc.height == 0 && anc.prev != [0u8; 32] {
+            return Err(Error::Corrupt);
+        }
+        expected_id = anc.prev;
+    }
+    Ok(())
+}
+
+/// Prepend `next` to the rolling newest-first window in place without cloning `path`.
+/// Caps length at `WINDOW` (61) by overwriting the oldest slot and rotating right by 1.
+fn push_window(window: &mut Vec<Ancestor>, next: Ancestor) -> Result<(), Error> {
+    let len = window.len();
+    if !window_len_valid(len) || !window_len_valid(next_window_len(len)) {
+        return Err(Error::Corrupt);
+    }
+    if len < WINDOW {
+        window.try_push(next).map_err(|_| Error::Temporary)?;
+    } else {
+        let Some(oldest) = window.as_mut_slice().last_mut() else {
+            return Err(Error::Corrupt);
+        };
+        *oldest = next;
+    }
+    if window.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    window.as_mut_slice().rotate_right(1);
+    Ok(())
+}
+
+/// A single bounded linear candidate branch rooted at a committed fork parent
+/// in `fork::Graph`, optionally carrying a checked PoW prefix followed by
+/// candidate PoN headers validated without operator lookup.
+#[derive(Drop)]
+pub struct Candidate {
+    captured_tip: Vertex,
+    fork_parent: Vertex,
+    graph_anchor: Vertex,
+    pow_prefix_len: usize,
+    path: Vec<Ancestor>,
+    by_id: BTreeMap<[u8; 32], usize>,
+    window: Vec<Ancestor>,
+    estimated_work: [u8; 32],
+}
+
+impl Candidate {
+    /// Start a bounded candidate path anchored at verified `parent` in `graph`.
+    ///
+    /// Captures the current connected tip (`graph.connected()`), resolves the
+    /// committed fork parent and any checked PoW prefix via `graph.path_to`,
+    /// enforces active-tip reorg depth (40 / 5,000) and the 8,192 size bound,
+    /// and initializes the rolling 61-header window via `graph.history_for`.
+    pub fn start(graph: &Graph, parent: &[u8; 32]) -> Result<Self, Error> {
+        let captured_tip = graph.connected();
+        let graph_anchor = graph.lookup(parent).ok_or(Error::Incomplete)?;
+        let (fork_parent, pow_prefix) = graph.path_to(parent)?;
+
+        if !graph.is_committed(&fork_parent.header.id)
+            || fork_parent.header.height > captured_tip.header.height
+        {
+            return Err(Error::Corrupt);
+        }
+        let Some(checked_fork) = graph.lookup(&fork_parent.header.id) else {
+            return Err(Error::Corrupt);
+        };
+        if !vertex_eq(checked_fork, fork_parent) {
+            return Err(Error::Corrupt);
+        }
+        if !reorg_parent_allowed(captured_tip.header.height, fork_parent.header.height) {
+            return Err(Error::Stale);
+        }
+        if !path_len_allowed(pow_prefix.len()) {
+            return Err(Error::Limit);
+        }
+
+        let pow_prefix_len = pow_prefix.len();
+        let mut by_id: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        let mut cursor = fork_parent.header;
+        let mut idx = 0usize;
+        for &item in pow_prefix.as_slice() {
+            if params::pon_active(item.height)
+                || item.prev != cursor.id
+                || cursor.height.checked_add(1) != Some(item.height)
+                || !path_entry_valid(fork_parent.header.height, item.height, idx, pow_prefix_len)
+                || item.id == fork_parent.header.id
+                || by_id.contains_key(&item.id)
+            {
+                return Err(Error::Corrupt);
+            }
+            if by_id.try_put(item.id, idx).is_err() {
+                return Err(Error::Temporary);
+            }
+            cursor = item;
+            idx = idx.checked_add(1).ok_or(Error::Corrupt)?;
+        }
+        if idx != pow_prefix_len || !ancestor_eq(cursor, graph_anchor.header) {
+            return Err(Error::Corrupt);
+        }
+        if pow_prefix.is_empty() {
+            if !vertex_eq(fork_parent, graph_anchor)
+                || !graph.is_committed(&graph_anchor.header.id)
+            {
+                return Err(Error::Corrupt);
+            }
+        } else if graph.is_committed(&graph_anchor.header.id)
+            || !chainwork::cmp_lt(&fork_parent.work, &graph_anchor.work)
+        {
+            return Err(Error::Corrupt);
+        }
+
+        let mut window = graph.history_for(parent)?;
+        verify_window(window.as_slice(), graph_anchor.header)?;
+        let spare = WINDOW.saturating_sub(window.len());
+        window.try_reserve_exact(spare).map_err(|_| Error::Temporary)?;
+
+        Ok(Candidate {
+            captured_tip,
+            fork_parent,
+            graph_anchor,
+            pow_prefix_len,
+            path: pow_prefix,
+            by_id,
+            window,
+            estimated_work: graph_anchor.work,
+        })
+    }
+
+    /// Validate and append one exact full PoN header extending `self.tip()`.
+    ///
+    /// Returns:
+    /// - `Ok(true)` if the header extended the candidate path.
+    /// - `Ok(false)` for a valid framing-checked duplicate PoN header already on
+    ///   this candidate path or matching a committed PoN `parent()`.
+    /// - `Err(...)` on any framing, linkage, reorg-window, era, timing, retarget,
+    ///   target, capacity, or allocation failure, retaining `self` completely unchanged.
+    ///
+    /// Never inserts into `fork::Graph`, verifies operator keys, or authorizes chain work.
+    pub fn push(&mut self, raw: &[u8], adjusted_time: u64) -> Result<bool, Error> {
+        let decoded = header::decode_exact(raw)?;
+
+        // Overlapping duplicate PoN headers already present on this candidate path
+        // (or matching a committed PoN fork parent) return Ok(false) after checking
+        // field consistency and signature wire bounds.
+        if decoded.is_pon() {
+            if params::pon_active(self.fork_parent.header.height)
+                && decoded.id == self.fork_parent.header.id
+            {
+                if self.fork_parent.header.prev != decoded.prev
+                    || self.fork_parent.header.time != decoded.time
+                    || self.fork_parent.header.bits != decoded.bits
+                {
+                    return Err(Error::Corrupt);
+                }
+                check_pon_framing(raw, &decoded)?;
+                return Ok(false);
+            }
+            if let Some(&idx) = self.by_id.get(&decoded.id) {
+                let existing = *self.path.get(idx).ok_or(Error::Corrupt)?;
+                if idx < self.pow_prefix_len
+                    || !path_entry_valid(
+                        self.fork_parent.header.height,
+                        existing.height,
+                        idx,
+                        self.path.len(),
+                    )
+                    || !params::pon_active(existing.height)
+                    || existing.id != decoded.id
+                    || existing.prev != decoded.prev
+                    || existing.time != decoded.time
+                    || existing.bits != decoded.bits
+                {
+                    return Err(Error::Corrupt);
+                }
+                check_pon_framing(raw, &decoded)?;
+                return Ok(false);
+            }
+        }
+
+        if !reorg_parent_allowed(self.captured_tip.header.height, self.fork_parent.header.height) {
+            return Err(Error::Stale);
+        }
+        let current_tip = self.tip();
+        if !window_len_valid(self.window.len()) {
+            return Err(Error::Corrupt);
+        }
+        let win_tip = *self.window.first().ok_or(Error::Corrupt)?;
+        if !ancestor_eq(win_tip, current_tip) {
+            return Err(Error::Corrupt);
+        }
+        if decoded.prev != current_tip.id {
+            return Err(Error::Stale);
+        }
+        if !path_fits(self.path.len()) {
+            return Err(Error::Limit);
+        }
+
+        let checked = poncheck::check_candidate(
+            raw,
+            self.captured_tip.header.height,
+            adjusted_time,
+            self.window.as_slice(),
+        )?;
+        check_pon_framing(raw, &decoded)?;
+
+        if checked.id != decoded.id
+            || checked.prev != current_tip.id
+            || current_tip.height.checked_add(1) != Some(checked.height)
+            || checked.time != decoded.time
+            || checked.bits != decoded.bits
+            || !params::pon_active(checked.height)
+            || checked.id == current_tip.id
+            || checked.id == self.fork_parent.header.id
+            || checked.id == self.graph_anchor.header.id
+            || self.by_id.contains_key(&checked.id)
+        {
+            return Err(Error::Corrupt);
+        }
+
+        let next_idx = self.path.len();
+        let next_len = next_idx.checked_add(1).ok_or(Error::Limit)?;
+        if !path_entry_valid(
+            self.fork_parent.header.height,
+            checked.height,
+            next_idx,
+            next_len,
+        ) {
+            return Err(Error::Corrupt);
+        }
+
+        let next_work = chainwork::add_work(&self.estimated_work, &chainwork::PON_BLOCK_WORK)?;
+        if !chainwork::cmp_lt(&self.estimated_work, &next_work) {
+            return Err(Error::Corrupt);
+        }
+
+        // Perform every fallible allocation before mutating path state.
+        self.path.try_reserve(1).map_err(|_| Error::Temporary)?;
+        if self.window.len() < WINDOW {
+            self.window.try_reserve(1).map_err(|_| Error::Temporary)?;
+        }
+        if self.by_id.try_put(checked.id, next_idx).is_err() {
+            return Err(Error::Temporary);
+        }
+        if self.path.try_push(checked).is_err() {
+            let _ = self.by_id.remove(&checked.id);
+            return Err(Error::Temporary);
+        }
+        if let Err(err) = push_window(&mut self.window, checked) {
+            let _ = self.path.pop();
+            let _ = self.by_id.remove(&checked.id);
+            return Err(err);
+        }
+        self.estimated_work = next_work;
+        Ok(true)
+    }
+
+    /// Re-anchor a straight tip-extending candidate path after its leading
+    /// `committed` entries were durably committed into `graph`.
+    ///
+    /// Returns:
+    /// - `Ok(true)` when a non-empty all-PoN suffix remains and `self` has been
+    ///   re-anchored onto `graph.connected()` without losing the rolling window.
+    /// - `Ok(false)` when `committed == self.path.len()` (the entire candidate
+    ///   path was committed and should be cleared by the caller).
+    /// - `Err(Error::Stale)` when `self` was a competing fork rather than a
+    ///   straight tip extension, `committed` does not cover `pow_prefix_len`,
+    ///   or `graph.connected()` does not match the committed prefix tip.
+    ///
+    /// On any error, `self` is left completely unchanged.
+    pub fn advance_committed(&mut self, graph: &Graph, committed: usize) -> Result<bool, Error> {
+        let new_tip = graph.connected();
+        if !graph.is_committed(&new_tip.header.id) {
+            return Err(Error::Corrupt);
+        }
+        let Some(checked_tip) = graph.lookup(&new_tip.header.id) else {
+            return Err(Error::Corrupt);
+        };
+        if !vertex_eq(checked_tip, new_tip) {
+            return Err(Error::Corrupt);
+        }
+        self.advance_to_vertex(new_tip, committed)
+    }
+
+    fn advance_to_vertex(&mut self, new_tip: Vertex, committed: usize) -> Result<bool, Error> {
+        if !vertex_eq(self.captured_tip, self.fork_parent) {
+            return Err(Error::Stale);
+        }
+        let path_len = self.path.len();
+        if !advance_prefix_valid(path_len, self.pow_prefix_len, committed) {
+            return Err(Error::Stale);
+        }
+        let last_idx = committed - 1;
+        let last = *self.path.get(last_idx).ok_or(Error::Corrupt)?;
+        if !path_entry_valid(self.fork_parent.header.height, last.height, last_idx, path_len) {
+            return Err(Error::Corrupt);
+        }
+        if !ancestor_eq(new_tip.header, last) {
+            return Err(Error::Stale);
+        }
+        if committed == path_len {
+            return Ok(false);
+        }
+        let rem = path_len - committed;
+        let mut new_path: Vec<Ancestor> = Vec::new();
+        new_path.try_reserve_exact(rem).map_err(|_| Error::Temporary)?;
+        let mut new_by_id: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        let mut cursor = new_tip.header;
+        let mut new_work = new_tip.work;
+        for j in 0..rem {
+            let entry = *self.path.get(committed + j).ok_or(Error::Corrupt)?;
+            if !params::pon_active(entry.height)
+                || entry.prev != cursor.id
+                || cursor.height.checked_add(1) != Some(entry.height)
+                || !path_entry_valid(new_tip.header.height, entry.height, j, rem)
+                || entry.id == new_tip.header.id
+                || new_by_id.contains_key(&entry.id)
+            {
+                return Err(Error::Corrupt);
+            }
+            let next_work = chainwork::add_work(&new_work, &chainwork::PON_BLOCK_WORK)?;
+            if !chainwork::cmp_lt(&new_work, &next_work) {
+                return Err(Error::Corrupt);
+            }
+            if new_by_id.try_put(entry.id, j).is_err() {
+                return Err(Error::Temporary);
+            }
+            new_path.try_push(entry).map_err(|_| Error::Temporary)?;
+            cursor = entry;
+            new_work = next_work;
+        }
+        verify_window(self.window.as_slice(), cursor)?;
+
+        self.captured_tip = new_tip;
+        self.fork_parent = new_tip;
+        self.graph_anchor = new_tip;
+        self.pow_prefix_len = 0;
+        self.path = new_path;
+        self.by_id = new_by_id;
+        self.estimated_work = new_work;
+        Ok(true)
+    }
+
+    /// True iff `graph` still has the same connected active tip, still commits
+    /// `self.parent()`, and still retains the exact checked anchor vertex.
+    pub fn still_current(&self, graph: &Graph) -> bool {
+        let active = graph.connected();
+        if !vertex_eq(active, self.captured_tip) {
+            return false;
+        }
+        if !reorg_parent_allowed(active.header.height, self.fork_parent.header.height) {
+            return false;
+        }
+        if !graph.is_committed(&self.fork_parent.header.id) {
+            return false;
+        }
+        let Some(fork_v) = graph.lookup(&self.fork_parent.header.id) else {
+            return false;
+        };
+        if !vertex_eq(fork_v, self.fork_parent) {
+            return false;
+        }
+        let Some(anchor_v) = graph.lookup(&self.graph_anchor.header.id) else {
+            return false;
+        };
+        if !vertex_eq(anchor_v, self.graph_anchor) {
+            return false;
+        }
+        let anchor_is_committed = graph.is_committed(&self.graph_anchor.header.id);
+        (self.pow_prefix_len == 0) == anchor_is_committed
+    }
+
+    /// Committed fork parent vertex in `fork::Graph`.
+    #[total]
+    pub fn parent(&self) -> Vertex {
+        self.fork_parent
+    }
+
+    /// Latest ancestor on this candidate path (or `parent().header` when empty).
+    pub fn tip(&self) -> Ancestor {
+        match self.path.last() {
+            Some(last) => *last,
+            None => self.fork_parent.header,
+        }
+    }
+
+    /// Oldest-first candidate path strictly after `parent()`, including any
+    /// checked PoW prefix followed by candidate PoN headers.
+    pub fn path(&self) -> &[Ancestor] {
+        self.path.as_slice()
+    }
+
+    /// Non-authoritative lookup by header ID covering the committed fork parent
+    /// (`self.parent().header`) and every retained PoW-prefix and PoN-suffix
+    /// ancestor on this candidate path in O(log len) time.
+    ///
+    /// Never checks `fork::Graph` currency, verifies operator signatures, or
+    /// grants checked PoN, chainwork, or publication authority.
+    pub fn lookup(&self, id: &[u8; 32]) -> Option<Ancestor> {
+        if *id == self.fork_parent.header.id {
+            return Some(self.fork_parent.header);
+        }
+        let &idx = self.by_id.get(id)?;
+        let entry = *self.path.get(idx)?;
+        if entry.id != *id {
+            return None;
+        }
+        if !path_entry_valid(
+            self.fork_parent.header.height,
+            entry.height,
+            idx,
+            self.path.len(),
+        ) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// True iff estimated fixed-increment (`2^40` per PoN header) work potential
+    /// strictly exceeds the connected tip work captured at `start`.
+    /// Downloader planning hint only; never authorizes chain work or selection.
+    #[total]
+    pub fn worth_fetching(&self) -> bool {
+        worth_fetching_work(&self.captured_tip.work, &self.estimated_work)
+    }
+
+    /// Resolve the upper portion of a strictly descending locator rooted at a
+    /// retained cursor `tip` (`fork_parent`, any PoW-prefix entry, or any
+    /// PoN-suffix entry), rejecting heights above that cursor, and return the
+    /// remaining lower height slice (`<= fork_parent.header.height`) for
+    /// `graph.locator_from`.
+    fn resolve_upper_heights_from<'a>(
+        &self,
+        tip: &[u8; 32],
+        heights: &'a [u32],
+    ) -> Result<(Vec<[u8; 32]>, &'a [u32]), Error> {
+        if !locator_count_valid(heights.len()) {
+            return Err(Error::Limit);
+        }
+        let cursor = self.lookup(tip).ok_or(Error::Incomplete)?;
+        let base_height = self.fork_parent.header.height;
+        let path_len = self.path.len();
+        if !cursor_height_valid(base_height, cursor.height, path_len) {
+            return Err(Error::Corrupt);
+        }
+        let tip_height = self.tip().height;
+        if !cursor_height_valid(base_height, tip_height, path_len)
+            || cursor.height > tip_height
+        {
+            return Err(Error::Corrupt);
+        }
+        let cursor_height = cursor.height;
+        let mut prev_h: Option<u32> = None;
+        let mut upper_count = 0usize;
+        for &h in heights {
+            if !locator_height_allowed(cursor_height, h) {
+                return Err(Error::Malformed);
+            }
+            if let Some(prev) = prev_h {
+                if !locator_step_valid(prev, h) {
+                    return Err(Error::Malformed);
+                }
+            }
+            if h > base_height {
+                upper_count = upper_count.checked_add(1).ok_or(Error::Limit)?;
+            }
+            prev_h = Some(h);
+        }
+        let upper_heights = heights.get(..upper_count).ok_or(Error::Corrupt)?;
+        let lower_heights = heights.get(upper_count..).ok_or(Error::Corrupt)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(heights.len()).map_err(|_| Error::Temporary)?;
+        for &h in upper_heights {
+            if !height_in_cursor_upper_path(base_height, cursor_height, h, path_len)
+                || !height_in_upper_path(base_height, h, path_len)
+            {
+                return Err(Error::Corrupt);
+            }
+            let delta = h.checked_sub(base_height).ok_or(Error::Corrupt)?;
+            let idx = delta.checked_sub(1).ok_or(Error::Corrupt)? as usize;
+            let entry = *self.path.get(idx).ok_or(Error::Corrupt)?;
+            if entry.height != h
+                || !path_entry_valid(base_height, entry.height, idx, path_len)
+            {
+                return Err(Error::Corrupt);
+            }
+            out.try_push(entry.id).map_err(|_| Error::Temporary)?;
+        }
+        Ok((out, lower_heights))
+    }
+
+    /// Resolve the upper portion of a descending locator rooted at `self.tip()`.
+    fn resolve_upper_heights<'a>(
+        &self,
+        heights: &'a [u32],
+    ) -> Result<(Vec<[u8; 32]>, &'a [u32]), Error> {
+        let tip_id = self.tip().id;
+        self.resolve_upper_heights_from(&tip_id, heights)
+    }
+
+    /// Resolve a strictly descending locator (`1..=128` heights) rooted at any
+    /// retained cursor `tip` on this candidate path (the committed fork parent,
+    /// any retained PoW-prefix ancestor, or any retained PoN-suffix ancestor)
+    /// and the lower committed portion in `graph` via `graph.locator_from`.
+    ///
+    /// Rejects empty or `> 128` height slices (`Error::Limit`), stale `graph`
+    /// state (`Error::Stale`), cursors not retained on this candidate
+    /// (`Error::Incomplete`), and non-descending heights or heights strictly
+    /// above `tip` (`Error::Malformed`). Usable on non-winning forks; never
+    /// mutates `graph` or grants checked PoN authority.
+    pub fn locator_from(
+        &self,
+        graph: &Graph,
+        tip: &[u8; 32],
+        heights: &[u32],
+    ) -> Result<Vec<[u8; 32]>, Error> {
+        if !locator_count_valid(heights.len()) {
+            return Err(Error::Limit);
+        }
+        if !self.still_current(graph) {
+            return Err(Error::Stale);
+        }
+        let (mut out, lower) = self.resolve_upper_heights_from(tip, heights)?;
+        if !lower.is_empty() {
+            let rest = graph.locator_from(&self.fork_parent.header.id, lower)?;
+            if rest.len() != lower.len() {
+                return Err(Error::Corrupt);
+            }
+            for &id in rest.as_slice() {
+                out.try_push(id).map_err(|_| Error::Temporary)?;
+            }
+        }
+        if out.len() != heights.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a strictly descending locator (`1..=128` heights) across this
+    /// candidate path from `self.tip()` and the lower committed portion in
+    /// `graph` via `graph.locator_from`. Returns `Err(Error::Stale)` if `self`
+    /// is no longer current with `graph`.
+    pub fn locator(&self, graph: &Graph, heights: &[u32]) -> Result<Vec<[u8; 32]>, Error> {
+        let tip_id = self.tip().id;
+        self.locator_from(graph, &tip_id, heights)
+    }
+}
+
+#[cfg(test)]
+mod tests;

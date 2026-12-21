@@ -1,0 +1,2273 @@
+//! A bounded tree of full, contextually checked PoW headers. Its most-work
+//! branch schedules downloads but never advances the connected tip or grants
+//! publication authority.
+#![targets("x86_64-linux")]
+
+use connect::{Chain, Transition, WINDOW};
+use history::Ancestor;
+use outcome::Error;
+use std::collections::{BTreeMap, BTreeSet};
+
+// Two standard header responses. Even with maximum size solutions,
+// at most 475,840 bytes of serialized header data can be retained.
+pub const POW_SLOTS: usize = 320;
+
+#[total]
+fn pow_slot(height: u32) -> usize
+    ensures { result ≡ specs.pow_slot height }
+    ensures { result < 320 }
+{
+    (height as usize) % POW_SLOTS
+}
+
+/// Maximum uncommitted PoW header candidates retained in memory.
+pub const MAX_CANDIDATES: usize = 8_192;
+
+/// Prior committed retarget context headers required strictly before a fork parent
+/// (`connect::WINDOW - 1 = 60` so `parent` plus prior headers span `connect::WINDOW = 61`).
+pub const RETARGET_PRIOR_CONTEXT: usize = 60;
+
+/// Retained committed ancestors needed for the normal 40-block reorg window
+/// plus full prior retarget context (`40 + 60 = 100`).
+pub const NORMAL_COMMITTED_HISTORY: usize = 100;
+
+/// Maximum retained committed ancestors across all mainnet heights, covering the
+/// 5,000-block PoN stabilization reorg window (`2_020_000..=2_025_000`) plus full
+/// prior retarget context (`5_000 + 60 = 5_060`).
+pub const MAX_COMMITTED: usize = 5_060;
+
+/// Maximum temporarily abandoned branch roots retained for non-permanent stall cooldowns.
+pub const MAX_ABANDONED_ROOTS: usize = 64;
+
+/// Maximum descending heights accepted in one locator query (matches `peer::MAX_LOCATOR_HASHES`).
+pub const MAX_LOCATOR_HEIGHTS: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub header: Ancestor,
+    pub work: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    vertex: Vertex,
+    children: u32,
+}
+
+/// Secondary index ordering uncommitted candidates by ascending height then raw block ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct HeightKey {
+    height: u32,
+    id: [u8; 32],
+}
+
+/// Secondary index ordering leaf candidates (`children == 0`) by ascending 256-bit
+/// chainwork, then ascending height, then raw block ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeafKey {
+    work_be: [u8; 32],
+    height: u32,
+    id: [u8; 32],
+}
+
+#[derive(Drop)]
+pub struct Graph {
+    anchor: Vertex,
+    best: Vertex,
+    nodes: BTreeMap<[u8; 32], Candidate>,
+    by_height: BTreeSet<HeightKey>,
+    leaves: BTreeSet<LeafKey>,
+    committed: Vec<Vertex>,
+    committed_heights: BTreeMap<[u8; 32], u32>,
+    committed_scratch: Vec<Vertex>,
+    abandoned: BTreeMap<[u8; 32], u64>,
+    capacity: usize,
+    scratch: Vec<Ancestor>,
+    pow: Vec<Option<block::CheckedPow>>,
+}
+
+/// Deepest committed parent height allowed for a competing fork at `tip_height`
+/// under `params::max_reorg_depth(tip_height)`. Separate from prior retarget context.
+#[total]
+pub fn min_fork_parent_height(tip_height: u32) -> u32
+    ensures { result ≡ specs.min_fork_parent_height tip_height }
+{
+    let depth = params::max_reorg_depth(tip_height);
+    tip_height.saturating_sub(depth.saturating_sub(1))
+}
+
+/// Oldest committed ancestor height required so the deepest legal fork parent
+/// at `tip_height` retains full `connect::WINDOW` (61) retarget context.
+#[total]
+pub fn min_committed_height(tip_height: u32) -> u32
+    ensures { result ≡ specs.min_committed_height tip_height }
+{
+    min_fork_parent_height(tip_height).saturating_sub(60)
+}
+
+/// Exact number of contiguous committed headers (including `tip_height`) an
+/// archive-backed caller should load so `Graph` can select and verify PoW branches
+/// up to `params::max_reorg_depth(tip_height)` with full prior retarget context.
+#[total]
+pub fn required_committed_history(tip_height: u32) -> usize
+    ensures { result ≡ specs.required_committed_history tip_height }
+{
+    let depth = params::max_reorg_depth(tip_height) as usize;
+    let need = depth + RETARGET_PRIOR_CONTEXT;
+    let available = (tip_height as usize) + 1;
+    if available < need { available } else { need }
+}
+
+#[total]
+fn fits(stored: usize, capacity: usize) -> bool
+    ensures { result ≡ specs.fits stored capacity }
+{
+    stored < capacity && capacity <= MAX_CANDIDATES
+}
+
+#[total]
+fn capacity_valid(capacity: usize) -> bool
+    ensures { result ≡ specs.capacity_valid capacity }
+{
+    capacity > 0 && capacity <= MAX_CANDIDATES
+}
+
+#[total]
+fn committed_history_valid(len: usize) -> bool
+    ensures { result ≡ specs.committed_history_valid len }
+{
+    len > 0 && len <= WINDOW
+}
+
+#[total]
+fn committed_retained_valid(len: usize) -> bool
+    ensures { result ≡ specs.committed_retained_valid len }
+{
+    len > 0 && len <= MAX_COMMITTED
+}
+
+#[total]
+fn abandoned_fits(stored: usize) -> bool
+    ensures { result ≡ specs.abandoned_fits stored }
+{
+    stored < MAX_ABANDONED_ROOTS
+}
+
+#[total]
+fn cooldown_active(now: u64, expires_at: u64) -> bool
+    ensures { result ≡ specs.cooldown_active now expires_at }
+{
+    now < expires_at
+}
+
+#[total]
+fn can_evict_leaf(
+    stored: usize,
+    capacity: usize,
+    victim_is_parent: bool,
+    victim_less_work: bool,
+) -> bool
+    ensures { result ≡ specs.can_evict_leaf stored capacity victim_is_parent victim_less_work }
+{
+    capacity > 0
+        && capacity <= MAX_CANDIDATES
+        && stored == capacity
+        && !victim_is_parent
+        && victim_less_work
+}
+
+#[total]
+fn linear_rebase_safe(
+    tip_height: u32,
+    min_node_height: u32,
+    oldest_committed: u32,
+    reorg_depth: u32,
+) -> bool
+    ensures {
+        result ≡ specs.linear_rebase_safe tip_height min_node_height oldest_committed reorg_depth
+    }
+{
+    min_node_height > oldest_committed
+        && tip_height.saturating_sub(min_node_height.saturating_sub(1)) < reorg_depth
+}
+
+#[total]
+fn locator_len_valid(len: usize) -> bool
+    ensures { result ≡ specs.locator_len_valid len }
+{
+    len > 0 && len <= MAX_LOCATOR_HEIGHTS
+}
+
+#[total]
+fn history_window_target(height: u32) -> usize
+    ensures { result ≡ specs.history_window_target height }
+{
+    let available = (height as usize) + 1;
+    if available < WINDOW { available } else { WINDOW }
+}
+
+#[total]
+fn walk_steps_within_bound(
+    distance: usize,
+    stored: usize,
+    committed: usize,
+    capacity: usize,
+) -> bool
+    ensures { result ≡ specs.walk_steps_within_bound distance stored committed capacity }
+{
+    capacity > 0
+        && capacity <= MAX_CANDIDATES
+        && stored <= capacity
+        && committed > 0
+        && committed <= MAX_COMMITTED
+        && distance <= stored + committed
+}
+
+#[total]
+fn committed_pon_overlap_allowed(
+    is_committed: bool,
+    pon_era: bool,
+    header_is_pon: bool,
+    fields_match: bool,
+    sig_len: usize,
+    bits_ok: bool,
+) -> bool
+    ensures {
+        result
+            ≡ specs.committed_pon_overlap_allowed
+                is_committed
+                pon_era
+                header_is_pon
+                fields_match
+                sig_len
+                bits_ok
+    }
+{
+    is_committed
+        && pon_era
+        && header_is_pon
+        && fields_match
+        && sig_len > 0
+        && sig_len <= header::MAX_PON_SIG_BYTES
+        && bits_ok
+}
+
+#[total]
+fn published_ancestor_allowed(
+    expected_height: u32,
+    receipt_height: u32,
+    header_bound: bool,
+    links_floor: bool,
+    work_bound: bool,
+    era_and_time_ok: bool,
+    payload_len: usize,
+    expected_payload_len: usize,
+) -> bool
+    ensures {
+        result
+            ≡ specs.published_ancestor_allowed
+                expected_height
+                receipt_height
+                header_bound
+                links_floor
+                work_bound
+                era_and_time_ok
+                payload_len
+                expected_payload_len
+    }
+{
+    receipt_height == expected_height
+        && header_bound
+        && links_floor
+        && work_bound
+        && era_and_time_ok
+        && payload_len > 0
+        && payload_len <= params::MAX_BLOCK_BYTES
+        && payload_len == expected_payload_len
+}
+
+fn ancestor_eq(a: Ancestor, b: Ancestor) -> bool {
+    a.height == b.height
+        && a.id == b.id
+        && a.prev == b.prev
+        && a.time == b.time
+        && a.bits == b.bits
+}
+
+fn vertex_eq(a: Vertex, b: Vertex) -> bool {
+    ancestor_eq(a.header, b.header) && a.work == b.work
+}
+
+fn work_is_zero(work: &[u8; 32]) -> bool {
+    chainwork::U256::from_le_bytes(work).is_zero()
+}
+
+fn work_to_be(work: [u8; 32]) -> [u8; 32] {
+    [
+        work[31], work[30], work[29], work[28], work[27], work[26], work[25], work[24],
+        work[23], work[22], work[21], work[20], work[19], work[18], work[17], work[16],
+        work[15], work[14], work[13], work[12], work[11], work[10], work[9], work[8],
+        work[7], work[6], work[5], work[4], work[3], work[2], work[1], work[0],
+    ]
+}
+
+fn height_key(v: Vertex) -> HeightKey {
+    HeightKey { height: v.header.height, id: v.header.id }
+}
+
+fn leaf_key(v: Vertex) -> LeafKey {
+    LeafKey { work_be: work_to_be(v.work), height: v.header.height, id: v.header.id }
+}
+
+/// Exact 256-bit unsigned subtraction `total - delta` in little-endian wire order.
+/// Rejects borrow/underflow and cross-checks against `chainwork::add_work`.
+fn sub_work(total: &[u8; 32], delta: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let a = chainwork::U256::from_le_bytes(total);
+    let b = chainwork::U256::from_le_bytes(delta);
+    let (w0, br0) = a.w0.borrowing_sub(b.w0, false);
+    let (w1, br1) = a.w1.borrowing_sub(b.w1, br0);
+    let (w2, br2) = a.w2.borrowing_sub(b.w2, br1);
+    let (w3, br3) = a.w3.borrowing_sub(b.w3, br2);
+    if br3 {
+        return Err(Error::Corrupt);
+    }
+    let out = chainwork::U256 { w0, w1, w2, w3 }.to_le_bytes();
+    if chainwork::add_work(&out, delta).map_err(|_| Error::Corrupt)? != *total {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+fn bits_within_limit(height: u32, bits: u32) -> bool {
+    let Ok(target) = chainwork::decode_compact_u256(bits) else {
+        return false;
+    };
+    let limit = chainwork::U256::from_le_bytes(&chainwork::limit_for_height(height));
+    target.le(limit)
+}
+
+fn check_pon_ancestor(h: &header::Header, height: u32) -> Result<[u8; 32], Error> {
+    if !params::pon_active(height) {
+        return Err(Error::Corrupt);
+    }
+    if h.version < header::MIN_BLOCK_VERSION || !h.is_pon() {
+        return Err(Error::Invalid);
+    }
+    if h.collateral().is_none() || h.hash_end != header::PON_HASH_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let Some(sig_len) = h.extra_len() else {
+        return Err(Error::Corrupt);
+    };
+    if sig_len == 0
+        || !header::pon_sig_len_allowed(sig_len)
+        || !bits_within_limit(height, h.bits)
+    {
+        return Err(Error::Invalid);
+    }
+    chainwork::block_work(height, h.bits).map_err(|_| Error::Corrupt)
+}
+
+fn check_published_pow_ancestor(h: &header::Header, height: u32) -> Result<[u8; 32], Error> {
+    if params::pon_active(height) {
+        return Err(Error::Corrupt);
+    }
+    if h.version < header::MIN_BLOCK_VERSION || h.is_pon() {
+        return Err(Error::Corrupt);
+    }
+    if h.nonce().is_none() || h.hash_end != h.end {
+        return Err(Error::Corrupt);
+    }
+    let Some(sol_len) = h.extra_len() else {
+        return Err(Error::Corrupt);
+    };
+    if equihash::select_params(height, sol_len).is_none() {
+        return Err(Error::Corrupt);
+    }
+    if chainwork::check_pow(height, h.bits, &h.id).is_err() {
+        return Err(Error::Corrupt);
+    }
+    chainwork::block_work(height, h.bits).map_err(|_| Error::Corrupt)
+}
+
+fn published_prev_and_time_ok(
+    floor: Vertex,
+    prev_height: u32,
+    h: &header::Header,
+    block: &archive::PublishedBlock,
+) -> bool {
+    let receipt = block.receipt();
+    let median = block.median_time();
+    let pools = block.pools();
+    if !manifest::sequence_ok(receipt.sequence)
+        || !manifest::parent_ok(receipt.sequence, receipt.parent, receipt.height)
+        || !manifest::receipt_extent_ok(receipt.start, receipt.split, receipt.end)
+    {
+        return false;
+    }
+    if receipt.work == [0u8; 32] {
+        return false;
+    }
+    if pools.sprout < 0 || pools.sapling < 0 {
+        return false;
+    }
+    if prev_height == 0 {
+        if h.prev != [0u8; 32]
+            || h.time != params::GENESIS_TIME
+            || median != params::GENESIS_TIME
+            || receipt.sequence != 1
+            || receipt.parent != 0
+            || receipt.start != 0
+            || receipt.previous != [0u8; 32]
+            || pools.sprout != 0
+            || pools.sapling != 0
+        {
+            return false;
+        }
+    } else if h.time <= params::GENESIS_TIME
+        || median <= params::GENESIS_TIME
+        || receipt.parent == 0
+        || receipt.parent >= receipt.sequence
+        || receipt.start == 0
+    {
+        return false;
+    }
+    if median > h.time {
+        return false;
+    }
+    let time_floor = if params::pon_active(floor.header.height) { h.time } else { median };
+    floor.header.time > time_floor
+}
+
+fn compute_older_committed_work(
+    floor: Vertex,
+    prev_height: u32,
+    prev_step: [u8; 32],
+    expected_work: Option<[u8; 32]>,
+) -> Result<[u8; 32], Error> {
+    if !bits_within_limit(floor.header.height, floor.header.bits) {
+        return Err(Error::Corrupt);
+    }
+    let floor_step = chainwork::block_work(floor.header.height, floor.header.bits)
+        .map_err(|_| Error::Corrupt)?;
+    let prev_work = sub_work(&floor.work, &floor_step)?;
+    if work_is_zero(&prev_work) || !chainwork::cmp_lt(&prev_work, &floor.work) {
+        return Err(Error::Corrupt);
+    }
+    if let Some(bound_work) = expected_work {
+        if bound_work != prev_work {
+            return Err(Error::Corrupt);
+        }
+    }
+    if prev_height == 0 {
+        if prev_work != prev_step {
+            return Err(Error::Corrupt);
+        }
+    } else if !chainwork::cmp_lt(&prev_step, &prev_work) {
+        return Err(Error::Corrupt);
+    }
+    Ok(prev_work)
+}
+
+/// Reconstruct exact cumulative chainwork for a contiguous committed history window
+/// starting at `anchor` (newest first).
+fn build_committed(
+    anchor: Vertex,
+    history: &[Ancestor],
+    out: &mut Vec<Vertex>,
+) -> Result<(), Error> {
+    if !committed_history_valid(history.len()) {
+        return Err(Error::Corrupt);
+    }
+    let first = *history.first().ok_or(Error::Corrupt)?;
+    if !ancestor_eq(first, anchor.header) || work_is_zero(&anchor.work) {
+        return Err(Error::Corrupt);
+    }
+    if !bits_within_limit(anchor.header.height, anchor.header.bits) {
+        return Err(Error::Corrupt);
+    }
+    let anchor_step = chainwork::block_work(anchor.header.height, anchor.header.bits)
+        .map_err(|_| Error::Corrupt)?;
+    if anchor.header.height == 0 {
+        if anchor.header.prev != [0u8; 32] || history.len() != 1 || anchor.work != anchor_step {
+            return Err(Error::Corrupt);
+        }
+    } else if !chainwork::cmp_lt(&anchor_step, &anchor.work) {
+        return Err(Error::Corrupt);
+    }
+    out.clear();
+    out.try_reserve(history.len()).map_err(|_| Error::Temporary)?;
+    out.try_push(anchor).map_err(|_| Error::Temporary)?;
+    let mut cur_header = anchor.header;
+    let mut cur_work = anchor.work;
+    let mut skip_first = true;
+    for &older in history {
+        if skip_first {
+            skip_first = false;
+            continue;
+        }
+        if older.height.checked_add(1) != Some(cur_header.height) || cur_header.prev != older.id {
+            return Err(Error::Corrupt);
+        }
+        if !bits_within_limit(older.height, older.bits) {
+            return Err(Error::Corrupt);
+        }
+        if older.height == 0 && older.prev != [0u8; 32] {
+            return Err(Error::Corrupt);
+        }
+        let step = chainwork::block_work(cur_header.height, cur_header.bits)
+            .map_err(|_| Error::Corrupt)?;
+        let older_work = sub_work(&cur_work, &step)?;
+        if work_is_zero(&older_work) {
+            return Err(Error::Corrupt);
+        }
+        let older_step = chainwork::block_work(older.height, older.bits)
+            .map_err(|_| Error::Corrupt)?;
+        if older.height == 0 {
+            if older_work != older_step {
+                return Err(Error::Corrupt);
+            }
+        } else if !chainwork::cmp_lt(&older_step, &older_work) {
+            return Err(Error::Corrupt);
+        }
+        out.try_push(Vertex { header: older, work: older_work }).map_err(|_| Error::Temporary)?;
+        cur_header = older;
+        cur_work = older_work;
+    }
+    Ok(())
+}
+
+fn build_committed_heights(committed: &[Vertex]) -> Result<BTreeMap<[u8; 32], u32>, Error> {
+    let mut index: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+    for v in committed {
+        if index.contains_key(&v.header.id) {
+            return Err(Error::Corrupt);
+        }
+        if index.try_put(v.header.id, v.header.height).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(index)
+}
+
+fn lookup_in_committed(
+    anchor_height: u32,
+    committed: &[Vertex],
+    heights: &BTreeMap<[u8; 32], u32>,
+    id: &[u8; 32],
+) -> Option<Vertex> {
+    let &height = heights.get(id)?;
+    let offset = anchor_height.checked_sub(height)? as usize;
+    let v = *committed.get(offset)?;
+    if v.header.id == *id {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn committed_index_of(
+    anchor_height: u32,
+    committed: &[Vertex],
+    committed_heights: &BTreeMap<[u8; 32], u32>,
+    id: &[u8; 32],
+) -> Option<usize> {
+    if committed_heights.len() == committed.len() {
+        let &height = committed_heights.get(id)?;
+        let offset = anchor_height.checked_sub(height)? as usize;
+        let v = committed.get(offset)?;
+        if v.header.id == *id {
+            return Some(offset);
+        }
+        return None;
+    }
+    let mut idx = 0usize;
+    for v in committed {
+        if v.header.id == *id { return Some(idx); }
+        let Some(next) = idx.checked_add(1) else { return None; };
+        idx = next;
+    }
+    None
+}
+
+/// Collect up to `WINDOW` (61) contiguous branch ancestors ending at `parent`,
+/// ordered newest first. Walks uncommitted candidates first, then copies the
+/// contiguous committed tail down to `committed_floor()` or genesis.
+fn collect_window(
+    anchor_height: u32,
+    committed: &[Vertex],
+    committed_heights: &BTreeMap<[u8; 32], u32>,
+    nodes: &BTreeMap<[u8; 32], Candidate>,
+    capacity: usize,
+    parent: Vertex,
+    out: &mut Vec<Ancestor>,
+) -> Result<(), Error> {
+    if !walk_steps_within_bound(0, nodes.len(), committed.len(), capacity) {
+        return Err(Error::Corrupt);
+    }
+    out.clear();
+    let target_len = history_window_target(parent.header.height);
+    out.try_reserve_exact(target_len).map_err(|_| Error::Temporary)?;
+    let mut h = parent.header;
+    for _ in 0..WINDOW {
+        if let Some(idx) = committed_index_of(anchor_height, committed, committed_heights, &h.id) {
+            let tail = committed.get(idx..).ok_or(Error::Corrupt)?;
+            let first = *tail.first().ok_or(Error::Corrupt)?;
+            if !ancestor_eq(first.header, h) {
+                return Err(Error::Corrupt);
+            }
+            if !out.is_empty() && !params::parent_within_window(anchor_height, first.header.height) {
+                return Err(Error::Corrupt);
+            }
+            let mut expected_id = h.id;
+            let mut expected_height = h.height;
+            for v in tail {
+                if out.len() == WINDOW { break; }
+                if v.header.id != expected_id || v.header.height != expected_height {
+                    return Err(Error::Corrupt);
+                }
+                if v.header.height == 0 && v.header.prev != [0u8; 32] {
+                    return Err(Error::Corrupt);
+                }
+                out.try_push(v.header).map_err(|_| Error::Temporary)?;
+                if v.header.height == 0 {
+                    break;
+                }
+                expected_id = v.header.prev;
+                let Some(prev_h) = v.header.height.checked_sub(1) else {
+                    return Err(Error::Corrupt);
+                };
+                expected_height = prev_h;
+            }
+            break;
+        }
+        if h.height == 0 && h.prev != [0u8; 32] {
+            return Err(Error::Corrupt);
+        }
+        out.try_push(h).map_err(|_| Error::Temporary)?;
+        if h.height == 0 || out.len() == WINDOW { break; }
+        let older = match nodes.get(&h.prev) {
+            Some(entry) => entry.vertex,
+            None => {
+                let idx = committed_index_of(anchor_height, committed, committed_heights, &h.prev)
+                    .ok_or(Error::Incomplete)?;
+                *committed.get(idx).ok_or(Error::Corrupt)?
+            }
+        };
+        if older.header.height.checked_add(1) != Some(h.height) {
+            return Err(Error::Corrupt);
+        }
+        h = older.header;
+    }
+    if !committed_history_valid(out.len()) {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+fn batch_contains(batch: &[Vertex], key: HeightKey) -> bool {
+    let Some(top) = batch.first() else {
+        return false;
+    };
+    let Some(offset) = top.header.height.checked_sub(key.height) else {
+        return false;
+    };
+    match batch.get(offset as usize) {
+        Some(v) => v.header.id == key.id,
+        None => false,
+    }
+}
+
+/// Build swept candidate maps in ascending height order without mutating `Graph`,
+/// retaining every valid descendant and side branch whose ancestry reaches
+/// `new_committed` within `params::max_reorg_depth(new_anchor.header.height)`.
+fn build_swept_candidates(
+    nodes: &BTreeMap<[u8; 32], Candidate>,
+    by_height: &BTreeSet<HeightKey>,
+    new_anchor: Vertex,
+    new_committed: &[Vertex],
+    new_committed_heights: &BTreeMap<[u8; 32], u32>,
+    old_best: Vertex,
+) -> Result<
+    (BTreeMap<[u8; 32], Candidate>, BTreeSet<HeightKey>, BTreeSet<LeafKey>, Vertex),
+    Error,
+> {
+    for c in new_committed {
+        if let Some(existing) = nodes.get(&c.header.id) {
+            if !vertex_eq(existing.vertex, *c) {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+
+    let mut kept: BTreeMap<[u8; 32], Candidate> = BTreeMap::new();
+    let mut kept_heights: BTreeSet<HeightKey> = BTreeSet::new();
+    let mut kept_leaves: BTreeSet<LeafKey> = BTreeSet::new();
+
+    for key in by_height.iter() {
+        let Some(cand) = nodes.get(&key.id) else {
+            return Err(Error::Corrupt);
+        };
+        if new_committed_heights.contains_key(&key.id) {
+            continue;
+        }
+        let v = cand.vertex;
+        let parent_in_committed = lookup_in_committed(
+            new_anchor.header.height,
+            new_committed,
+            new_committed_heights,
+            &v.header.prev,
+        );
+        let keep = match parent_in_committed {
+            Some(root) => {
+                root.header.height.checked_add(1) == Some(v.header.height)
+                    && params::parent_within_window(new_anchor.header.height, root.header.height)
+                    && chainwork::cmp_lt(&root.work, &v.work)
+            }
+            None => match kept.get(&v.header.prev) {
+                Some(parent) => {
+                    parent.vertex.header.height.checked_add(1) == Some(v.header.height)
+                        && chainwork::cmp_lt(&parent.vertex.work, &v.work)
+                }
+                None => false,
+            },
+        };
+        if !keep {
+            continue;
+        }
+        let hkey = height_key(v);
+        let lkey = leaf_key(v);
+        if kept_heights.try_put(hkey).is_err()
+            || kept_leaves.try_put(lkey).is_err()
+            || kept.try_put(v.header.id, Candidate { vertex: v, children: 0 }).is_err()
+        {
+            return Err(Error::Temporary);
+        }
+        if parent_in_committed.is_none() {
+            if let Some(parent_mut) = kept.get_mut(&v.header.prev) {
+                if parent_mut.children == 0 {
+                    let _ = kept_leaves.remove(&leaf_key(parent_mut.vertex));
+                }
+                parent_mut.children = parent_mut.children.saturating_add(1);
+            }
+        }
+    }
+
+    let mut new_best = new_anchor;
+    let keep_incumbent = match kept.get(&old_best.header.id) {
+        Some(entry) => {
+            vertex_eq(entry.vertex, old_best)
+                && chainwork::cmp_lt(&new_anchor.work, &old_best.work)
+        }
+        None => false,
+    };
+    if keep_incumbent {
+        new_best = old_best;
+    }
+    if let Some(top_key) = kept_leaves.last() {
+        if let Some(top) = kept.get(&top_key.id) {
+            if chainwork::cmp_lt(&new_best.work, &top.vertex.work) {
+                new_best = top.vertex;
+            }
+        }
+    }
+
+    Ok((kept, kept_heights, kept_leaves, new_best))
+}
+
+impl Graph {
+    pub fn new(connected: &Transition<'_>, capacity: usize) -> Result<Graph, Error> {
+        let anchor = Vertex { header: connected.ancestor(), work: connected.work() };
+        Graph::start(anchor, &[anchor.header], capacity)
+    }
+
+    pub fn from_chain(chain: &Chain, capacity: usize) -> Result<Graph, Error> {
+        let anchor = Vertex { header: chain.tip(), work: chain.work() };
+        Graph::start(anchor, chain.history(), capacity)
+    }
+
+    /// Initialize from an independently validated `archive::Archive` (RAM or
+    /// disk-backed) via `archive.active()?`. Never accepts arbitrary histories,
+    /// hashes, work, or bare receipts, and grants no publication authority.
+    pub fn from_archive(archive: &archive::Archive, capacity: usize) -> Result<Graph, Error> {
+        let active = archive.active()?;
+        let anchor = Vertex { header: active.tip(), work: active.work() };
+        Graph::start(anchor, active.history(), capacity)
+    }
+
+    fn start(anchor: Vertex, history: &[Ancestor], capacity: usize) -> Result<Graph, Error> {
+        if !fits(0, capacity) { return Err(Error::Limit); }
+        if !committed_history_valid(history.len()) { return Err(Error::Corrupt); }
+        let initial_cap = required_committed_history(anchor.header.height)
+            .min(NORMAL_COMMITTED_HISTORY);
+        let mut committed = Vec::new();
+        let mut committed_scratch = Vec::new();
+        let mut scratch = Vec::new();
+        committed.try_reserve_exact(initial_cap).map_err(|_| Error::Temporary)?;
+        committed_scratch.try_reserve_exact(initial_cap).map_err(|_| Error::Temporary)?;
+        scratch.try_reserve_exact(WINDOW).map_err(|_| Error::Temporary)?;
+        build_committed(anchor, history, &mut committed)?;
+        let committed_heights = build_committed_heights(committed.as_slice())?;
+        let mut pow = Vec::new();
+        pow.try_reserve_exact(POW_SLOTS).map_err(|_| Error::Temporary)?;
+        for _ in 0..POW_SLOTS { pow.try_push(None).map_err(|_| Error::Temporary)?; }
+        Ok(Graph {
+            pow,
+            anchor,
+            best: anchor,
+            nodes: BTreeMap::new(),
+            by_height: BTreeSet::new(),
+            leaves: BTreeSet::new(),
+            committed,
+            committed_heights,
+            committed_scratch,
+            abandoned: BTreeMap::new(),
+            capacity,
+            scratch,
+        })
+    }
+
+    pub fn connected(&self) -> Vertex { self.anchor }
+    pub fn best(&self) -> Vertex { self.best }
+    pub fn candidates(&self) -> usize { self.nodes.len() }
+
+    /// Number of retained committed ancestors (`1..=MAX_COMMITTED`), starting at `connected()`.
+    pub fn committed_len(&self) -> usize { self.committed.len() }
+
+    /// Oldest retained committed ancestor (retarget context floor). May lie below
+    /// `fork_floor_height()` solely to supply prior retarget history for legal forks.
+    pub fn committed_floor(&self) -> Vertex {
+        match self.committed.last() {
+            Some(v) => *v,
+            None => self.anchor,
+        }
+    }
+
+    /// Maximum legal reorganization depth at the current `connected()` anchor.
+    pub fn max_reorg_depth(&self) -> u32 {
+        params::max_reorg_depth(self.anchor.header.height)
+    }
+
+    /// Deepest committed parent height eligible to anchor a competing fork at the
+    /// current `connected()` tip. Strictly separate from `committed_floor()`.
+    pub fn fork_floor_height(&self) -> u32 {
+        min_fork_parent_height(self.anchor.header.height)
+    }
+
+    /// Total contiguous committed headers required for the current `connected()` anchor
+    /// to support branch selection up to `max_reorg_depth()` with full retarget context.
+    pub fn required_committed_len(&self) -> usize {
+        required_committed_history(self.anchor.header.height)
+    }
+
+    /// Count of older committed headers an archive-backed caller still needs to load
+    /// via `extend_committed_history` or `extend_published_history` for the current `connected()` anchor.
+    pub fn missing_committed_history(&self) -> usize {
+        required_committed_history(self.anchor.header.height).saturating_sub(self.committed.len())
+    }
+
+    /// Next older committed height an archive-backed caller should load via
+    /// `extend_committed_history` or `extend_published_history`, or `None` once full
+    /// required history is retained.
+    pub fn next_committed_history_height(&self) -> Option<u32> {
+        if self.missing_committed_history() == 0 {
+            return None;
+        }
+        self.committed_floor().header.height.checked_sub(1)
+    }
+
+    /// Number of currently stored temporary branch-abandonment cooldown entries (`0..=MAX_ABANDONED_ROOTS`).
+    pub fn abandoned_roots(&self) -> usize { self.abandoned.len() }
+
+    fn committed_index(&self, id: &[u8; 32]) -> Option<usize> {
+        committed_index_of(
+            self.anchor.header.height,
+            self.committed.as_slice(),
+            &self.committed_heights,
+            id,
+        )
+    }
+
+    fn lookup_committed(&self, id: &[u8; 32]) -> Option<Vertex> {
+        let idx = self.committed_index(id)?;
+        self.committed.get(idx).copied()
+    }
+
+    /// Look up a verified vertex in either the uncommitted candidate tree or
+    /// the retained committed ancestor window.
+    pub fn lookup(&self, id: &[u8; 32]) -> Option<Vertex> {
+        if *id == self.anchor.header.id { return Some(self.anchor); }
+        if let Some(entry) = self.nodes.get(id) { return Some(entry.vertex); }
+        self.lookup_committed(id)
+    }
+
+    /// Return true iff `id` is present in the retained committed ancestor window.
+    pub fn is_committed(&self, id: &[u8; 32]) -> bool {
+        self.committed_index(id).is_some()
+    }
+
+    /// Return true iff `id` currently has an active (unexpired) temporary abandonment cooldown at `now`.
+    pub fn is_abandoned(&self, id: &[u8; 32], now: u64) -> bool {
+        match self.abandoned.get(id) {
+            Some(expires_at) => cooldown_active(now, *expires_at),
+            None => false,
+        }
+    }
+
+    fn committed_extension_slot(&self) -> Result<Option<(Vertex, u32)>, Error> {
+        if !committed_retained_valid(self.committed.len()) {
+            return Err(Error::Corrupt);
+        }
+        let floor = *self.committed.last().ok_or(Error::Corrupt)?;
+        let Some(span) = self.anchor.header.height.checked_sub(floor.header.height) else {
+            return Err(Error::Corrupt);
+        };
+        if (span as usize).checked_add(1) != Some(self.committed.len()) {
+            return Err(Error::Corrupt);
+        }
+        let Some(prev_height) = floor.header.height.checked_sub(1) else {
+            return Err(Error::Stale);
+        };
+        let target = required_committed_history(self.anchor.header.height);
+        if self.committed.len() > target {
+            return Err(Error::Corrupt);
+        }
+        if self.committed.len() == target {
+            return Ok(None);
+        }
+        Ok(Some((floor, prev_height)))
+    }
+
+    fn ensure_ancestor_absent(&self, id: &[u8; 32]) -> Result<(), Error> {
+        if self.nodes.contains_key(id)
+            || self.committed_heights.contains_key(id)
+            || self.committed_index(id).is_some()
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn push_committed_ancestor(&mut self, vertex: Vertex) -> Result<bool, Error> {
+        if self.committed_heights.try_put(vertex.header.id, vertex.header.height).is_err() {
+            return Err(Error::Temporary);
+        }
+        if self.committed.try_push(vertex).is_err() {
+            let _ = self.committed_heights.remove(&vertex.header.id);
+            return Err(Error::Temporary);
+        }
+        let _ = self.abandoned.remove(&vertex.header.id);
+        Ok(true)
+    }
+
+    /// Cryptographically extend the retained committed history one block further
+    /// into the past (up to `required_committed_len()`), linking directly to
+    /// `committed_floor().header.prev`.
+    ///
+    /// Safety: requires the complete serialized wire header whose SHA-256d hash matches
+    /// `committed_floor().header.prev`, verifies PoW/Equihash for PoW ancestors and
+    /// full wire/target/work binding for committed PoN ancestors, never trusts untrusted
+    /// hints, and never alters `connected()`, `best()`, or candidates.
+    pub fn extend_committed_history(&mut self, raw_header: &[u8]) -> Result<bool, Error> {
+        let Some((floor, prev_height)) = self.committed_extension_slot()? else {
+            return Ok(false);
+        };
+        let h = header::decode_exact(raw_header)?;
+        if h.id != floor.header.prev { return Err(Error::Stale); }
+        self.ensure_ancestor_absent(&h.id)?;
+        if prev_height == 0 && h.prev != [0u8; 32] { return Err(Error::Invalid); }
+        let prev_step = if params::pon_active(prev_height) {
+            check_pon_ancestor(&h, prev_height)?
+        } else {
+            let (checked, step) = block::inspect_pow_header(raw_header, prev_height)?;
+            if checked.id != h.id
+                || checked.prev != h.prev
+                || checked.time != h.time
+                || checked.bits != h.bits
+            {
+                return Err(Error::Corrupt);
+            }
+            step
+        };
+        let prev_work = compute_older_committed_work(floor, prev_height, prev_step, None)?;
+        let vertex = Vertex {
+            header: Ancestor { height: prev_height, id: h.id, prev: h.prev, time: h.time, bits: h.bits },
+            work: prev_work,
+        };
+        self.push_committed_ancestor(vertex)
+    }
+
+    /// Extend retained committed history one block further into the past (up to
+    /// `required_committed_len()`) from an unforgeable `archive::PublishedBlock`
+    /// produced after genesis replay and segment authentication.
+    ///
+    /// Used solely to recover missing committed ancestors of an existing connected
+    /// tip for scheduling. Verifies exact expected height, committed-floor hash link,
+    /// recomputed serialized header ID, receipt tip/work/prev/extent bindings, checked
+    /// work subtraction, era/target/solution/signature limits and time cross-checks
+    /// before mutation without repeating Equihash. Never alters `connected()`, `best()`,
+    /// or candidates and grants no publication or connection authority.
+    pub fn extend_published_history(
+        &mut self,
+        block: &archive::PublishedBlock,
+    ) -> Result<bool, Error> {
+        let Some((floor, prev_height)) = self.committed_extension_slot()? else {
+            return Ok(false);
+        };
+        let receipt = block.receipt();
+        let raw = block.raw()?;
+        let expected_payload_len = receipt.block_payload_len()?;
+        if !params::block_length_allowed(raw.len()) || raw.len() != expected_payload_len {
+            return Err(Error::Corrupt);
+        }
+        let mut header_end = 0usize;
+        let h = header::decode(raw, &mut header_end).map_err(|_| Error::Corrupt)?;
+        if h.start != 0 || h.end != header_end || header_end >= raw.len() {
+            return Err(Error::Corrupt);
+        }
+        let header_bound = h.id == receipt.tip;
+        if !header_bound {
+            return Err(Error::Corrupt);
+        }
+        let links_floor = receipt.tip == floor.header.prev && h.id == floor.header.prev;
+        if receipt.height != prev_height || !links_floor {
+            return Err(Error::Stale);
+        }
+        self.ensure_ancestor_absent(&h.id)?;
+        let prev_step = if params::pon_active(prev_height) {
+            check_pon_ancestor(&h, prev_height).map_err(|_| Error::Corrupt)?
+        } else {
+            check_published_pow_ancestor(&h, prev_height)?
+        };
+        let prev_work = compute_older_committed_work(
+            floor,
+            prev_height,
+            prev_step,
+            Some(receipt.work),
+        )?;
+        let work_bound = receipt.work == prev_work;
+        let era_and_time_ok = h.is_pon() == params::pon_active(prev_height)
+            && published_prev_and_time_ok(floor, prev_height, &h, block);
+        if !published_ancestor_allowed(
+            prev_height,
+            receipt.height,
+            header_bound,
+            links_floor,
+            work_bound,
+            era_and_time_ok,
+            raw.len(),
+            expected_payload_len,
+        ) {
+            return Err(Error::Corrupt);
+        }
+        let vertex = Vertex {
+            header: Ancestor { height: prev_height, id: h.id, prev: h.prev, time: h.time, bits: h.bits },
+            work: prev_work,
+        };
+        self.push_committed_ancestor(vertex)
+    }
+
+    /// Get the correct difficulty and timestamp context for this branch.
+    fn window(&mut self, parent: Vertex) -> Result<(), Error> {
+        collect_window(
+            self.anchor.header.height,
+            self.committed.as_slice(),
+            &self.committed_heights,
+            &self.nodes,
+            self.capacity,
+            parent,
+            &mut self.scratch,
+        )
+    }
+
+    /// The raw header must include its actual solution. Committed overlapping PoW
+    /// and PoN full headers return `Ok(false)` only when already committed with
+    /// matching id, prev, committed header fields, era, and (for PoN) non-empty
+    /// canonical signature and target bounds. Duplicate verified PoW headers return
+    /// `Ok(false)` without re-running Equihash. New uncommitted PoN headers are
+    /// never admitted into this Graph (`Err(Error::Unsupported)`) and never gain
+    /// chainwork. Competing forks rooted in retained committed history undergo full
+    /// contextual PoW and reorg-window verification. Returns `Err(Error::Temporary)`
+    /// while a matching root has an unexpired abandonment cooldown; never turns
+    /// temporary suppression into `Err(Error::Invalid)`.
+    pub fn admit_pow(&mut self, raw: &[u8], adjusted_time: u64) -> Result<bool, Error> {
+        self.admit_pow_inner(raw, adjusted_time, None)
+    }
+
+    /// Same strict PoW admission as `admit_pow`, automatically expiring temporary
+    /// branch-abandonment cooldowns at caller-supplied monotonic clock `now` before
+    /// checking suppression.
+    pub fn admit_pow_at(
+        &mut self,
+        raw: &[u8],
+        adjusted_time: u64,
+        now: u64,
+    ) -> Result<bool, Error> {
+        self.admit_pow_inner(raw, adjusted_time, Some(now))
+    }
+
+    /// The writer checks the complete header, height and context again.
+    /// A collision, eviction or branch change simply yields a cache miss.
+    pub fn checked_pow(&self, height: u32, id: &[u8; 32]) -> Option<&block::CheckedPow> {
+        let Some(Some(item)) = self.pow.get(pow_slot(height)) else { return None; };
+        if item.height() != height || item.id() != *id { return None; }
+        if !self.nodes.contains_key(id) { return None; }
+        Some(item)
+    }
+
+    fn admit_pow_inner(
+        &mut self,
+        raw: &[u8],
+        adjusted_time: u64,
+        now: Option<u64>,
+    ) -> Result<bool, Error> {
+        if let Some(ticks) = now {
+            let _ = self.expire_abandoned(ticks);
+        }
+        let candidate = block::HeaderCandidate::decode(raw)?;
+        self.admit_candidate(&candidate, adjusted_time)
+    }
+
+    /// Same ordered admission for a header decoded by the block module.
+    /// A cached solution cannot supply history or select its own height.
+    pub fn admit_candidate(
+        &mut self, candidate: &block::HeaderCandidate<'_>, adjusted_time: u64,
+    ) -> Result<bool, Error> {
+        let h = candidate.header();
+        // Committed overlaps (including batches starting at `anchor` or `committed_floor`)
+        // return Ok(false) before parent lookup, reorg-depth checks, and Equihash only
+        // when version, era, committed header fields, and (for PoN) full header signature
+        // presence and target bounds match. New PoN headers never enter this Graph.
+        if let Some(existing) = self.lookup_committed(&h.id) {
+            let pon_era = params::pon_active(existing.header.height);
+            let header_is_pon = h.is_pon();
+            if h.version < header::MIN_BLOCK_VERSION || header_is_pon != pon_era {
+                return Err(Error::Invalid);
+            }
+            let fields_match = existing.header.id == h.id
+                && existing.header.prev == h.prev
+                && existing.header.time == h.time
+                && existing.header.bits == h.bits;
+            if !fields_match {
+                return Err(Error::Corrupt);
+            }
+            if existing.header.height == 0 && h.prev != [0u8; 32] {
+                return Err(Error::Corrupt);
+            }
+            if pon_era {
+                let Some(sig_len) = h.extra_len() else {
+                    return Err(Error::Corrupt);
+                };
+                let bits_ok = bits_within_limit(existing.header.height, h.bits);
+                if !committed_pon_overlap_allowed(
+                    true,
+                    pon_era,
+                    header_is_pon,
+                    fields_match,
+                    sig_len,
+                    bits_ok,
+                ) {
+                    return Err(Error::Invalid);
+                }
+            }
+            return Ok(false);
+        }
+        let parent = self.lookup(&h.prev).ok_or(Error::Incomplete)?;
+        let height = parent.header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        if h.version < header::MIN_BLOCK_VERSION || h.is_pon() != params::pon_active(height) {
+            return Err(Error::Invalid);
+        }
+        if params::pon_active(height) {
+            return Err(Error::Unsupported);
+        }
+        // Duplicate verified PoW candidates return Ok(false) without re-running Equihash.
+        if let Some(existing) = self.nodes.get(&h.id) {
+            if existing.vertex.header.height != height
+                || existing.vertex.header.prev != h.prev
+                || existing.vertex.header.time != h.time
+                || existing.vertex.header.bits != h.bits
+            {
+                return Err(Error::Corrupt);
+            }
+            return Ok(false);
+        }
+        if !params::parent_within_window(self.anchor.header.height, parent.header.height) {
+            return Err(Error::Stale);
+        }
+        if self.abandoned.contains_key(&h.id) {
+            return Err(Error::Temporary);
+        }
+        self.window(parent)?;
+        let (checked, work, proof) = candidate.inspect_child(
+            self.anchor.header.height, adjusted_time, &self.scratch,
+        )?;
+        if checked.id != h.id
+            || checked.prev != h.prev
+            || checked.time != h.time
+            || checked.bits != h.bits
+        {
+            return Err(Error::Corrupt);
+        }
+        let total_work = chainwork::add_work(&parent.work, &work)?;
+        if !chainwork::cmp_lt(&parent.work, &total_work) {
+            return Err(Error::Corrupt);
+        }
+        let candidate = Vertex {
+            header: Ancestor { height, id: h.id, prev: h.prev, time: h.time, bits: h.bits },
+            work: total_work,
+        };
+        self.insert_checked(candidate, parent)?;
+        if let Some(slot) = self.pow.get_mut(pow_slot(height)) { *slot = Some(proof); }
+        Ok(true)
+    }
+
+    fn select_eviction_victim(&self, candidate: Vertex, parent_id: &[u8; 32]) -> Option<Vertex> {
+        if self.nodes.len() != self.capacity {
+            return None;
+        }
+        // Any leaf other than `parent_id` has children == 0 and therefore cannot be
+        // an ancestor of `candidate`. Scanning at most 2 ascending leaves finds the
+        // global minimum-work evictable leaf.
+        let mut skipped = 0usize;
+        for key in self.leaves.iter() {
+            let is_parent = key.id == *parent_id;
+            if is_parent {
+                skipped = skipped.saturating_add(1);
+                if skipped >= 2 { break; }
+                continue;
+            }
+            let entry = self.nodes.get(&key.id)?;
+            let less_work = chainwork::cmp_lt(&entry.vertex.work, &candidate.work);
+            if can_evict_leaf(self.nodes.len(), self.capacity, is_parent, less_work) {
+                return Some(entry.vertex);
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Insert a fully verified candidate, evicting the lowest-work non-parent leaf
+    /// if full and strictly beaten by `candidate.work`. Rollback-safe on allocation failure.
+    fn insert_checked(&mut self, candidate: Vertex, parent: Vertex) -> Result<(), Error> {
+        if !capacity_valid(self.capacity) { return Err(Error::Corrupt); }
+        let victim = if fits(self.nodes.len(), self.capacity) {
+            None
+        } else {
+            match self.select_eviction_victim(candidate, &parent.header.id) {
+                Some(v) => Some(v),
+                None => return Err(Error::Limit),
+            }
+        };
+
+        let cand_id = candidate.header.id;
+        let cand_hkey = height_key(candidate);
+        let cand_lkey = leaf_key(candidate);
+        let parent_in_nodes = self.nodes.get(&parent.header.id).copied();
+
+        let mut victim_parent_new_leaf: Option<LeafKey> = None;
+        if let Some(v) = victim {
+            if v.header.prev != parent.header.id {
+                if let Some(vp) = self.nodes.get(&v.header.prev) {
+                    if vp.children == 1 {
+                        victim_parent_new_leaf = Some(leaf_key(vp.vertex));
+                    }
+                }
+            }
+        }
+
+        // Perform every fallible allocation before mutating existing entries.
+        if self.by_height.try_put(cand_hkey).is_err() {
+            return Err(Error::Temporary);
+        }
+        if self.leaves.try_put(cand_lkey).is_err() {
+            let _ = self.by_height.remove(&cand_hkey);
+            return Err(Error::Temporary);
+        }
+        if let Some(vp_lkey) = victim_parent_new_leaf {
+            if self.leaves.try_put(vp_lkey).is_err() {
+                let _ = self.leaves.remove(&cand_lkey);
+                let _ = self.by_height.remove(&cand_hkey);
+                return Err(Error::Temporary);
+            }
+        }
+        let entry = Candidate { vertex: candidate, children: 0 };
+        if self.nodes.try_put(cand_id, entry).is_err() {
+            if let Some(vp_lkey) = victim_parent_new_leaf {
+                let _ = self.leaves.remove(&vp_lkey);
+            }
+            let _ = self.leaves.remove(&cand_lkey);
+            let _ = self.by_height.remove(&cand_hkey);
+            return Err(Error::Temporary);
+        }
+
+        let same_parent = match victim {
+            Some(v) => v.header.prev == parent.header.id,
+            None => false,
+        };
+        if let Some(v) = victim {
+            let _ = self.nodes.remove(&v.header.id);
+            let _ = self.by_height.remove(&height_key(v));
+            let _ = self.leaves.remove(&leaf_key(v));
+            if !same_parent {
+                if let Some(vp) = self.nodes.get_mut(&v.header.prev) {
+                    vp.children = vp.children.saturating_sub(1);
+                }
+            }
+        }
+        if !same_parent {
+            if let Some(p_old) = parent_in_nodes {
+                if p_old.children == 0 {
+                    let _ = self.leaves.remove(&leaf_key(p_old.vertex));
+                }
+                if let Some(p_mut) = self.nodes.get_mut(&parent.header.id) {
+                    p_mut.children = p_mut.children.saturating_add(1);
+                }
+            }
+        }
+        // Stable on equal work. This tie-break has no publication authority.
+        // If `victim` was `self.best`, `victim.work < candidate.work` guarantees update.
+        if chainwork::cmp_lt(&self.best.work, &candidate.work) {
+            self.best = candidate;
+        }
+        Ok(())
+    }
+
+    fn clear_candidates(&mut self) {
+        self.nodes.clear();
+        self.by_height.clear();
+        self.leaves.clear();
+    }
+
+    fn recompute_best(&mut self) {
+        let mut chosen = self.anchor;
+        if let Some(top_key) = self.leaves.last() {
+            if let Some(entry) = self.nodes.get(&top_key.id) {
+                if chainwork::cmp_lt(&chosen.work, &entry.vertex.work) {
+                    chosen = entry.vertex;
+                }
+            }
+        }
+        self.best = chosen;
+    }
+
+    /// Called only with the independently connected state, including when a
+    /// compact hint delivered a full block before its corresponding header or
+    /// after an `Archive::activate` branch switch.
+    pub fn advance(&mut self, chain: &Chain) {
+        let tip = Vertex { header: chain.tip(), work: chain.work() };
+        self.rebase(tip, chain.history());
+    }
+
+    /// Atomically advance the connected anchor along one or several committed
+    /// headers after single-block or group activation (`Archive::activate`),
+    /// preserving eligible future headers, in-window side branches, and full
+    /// retained committed history past `connect::WINDOW`.
+    ///
+    /// Safety: accepts only an independently connected `connect::Chain` (never
+    /// raw headers or untrusted hints). Returns `Err(Error::Corrupt)` on an
+    /// inconsistent chain or conflicting candidate without mutating the graph,
+    /// and `Err(Error::Temporary)` on allocation failure without partial edits.
+    pub fn advance_batch(&mut self, chain: &Chain) -> Result<(), Error> {
+        let tip = Vertex { header: chain.tip(), work: chain.work() };
+        self.rebase_checked(tip, chain.history())
+    }
+
+    /// Atomically advance the connected anchor from an independently validated
+    /// `archive::Archive` (RAM or disk-backed) via `archive.active()?`, reusing
+    /// `rebase_checked` to preserve eligible future headers, in-window side
+    /// branches, and retained committed history.
+    ///
+    /// Safety: never accepts arbitrary histories, hashes, work, or bare receipts.
+    /// Leaves the graph untouched on an unhealthy archive, inconsistent chain,
+    /// conflicting candidate, or allocation failure.
+    pub fn advance_archive(&mut self, archive: &archive::Archive) -> Result<(), Error> {
+        let active = archive.active()?;
+        let tip = Vertex { header: active.tip(), work: active.work() };
+        self.rebase_checked(tip, active.history())
+    }
+
+    fn is_linear_step(&self, tip: Vertex, history: &[Ancestor]) -> bool {
+        if tip.header.prev != self.anchor.header.id
+            || self.anchor.header.height.checked_add(1) != Some(tip.header.height)
+            || !bits_within_limit(tip.header.height, tip.header.bits)
+        {
+            return false;
+        }
+        let Ok(step) = chainwork::block_work(tip.header.height, tip.header.bits) else {
+            return false;
+        };
+        if chainwork::add_work(&self.anchor.work, &step) != Ok(tip.work) {
+            return false;
+        }
+        if !committed_history_valid(history.len()) {
+            return false;
+        }
+        let Some(first) = history.first() else {
+            return false;
+        };
+        if !ancestor_eq(*first, tip.header) {
+            return false;
+        }
+        let mut old_idx = 0usize;
+        let mut skip_first = true;
+        for &h in history {
+            if skip_first {
+                skip_first = false;
+                continue;
+            }
+            let Some(prev_v) = self.committed.get(old_idx) else {
+                return false;
+            };
+            if !ancestor_eq(h, prev_v.header) {
+                return false;
+            }
+            let Some(next_idx) = old_idx.checked_add(1) else {
+                return false;
+            };
+            old_idx = next_idx;
+        }
+        true
+    }
+
+    /// Walk backward from candidate `tip` in `self.nodes` to its committed ancestor
+    /// `self.committed[base_idx]`, verifying height contiguity and exact cumulative
+    /// work along the entire committed batch. Returns `batch` ordered newest-first.
+    fn collect_candidate_batch(&self, tip: Vertex) -> Result<Option<(usize, Vec<Vertex>)>, Error> {
+        let Some(tip_cand) = self.nodes.get(&tip.header.id) else {
+            return Ok(None);
+        };
+        if !vertex_eq(tip_cand.vertex, tip) {
+            return Err(Error::Corrupt);
+        }
+        let mut batch = Vec::new();
+        let mut cursor = tip;
+        let limit = self.nodes.len();
+        for _ in 0..limit {
+            batch.try_push(cursor).map_err(|_| Error::Temporary)?;
+            if let Some(base_idx) = self.committed_index(&cursor.header.prev) {
+                let base = *self.committed.get(base_idx).ok_or(Error::Corrupt)?;
+                if base.header.height.checked_add(1) != Some(cursor.header.height)
+                    || !bits_within_limit(cursor.header.height, cursor.header.bits)
+                    || chainwork::accumulate_work(&base.work, cursor.header.height, cursor.header.bits)
+                        != Ok(cursor.work)
+                {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(Some((base_idx, batch)));
+            }
+            let parent = self.nodes.get(&cursor.header.prev).ok_or(Error::Corrupt)?.vertex;
+            if parent.header.height.checked_add(1) != Some(cursor.header.height)
+                || !bits_within_limit(cursor.header.height, cursor.header.bits)
+                || chainwork::accumulate_work(&parent.work, cursor.header.height, cursor.header.bits)
+                    != Ok(cursor.work)
+            {
+                return Err(Error::Corrupt);
+            }
+            cursor = parent;
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Verify `history` matches `batch` followed by `self.committed[base_idx..]`.
+    /// Returns `Ok(false)` only when `history` extends past a shallow committed floor.
+    fn history_matches_batch(
+        &self,
+        base_idx: usize,
+        batch: &[Vertex],
+        history: &[Ancestor],
+    ) -> Result<bool, Error> {
+        let tail_len = self.committed.len().saturating_sub(base_idx);
+        let avail = batch.len().saturating_add(tail_len);
+        if history.len() > avail {
+            return Ok(false);
+        }
+        let mut idx = 0usize;
+        for &h in history {
+            let expected = if idx < batch.len() {
+                batch.get(idx).ok_or(Error::Corrupt)?.header
+            } else {
+                let offset = idx.checked_sub(batch.len()).ok_or(Error::Corrupt)?;
+                let c_idx = base_idx.checked_add(offset).ok_or(Error::Corrupt)?;
+                self.committed.get(c_idx).ok_or(Error::Corrupt)?.header
+            };
+            if !ancestor_eq(h, expected) {
+                return Err(Error::Corrupt);
+            }
+            idx = idx.checked_add(1).ok_or(Error::Corrupt)?;
+        }
+        Ok(true)
+    }
+
+    /// Splice verified older history onto `self.committed_scratch` up to `cap`,
+    /// walking through `self.committed` or through verified PoW candidates in
+    /// `self.nodes` down to `self.committed`.
+    fn splice_older_committed(&mut self, cap: usize) -> Result<(), Error> {
+        if self.committed_scratch.len() >= cap {
+            return Ok(());
+        }
+        let Some(tail) = self.committed_scratch.last().copied() else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(match_idx) = self.committed_index(&tail.header.id) {
+            let matched = *self.committed.get(match_idx).ok_or(Error::Corrupt)?;
+            if !vertex_eq(matched, tail) {
+                return Err(Error::Corrupt);
+            }
+            if let Some(start) = match_idx.checked_add(1) {
+                if let Some(rest) = self.committed.get(start..) {
+                    for &older in rest {
+                        if self.committed_scratch.len() >= cap { break; }
+                        self.committed_scratch.try_push(older).map_err(|_| Error::Temporary)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(tail_cand) = self.nodes.get(&tail.header.id).copied() {
+            if !vertex_eq(tail_cand.vertex, tail) {
+                return Err(Error::Corrupt);
+            }
+            let mut cursor = tail;
+            let limit = self.nodes.len();
+            for _ in 0..limit {
+                if self.committed_scratch.len() >= cap {
+                    return Ok(());
+                }
+                if let Some(base_idx) = self.committed_index(&cursor.header.prev) {
+                    let base = *self.committed.get(base_idx).ok_or(Error::Corrupt)?;
+                    if base.header.height.checked_add(1) != Some(cursor.header.height)
+                        || chainwork::accumulate_work(&base.work, cursor.header.height, cursor.header.bits)
+                            != Ok(cursor.work)
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    if let Some(rest) = self.committed.get(base_idx..) {
+                        for &older in rest {
+                            if self.committed_scratch.len() >= cap { break; }
+                            self.committed_scratch.try_push(older).map_err(|_| Error::Temporary)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let parent = self.nodes.get(&cursor.header.prev).ok_or(Error::Corrupt)?.vertex;
+                if parent.header.height.checked_add(1) != Some(cursor.header.height)
+                    || !bits_within_limit(parent.header.height, parent.header.bits)
+                    || chainwork::accumulate_work(&parent.work, cursor.header.height, cursor.header.bits)
+                        != Ok(cursor.work)
+                {
+                    return Err(Error::Corrupt);
+                }
+                self.committed_scratch.try_push(parent).map_err(|_| Error::Temporary)?;
+                cursor = parent;
+            }
+            if self.committed_scratch.len() >= cap {
+                return Ok(());
+            }
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Commit a verified linear batch (`base_idx == 0`) in O(K log N + K log C) when
+    /// `linear_rebase_safe` guarantees every remaining candidate stays connected and
+    /// within `max_reorg_depth(tip.header.height)`. Rollback-safe on allocation failure.
+    fn commit_linear_batch_fast(
+        &mut self,
+        tip: Vertex,
+        batch: &[Vertex],
+        kept_from_batch: usize,
+        kept_from_old: usize,
+    ) -> Result<(), Error> {
+        let mut inserted = 0usize;
+        if let Some(new_entries) = batch.get(..kept_from_batch) {
+            for v in new_entries {
+                if self.committed_heights.contains_key(&v.header.id) {
+                    if let Some(done) = new_entries.get(..inserted) {
+                        for prev in done {
+                            let _ = self.committed_heights.remove(&prev.header.id);
+                        }
+                    }
+                    return Err(Error::Corrupt);
+                }
+                if self.committed_heights.try_put(v.header.id, v.header.height).is_err() {
+                    if let Some(done) = new_entries.get(..inserted) {
+                        for prev in done {
+                            let _ = self.committed_heights.remove(&prev.header.id);
+                        }
+                    }
+                    return Err(Error::Temporary);
+                }
+                inserted = inserted.saturating_add(1);
+            }
+        }
+
+        if let Some(evicted) = self.committed.get(kept_from_old..) {
+            for old in evicted {
+                let _ = self.committed_heights.remove(&old.header.id);
+            }
+        }
+        std::mem::swap(&mut self.committed, &mut self.committed_scratch);
+        self.anchor = tip;
+        for v in batch {
+            let _ = self.abandoned.remove(&v.header.id);
+            if let Some(old) = self.nodes.remove(&v.header.id) {
+                let _ = self.by_height.remove(&height_key(old.vertex));
+                if old.children == 0 {
+                    let _ = self.leaves.remove(&leaf_key(old.vertex));
+                }
+            }
+        }
+        if self.best.header.id == tip.header.id
+            || !self.nodes.contains_key(&self.best.header.id)
+        {
+            self.recompute_best();
+        } else if !chainwork::cmp_lt(&tip.work, &self.best.work) {
+            self.best = tip;
+        }
+        Ok(())
+    }
+
+    /// Atomically sweep candidates against `self.committed_scratch` and install the
+    /// new committed generation. Leaves `self` untouched on any error.
+    fn commit_swept(&mut self, tip: Vertex, extra_batch: Option<&[Vertex]>) -> Result<(), Error> {
+        let new_committed_heights = build_committed_heights(self.committed_scratch.as_slice())?;
+        let (kept, kept_heights, kept_leaves, new_best) = build_swept_candidates(
+            &self.nodes,
+            &self.by_height,
+            tip,
+            self.committed_scratch.as_slice(),
+            &new_committed_heights,
+            self.best,
+        )?;
+        std::mem::swap(&mut self.committed, &mut self.committed_scratch);
+        self.committed_heights = new_committed_heights;
+        self.anchor = tip;
+        self.nodes = kept;
+        self.by_height = kept_heights;
+        self.leaves = kept_leaves;
+        self.best = new_best;
+        for v in self.committed.as_slice() {
+            let _ = self.abandoned.remove(&v.header.id);
+        }
+        if let Some(batch) = extra_batch {
+            for v in batch {
+                let _ = self.abandoned.remove(&v.header.id);
+            }
+        }
+        Ok(())
+    }
+
+    fn rebase_checked(&mut self, tip: Vertex, history: &[Ancestor]) -> Result<(), Error> {
+        if !committed_history_valid(history.len()) {
+            return Err(Error::Corrupt);
+        }
+        let first = *history.first().ok_or(Error::Corrupt)?;
+        if !ancestor_eq(first, tip.header)
+            || work_is_zero(&tip.work)
+            || !bits_within_limit(tip.header.height, tip.header.bits)
+        {
+            return Err(Error::Corrupt);
+        }
+        let tip_step = chainwork::block_work(tip.header.height, tip.header.bits)
+            .map_err(|_| Error::Corrupt)?;
+        if tip.header.height == 0 {
+            if tip.header.prev != [0u8; 32] || history.len() != 1 || tip.work != tip_step {
+                return Err(Error::Corrupt);
+            }
+        } else if !chainwork::cmp_lt(&tip_step, &tip.work) {
+            return Err(Error::Corrupt);
+        }
+
+        // Path 0: Idempotent no-op when `tip` already equals `self.anchor` and `history`
+        // matches our retained committed prefix.
+        if tip.header.id == self.anchor.header.id {
+            if !vertex_eq(tip, self.anchor) {
+                return Err(Error::Corrupt);
+            }
+            let overlap = history.len().min(self.committed.len());
+            for idx in 0..overlap {
+                let h = *history.get(idx).ok_or(Error::Corrupt)?;
+                let c = *self.committed.get(idx).ok_or(Error::Corrupt)?;
+                if !ancestor_eq(h, c.header) {
+                    return Err(Error::Corrupt);
+                }
+            }
+            if history.len() <= self.committed.len() {
+                return Ok(());
+            }
+        }
+
+        // Path 2: One or more verified PoW headers already in `self.nodes` (linear or reorg).
+        if let Some((base_idx, batch)) = self.collect_candidate_batch(tip)? {
+            if self.history_matches_batch(base_idx, batch.as_slice(), history)? {
+                let cap = required_committed_history(tip.header.height);
+                let kept_from_batch = batch.len().min(cap);
+                let old_tail = self.committed.get(base_idx..).ok_or(Error::Corrupt)?;
+                let kept_from_old = old_tail.len().min(cap.saturating_sub(kept_from_batch));
+                let end_idx = base_idx.checked_add(kept_from_old).ok_or(Error::Corrupt)?;
+                let new_len = kept_from_batch.saturating_add(kept_from_old);
+
+                self.committed_scratch.clear();
+                self.committed_scratch.try_reserve(new_len).map_err(|_| Error::Temporary)?;
+                if let Some(new_entries) = batch.get(..kept_from_batch) {
+                    for &v in new_entries {
+                        self.committed_scratch.try_push(v).map_err(|_| Error::Temporary)?;
+                    }
+                }
+                if let Some(keep_old) = self.committed.get(base_idx..end_idx) {
+                    for &old in keep_old {
+                        self.committed_scratch.try_push(old).map_err(|_| Error::Temporary)?;
+                    }
+                }
+
+                if base_idx == 0 {
+                    let new_floor_h = self.committed_scratch.last().ok_or(Error::Corrupt)?.header.height;
+                    let reorg_depth = params::max_reorg_depth(tip.header.height);
+                    let mut min_remaining: Option<u32> = None;
+                    for key in self.by_height.iter() {
+                        if !batch_contains(batch.as_slice(), *key) {
+                            min_remaining = Some(key.height);
+                            break;
+                        }
+                    }
+                    let fast_keep_all = match min_remaining {
+                        None => true,
+                        Some(min_h) => linear_rebase_safe(
+                            tip.header.height, min_h, new_floor_h, reorg_depth,
+                        ),
+                    };
+                    if fast_keep_all {
+                        return self.commit_linear_batch_fast(
+                            tip, batch.as_slice(), kept_from_batch, kept_from_old,
+                        );
+                    }
+                }
+                return self.commit_swept(tip, Some(batch.as_slice()));
+            }
+        }
+
+        // Path 1: Single-step linear extension not present in `self.nodes` (e.g., PoN
+        // block or compact-hint delivered body).
+        if self.is_linear_step(tip, history) {
+            let cap = required_committed_history(tip.header.height);
+            let kept_from_old = self.committed.len().min(cap.saturating_sub(1));
+            let new_len = kept_from_old.saturating_add(1);
+            self.committed_scratch.clear();
+            self.committed_scratch.try_reserve(new_len).map_err(|_| Error::Temporary)?;
+            self.committed_scratch.try_push(tip).map_err(|_| Error::Temporary)?;
+            if let Some(keep_old) = self.committed.get(..kept_from_old) {
+                for &old in keep_old {
+                    self.committed_scratch.try_push(old).map_err(|_| Error::Temporary)?;
+                }
+            }
+            let new_floor_h = self.committed_scratch.last().ok_or(Error::Corrupt)?.header.height;
+            let reorg_depth = params::max_reorg_depth(tip.header.height);
+            let fast_keep_all = match self.by_height.first() {
+                None => true,
+                Some(first_key) => linear_rebase_safe(
+                    tip.header.height, first_key.height, new_floor_h, reorg_depth,
+                ),
+            };
+            if fast_keep_all {
+                return self.commit_linear_batch_fast(tip, &[tip], 1, kept_from_old);
+            }
+            return self.commit_swept(tip, None);
+        }
+
+        // Path 3: General batch (multi-block PoN, PoW-to-PoN crossing, compact-hint batch,
+        // shallow enrichment, or external branch switch).
+        let cap = required_committed_history(tip.header.height);
+        self.committed_scratch.clear();
+        build_committed(tip, history, &mut self.committed_scratch)?;
+        self.splice_older_committed(cap)?;
+        if self.committed_scratch.len() > cap {
+            self.committed_scratch.truncate(cap);
+        }
+        self.commit_swept(tip, None)
+    }
+
+    fn rebase(&mut self, tip: Vertex, history: &[Ancestor]) {
+        if self.rebase_checked(tip, history).is_ok() {
+            return;
+        }
+        self.clear_candidates();
+        let cap = required_committed_history(tip.header.height);
+        self.committed_scratch.clear();
+        if build_committed(tip, history, &mut self.committed_scratch).is_ok() {
+            let _ = self.splice_older_committed(cap);
+            if self.committed_scratch.len() > cap {
+                self.committed_scratch.truncate(cap);
+            }
+        } else {
+            self.committed_scratch.clear();
+            if self.committed_scratch.try_push(tip).is_err() {
+                self.committed.clear();
+                self.committed.push(tip);
+                self.committed_heights.clear();
+                let _ = self.committed_heights.try_put(tip.header.id, tip.header.height);
+                self.anchor = tip;
+                self.best = tip;
+                let _ = self.abandoned.remove(&tip.header.id);
+                return;
+            }
+        }
+        let next_heights = match build_committed_heights(self.committed_scratch.as_slice()) {
+            Ok(map) => map,
+            Err(_) => BTreeMap::new(),
+        };
+        std::mem::swap(&mut self.committed, &mut self.committed_scratch);
+        self.committed_heights = next_heights;
+        self.anchor = tip;
+        self.best = tip;
+        for v in self.committed.as_slice() {
+            let _ = self.abandoned.remove(&v.header.id);
+        }
+    }
+
+    fn remove_subtree(&mut self, root: &[u8; 32]) -> Result<usize, Error> {
+        if self.is_committed(root) {
+            return Err(Error::Stale);
+        }
+        let Some(root_cand) = self.nodes.get(root).copied() else {
+            return Ok(0);
+        };
+        let mut doomed: BTreeSet<[u8; 32]> = BTreeSet::new();
+        if doomed.try_put(*root).is_err() {
+            return Err(Error::Temporary);
+        }
+        if root_cand.children > 0 {
+            if let Some(next_h) = root_cand.vertex.header.height.checked_add(1) {
+                let start = HeightKey { height: next_h, id: [0u8; 32] };
+                for key in self.by_height.range(start..) {
+                    if let Some(cand) = self.nodes.get(&key.id) {
+                        if doomed.contains(&cand.vertex.header.prev) {
+                            if doomed.try_put(key.id).is_err() {
+                                return Err(Error::Temporary);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let parent_id = root_cand.vertex.header.prev;
+        let parent_becomes_leaf = match self.nodes.get(&parent_id) {
+            Some(parent_cand) => {
+                if parent_cand.children == 1 {
+                    Some(leaf_key(parent_cand.vertex))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some(p_lkey) = parent_becomes_leaf {
+            if self.leaves.try_put(p_lkey).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+
+        let mut removed = 0usize;
+        let mut best_removed = false;
+        for id in doomed.iter() {
+            if *id == self.best.header.id {
+                best_removed = true;
+            }
+            if let Some(cand) = self.nodes.remove(id) {
+                let _ = self.by_height.remove(&height_key(cand.vertex));
+                if cand.children == 0 {
+                    let _ = self.leaves.remove(&leaf_key(cand.vertex));
+                }
+                removed = removed.saturating_add(1);
+            }
+        }
+        if let Some(parent_mut) = self.nodes.get_mut(&parent_id) {
+            parent_mut.children = parent_mut.children.saturating_sub(1);
+        }
+        if best_removed {
+            self.recompute_best();
+        }
+        Ok(removed)
+    }
+
+    fn record_abandoned(&mut self, root: [u8; 32], now: u64, cooldown: u64) -> Result<(), Error> {
+        let _ = self.expire_abandoned(now);
+        let expires_at = now.saturating_add(cooldown);
+        if !cooldown_active(now, expires_at) {
+            return Ok(());
+        }
+        if !self.abandoned.contains_key(&root) && !abandoned_fits(self.abandoned.len()) {
+            let mut oldest: Option<([u8; 32], u64)> = None;
+            for (id, exp) in self.abandoned.iter() {
+                let replace = match oldest {
+                    None => true,
+                    Some((old_id, old_exp)) => *exp < old_exp || (*exp == old_exp && *id < old_id),
+                };
+                if replace {
+                    oldest = Some((*id, *exp));
+                }
+            }
+            if let Some((evict_id, _)) = oldest {
+                let _ = self.abandoned.remove(&evict_id);
+            }
+        }
+        self.abandoned.try_put(root, expires_at).map_err(|_| Error::Temporary)?;
+        Ok(())
+    }
+
+    /// Prune an uncommitted candidate `root` and all of its descendants from the
+    /// graph, recomputing `best()` from the remaining verified candidates and
+    /// `connected()`.
+    ///
+    /// Safety: refuses committed vertices with `Err(Error::Stale)`. Records no
+    /// suppression or invalidation, so `root` remains immediately re-admissible.
+    /// Never modifies `connected()` or grants publication authority.
+    pub fn prune_branch(&mut self, root: &[u8; 32]) -> Result<usize, Error> {
+        self.remove_subtree(root)
+    }
+
+    /// Abandon an uncommitted candidate branch rooted at `root`, pruning `root`
+    /// and all of its descendants and recomputing `best()`. When `root` was
+    /// present and `cooldown > 0` (with `now < now.saturating_add(cooldown)`),
+    /// records a bounded temporary cooldown in `abandoned` (`<= MAX_ABANDONED_ROOTS`).
+    ///
+    /// Safety: refuses committed vertices with `Err(Error::Stale)` and ignores
+    /// absent hashes without polluting the cooldown table. While active, re-admission
+    /// yields `Err(Error::Temporary)`, never `Err(Error::Invalid)`, so fetch stalls,
+    /// malformed bodies, or peer-tampered excluded signatures can never become
+    /// permanent consensus invalidation.
+    pub fn abandon_branch(
+        &mut self,
+        root: &[u8; 32],
+        now: u64,
+        cooldown: u64,
+    ) -> Result<usize, Error> {
+        if self.is_committed(root) {
+            return Err(Error::Stale);
+        }
+        let _ = self.expire_abandoned(now);
+        let removed = self.remove_subtree(root)?;
+        if removed > 0 && cooldown > 0 {
+            self.record_abandoned(*root, now, cooldown)?;
+        }
+        Ok(removed)
+    }
+
+    /// Defer a body after its invalid candidate was pruned, or a PoN
+    /// request whose header only existed in the download path. Never
+    /// suppress a retained vertex or modify the selected chain.
+    pub fn defer_absent(&mut self, id: &[u8; 32], now: u64, cooldown: u64) -> Result<(), Error> {
+        if self.lookup(id).is_some() { return Err(Error::Stale); }
+        self.record_abandoned(*id, now, cooldown)
+    }
+
+    /// Current admission state, after the caller has advanced the clock
+    /// with expire_abandoned. This is the same gate used by admit_pow.
+    pub fn admission_deferred(&self, id: &[u8; 32]) -> bool {
+        self.abandoned.contains_key(id)
+    }
+
+    /// Remove all temporary abandonment entries whose deadline has been reached (`expires_at <= now`).
+    pub fn expire_abandoned(&mut self, now: u64) -> usize {
+        let mut expired = [[0u8; 32]; MAX_ABANDONED_ROOTS];
+        let mut count = 0usize;
+        for (id, expires_at) in self.abandoned.iter() {
+            if !cooldown_active(now, *expires_at) {
+                if let Some(slot) = expired.get_mut(count) {
+                    *slot = *id;
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        let mut removed = 0usize;
+        if let Some(slice) = expired.get(..count) {
+            for id in slice {
+                if self.abandoned.remove(id).is_some() {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Explicitly clear one temporary abandonment entry, returning true if present.
+    pub fn clear_abandoned(&mut self, id: &[u8; 32]) -> bool {
+        self.abandoned.remove(id).is_some()
+    }
+
+    /// Explicitly clear all temporary abandonment entries, returning the count removed.
+    pub fn clear_all_abandoned(&mut self) -> usize {
+        let count = self.abandoned.len();
+        self.abandoned.clear();
+        count
+    }
+
+    /// Return the highest retained committed ancestor on the selected `best()` branch.
+    /// Returns `connected()` when `best()` extends the connected tip, or an earlier
+    /// committed ancestor within `max_reorg_depth()` when `best()` lies on a competing
+    /// fork. Read-only; never authorizes a reorganization or publication.
+    pub fn fork_point(&self) -> Result<Vertex, Error> {
+        let mut cursor = self.best;
+        let limit = self.nodes.len().checked_add(1).ok_or(Error::Limit)?;
+        for _ in 0..limit {
+            if let Some(idx) = self.committed_index(&cursor.header.id) {
+                let committed = *self.committed.get(idx).ok_or(Error::Corrupt)?;
+                if !vertex_eq(committed, cursor)
+                    || !params::parent_within_window(
+                        self.anchor.header.height,
+                        committed.header.height,
+                    )
+                {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(committed);
+            }
+            let parent = self.lookup(&cursor.header.prev).ok_or(Error::Corrupt)?;
+            if parent.header.height.checked_add(1) != Some(cursor.header.height) {
+                return Err(Error::Corrupt);
+            }
+            cursor = parent;
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Return the first uncommitted candidate on the selected `best()` branch
+    /// (the direct child of `fork_point()`), or `None` when `best()` is connected.
+    pub fn best_branch_root(&self) -> Result<Option<Vertex>, Error> {
+        if self.is_committed(&self.best.header.id) {
+            return Ok(None);
+        }
+        let mut cursor = self.best;
+        let limit = self.nodes.len();
+        for _ in 0..limit {
+            if let Some(root) = self.lookup_committed(&cursor.header.prev) {
+                if !params::parent_within_window(self.anchor.header.height, root.header.height) {
+                    return Err(Error::Corrupt);
+                }
+                return Ok(Some(cursor));
+            }
+            let parent = self.lookup(&cursor.header.prev).ok_or(Error::Corrupt)?;
+            if parent.header.height.checked_add(1) != Some(cursor.header.height) {
+                return Err(Error::Corrupt);
+            }
+            cursor = parent;
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Return the retained committed fork parent and all uncommitted descendants
+    /// leading to `tip`, ordered oldest first, even when `tip` lies on a non-best
+    /// branch. Returns `Err(Error::Incomplete)` when `tip` is unknown, and
+    /// `Err(Error::Stale)` when `tip` is a retained committed ancestor below
+    /// `fork_floor_height()`. Read-only; never authorizes activation or publication.
+    pub fn path_to(&self, tip: &[u8; 32]) -> Result<(Vertex, Vec<Ancestor>), Error> {
+        if !walk_steps_within_bound(0, self.nodes.len(), self.committed.len(), self.capacity) {
+            return Err(Error::Corrupt);
+        }
+        let start = self.lookup(tip).ok_or(Error::Incomplete)?;
+        if let Some(idx) = self.committed_index(&start.header.id) {
+            let fork = *self.committed.get(idx).ok_or(Error::Corrupt)?;
+            if !vertex_eq(fork, start) {
+                return Err(Error::Corrupt);
+            }
+            if !params::parent_within_window(self.anchor.header.height, fork.header.height) {
+                return Err(Error::Stale);
+            }
+            return Ok((fork, Vec::new()));
+        }
+        let mut path = Vec::new();
+        let mut cursor = start;
+        let limit = self.nodes.len().checked_add(1).ok_or(Error::Limit)?;
+        for _ in 0..limit {
+            if let Some(idx) = self.committed_index(&cursor.header.id) {
+                let fork = *self.committed.get(idx).ok_or(Error::Corrupt)?;
+                if !vertex_eq(fork, cursor)
+                    || !params::parent_within_window(self.anchor.header.height, fork.header.height)
+                {
+                    return Err(Error::Corrupt);
+                }
+                path.reverse();
+                return Ok((fork, path));
+            }
+            path.try_push(cursor.header).map_err(|_| Error::Temporary)?;
+            let parent = self.lookup(&cursor.header.prev).ok_or(Error::Corrupt)?;
+            if parent.header.height.checked_add(1) != Some(cursor.header.height)
+                || !chainwork::cmp_lt(&parent.work, &cursor.work)
+            {
+                return Err(Error::Corrupt);
+            }
+            cursor = parent;
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Return the retained committed fork point and all selected uncommitted
+    /// descendants on `best()`, oldest first. Read-only; never authorizes
+    /// activation or publication.
+    pub fn selected_path(&self) -> Result<(Vertex, Vec<Ancestor>), Error> {
+        match self.path_to(&self.best.header.id) {
+            Ok(res) => Ok(res),
+            Err(Error::Temporary) => Err(Error::Temporary),
+            Err(Error::Limit) => Err(Error::Limit),
+            Err(_) => Err(Error::Corrupt),
+        }
+    }
+
+    /// Collect up to `connect::WINDOW` (61) contiguous branch ancestors ending
+    /// at `tip`, ordered newest first, for onward retarget and timestamp checks
+    /// even on non-best branches. Returns `Err(Error::Incomplete)` when `tip` is
+    /// not present in the graph. Read-only; never mutates `best()` or `connected()`.
+    pub fn history_for(&self, tip: &[u8; 32]) -> Result<Vec<Ancestor>, Error> {
+        if !walk_steps_within_bound(0, self.nodes.len(), self.committed.len(), self.capacity) {
+            return Err(Error::Corrupt);
+        }
+        let start = self.lookup(tip).ok_or(Error::Incomplete)?;
+        let mut history = Vec::new();
+        collect_window(
+            self.anchor.header.height,
+            self.committed.as_slice(),
+            &self.committed_heights,
+            &self.nodes,
+            self.capacity,
+            start,
+            &mut history,
+        )?;
+        Ok(history)
+    }
+
+    /// Return selected descendants, oldest first. A hash present only on a
+    /// different branch cannot anchor a download plan for this one.
+    pub fn path_after(&self, ancestor: &[u8; 32]) -> Result<Vec<Ancestor>, Error> {
+        let fork = self.lookup(ancestor).ok_or(Error::Incomplete)?;
+        let mut path = Vec::new();
+        let mut cursor = self.best.header;
+        if fork.header.height > cursor.height { return Err(Error::Stale); }
+        let span = cursor.height.saturating_sub(fork.header.height) as usize;
+        if !walk_steps_within_bound(span, self.nodes.len(), self.committed.len(), self.capacity) {
+            return Err(Error::Corrupt);
+        }
+        path.try_reserve_exact(span).map_err(|_| Error::Temporary)?;
+        for _ in 0..span {
+            path.try_push(cursor).map_err(|_| Error::Temporary)?;
+            let parent = self.lookup(&cursor.prev).ok_or(Error::Corrupt)?.header;
+            if parent.height.checked_add(1) != Some(cursor.height) {
+                return Err(Error::Corrupt);
+            }
+            cursor = parent;
+        }
+        if cursor.id != *ancestor { return Err(Error::Stale); }
+        path.reverse();
+        Ok(path)
+    }
+
+    fn committed_step_to(
+        &self,
+        idx: usize,
+        cur_height: u32,
+        target_height: u32,
+    ) -> Result<(usize, Ancestor), Error> {
+        let step = cur_height.checked_sub(target_height).ok_or(Error::Corrupt)? as usize;
+        let target_idx = idx.checked_add(step).ok_or(Error::Corrupt)?;
+        let target = *self.committed.get(target_idx).ok_or(Error::Corrupt)?;
+        if target.header.height != target_height {
+            return Err(Error::Corrupt);
+        }
+        Ok((target_idx, target.header))
+    }
+
+    /// Resolve a descending locator in a single branch walk starting from any
+    /// verified candidate or retained committed vertex `tip` down to
+    /// `committed_floor()`. Works on non-best branches and >160 continuations
+    /// without mutating `best()` or `connected()`.
+    pub fn locator_from(&self, tip: &[u8; 32], heights: &[u32]) -> Result<Vec<[u8; 32]>, Error> {
+        if !locator_len_valid(heights.len()) {
+            return Err(Error::Limit);
+        }
+        if !walk_steps_within_bound(0, self.nodes.len(), self.committed.len(), self.capacity) {
+            return Err(Error::Corrupt);
+        }
+        let start = self.lookup(tip).ok_or(Error::Incomplete)?;
+        let floor = self.committed_floor().header.height;
+        let mut hashes = Vec::new();
+        hashes.try_reserve_exact(heights.len()).map_err(|_| Error::Temporary)?;
+        let mut cursor = start.header;
+        let mut committed_pos = self.committed_index(&cursor.id);
+        if let Some(idx) = committed_pos {
+            let committed = *self.committed.get(idx).ok_or(Error::Corrupt)?;
+            if !vertex_eq(committed, start) {
+                return Err(Error::Corrupt);
+            }
+        }
+        let mut remaining_node_steps = self.nodes.len();
+        for &height in heights {
+            if height > cursor.height || (height == cursor.height && !hashes.is_empty()) {
+                return Err(Error::Malformed);
+            }
+            if height < floor {
+                return Err(Error::Incomplete);
+            }
+            if let Some(idx) = committed_pos {
+                let (next_idx, next_header) = self.committed_step_to(idx, cursor.height, height)?;
+                committed_pos = Some(next_idx);
+                cursor = next_header;
+            } else {
+                let distance = cursor.height.saturating_sub(height) as usize;
+                if !walk_steps_within_bound(
+                    distance,
+                    self.nodes.len(),
+                    self.committed.len(),
+                    self.capacity,
+                ) {
+                    return Err(Error::Corrupt);
+                }
+                for _ in 0..distance {
+                    if let Some(idx) = committed_pos {
+                        let (next_idx, next_header) =
+                            self.committed_step_to(idx, cursor.height, height)?;
+                        committed_pos = Some(next_idx);
+                        cursor = next_header;
+                        break;
+                    }
+                    if remaining_node_steps == 0 {
+                        return Err(Error::Corrupt);
+                    }
+                    remaining_node_steps = remaining_node_steps.saturating_sub(1);
+                    if let Some(c_idx) = self.committed_index(&cursor.prev) {
+                        let parent = *self.committed.get(c_idx).ok_or(Error::Corrupt)?;
+                        if parent.header.height.checked_add(1) != Some(cursor.height)
+                            || !params::parent_within_window(
+                                self.anchor.header.height,
+                                parent.header.height,
+                            )
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        cursor = parent.header;
+                        committed_pos = Some(c_idx);
+                    } else {
+                        let parent =
+                            self.nodes.get(&cursor.prev).ok_or(Error::Corrupt)?.vertex.header;
+                        if parent.height.checked_add(1) != Some(cursor.height) {
+                            return Err(Error::Corrupt);
+                        }
+                        cursor = parent;
+                    }
+                }
+            }
+            if cursor.height != height {
+                return Err(Error::Corrupt);
+            }
+            hashes.try_push(cursor.id).map_err(|_| Error::Temporary)?;
+        }
+        Ok(hashes)
+    }
+
+    /// Resolve a descending locator in a single branch walk across selected
+    /// candidates and retained committed ancestors down to `committed_floor()`.
+    pub fn locator(&self, heights: &[u32]) -> Result<Vec<[u8; 32]>, Error> {
+        self.locator_from(&self.best.header.id, heights)
+    }
+}
+
+#[cfg(test)]
+mod tests;

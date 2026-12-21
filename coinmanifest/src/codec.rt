@@ -1,0 +1,731 @@
+//! Canonical bounded encoder and decoder for immutable `//coinlayers::LayerManifest`
+//! bound to a caller's externally verified `//manifest::Receipt`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::path::RefPath;
+
+use coinfile::{RunFileReceipt, RunPaths, check_data_dir_path};
+use coinlayers::{
+    LayerDescriptor, LayerLimits, LayerManifest, MAX_RUNS, SnapshotIdentity,
+    check_aggregate_index_bytes, check_layer_continuity, check_layer_membership,
+    check_layer_order_pair, check_manifest_binding, check_receipt_consistency,
+    check_stack_coverage, check_totals_bounds,
+};
+use coinpage::{
+    MAX_INDEX_BYTES, OUTPOINT_BYTES, RunIdentity, RunSummary, compare_outpoint, index_encoded_len,
+};
+use manifest::Receipt;
+use outcome::Error;
+use utxo::{OutPoint, UtxoTotals};
+
+use crate::rules::{
+    CHECKSUM_BYTES, FLAGS_NONE, FORMAT_VERSION, LAYER_ENTRY_BYTES, MANIFEST_HEADER_BYTES,
+    MANIFEST_MAGIC, MAX_MANIFEST_BYTES, MIN_MANIFEST_BYTES, ManifestHeader, ZERO_OUTPOINT_BYTES,
+    check_archive_header_fields, check_genesis_entries, check_layer_count_policy,
+    check_layer_format_bounds, check_layer_key_cardinality, check_layer_page_policy,
+    check_manifest_envelope_len, check_receipt_binding, check_receipt_utxo_state,
+    check_replay_match, check_totals_header, check_v1_exact_len, check_version_flags,
+    checked_add_u64, checked_sub_usize, extend_bytes, manifest_encoded_len, non_invalid,
+    push_layer, read_hash_committed, read_take_committed, read_u16_committed, read_u32_committed,
+    read_u64_committed, reserve_bytes, reserve_layers,
+};
+
+fn receipt_checksum_checked(head: &Receipt) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if head.tip == [0u8; 32] {
+        return Err(Error::Malformed);
+    }
+    match head.checksum() {
+        Ok(sum) => Ok(sum),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn validate_layer_format(receipt: &RunFileReceipt) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_receipt_consistency(receipt, MAX_INDEX_BYTES)?;
+    let s = receipt.summary;
+    check_layer_format_bounds(s.page_count, s.total_entries, s.total_page_bytes)?;
+    let (keys_present, keys_non_null, keys_eq, min_lt_max) = match (s.min_key, s.max_key) {
+        (Some(min_k), Some(max_k)) => (
+            true,
+            !min_k.is_null() && !max_k.is_null(),
+            min_k == max_k,
+            compare_outpoint(&min_k, &max_k).is_lt(),
+        ),
+        (None, None) => (false, false, false, false),
+        _ => return Err(Error::Corrupt),
+    };
+    check_layer_key_cardinality(
+        s.page_count,
+        s.total_entries,
+        keys_present,
+        keys_non_null,
+        keys_eq,
+        min_lt_max,
+    )
+}
+
+#[total]
+fn write_layer_entry(out: &mut Vec<u8>, layer: &LayerDescriptor) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let start = out.len();
+    let s = layer.receipt.summary;
+    let live_val_u64 = match u64::try_from(s.total_live_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    extend_bytes(out, s.identity.run_id.to_le_bytes().as_slice())?;
+    extend_bytes(out, layer.base_generation.to_le_bytes().as_slice())?;
+    extend_bytes(out, s.identity.generation.to_le_bytes().as_slice())?;
+    extend_bytes(out, s.page_count.to_le_bytes().as_slice())?;
+    extend_bytes(out, s.total_live.to_le_bytes().as_slice())?;
+    extend_bytes(out, s.total_tombstones.to_le_bytes().as_slice())?;
+    extend_bytes(out, live_val_u64.to_le_bytes().as_slice())?;
+    extend_bytes(out, s.total_page_bytes.to_le_bytes().as_slice())?;
+    if s.page_count == 0 {
+        extend_bytes(out, ZERO_OUTPOINT_BYTES.as_slice())?;
+        extend_bytes(out, ZERO_OUTPOINT_BYTES.as_slice())?;
+    } else {
+        let Some(min_k) = s.min_key else {
+            return Err(Error::Corrupt);
+        };
+        let Some(max_k) = s.max_key else {
+            return Err(Error::Corrupt);
+        };
+        extend_bytes(out, min_k.txid.as_slice())?;
+        extend_bytes(out, min_k.index.to_le_bytes().as_slice())?;
+        extend_bytes(out, max_k.txid.as_slice())?;
+        extend_bytes(out, max_k.index.to_le_bytes().as_slice())?;
+    }
+    extend_bytes(out, s.index_checksum.as_slice())?;
+    let written = checked_sub_usize(out.len(), start, Error::Corrupt)?;
+    if written != LAYER_ENTRY_BYTES {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Encode an immutable `coinlayers::LayerManifest` bound to the caller's externally
+/// verified `manifest::Receipt` and bounded by `limits`.
+///
+/// Validates mainnet identity, canonical nonzero tip branch (`manifest.identity.branch == head.tip`),
+/// distinct UTXO generation, newest-first gap-free tick ranges, unique run IDs, canonical
+/// `RunPaths::for_run(dir, run_id)` within one directory, all count/extent/budget limits,
+/// and authenticates the result with trailing `digest::sha256d`. Performs no filesystem I/O
+/// and conveys no consensus or publication authority.
+pub fn encode(
+    manifest: &LayerManifest,
+    head: &Receipt,
+    limits: LayerLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦
+                (specs.min_manifest_bytes ≤ length bytes)
+                × (length bytes ≤ specs.max_manifest_bytes)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    limits.validate()?;
+    let receipt_checksum = receipt_checksum_checked(head)?;
+    check_archive_header_fields(true, head.height, head.sequence, true)?;
+    check_manifest_binding(
+        manifest.identity.is_mainnet(),
+        true,
+        manifest.identity.is_branch_nonzero(),
+        true,
+        manifest.identity.branch == head.tip,
+        manifest.identity.generation,
+        manifest.identity.generation,
+    )?;
+
+    let layers = manifest.layers.as_slice();
+    let total_len = manifest_encoded_len(layers.len(), limits.max_runs)?;
+    let layer_count_u32 = match u32::try_from(layers.len()) {
+        Ok(n) => n,
+        Err(_) => return Err(Error::Limit),
+    };
+
+    if !utxo::money_range(manifest.totals.total_value) {
+        return Err(Error::Corrupt);
+    }
+    let totals_value_u64 = match u64::try_from(manifest.totals.total_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    check_totals_header(layers.len(), manifest.totals.count, totals_value_u64)?;
+    check_receipt_utxo_state(
+        head.height,
+        manifest.identity.generation,
+        manifest.totals.count,
+        totals_value_u64,
+    )?;
+
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+    let mut total_input_entries: u64 = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..layers.len() {
+        let Some(cur) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let cur_id = cur.identity();
+        check_layer_membership(
+            cur_id.is_mainnet(),
+            true,
+            cur.branch != [0u8; 32],
+            cur.branch == head.tip,
+            cur.base_generation,
+            cur_id.generation,
+            manifest.identity.generation,
+        )?;
+        if i == 0 {
+            newest_gen = cur_id.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev) = layers.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_layer_continuity(prev.base_generation, cur_id.generation)?;
+        }
+        oldest_base_gen = cur.base_generation;
+
+        for prev_idx in 0..i {
+            let Some(prev) = layers.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.identity();
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                cur_id.generation,
+                cur_id.run_id,
+            )?;
+        }
+
+        let canonical_paths = RunPaths::for_run(cur.paths.dir(), cur_id.run_id)?;
+        if cur.paths != canonical_paths {
+            return Err(Error::Malformed);
+        }
+        if i > 0 {
+            let Some(first) = layers.get(0) else {
+                return Err(Error::Corrupt);
+            };
+            if cur.paths.dir().as_os_str().as_bytes() != first.paths.dir().as_os_str().as_bytes() {
+                return Err(Error::Malformed);
+            }
+        }
+
+        validate_layer_format(&cur.receipt)?;
+        let s = cur.receipt.summary;
+        let live_val_u64 = match u64::try_from(s.total_live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if i == 0 {
+            min_live = s.total_live;
+            min_live_value = live_val_u64;
+        }
+        total_input_entries = checked_add_u64(total_input_entries, s.total_entries, Error::Corrupt)?;
+        max_live = checked_add_u64(max_live, s.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+    }
+
+    check_stack_coverage(
+        layers.len(),
+        manifest.identity.generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+    check_totals_bounds(
+        layers.len(),
+        manifest.totals.count,
+        totals_value_u64,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    )?;
+    check_genesis_entries(head.height, total_input_entries)?;
+
+    let mut used_index_bytes: usize = 0;
+    for i in 0..layers.len() {
+        let Some(cur) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let s = cur.receipt.summary;
+        check_layer_page_policy(s.page_count, s.total_page_bytes, limits.max_page_bytes)?;
+        used_index_bytes = check_aggregate_index_bytes(
+            used_index_bytes,
+            cur.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+    }
+
+    let mut out = Vec::new();
+    reserve_bytes(&mut out, total_len)?;
+    extend_bytes(&mut out, MANIFEST_MAGIC.as_slice())?;
+    extend_bytes(&mut out, FORMAT_VERSION.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, FLAGS_NONE.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, params::MESSAGE_START.as_slice())?;
+    extend_bytes(&mut out, head.height.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, head.sequence.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, head.tip.as_slice())?;
+    extend_bytes(&mut out, head.state.as_slice())?;
+    extend_bytes(&mut out, receipt_checksum.as_slice())?;
+    extend_bytes(&mut out, manifest.identity.generation.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, manifest.totals.count.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, totals_value_u64.to_le_bytes().as_slice())?;
+    extend_bytes(&mut out, layer_count_u32.to_le_bytes().as_slice())?;
+    if out.len() != MANIFEST_HEADER_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    for layer in layers.iter() {
+        write_layer_entry(&mut out, layer)?;
+    }
+
+    let covered_expected = checked_sub_usize(total_len, CHECKSUM_BYTES, Error::Corrupt)?;
+    if out.len() != covered_expected {
+        return Err(Error::Corrupt);
+    }
+    let checksum = digest::sha256d(out.as_slice());
+    extend_bytes(&mut out, checksum.as_slice())?;
+    if out.len() != total_len || out.len() < MIN_MANIFEST_BYTES || out.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+#[total]
+fn parse_v1_header_body(covered: &[u8], pos: &mut usize) -> Result<ManifestHeader, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let network_slice = read_take_committed(covered, pos, 4)?;
+    let Some(net_arr) = network_slice.as_array::<4>() else {
+        return Err(Error::Corrupt);
+    };
+    let network = *net_arr;
+    let archive_height = read_u32_committed(covered, pos)?;
+    let archive_sequence = read_u64_committed(covered, pos)?;
+    let archive_tip = read_hash_committed(covered, pos)?;
+    let archive_state = read_hash_committed(covered, pos)?;
+    let receipt_checksum = read_hash_committed(covered, pos)?;
+    let utxo_generation = read_u64_committed(covered, pos)?;
+    let totals_count = read_u64_committed(covered, pos)?;
+    let totals_value = read_u64_committed(covered, pos)?;
+    let layer_count = read_u32_committed(covered, pos)?;
+    Ok(ManifestHeader {
+        version: FORMAT_VERSION,
+        network,
+        archive_height,
+        archive_sequence,
+        archive_tip,
+        archive_state,
+        receipt_checksum,
+        utxo_generation,
+        totals_count,
+        totals_value,
+        layer_count,
+    })
+}
+
+#[total]
+fn parse_outpoint_slice(slice: &[u8]) -> Result<OutPoint, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match slice.as_array::<36>() {
+        Some(raw) => Ok(OutPoint::from_key_bytes(raw)),
+        None => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+fn parse_layer_entry(
+    covered: &[u8],
+    pos: &mut usize,
+    dir: RefPath<'_>,
+    branch: [u8; 32],
+) -> Result<LayerDescriptor, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let start = *pos;
+    let run_id = read_u64_committed(covered, pos)?;
+    let base_generation = read_u64_committed(covered, pos)?;
+    let generation = read_u64_committed(covered, pos)?;
+    let page_count = read_u32_committed(covered, pos)?;
+    let total_live = read_u64_committed(covered, pos)?;
+    let total_tombstones = read_u64_committed(covered, pos)?;
+    let total_live_value_u64 = read_u64_committed(covered, pos)?;
+    let total_page_bytes = read_u64_committed(covered, pos)?;
+    let min_key_bytes = read_take_committed(covered, pos, OUTPOINT_BYTES)?;
+    let max_key_bytes = read_take_committed(covered, pos, OUTPOINT_BYTES)?;
+    let index_checksum = read_hash_committed(covered, pos)?;
+
+    let consumed = checked_sub_usize(*pos, start, Error::Corrupt)?;
+    if consumed != LAYER_ENTRY_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    let total_entries = checked_add_u64(total_live, total_tombstones, Error::Corrupt)?;
+    let total_live_value = match i64::try_from(total_live_value_u64) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    if !utxo::money_range(total_live_value) {
+        return Err(Error::Corrupt);
+    }
+    if total_live == 0 && total_live_value != 0 {
+        return Err(Error::Corrupt);
+    }
+
+    let (min_key, max_key) = if page_count == 0 {
+        if min_key_bytes != ZERO_OUTPOINT_BYTES.as_slice()
+            || max_key_bytes != ZERO_OUTPOINT_BYTES.as_slice()
+        {
+            return Err(Error::Corrupt);
+        }
+        (None, None)
+    } else {
+        let min_k = parse_outpoint_slice(min_key_bytes)?;
+        let max_k = parse_outpoint_slice(max_key_bytes)?;
+        (Some(min_k), Some(max_k))
+    };
+
+    let expected_index_len = match index_encoded_len(page_count as usize, MAX_INDEX_BYTES) {
+        Ok(n) => n,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let receipt = RunFileReceipt {
+        summary: RunSummary {
+            identity: RunIdentity::mainnet(run_id, generation),
+            page_count,
+            total_entries,
+            total_live,
+            total_tombstones,
+            total_live_value,
+            total_page_bytes,
+            min_key,
+            max_key,
+            index_checksum,
+        },
+        index_file_bytes: expected_index_len as u64,
+        pages_file_bytes: total_page_bytes,
+    };
+    validate_layer_format(&receipt)?;
+    let paths = RunPaths::for_run(dir, run_id)?;
+    Ok(LayerDescriptor::new(paths, receipt, branch, base_generation))
+}
+
+/// Decode and authenticate an immutable `coinlayers::LayerManifest` against the
+/// caller's externally replayed `manifest::Receipt`, canonical run directory `dir`,
+/// and explicit policy `limits`.
+///
+/// Verifies `digest::sha256d` checksum, version/flags, exact byte length (no truncation
+/// or trailing bytes), mainnet network, external `Receipt` equality, canonical nonzero
+/// tip branch, newest-first gap-free UTXO tick ranges, duplicate run-ID rejection,
+/// canonical `coinfile::RunPaths::for_run(dir, run_id)` path derivation, and all count,
+/// extent, totals and resident index limits. Performs no filesystem I/O and grants no
+/// consensus or publication authority.
+pub fn decode(
+    bytes: &[u8],
+    dir: RefPath<'_>,
+    head: &Receipt,
+    limits: LayerLimits,
+) -> Result<LayerManifest, Error>
+    ensures {
+        elim result [
+            | Ok manifest ↦
+                (length manifest.layers ≤ limits.max_runs)
+                × (length manifest.layers ≤ specs.max_runs_limit)
+                × (manifest.identity.branch ≡ head.now.tip)
+                × (head.now.height ≤ manifest.identity.generation)
+                × (specs.min_manifest_bytes ≤ length bytes.now)
+                × (length bytes.now ≤ specs.max_manifest_bytes)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    limits.validate()?;
+    check_data_dir_path(dir)?;
+    let expected_receipt_checksum = receipt_checksum_checked(head)?;
+    check_archive_header_fields(true, head.height, head.sequence, true)?;
+    check_manifest_envelope_len(bytes.len())?;
+
+    let covered_len = checked_sub_usize(bytes.len(), CHECKSUM_BYTES, Error::Corrupt)?;
+    let Some((covered, tail_check)) = bytes.split_at_checked(covered_len) else {
+        return Err(Error::Corrupt);
+    };
+    let computed = digest::sha256d(covered);
+    if computed.as_slice() != tail_check {
+        return Err(Error::Corrupt);
+    }
+
+    let mut pos: usize = 0;
+    let magic = read_take_committed(covered, &mut pos, 4)?;
+    if magic != MANIFEST_MAGIC.as_slice() {
+        return Err(Error::Corrupt);
+    }
+    let version = read_u16_committed(covered, &mut pos)?;
+    let flags = read_u16_committed(covered, &mut pos)?;
+    check_version_flags(version, flags)?;
+
+    if bytes.len() < MIN_MANIFEST_BYTES {
+        return Err(Error::Corrupt);
+    }
+    let header = parse_v1_header_body(covered, &mut pos)?;
+    if pos != MANIFEST_HEADER_BYTES {
+        return Err(Error::Corrupt);
+    }
+
+    check_archive_header_fields(
+        header.network == params::MESSAGE_START,
+        header.archive_height,
+        header.archive_sequence,
+        header.archive_tip != [0u8; 32],
+    )?;
+    let layer_count = header.layer_count as usize;
+    check_v1_exact_len(bytes.len(), layer_count)?;
+    check_totals_header(layer_count, header.totals_count, header.totals_value)?;
+    check_receipt_utxo_state(
+        header.archive_height,
+        header.utxo_generation,
+        header.totals_count,
+        header.totals_value,
+    )?;
+    if layer_count == 0 && header.utxo_generation != 0 {
+        return Err(Error::Corrupt);
+    }
+    let totals_value_i64 = match i64::try_from(header.totals_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    if !utxo::money_range(totals_value_i64) {
+        return Err(Error::Corrupt);
+    }
+
+    check_receipt_binding(
+        header.archive_height == head.height,
+        header.archive_sequence == head.sequence,
+        header.archive_tip == head.tip,
+        header.archive_state == head.state,
+        header.receipt_checksum == expected_receipt_checksum,
+    )?;
+    check_layer_count_policy(layer_count, limits.max_runs)?;
+
+    let mut layers = Vec::new();
+    reserve_layers(&mut layers, layer_count)?;
+
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+    let mut total_input_entries: u64 = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..layer_count {
+        let desc = parse_layer_entry(covered, &mut pos, dir, head.tip)?;
+        let cur_id = desc.identity();
+        if desc.base_generation > cur_id.generation || cur_id.generation > header.utxo_generation {
+            return Err(Error::Corrupt);
+        }
+        if i == 0 {
+            newest_gen = cur_id.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev) = layers.as_slice().get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_layer_continuity(prev.base_generation, cur_id.generation)?;
+        }
+        oldest_base_gen = desc.base_generation;
+
+        for prev_idx in 0..i {
+            let Some(prev) = layers.as_slice().get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.identity();
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                cur_id.generation,
+                cur_id.run_id,
+            )?;
+        }
+
+        let s = desc.receipt.summary;
+        let live_val_u64 = match u64::try_from(s.total_live_value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        if i == 0 {
+            min_live = s.total_live;
+            min_live_value = live_val_u64;
+        }
+        total_input_entries = checked_add_u64(total_input_entries, s.total_entries, Error::Corrupt)?;
+        max_live = checked_add_u64(max_live, s.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+
+        push_layer(&mut layers, desc)?;
+    }
+
+    if pos != covered.len() {
+        return Err(Error::Corrupt);
+    }
+    check_stack_coverage(
+        layers.len(),
+        header.utxo_generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+    check_totals_bounds(
+        layers.len(),
+        header.totals_count,
+        header.totals_value,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    )?;
+    check_genesis_entries(header.archive_height, total_input_entries)?;
+
+    // Enforce per-layer page and aggregate resident sparse index policy bounds
+    // after all format and structural integrity checks have passed.
+    let mut used_index_bytes: usize = 0;
+    for i in 0..layers.len() {
+        let Some(desc) = layers.as_slice().get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let s = desc.receipt.summary;
+        check_layer_page_policy(s.page_count, s.total_page_bytes, limits.max_page_bytes)?;
+        used_index_bytes = check_aggregate_index_bytes(
+            used_index_bytes,
+            desc.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+    }
+
+    if layers.len() != layer_count || layers.len() > limits.max_runs || layers.len() > MAX_RUNS {
+        return Err(Error::Corrupt);
+    }
+    if bytes.len() < MIN_MANIFEST_BYTES || bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::Corrupt);
+    }
+    if header.utxo_generation < (head.height as u64) {
+        return Err(Error::Corrupt);
+    }
+    if head.height == 0
+        && (header.utxo_generation != 0 || header.totals_count != 0 || totals_value_i64 != 0)
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let identity = SnapshotIdentity {
+        network: params::MESSAGE_START,
+        branch: head.tip,
+        generation: header.utxo_generation,
+    };
+    let totals = UtxoTotals {
+        count: header.totals_count,
+        total_value: totals_value_i64,
+    };
+    Ok(LayerManifest {
+        identity,
+        totals,
+        layers,
+    })
+}
+
+/// Decode and authenticate an immutable `coinlayers::LayerManifest` against the
+/// caller's externally replayed `manifest::Receipt`, canonical run directory `dir`,
+/// explicit policy `limits`, and exact verified-replay `expected_generation` and
+/// `expected_totals`.
+///
+/// Runs every check of `decode`, rejects impossible `(head, expected_generation,
+/// expected_totals)` inputs as `Corrupt`, rejects a valid manifest from a different
+/// UTXO generation as `Stale`, and rejects matching-generation totals disagreement
+/// as `Corrupt`. Performs no filesystem I/O, never emits `Invalid`, and grants no
+/// consensus or publication authority.
+pub fn decode_matching(
+    bytes: &[u8],
+    dir: RefPath<'_>,
+    head: &Receipt,
+    limits: LayerLimits,
+    expected_generation: u64,
+    expected_totals: UtxoTotals,
+) -> Result<LayerManifest, Error>
+    ensures {
+        elim result [
+            | Ok manifest ↦
+                (length manifest.layers ≤ limits.max_runs)
+                × (length manifest.layers ≤ specs.max_runs_limit)
+                × (manifest.identity.branch ≡ head.now.tip)
+                × (head.now.height ≤ manifest.identity.generation)
+                × (manifest.identity.generation ≡ expected_generation)
+                × (manifest.totals.count ≡ expected_totals.count)
+                × (manifest.totals.total_value ≡ expected_totals.total_value)
+                × (specs.min_manifest_bytes ≤ length bytes.now)
+                × (length bytes.now ≤ specs.max_manifest_bytes)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    limits.validate()?;
+    check_data_dir_path(dir)?;
+    let _ = receipt_checksum_checked(head)?;
+    check_archive_header_fields(true, head.height, head.sequence, true)?;
+
+    if !utxo::money_range(expected_totals.total_value) {
+        return Err(Error::Corrupt);
+    }
+    let expected_value_u64 = match u64::try_from(expected_totals.total_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    check_receipt_utxo_state(
+        head.height,
+        expected_generation,
+        expected_totals.count,
+        expected_value_u64,
+    )?;
+
+    let manifest = decode(bytes, dir, head, limits)?;
+    if !utxo::money_range(manifest.totals.total_value) {
+        return Err(Error::Corrupt);
+    }
+    let actual_value_u64 = match u64::try_from(manifest.totals.total_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    check_replay_match(
+        manifest.identity.generation,
+        manifest.totals.count,
+        actual_value_u64,
+        expected_generation,
+        expected_totals.count,
+        expected_value_u64,
+    )?;
+    if manifest.identity.generation != expected_generation {
+        return Err(Error::Stale);
+    }
+    if manifest.totals.count != expected_totals.count
+        || manifest.totals.total_value != expected_totals.total_value
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(manifest)
+}

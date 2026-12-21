@@ -1,0 +1,586 @@
+//! Pure Rattle standard RedJubjub SpendAuth and Binding signature verification
+//! and safe Sapling value commitment accumulation for Flux mainnet consensus.
+//!
+//! Public verification only: no secret scalars, key generation, signing,
+//! cryptanalysis, or custom cryptographic constructions.
+//!
+//! Consensus parity with pinned Flux C++ v9.1.0 (`src/main.cpp:1444-1495, 1847-1861`,
+//! linking pre-ZIP-216 `librustzcash 06da3b9a`) and pinned `fluxd-rust` d8c2e40
+//! (`crates/shielded/src/verify.rs:148-238, 344-535, 590-732`):
+//! 1. Activation rules: Sapling v4 transactions activate at Acadia (`250_000`) with
+//!    branch ID `0x76b809bb`. Flux mainnet never activated ZIP-216, so RedJubjub
+//!    point decoding for `vk` and `R` preserves pre-ZIP-216 compatibility at all
+//!    heights (accepting non-canonical sign bit 1 when `u == 0`, i.e. `(0, +1)` and
+//!    `(0, -1)`), while rejecting `v >= q` and off-curve `v`.
+//! 2. Challenge hash: `c = LEOS2IP_512(BLAKE2b-512("Zcash_RedJubjubH", R || vk || sighash)) mod r_J`
+//!    computed over the exact raw input bytes `R` and `vk` before canonicalization.
+//! 3. Strict canonical signature scalar `0 <= S < r_J`.
+//! 4. SpendAuth (`verify_spend`) rejects small-order `rk` (`[8]rk == identity`)
+//!    and verifies `[8]([S]G_spend - R - [c]rk) == identity`.
+//! 5. Binding (`verify_binding`) permits small-order `bvk` (including identity when
+//!    value commitment randomness sums to `0 mod r_J`) and verifies
+//!    `[8]([S]R_cv - R - [c]bvk) == identity`.
+//! 6. Value commitment accumulation (`ValueCommitmentAccumulator`) rejects invalid
+//!    and small-order `cv` without mutating state, uses checked counts, enforces
+//!    `-MAX_MONEY <= value_balance <= MAX_MONEY` without signed negation overflow,
+//!    and derives `bvk = (sum(cv_spend) - sum(cv_output)) - [value_balance]V_cv`
+//!    with `V_cv = FindGroupHash^{Jubjub}("Zcash_cv", "v")` (Zcash Protocol
+//!    Specification Section 5.4.8.2 and 5.4.9.5).
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Error as OutcomeError };
+
+mod blake2s;
+mod scalar;
+
+use jubjub::Point;
+use outcome::Error;
+
+/// Fixed byte length of compressed Jubjub verification keys (`rk`, `bvk`).
+pub const KEY_LEN: usize = 32;
+
+/// Fixed byte length of a Sapling transaction sighash digest.
+pub const SIGHASH_LEN: usize = 32;
+
+/// Fixed byte length of a RedJubjub signature (`R || S`).
+pub const SIGNATURE_LEN: usize = 64;
+
+/// Fixed byte length of a compressed Jubjub value commitment (`cv`).
+pub const VALUE_COMMITMENT_LEN: usize = 32;
+
+/// Maximum Flux mainnet monetary amount in zatoshis: 440,000,000 FLUX (`src/amount.h:31`).
+pub const MAX_MONEY: i64 = 44_000_000_000_000_000;
+
+/// Unsigned magnitude of `MAX_MONEY` for overflow-free `value_balance` bounds checks.
+pub const MAX_MONEY_U64: u64 = 44_000_000_000_000_000;
+
+/// Jubjub prime subgroup order `r_J` as four little-endian `u64` limbs
+/// (`fluxd-rust/crates/shielded/src/verify.rs:671-676`):
+/// `0x0e7db4ea6533afa906673b0101343b00a6682093ccc81082d0970e5ed6f72cb7`.
+pub const ORDER_R_W0: u64 = 0xd097_0e5e_d6f7_2cb7;
+pub const ORDER_R_W1: u64 = 0xa668_2093_ccc8_1082;
+pub const ORDER_R_W2: u64 = 0x0667_3b01_0134_3b00;
+pub const ORDER_R_W3: u64 = 0x0e7d_b4ea_6533_afa9;
+
+/// Jubjub prime subgroup order `r_J` in 32-byte little-endian encoding.
+pub const SUBGROUP_ORDER_LE: [u8; 32] = [
+    0xb7, 0x2c, 0xf7, 0xd6, 0x5e, 0x0e, 0x97, 0xd0,
+    0x82, 0x10, 0xc8, 0xcc, 0x93, 0x20, 0x68, 0xa6,
+    0x00, 0x3b, 0x34, 0x01, 0x01, 0x3b, 0x67, 0x06,
+    0xa9, 0xaf, 0x33, 0x65, 0xea, 0xb4, 0x7d, 0x0e,
+];
+
+/// BLAKE2b-512 personalization for RedJubjub challenge hash `H*`
+/// (`fluxd-rust/crates/shielded/src/verify.rs:159`, Zcash Protocol Spec Section 5.4.7).
+pub const REDJUBJUB_H_STAR_PERSONALIZATION: [u8; 16] = [
+    b'Z', b'c', b'a', b's', b'h', b'_', b'R', b'e',
+    b'd', b'J', b'u', b'b', b'j', b'u', b'b', b'H',
+];
+
+/// BLAKE2s-256 personalization for Sapling SpendAuth basepoint `GroupHash^{Jubjub}`.
+pub const SPENDING_KEY_GENERATOR_PERSONALIZATION: [u8; 8] = [
+    b'Z', b'c', b'a', b's', b'h', b'_', b'G', b'_',
+];
+
+/// BLAKE2s-256 personalization for Sapling value commitment generators (`V_cv`, `R_cv`).
+pub const VALUE_COMMITMENT_GENERATOR_PERSONALIZATION: [u8; 8] = [
+    b'Z', b'c', b'a', b's', b'h', b'_', b'c', b'v',
+];
+
+/// 64-byte Sapling `URS` (`GHS_FIRST_BLOCK`, Zcash Protocol Specification Section 5.4.9.5):
+/// `"096b36a5804bfacef1691e173c366a47ff5ba84a44f26ddd7e8d9f79d5b42df0"`.
+pub const GHS_FIRST_BLOCK: [u8; 64] = [
+    b'0', b'9', b'6', b'b', b'3', b'6', b'a', b'5',
+    b'8', b'0', b'4', b'b', b'f', b'a', b'c', b'e',
+    b'f', b'1', b'6', b'9', b'1', b'e', b'1', b'7',
+    b'3', b'c', b'3', b'6', b'6', b'a', b'4', b'7',
+    b'f', b'f', b'5', b'b', b'a', b'8', b'4', b'a',
+    b'4', b'4', b'f', b'2', b'6', b'd', b'd', b'd',
+    b'7', b'e', b'8', b'd', b'9', b'f', b'7', b'9',
+    b'd', b'5', b'b', b'4', b'2', b'd', b'f', b'0',
+];
+
+/// Canonical compressed Sapling SpendAuthSig basepoint `G_spend`
+/// (`FixedGenerators::SpendingKeyGenerator`, `fluxd-rust/crates/shielded/src/verify.rs:151-154`).
+pub const SPENDAUTHSIG_BASEPOINT_BYTES: [u8; 32] = [
+    48, 181, 242, 170, 173, 50, 86, 48,
+    188, 221, 219, 206, 77, 103, 101, 109,
+    5, 253, 28, 194, 208, 55, 187, 83,
+    117, 182, 233, 109, 158, 1, 161, 215,
+];
+
+/// Canonical compressed Sapling BindingSig basepoint `R_cv`
+/// (`FixedGenerators::ValueCommitmentRandomness`, `fluxd-rust/crates/shielded/src/verify.rs:155-158`).
+pub const BINDINGSIG_BASEPOINT_BYTES: [u8; 32] = [
+    139, 106, 11, 56, 185, 250, 174, 60,
+    59, 128, 59, 71, 176, 241, 70, 173,
+    80, 171, 34, 30, 110, 42, 251, 230,
+    219, 222, 69, 203, 169, 211, 129, 237,
+];
+
+/// Canonical compressed encoding of the Jubjub identity `(0, +1)`.
+pub const CANON_IDENTITY_BYTES: [u8; 32] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Pre-ZIP-216 non-canonical encoding of `(0, +1)` with sign bit 1 set.
+pub const NON_CANON_IDENTITY_BYTES: [u8; 32] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+];
+
+/// Canonical compressed encoding of the Jubjub order-2 point `(0, -1)` (`v = q - 1`).
+pub const CANON_ORDER2_BYTES: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4, 0xbd, 0x53,
+    0x05, 0xd8, 0xa1, 0x09, 0x08, 0xd8, 0x39, 0x33,
+    0x48, 0x7d, 0x9d, 0x29, 0x53, 0xa7, 0xed, 0x73,
+];
+
+/// Pre-ZIP-216 non-canonical encoding of `(0, -1)` with sign bit 1 set.
+pub const NON_CANON_ORDER2_BYTES: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    0xfe, 0x5b, 0xfe, 0xff, 0x02, 0xa4, 0xbd, 0x53,
+    0x05, 0xd8, 0xa1, 0x09, 0x08, 0xd8, 0x39, 0x33,
+    0x48, 0x7d, 0x9d, 0x29, 0x53, 0xa7, 0xed, 0xf3,
+];
+
+/// Returns `true` iff the 32-byte little-endian scalar `s` is strictly canonical (`0 <= s < r_J`).
+#[total]
+pub fn is_canonical_scalar(s: &[u8; 32]) -> bool
+    ensures { result ≡ specs.is_canonical_scalar_bytes s.now }
+{
+    scalar::scalar_is_canonical(scalar::scalar_from_bytes_32(s))
+}
+
+/// Returns `true` iff `-MAX_MONEY <= value_balance <= MAX_MONEY`, safely handling `i64::MIN`
+/// without signed negation overflow (`src/main.cpp:1854`, `validation.rs:594`).
+#[total]
+pub fn value_balance_in_range(value_balance: i64) -> bool
+    ensures { result ≡ specs.value_balance_in_range value_balance }
+{
+    value_balance.unsigned_abs() <= MAX_MONEY_U64
+}
+
+/// Maps the two pre-ZIP-216 non-canonical `u == 0` Jubjub encodings (`(0, +1)` and `(0, -1)`
+/// with bit 255 set) to their canonical encodings, leaving every other 32-byte value unchanged
+/// (`fluxd-rust/crates/shielded/src/verify.rs:514-529`).
+#[total]
+pub fn canonicalize_pre_zip216(bytes: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.canonicalize_pre_zip216 bytes.now }
+{
+    if bytes.as_slice() == NON_CANON_IDENTITY_BYTES.as_slice() {
+        return CANON_IDENTITY_BYTES;
+    }
+    if bytes.as_slice() == NON_CANON_ORDER2_BYTES.as_slice() {
+        return CANON_ORDER2_BYTES;
+    }
+    *bytes
+}
+
+/// Decodes a 32-byte compressed Jubjub point using pre-ZIP-216 compatibility rules
+/// matching Flux v9.1.0 (`librustzcash 06da3b9a`) and `fluxd-rust` d8c2e40.
+///
+/// Built strictly on canonical `jubjub::Point::decode` after normalizing the two
+/// `u == 0` sign-bit-1 encodings `(0, +1)` and `(0, -1)`. Still rejects `v >= q`
+/// and off-curve `v`.
+pub fn decode_point_pre_zip216(bytes: &[u8; 32]) -> Option<Point> {
+    let canonical = canonicalize_pre_zip216(bytes);
+    Point::decode(&canonical)
+}
+
+#[total]
+fn copy_32_from_slice(slice: &[u8]) -> [u8; 32]
+    requires { length slice.now ≡ 32 }
+{
+    let mut out = [0u8; 32];
+    for i in 0usize..32 {
+        out[i] = slice[i];
+    }
+    out
+}
+
+#[total]
+fn build_challenge_preimage(
+    r_bytes: &[u8; 32],
+    vk_bytes: &[u8; 32],
+    sighash: &[u8; 32],
+) -> [u8; 96] {
+    let mut preimage = [0u8; 96];
+    for i in 0usize..32 {
+        preimage[i] = r_bytes[i];
+        preimage[32 + i] = vk_bytes[i];
+        preimage[64 + i] = sighash[i];
+    }
+    preimage
+}
+
+/// Computes the Sapling RedJubjub challenge scalar
+/// `c = LEOS2IP_512(BLAKE2b-512("Zcash_RedJubjubH", r_bytes || vk_bytes || sighash)) mod r_J`
+/// as 32 little-endian bytes over the exact raw inputs.
+#[total]
+pub fn challenge_scalar(
+    r_bytes: &[u8; 32],
+    vk_bytes: &[u8; 32],
+    sighash: &[u8; 32],
+) -> Result<[u8; 32], Error> {
+    let preimage = build_challenge_preimage(r_bytes, vk_bytes, sighash);
+    let mut digest = [0u8; 64];
+    match blake::blake2b(
+        preimage.as_slice(),
+        &REDJUBJUB_H_STAR_PERSONALIZATION,
+        digest.as_mut_slice(),
+    ) {
+        Ok(()) => {}
+        Err(err) => return Err(err),
+    }
+    let c = scalar::scalar_reduce_512(&digest);
+    Ok(scalar::scalar_to_bytes(c))
+}
+
+/// Sapling `GroupHash^{Jubjub}(personalization, tag)` (Zcash Protocol Specification Section 5.4.9.5).
+///
+/// Supports `tag.len() <= 32`. Returns `None` if `tag.len() > 32`, the BLAKE2s-256 digest does not
+/// decode on Jubjub, or clearing the cofactor 8 yields the identity.
+pub fn group_hash(tag: &[u8], personalization: &[u8; 8]) -> Option<Point> {
+    if tag.len() > 32 {
+        return None;
+    }
+    let total_len = 64 + tag.len();
+    let mut buf = [0u8; 96];
+    for i in 0usize..64 {
+        buf[i] = GHS_FIRST_BLOCK[i];
+    }
+    for i in 0usize..tag.len() {
+        buf[64 + i] = tag[i];
+    }
+    let digest = blake2s::blake2s_256(buf.as_slice().split_at(total_len).0, personalization);
+    let pt = match Point::decode(&digest) {
+        Some(p) => p,
+        None => return None,
+    };
+    let cleared = pt.double().double().double();
+    if cleared == Point::identity() {
+        return None;
+    }
+    Some(cleared)
+}
+
+/// Sapling `FindGroupHash^{Jubjub}(personalization, prefix)` (Zcash Protocol Specification Section 5.4.9.5).
+///
+/// Searches counter bytes `0..=255` in ascending order for the first valid non-identity
+/// `group_hash(prefix || [i], personalization)`.
+pub fn find_group_hash(prefix: &[u8], personalization: &[u8; 8]) -> Option<Point> {
+    if prefix.len() > 31 {
+        return None;
+    }
+    let tag_len = prefix.len() + 1;
+    let mut tag = [0u8; 32];
+    for i in 0usize..prefix.len() {
+        tag[i] = prefix[i];
+    }
+    for counter in 0usize..256 {
+        tag[prefix.len()] = counter as u8;
+        let slice = tag.as_slice().split_at(tag_len).0;
+        match group_hash(slice, personalization) {
+            Some(pt) => return Some(pt),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Derives the Sapling value commitment value generator
+/// `V_cv = FindGroupHash^{Jubjub}("Zcash_cv", "v")` (Zcash Protocol Spec Section 5.4.8.2).
+pub fn value_commitment_value_generator() -> Result<Point, Error> {
+    let prefix = [b'v'];
+    match find_group_hash(prefix.as_slice(), &VALUE_COMMITMENT_GENERATOR_PERSONALIZATION) {
+        Some(pt) => Ok(pt),
+        None => Err(Error::Corrupt),
+    }
+}
+
+fn verify_redjubjub(
+    basepoint_bytes: &[u8; 32],
+    vk_bytes: &[u8; 32],
+    sighash: &[u8; 32],
+    sig: &[u8; 64],
+    reject_small_order_vk: bool,
+) -> Result<bool, Error>
+    ensures non_canonical_s_rejected {
+        specs.is_canonical_scalar_bytes (drop 32 sig.now) ≡ false → result ≡ Ok false
+    }
+{
+    let (r_slice, s_slice) = sig.as_slice().split_at(32);
+
+    let s = scalar::scalar_from_slice_32(s_slice);
+    if !scalar::scalar_is_canonical(s) {
+        return Ok(false);
+    }
+
+    let r_bytes = copy_32_from_slice(r_slice);
+    let s_bytes = copy_32_from_slice(s_slice);
+
+    let vk_point = match decode_point_pre_zip216(vk_bytes) {
+        Some(pt) => pt,
+        None => return Ok(false),
+    };
+    if reject_small_order_vk && vk_point.is_small_order() {
+        return Ok(false);
+    }
+
+    let r_point = match decode_point_pre_zip216(&r_bytes) {
+        Some(pt) => pt,
+        None => return Ok(false),
+    };
+
+    let basepoint = match Point::decode(basepoint_bytes) {
+        Some(pt) => pt,
+        None => return Err(Error::Corrupt),
+    };
+
+    let c_bytes = match challenge_scalar(&r_bytes, vk_bytes, sighash) {
+        Ok(c) => c,
+        Err(err) => return Err(err),
+    };
+
+    // Cofactored RedJubjub verification equation: [8]([S]B - R - [c]VK) == identity.
+    let sb = basepoint.mul_bits_le(&s_bytes);
+    let cvk = vk_point.mul_bits_le(&c_bytes);
+    let check = sb.add(r_point.neg()).add(cvk.neg());
+    Ok(check.is_small_order())
+}
+
+/// Verifies a mainnet Sapling RedJubjub SpendAuth signature over `sighash` under `rk`,
+/// matching Flux v9.1.0 (`librustzcash 06da3b9a`) and `fluxd-rust` d8c2e40.
+///
+/// Rejects non-canonical `S >= r_J`, invalid `rk` or `R`, small-order `rk`, and
+/// cofactored verification equation mismatches with `Ok(false)`. Accepts pre-ZIP-216
+/// non-canonical `u == 0` `R` encodings (hashing raw `R || rk || sighash`).
+pub fn verify_spend(rk: &[u8; 32], sighash: &[u8; 32], sig: &[u8; 64]) -> Result<bool, Error>
+    ensures non_canonical_s_rejected {
+        specs.is_canonical_scalar_bytes (drop 32 sig.now) ≡ false → result ≡ Ok false
+    }
+{
+    verify_redjubjub(&SPENDAUTHSIG_BASEPOINT_BYTES, rk, sighash, sig, true)
+}
+
+/// Verifies a mainnet Sapling RedJubjub Binding signature over `sighash` under `bvk`,
+/// matching Flux v9.1.0 (`librustzcash 06da3b9a`) and `fluxd-rust` d8c2e40.
+///
+/// Rejects non-canonical `S >= r_J`, invalid `bvk` or `R`, and cofactored verification
+/// equation mismatches with `Ok(false)`. Permits small-order `bvk` and accepts pre-ZIP-216
+/// non-canonical `u == 0` `bvk`/`R` encodings (hashing raw `R || bvk || sighash`).
+pub fn verify_binding(bvk: &[u8; 32], sighash: &[u8; 32], sig: &[u8; 64]) -> Result<bool, Error>
+    ensures non_canonical_s_rejected {
+        specs.is_canonical_scalar_bytes (drop 32 sig.now) ≡ false → result ≡ Ok false
+    }
+{
+    verify_redjubjub(&BINDINGSIG_BASEPOINT_BYTES, bvk, sighash, sig, false)
+}
+
+/// Decodes a Sapling value commitment `cv`, rejecting invalid, off-curve, and small-order points
+/// (`ValueCommitment::from_bytes_not_small_order`, `fluxd-rust/crates/shielded/src/verify.rs:497-501`).
+///
+/// Because both `(0, +1)` and `(0, -1)` are small-order, rejecting `is_small_order()` yields
+/// identical acceptance for ZIP-216 and pre-ZIP-216 encodings.
+fn decode_value_commitment(cv: &[u8; 32]) -> Option<Point> {
+    let pt = match Point::decode(cv) {
+        Some(p) => p,
+        None => return None,
+    };
+    if pt.is_small_order() {
+        return None;
+    }
+    Some(pt)
+}
+
+#[total]
+fn checked_inc_count(count: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok next ↦ next ≡ count + 1
+            | Err err ↦ err ≡ OutcomeError.Limit
+        ]
+    }
+{
+    match count.checked_add(1) {
+        Some(next) => Ok(next),
+        None => Err(Error::Limit),
+    }
+}
+
+/// Safe accumulator for Sapling spend and output value commitments (`cv`) used to
+/// derive the Binding Verification Key `bvk`.
+///
+/// Rejects invalid and small-order commitments without mutating state, tracks spend
+/// and output counts with checked arithmetic, rejects empty bundles and out-of-range
+/// `value_balance` values (including `i64::MIN`) in `derive_bvk`, and computes
+/// `bvk = (sum(cv_spend) - sum(cv_output)) - [value_balance]V_cv`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ValueCommitmentAccumulator {
+    sum: Point,
+    spend_count: usize,
+    output_count: usize,
+}
+
+impl ValueCommitmentAccumulator {
+    /// Creates an empty value commitment accumulator (`sum = identity`, counts `0`).
+    pub fn new() -> ValueCommitmentAccumulator {
+        ValueCommitmentAccumulator {
+            sum: Point::identity(),
+            spend_count: 0,
+            output_count: 0,
+        }
+    }
+
+    /// Number of validated spend value commitments accumulated so far.
+    #[total]
+    pub fn spend_count(&self) -> usize {
+        self.spend_count
+    }
+
+    /// Number of validated output value commitments accumulated so far.
+    #[total]
+    pub fn output_count(&self) -> usize {
+        self.output_count
+    }
+
+    /// Returns `true` iff no spend or output commitments have been accumulated.
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.spend_count == 0 && self.output_count == 0
+    }
+
+    /// Validates and adds a Sapling spend value commitment `cv` (`+cv`).
+    ///
+    /// Leaves the accumulator unchanged on any error (`Error::Invalid` for malformed,
+    /// off-curve, or small-order `cv`; `Error::Limit` on count overflow).
+    pub fn add_spend(&mut self, cv: &[u8; 32]) -> Result<(), Error>
+        ensures err_unchanged {
+            elim result [
+                | Ok _ ↦ ⊤
+                | Err _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        let pt = match decode_value_commitment(cv) {
+            Some(p) => p,
+            None => return Err(Error::Invalid),
+        };
+        let next_count = match checked_inc_count(self.spend_count) {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        self.sum = self.sum.add(pt);
+        self.spend_count = next_count;
+        Ok(())
+    }
+
+    /// Validates and subtracts a Sapling output value commitment `cv` (`-cv`).
+    ///
+    /// Leaves the accumulator unchanged on any error (`Error::Invalid` for malformed,
+    /// off-curve, or small-order `cv`; `Error::Limit` on count overflow).
+    pub fn add_output(&mut self, cv: &[u8; 32]) -> Result<(), Error>
+        ensures err_unchanged {
+            elim result [
+                | Ok _ ↦ ⊤
+                | Err _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        let pt = match decode_value_commitment(cv) {
+            Some(p) => p,
+            None => return Err(Error::Invalid),
+        };
+        let next_count = match checked_inc_count(self.output_count) {
+            Ok(n) => n,
+            Err(err) => return Err(err),
+        };
+        self.sum = self.sum.add(pt.neg());
+        self.output_count = next_count;
+        Ok(())
+    }
+
+    /// Derives the 32-byte canonical Binding Verification Key `bvk` for `value_balance`:
+    /// `bvk = encode((sum(cv_spend) - sum(cv_output)) - [value_balance]V_cv)`.
+    ///
+    /// Fails closed with `Error::Invalid` if `value_balance` is outside `[-MAX_MONEY, MAX_MONEY]`
+    /// (safely rejecting `i64::MIN`) or if no spend/output commitments were accumulated.
+    pub fn derive_bvk(&self, value_balance: i64) -> Result<[u8; 32], Error>
+        ensures range_rejected {
+            specs.value_balance_in_range value_balance ≡ false → result ≡ Err OutcomeError.Invalid
+        }
+    {
+        if !value_balance_in_range(value_balance) {
+            return Err(Error::Invalid);
+        }
+        if self.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let abs_value = value_balance.unsigned_abs();
+        if abs_value == 0 {
+            return Ok(self.sum.encode());
+        }
+        let v_gen = match value_commitment_value_generator() {
+            Ok(pt) => pt,
+            Err(err) => return Err(err),
+        };
+        let scalar_le = scalar::scalar_bytes_from_u64(abs_value);
+        let value_term = v_gen.mul_bits_le(&scalar_le);
+        let bvk_point = if value_balance > 0 {
+            self.sum.add(value_term.neg())
+        } else {
+            self.sum.add(value_term)
+        };
+        Ok(bvk_point.encode())
+    }
+}
+
+/// Validates and accumulates all spend and output value commitments and derives `bvk`
+/// for `value_balance`.
+///
+/// Fails closed with `Error::Invalid` when `value_balance` is outside `[-MAX_MONEY, MAX_MONEY]`,
+/// both slices are empty, or any `cv` fails decoding or is small-order.
+pub fn derive_bvk_from_commitments(
+    spend_cvs: &[[u8; 32]],
+    output_cvs: &[[u8; 32]],
+    value_balance: i64,
+) -> Result<[u8; 32], Error>
+    ensures range_rejected {
+        specs.value_balance_in_range value_balance ≡ false → result ≡ Err OutcomeError.Invalid
+    }
+    ensures empty_rejected {
+        (length spend_cvs.now ≡ 0) × (length output_cvs.now ≡ 0)
+            → result ≡ Err OutcomeError.Invalid
+    }
+{
+    if !value_balance_in_range(value_balance) {
+        return Err(Error::Invalid);
+    }
+    if spend_cvs.is_empty() && output_cvs.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let mut acc = ValueCommitmentAccumulator::new();
+    for i in 0usize..spend_cvs.len() {
+        match acc.add_spend(&spend_cvs[i]) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    for i in 0usize..output_cvs.len() {
+        match acc.add_output(&output_cvs[i]) {
+            Ok(()) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    acc.derive_bvk(value_balance)
+}
+
+#[cfg(test)]
+mod tests;

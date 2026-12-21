@@ -1,0 +1,908 @@
+//! Ordered replay-only layer manager over immutable `//coinlayers` snapshots,
+//! `//coinflush::flush`, and `//coincompact::compact_snapshot`.
+//!
+//! Primary engineering baseline: `fluxd-rust` d8c2e40 `storage/src/overlay.rs`
+//! and `storage/src/fjall.rs` (ordered write-back flush onto immutable runs with
+//! watermark-triggered bounded compaction).
+//!
+//! Security boundary:
+//! - Starts only from a verified empty mainnet genesis snapshot (`Layers::empty`);
+//!   never imports external snapshots or manifests.
+//! - Uses an already-created private root directory supplied by the caller,
+//!   owned as `PathBuf`, pinned by open directory descriptor and `(dev, ino)`,
+//!   and rejects swapped, unlinked, symlinked, or archive-marker paths.
+//! - Allocates strictly increasing fresh run IDs starting at 1, consumes
+//!   allocated IDs even on failed writes. A flush preserves the old files.
+//!   Only explicit reclamation after a successful swap removes retired files.
+//! - Atomically replaces visible `manifest`, `snapshot`, and `stats` only after
+//!   all writes, reopens, and binding checks succeed.
+//! - Never mutates caller `coindelta::Group`, never performs full scans on
+//!   ordinary flushes, never copies UTXO tables, confers no consensus or
+//!   publication authority, and never emits `outcome::Error::Invalid`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{PathBuf, RefPath};
+
+use coincompact::{Compacted, compact_snapshot, compact_snapshot_ratio, plan_ratio_compaction};
+use coindelta::Group;
+use coinfile::{RetiredRun, RunPaths, classify_write_io_error};
+use coinflush::{
+    Flushed, check_window_steps, check_group_for_window, check_next_run_id,
+    check_parent_group_base, flush_window_filtered,
+};
+use coinlayers::{
+    DiskSnapshot, LayerLimits, LayerManifest, SnapshotIdentity, check_full_scan_bound,
+    check_total_page_bytes_limit,
+};
+use coinpage::RunIdentity;
+use outcome::Error;
+use utxo::UtxoTotals;
+
+use crate::rules::{
+    ARCHIVE_CURRENT, ARCHIVE_INDEX, ARCHIVE_RECORDS, FIRST_RUN_ID, O_DIRECTORY, O_NOFOLLOW, Stats,
+    advance_stats_scalars, allocate_next_run_id, check_buffer_dir_path,
+    check_compaction_result, check_empty_genesis_state, check_post_flush_counts,
+    check_root_dir_metadata, check_watermarks, checked_add_u64, is_archive_markers,
+    plan_flush_layers, trim_dir_trailing_slashes, u64_from_i64_committed,
+};
+
+// ---- Root directory identity pinning and archive-collision refusal
+
+#[unconfined]
+fn open_directory_pinned(path: RefPath<'_>) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let trimmed = trim_dir_trailing_slashes(path);
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let file = match options.open(trimmed) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let dev = meta.dev();
+    let ino = meta.ino();
+    check_root_dir_metadata(meta.is_dir(), meta.nlink(), dev, ino, dev, ino)?;
+    Ok((file, dev, ino))
+}
+
+#[unconfined]
+fn verify_root_dir(
+    root_dir: &File,
+    dir_path: RefPath<'_>,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let open_meta = match root_dir.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    check_root_dir_metadata(
+        open_meta.is_dir(),
+        open_meta.nlink(),
+        expected_dev,
+        expected_ino,
+        open_meta.dev(),
+        open_meta.ino(),
+    )?;
+
+    let trimmed = trim_dir_trailing_slashes(dir_path);
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let cur_file = match options.open(trimmed) {
+        Ok(f) => f,
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                return Err(Error::Stale);
+            }
+            return Err(classify_write_io_error(&err));
+        }
+    };
+    let cur_meta = match cur_file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = cur_file.close();
+            return Err(classify_write_io_error(&err));
+        }
+    };
+    let _ = cur_file.close();
+    check_root_dir_metadata(
+        cur_meta.is_dir(),
+        cur_meta.nlink(),
+        expected_dev,
+        expected_ino,
+        cur_meta.dev(),
+        cur_meta.ino(),
+    )
+}
+
+#[unconfined]
+fn path_present_lstat(path: RefPath<'_>) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(classify_write_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn check_not_archive_dir(dir: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let cur = dir.join(ARCHIVE_CURRENT);
+    let idx = dir.join(ARCHIVE_INDEX);
+    let rec = dir.join(ARCHIVE_RECORDS);
+    let has_cur = path_present_lstat(cur.as_path())?;
+    let has_idx = path_present_lstat(idx.as_path())?;
+    let has_rec = path_present_lstat(rec.as_path())?;
+    if is_archive_markers(has_cur, has_idx, has_rec) {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+// ---- Metadata-only snapshot <-> manifest <-> directory binding verification (zero page reads)
+
+#[unconfined]
+fn verify_state_bindings(
+    dir: RefPath<'_>,
+    snapshot: &DiskSnapshot,
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+    next_run_id: u64,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_total_page_bytes_limit(limits.max_page_bytes, snapshot.max_total_page_bytes())?;
+    snapshot.verify_identity(&manifest.identity)?;
+    if snapshot.identity() != manifest.identity {
+        return Err(Error::Corrupt);
+    }
+
+    let snap_totals = snapshot.totals();
+    let snap_val = u64_from_i64_committed(snap_totals.total_value)?;
+    if snap_totals.count == 0 && snap_val != 0 {
+        return Err(Error::Corrupt);
+    }
+    if snap_totals != manifest.totals {
+        return Err(Error::Corrupt);
+    }
+
+    let layers = manifest.layers.as_slice();
+    if snapshot.run_count() != layers.len() || layers.len() > limits.max_runs {
+        return Err(Error::Corrupt);
+    }
+    // Resolve names before checking the old descriptors. A replaced file
+    // can leave an unlinked but otherwise healthy descriptor behind.
+    // DiskRun::check_paths also checks the backing descriptor and length.
+    snapshot.check_paths()?;
+
+    let mut max_existing_run_id: u64 = 0;
+    for i in 0..layers.len() {
+        let Some(desc) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let desc_id = desc.identity();
+        if !desc_id.is_mainnet() || desc.branch != manifest.identity.branch {
+            return Err(Error::Corrupt);
+        }
+        let expected_paths = RunPaths::for_run(dir, desc_id.run_id)?;
+        if desc.paths != expected_paths {
+            return Err(Error::Corrupt);
+        }
+        let Some(run) = snapshot.run_at(i) else {
+            return Err(Error::Corrupt);
+        };
+        run.verify_expected(&desc_id)?;
+        if run.expected() != desc_id
+            || snapshot.run_id_at(i) != Some(desc_id.run_id)
+            || snapshot.base_generation_at(i) != Some(desc.base_generation)
+            || snapshot.receipt_at(i) != Some(desc.receipt)
+            || run.receipt() != desc.receipt
+        {
+            return Err(Error::Corrupt);
+        }
+        run.check_paths(&desc.paths)?;
+        if desc_id.run_id > max_existing_run_id {
+            max_existing_run_id = desc_id.run_id;
+        }
+    }
+
+    check_next_run_id(next_run_id, !layers.is_empty(), max_existing_run_id)?;
+    Ok(max_existing_run_id)
+}
+
+// ---- Scalar and bounded page-grouped group preflight before compaction
+
+#[total]
+fn check_group_scalars(
+    parent_gen: u64,
+    parent_totals: UtxoTotals,
+    group: &Group,
+    scratch: bool,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    group.limits().validate()?;
+    let parent_val_u64 = u64_from_i64_committed(parent_totals.total_value)?;
+    let base_totals = group.base_totals();
+    let base_val_u64 = u64_from_i64_committed(base_totals.total_value)?;
+    check_parent_group_base(
+        parent_gen,
+        group.base_generation(),
+        parent_totals.count,
+        parent_val_u64,
+        base_totals.count,
+        base_val_u64,
+    )?;
+
+    let group_totals = group.totals();
+    let group_val_u64 = u64_from_i64_committed(group_totals.total_value)?;
+    if group_totals.count == 0 && group_val_u64 != 0 {
+        return Err(Error::Corrupt);
+    }
+
+    let steps = group.deltas_pushed();
+    if steps == 0 && !group.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    check_window_steps(group.base_generation(), steps, group.generation(), scratch)
+}
+
+// Check the reopened snapshot returned with the compacted manifest.
+#[unconfined]
+fn verify_compacted(
+    dir: RefPath<'_>,
+    parent_manifest: &LayerManifest,
+    parent_max_total_page_bytes: usize,
+    limits: LayerLimits,
+    low_water: usize,
+    compact_run_id: u64,
+    next_run_id: u64,
+    compacted: &Compacted,
+    compacted_snap: &DiskSnapshot,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if compacted.manifest.identity != parent_manifest.identity
+        || compacted.manifest.totals != parent_manifest.totals
+    {
+        return Err(Error::Corrupt);
+    }
+    let expected_compact_bytes = checked_add_u64(
+        compacted.stats.page_bytes_written,
+        compacted.stats.index_bytes_written,
+        Error::Corrupt,
+    )?;
+    if compacted.stats.bytes_written != expected_compact_bytes {
+        return Err(Error::Corrupt);
+    }
+
+    if compacted_snap.max_total_page_bytes() != parent_max_total_page_bytes {
+        return Err(Error::Corrupt);
+    }
+    check_compaction_result(
+        parent_manifest.layers.len(),
+        low_water,
+        compacted.plan.input_runs,
+        compacted.plan.output_runs,
+        compacted.stats.layers_before,
+        compacted.stats.layers_after,
+        compacted.stats.runs_written,
+        compacted.manifest.layers.len(),
+        compacted_snap.run_count(),
+        compact_run_id,
+        compacted.output_run_id,
+    )?;
+    let _ = verify_state_bindings(
+        dir,
+        compacted_snap,
+        &compacted.manifest,
+        limits,
+        next_run_id,
+    )?;
+    Ok(expected_compact_bytes)
+}
+
+#[unconfined]
+fn verify_flushed_state(
+    dir: RefPath<'_>,
+    flushed: &Flushed,
+    limits: LayerLimits,
+    next_tip: [u8; 32],
+    parent_gen: u64,
+    expected_next_gen: u64,
+    expected_next_totals: UtxoTotals,
+    expected_layers: usize,
+    flush_run_id: u64,
+    next_run_id: u64,
+) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let expected_id = SnapshotIdentity::mainnet(next_tip, expected_next_gen);
+    let expected_run_identity = RunIdentity::mainnet(flush_run_id, expected_next_gen);
+    if flushed.manifest.identity != expected_id
+        || flushed.snapshot.identity() != expected_id
+        || flushed.manifest.totals != expected_next_totals
+        || flushed.snapshot.totals() != expected_next_totals
+        || flushed.receipt.summary.identity != expected_run_identity
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let Some(newest_desc) = flushed.manifest.layers.as_slice().get(0) else {
+        return Err(Error::Corrupt);
+    };
+    if newest_desc.receipt != flushed.receipt || newest_desc.branch != next_tip {
+        return Err(Error::Corrupt);
+    }
+    check_post_flush_counts(
+        expected_layers,
+        flushed.manifest.layers.len(),
+        flushed.snapshot.run_count(),
+        expected_next_gen,
+        flushed.manifest.identity.generation,
+        flushed.snapshot.generation(),
+        flush_run_id,
+        newest_desc.run_id(),
+        parent_gen,
+        newest_desc.base_generation,
+    )?;
+
+    let _ = verify_state_bindings(
+        dir,
+        &flushed.snapshot,
+        &flushed.manifest,
+        limits,
+        next_run_id,
+    )?;
+    checked_add_u64(
+        flushed.receipt.pages_file_bytes,
+        flushed.receipt.index_file_bytes,
+        Error::Limit,
+    )
+}
+
+// ---- Ordered replay-only layer manager
+
+/// Replay-only ordered disk UTXO layer manager owning a coordinator-supplied
+/// private directory, pinned root descriptor, current verified `LayerManifest`,
+/// live immutable `DiskSnapshot`, monotonic run-ID allocator, and flush/compaction
+/// counters.
+///
+/// Confers no connection, archive publication, signing, network, or consensus
+/// authority.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Layers {
+    dir: PathBuf,
+    root_dir: File,
+    root_dev: u64,
+    root_ino: u64,
+    limits: LayerLimits,
+    high_water: usize,
+    low_water: usize,
+    next_run_id: u64,
+    manifest: LayerManifest,
+    snapshot: DiskSnapshot,
+    filters: bool,
+    ratio: bool,
+    stats: Stats,
+}
+
+/// These are the exact old runs replaced by one successful scratch merge.
+/// Their parent and both files remain pinned. Dropping the handles leaves
+/// the files in place. Only the exclusive scratch owner may reclaim them.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Retirements {
+    runs: Vec<RetiredRun>,
+}
+
+impl Retirements {
+    pub fn len(&self) -> usize { self.runs.len() }
+
+    #[unconfined]
+    pub fn reclaim(self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        for run in self.runs { run.remove()?; }
+        Ok(())
+    }
+}
+
+#[total]
+fn retirement_count(old: usize, new: usize, retired: usize) -> bool
+    ensures { result ≡ specs.retirement_count old new retired }
+{
+    new >= 2 && new <= old && old <= 256 && retired == old - new + 2
+}
+
+impl Layers {
+    // Compare the two verified run lists while the old descriptors are
+    // still held. Run IDs strictly increase and the paths are canonical.
+    #[unconfined]
+    fn pin_replaced(&self, next: &LayerManifest) -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let old = self.manifest.layers.as_slice();
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(old.len()).map_err(|_| Error::Temporary)?;
+        for (slot, layer) in old.iter().enumerate() {
+            let mut retained = false;
+            for entry in next.layers.iter() {
+                if entry.run_id() == layer.run_id() {
+                    if entry.paths != layer.paths || entry.receipt != layer.receipt
+                        || entry.base_generation != layer.base_generation {
+                        return Err(Error::Corrupt);
+                    }
+                    retained = true;
+                    break;
+                }
+                if entry.paths == layer.paths { return Err(Error::Corrupt); }
+            }
+            if retained { continue; }
+            let run = self.snapshot.run_at(slot).ok_or(Error::Corrupt)?;
+            let pinned = run.pin_retirement(&layer.paths)?;
+            runs.try_push(pinned).map_err(|_| Error::Temporary)?;
+        }
+        if !retirement_count(old.len(), next.layers.len(), runs.len()) {
+            return Err(Error::Corrupt);
+        }
+        Ok(Retirements { runs })
+    }
+
+    /// Initialize a new replay-only layer manager starting at verified empty
+    /// mainnet genesis (zero totals, generation 0, zero layers; no external
+    /// snapshot import) inside the already-created private directory `dir`.
+    ///
+    /// Enforces `limits.validate()`, `1 <= low_water < high_water <= limits.max_runs`,
+    /// non-zero `genesis_tip`, strict directory path hygiene, non-archive root,
+    /// and pinned root `(dev, ino)` identity via `O_NOFOLLOW | O_DIRECTORY`.
+    #[unconfined]
+    pub fn empty(
+        dir: RefPath<'_>,
+        genesis_tip: [u8; 32],
+        limits: LayerLimits,
+        high_water: usize,
+        low_water: usize,
+    ) -> Result<Self, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        limits.validate()?;
+        check_watermarks(low_water, high_water, limits.max_runs)?;
+        check_buffer_dir_path(dir)?;
+        if genesis_tip == [0u8; 32] {
+            return Err(Error::Malformed);
+        }
+
+        let trimmed = trim_dir_trailing_slashes(dir);
+        check_buffer_dir_path(trimmed)?;
+        let owned_dir = trimmed.to_path_buf();
+        let (root_dir, root_dev, root_ino) = open_directory_pinned(owned_dir.as_path())?;
+        check_not_archive_dir(owned_dir.as_path())?;
+        verify_root_dir(&root_dir, owned_dir.as_path(), root_dev, root_ino)?;
+
+        let identity = SnapshotIdentity::mainnet(genesis_tip, 0);
+        let manifest = LayerManifest::new(identity, UtxoTotals::empty(), Vec::new());
+        let snapshot = DiskSnapshot::open_checked(identity, &manifest, limits)?;
+        snapshot.verify_identity(&identity)?;
+        if snapshot.identity() != manifest.identity || snapshot.totals() != UtxoTotals::empty() {
+            return Err(Error::Corrupt);
+        }
+        let val_u64 = u64_from_i64_committed(snapshot.totals().total_value)?;
+        check_empty_genesis_state(
+            snapshot.run_count(),
+            snapshot.generation(),
+            snapshot.totals().count,
+            val_u64,
+            snapshot.resident_index_bytes(),
+            snapshot.total_input_entries(),
+            snapshot.total_pages(),
+            snapshot.total_page_bytes(),
+        )?;
+        snapshot.check_backing_files()?;
+        snapshot.check_paths()?;
+        verify_root_dir(&root_dir, owned_dir.as_path(), root_dev, root_ino)?;
+
+        Ok(Layers {
+            dir: owned_dir,
+            root_dir,
+            root_dev,
+            root_ino,
+            limits,
+            high_water,
+            low_water,
+            next_run_id: FIRST_RUN_ID,
+            manifest,
+            snapshot,
+            filters: false,
+            ratio: false,
+            stats: Stats::empty(),
+        })
+    }
+
+    /// Reopen an existing verified `LayerManifest` and its backing immutable
+    /// `DiskRun` files inside the private directory `dir`, verifying root
+    /// `(dev, ino)` identity, non-archive hygiene, manifest-to-run bindings,
+    /// `next_run_id` monotonicity, and every backing file path with zero page
+    /// reads on open. Never emits `outcome::Error::Invalid`.
+    #[unconfined]
+    pub fn reopen(
+        dir: RefPath<'_>,
+        manifest: LayerManifest,
+        next_run_id: u64,
+        limits: LayerLimits,
+        high_water: usize,
+        low_water: usize,
+    ) -> Result<Self, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        limits.validate()?;
+        check_watermarks(low_water, high_water, limits.max_runs)?;
+        check_buffer_dir_path(dir)?;
+        if !manifest.identity.is_mainnet() || !manifest.identity.is_branch_nonzero() {
+            return Err(Error::Corrupt);
+        }
+
+        let trimmed = trim_dir_trailing_slashes(dir);
+        check_buffer_dir_path(trimmed)?;
+        let owned_dir = trimmed.to_path_buf();
+        let (root_dir, root_dev, root_ino) = open_directory_pinned(owned_dir.as_path())?;
+        check_not_archive_dir(owned_dir.as_path())?;
+        verify_root_dir(&root_dir, owned_dir.as_path(), root_dev, root_ino)?;
+
+        let snapshot = DiskSnapshot::open_checked(manifest.identity, &manifest, limits)?;
+        let _ = verify_state_bindings(
+            owned_dir.as_path(),
+            &snapshot,
+            &manifest,
+            limits,
+            next_run_id,
+        )?;
+        snapshot.check_backing_files()?;
+        snapshot.check_paths()?;
+        verify_root_dir(&root_dir, owned_dir.as_path(), root_dev, root_ino)?;
+
+        Ok(Layers {
+            dir: owned_dir,
+            root_dir,
+            root_dev,
+            root_ino,
+            limits,
+            high_water,
+            low_water,
+            next_run_id,
+            manifest,
+            snapshot,
+            filters: false,
+            ratio: false,
+            stats: Stats::empty(),
+        })
+    }
+
+    /// Enable optional per-run membership indexes for subsequent flushes.
+    /// Wide or very tightly budgeted stacks continue with exact page lookups.
+    pub fn enable_txid_filters(&mut self) {
+        self.filters = self.high_water <= 16;
+    }
+
+    /// At the high watermark, choose a variable-width merge by stored
+    /// bytes. This mode ignores the fixed low watermark.
+    pub fn enable_ratio_compaction(&mut self) {
+        self.ratio = true;
+    }
+
+    /// Confirm the pinned root even when there are no runs yet. Re-open
+    /// every active name before the writer can publish or finish replay.
+    #[unconfined]
+    pub fn check_workspace(&self) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        verify_root_dir(&self.root_dir, self.dir.as_path(), self.root_dev, self.root_ino)?;
+        self.snapshot.check_paths()
+    }
+
+    /// Borrow the currently visible verified immutable disk snapshot.
+    #[total]
+    pub fn snapshot(&self) -> &DiskSnapshot {
+        &self.snapshot
+    }
+
+    /// Borrow the currently visible verified layer manifest.
+    #[total]
+    pub fn manifest(&self) -> &LayerManifest {
+        &self.manifest
+    }
+
+    /// Return cumulative flush, compaction and durable file byte counters.
+    #[total]
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Return the pinned owned root directory path.
+    #[total]
+    pub fn dir(&self) -> RefPath<'_> {
+        self.dir.as_path()
+    }
+
+    /// Return the configured layer limits.
+    #[total]
+    pub fn limits(&self) -> LayerLimits {
+        self.limits
+    }
+
+    /// Return the configured compaction trigger high watermark.
+    #[total]
+    pub fn high_water(&self) -> usize {
+        self.high_water
+    }
+
+    /// Return the configured compaction target low watermark.
+    #[total]
+    pub fn low_water(&self) -> usize {
+        self.low_water
+    }
+
+    /// Return the next fresh run ID that will be allocated on write.
+    #[total]
+    pub fn next_run_id(&self) -> u64 {
+        self.next_run_id
+    }
+
+    /// Allocate and immediately consume one strictly increasing fresh run ID so
+    /// even failed disk writes never reuse an allocated ID.
+    #[total]
+    fn take_run_id(&mut self, has_existing: bool, max_existing_run_id: u64) -> Result<u64, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let (allocated, following) =
+            allocate_next_run_id(self.next_run_id, has_existing, max_existing_run_id)?;
+        self.next_run_id = following;
+        Ok(allocated)
+    }
+
+    /// Flush one coalesced `coindelta::Group` onto the ordered disk layer stack,
+    /// compacting first whenever the current stack has reached `high_water`.
+    /// The default policy targets `low_water` after the merge.
+    ///
+    /// Reopens and checks all bindings before atomically replacing visible
+    /// `manifest`, `snapshot`, and `stats`. Never mutates `group`, never performs
+    /// full scans on ordinary flushes, never overwrites or deletes existing files,
+    /// consumes allocated run IDs even on failed writes, and never emits
+    /// `outcome::Error::Invalid`.
+    #[unconfined]
+    pub fn flush(&mut self, group: &Group, next_tip: [u8; 32]) -> Result<(), Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let _ = self.flush_inner(group, next_tip, false)?;
+        Ok(())
+    }
+
+    /// Exclusive private scratch only. Return pinned handles after swapping
+    /// the visible stack. The owner must finish advancing its group before
+    /// reclamation and halt on any subsequent cleanup failure.
+    #[unconfined]
+    pub fn flush_scratch(&mut self, group: &Group, next_tip: [u8; 32])
+        -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        self.flush_inner(group, next_tip, true)
+    }
+
+    #[unconfined]
+    fn flush_inner(&mut self, group: &Group, next_tip: [u8; 32], retire: bool)
+        -> Result<Retirements, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        verify_root_dir(
+            &self.root_dir,
+            self.dir.as_path(),
+            self.root_dev,
+            self.root_ino,
+        )?;
+        if retire {
+            // Check before taking a run ID or writing a compacted layer.
+            // The pins check the parent again before any unlink.
+            let meta = match self.root_dir.metadata() {
+                Ok(m) => m,
+                Err(err) => return Err(classify_write_io_error(&err)),
+            };
+            coinfile::check_retire_dir_metadata(meta.is_dir(), meta.mode())?;
+        }
+        if next_tip == [0u8; 32] {
+            return Err(Error::Malformed);
+        }
+
+        let max_existing = verify_state_bindings(
+            self.dir.as_path(),
+            &self.snapshot,
+            &self.manifest,
+            self.limits,
+            self.next_run_id,
+        )?;
+        let cur_layers = self.manifest.layers.len();
+        // Fix both the exact window and the required post-merge count
+        // before issuing run IDs or writing any files.
+        let planned = if self.ratio && cur_layers == self.high_water {
+            Some(plan_ratio_compaction(&self.manifest, self.limits, self.high_water)?
+                .ok_or(Error::Corrupt)?)
+        } else {
+            None
+        };
+        let target = match planned {
+            Some(p) => p.output_runs,
+            None => self.low_water,
+        };
+        let (needs_compaction, _, expected_after) =
+            plan_flush_layers(cur_layers, target, self.high_water, self.limits.max_runs)?;
+
+        let parent_gen = self.snapshot.generation();
+        let parent_totals = self.snapshot.totals();
+        let expected_next_gen = if needs_compaction {
+            check_group_for_window(&self.snapshot, group, retire)?
+        } else {
+            check_group_scalars(parent_gen, parent_totals, group, retire)?
+        };
+        let _ = advance_stats_scalars(
+            self.stats.flushes,
+            self.stats.compactions,
+            self.stats.file_bytes_written,
+            needs_compaction,
+            0,
+            0,
+        )?;
+
+        let expected_entries = group.entries().len() as u64;
+        if needs_compaction {
+            let (sim_compact, sim_after_compact) =
+                allocate_next_run_id(self.next_run_id, cur_layers > 0, max_existing)?;
+            let _ = allocate_next_run_id(sim_after_compact, true, sim_compact)?;
+        } else {
+            let next_total_entries = checked_add_u64(
+                self.snapshot.total_input_entries(),
+                expected_entries,
+                Error::Limit,
+            )?;
+            let _ = check_full_scan_bound(next_total_entries)?;
+        }
+
+        verify_root_dir(
+            &self.root_dir,
+            self.dir.as_path(),
+            self.root_dev,
+            self.root_ino,
+        )?;
+
+        let (mut flushed, flush_run_id, compact_bytes) = if needs_compaction {
+            let compact_run_id = self.take_run_id(cur_layers > 0, max_existing)?;
+            let compact_opt = if self.ratio {
+                compact_snapshot_ratio(
+                    &self.manifest, &self.snapshot, self.dir.as_path(), compact_run_id, self.high_water,
+                )?
+            } else {
+                compact_snapshot(
+                    &self.manifest, &self.snapshot, self.dir.as_path(), compact_run_id, target,
+                )?
+            };
+            let Some((compacted, compacted_snap)) = compact_opt else {
+                return Err(Error::Corrupt);
+            };
+            if let Some(p) = planned {
+                if compacted.plan != p { return Err(Error::Corrupt); }
+            }
+            let compact_written = verify_compacted(
+                self.dir.as_path(),
+                &self.manifest,
+                self.snapshot.max_total_page_bytes(),
+                self.limits,
+                target,
+                compact_run_id,
+                self.next_run_id,
+                &compacted,
+                &compacted_snap,
+            )?;
+            verify_root_dir(
+                &self.root_dir,
+                self.dir.as_path(),
+                self.root_dev,
+                self.root_ino,
+            )?;
+
+            let flush_run_id = self.take_run_id(true, compact_run_id)?;
+            let flushed = flush_window_filtered(
+                self.dir.as_path(),
+                &compacted_snap,
+                &compacted.manifest,
+                group,
+                next_tip,
+                flush_run_id,
+                self.limits,
+                retire,
+                self.filters,
+            )?;
+            (flushed, flush_run_id, compact_written)
+        } else {
+            let flush_run_id = self.take_run_id(cur_layers > 0, max_existing)?;
+            let flushed = flush_window_filtered(
+                self.dir.as_path(),
+                &self.snapshot,
+                &self.manifest,
+                group,
+                next_tip,
+                flush_run_id,
+                self.limits,
+                retire,
+                self.filters,
+            )?;
+            (flushed, flush_run_id, 0u64)
+        };
+
+        let flush_bytes = verify_flushed_state(
+            self.dir.as_path(),
+            &flushed,
+            self.limits,
+            next_tip,
+            parent_gen,
+            expected_next_gen,
+            group.totals(),
+            expected_after,
+            flush_run_id,
+            self.next_run_id,
+        )?;
+        let (next_flushes, next_compactions, next_bytes) = advance_stats_scalars(
+            self.stats.flushes,
+            self.stats.compactions,
+            self.stats.file_bytes_written,
+            needs_compaction,
+            compact_bytes,
+            flush_bytes,
+        )?;
+        verify_root_dir(
+            &self.root_dir,
+            self.dir.as_path(),
+            self.root_dev,
+            self.root_ino,
+        )?;
+
+        let removed = if retire && needs_compaction {
+            self.pin_replaced(&flushed.manifest)?
+        } else {
+            Retirements { runs: Vec::new() }
+        };
+
+        if self.filters {
+            let _ = flushed.snapshot.prepare_txid_filters(&mut self.snapshot)?;
+        }
+
+        // No fallible operations remain before the new stack is visible.
+        self.manifest = flushed.manifest;
+        self.snapshot = flushed.snapshot;
+        self.stats = Stats {
+            flushes: next_flushes,
+            compactions: next_compactions,
+            file_bytes_written: next_bytes,
+        };
+        Ok(removed)
+    }
+}

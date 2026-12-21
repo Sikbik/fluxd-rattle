@@ -1,0 +1,334 @@
+//! A live batch holds a bounded archive pin. No socket or file I/O is done
+//! while holding the peer and ranking lock. A ranking may lag a newly
+//! published tip, in which case that item reports warmup until refreshed.
+use crate::{ActiveTimes, Source};
+use archive::{ActiveChain, Archive, Pinned, PublishedBlock, Reader, Summary, Target};
+use blockjson::NodeSnapshot;
+use manifest::Receipt;
+use outcome::Error;
+use rpc::{Batch, BlockTarget, Request};
+use std::sync::{Arc, RwLock};
+
+#[derive(Clone, Copy)]
+struct Network {
+    connections: u32,
+    ipv4: bool,
+    ipv6: bool,
+}
+
+#[derive(Drop)]
+struct Rankings {
+    head: Receipt,
+    rows: NodeSnapshot,
+}
+
+#[derive(Clone, Drop)]
+pub(super) struct Status {
+    network: Network,
+    rankings: Result<Arc<Rankings>, Error>,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Live {
+    reader: Reader,
+    target: u32,
+    status: RwLock<Status>,
+}
+
+#[derive(Drop)]
+pub(super) enum View<'a> {
+    Offline(&'a Archive),
+    Online { pin: Pinned<'a>, target: u32, status: Status },
+}
+
+#[total]
+fn usable_rankings(height: u32, same_receipt: bool, empty: bool) -> bool
+    ensures { result ≡ specs.usable_rankings height same_receipt empty }
+{
+    same_receipt || (empty && height < params::KAMATA_HEIGHT)
+}
+
+#[unconfined]
+fn capture(store: &Archive, head: Receipt) -> Result<Arc<Rankings>, Error> {
+    let active = store.active()?;
+    let times = ActiveTimes { store };
+    let (rows, confirmed) = match active {
+        ActiveChain::Memory(chain) => {
+            let rows = NodeSnapshot::capture(
+                chain.nodes(), chain.coins(), &times, head.height, rpc::DEFAULT_MAX_RESPONSE_BYTES,
+            )?;
+            (rows, chain.nodes().confirmed_count())
+        }
+        ActiveChain::Disk(disk) => {
+            let keys = blockjson::ranking_utxo_outpoints(
+                disk.nodes(), head.height, blockjson::MAX_SNAPSHOT_FLUXNODES,
+            )?;
+            let probes = disk.point_probes(&keys)?;
+            let view = disk.point_view(&probes)?;
+            let rows = NodeSnapshot::capture(
+                disk.nodes(), &view, &times, head.height, rpc::DEFAULT_MAX_RESPONSE_BYTES,
+            )?;
+            (rows, disk.nodes().confirmed_count())
+        }
+    };
+    if rows.height() != head.height || rows.len() != confirmed {
+        return Err(Error::Corrupt);
+    }
+    Ok(Arc::new(Rankings { head, rows }))
+}
+
+// A stale or oversized ranking must not invalidate unrelated block reads.
+// An inconsistent committed registry is an integrity failure.
+fn checked_capture(
+    result: Result<Arc<Rankings>, Error>,
+) -> Result<Result<Arc<Rankings>, Error>, Error> {
+    match result {
+        Ok(snapshot) => Ok(Ok(snapshot)),
+        Err(Error::Corrupt) => Err(Error::Corrupt),
+        Err(Error::Unsupported) => Ok(Err(Error::Unsupported)),
+        Err(_) => Ok(Err(Error::Temporary)),
+    }
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn ranking_capacity_failure_is_local_to_the_query() {
+    use crate::tests::{count, origin, scratch};
+    let dir = scratch("ranking-errors");
+    let mut writer = origin(&dir);
+    let live = Live::open(&mut writer, 0).unwrap();
+    let request = b"[{\"id\":1,\"method\":\"getblock\",\"params\":[0,0]},{\"id\":2,\"method\":\"listfluxnodes\"},{\"id\":3,\"method\":\"getblockcount\"}]";
+    for err in [Error::Stale, Error::Limit, Error::Temporary] {
+        live.status.write().rankings = checked_capture(Err(err)).unwrap();
+        let reply = live.respond(request, 16384).unwrap();
+        assert_eq!(count(&reply, b"\"error\":null"), 2);
+        assert_eq!(count(&reply, b"\"code\":-28,"), 1);
+        live.check_health().unwrap();
+    }
+    assert!(matches!(checked_capture(Err(Error::Corrupt)), Err(Error::Corrupt)));
+    live.refresh(&writer, 0, false, false).unwrap();
+    let reply = live.respond(request, 16384).unwrap();
+    assert_eq!(count(&reply, b"\"error\":null"), 3);
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn disk_ranking_error_locality_and_stale_refresh() {
+    use crate::tests::{count, origin_disk, scratch};
+    let dir = scratch("disk-ranking-errors");
+    let scratch_dir = scratch("disk-ranking-errors-scratch");
+    let mut writer = origin_disk(&dir, &scratch_dir);
+    let live = Live::open(&mut writer, 1).unwrap();
+    let request = b"[{\"id\":1,\"method\":\"getblock\",\"params\":[0,0]},{\"id\":2,\"method\":\"listfluxnodes\"},{\"id\":3,\"method\":\"getblockcount\"}]";
+    for err in [Error::Stale, Error::Limit, Error::Temporary] {
+        live.status.write().rankings = checked_capture(Err(err)).unwrap();
+        let reply = live.respond(request, 16384).unwrap();
+        assert_eq!(count(&reply, b"\"error\":null"), 2);
+        assert_eq!(count(&reply, b"\"code\":-28,"), 1);
+        live.check_health().unwrap();
+    }
+    live.status.write().rankings = checked_capture(Err(Error::Unsupported)).unwrap();
+    let unsupported = live.respond(request, 16384).unwrap();
+    assert_eq!(count(&unsupported, b"\"error\":null"), 2);
+    assert_eq!(count(&unsupported, b"\"code\":-1,"), 1);
+    live.check_health().unwrap();
+    live.refresh(&writer, 0, false, false).unwrap();
+    let reply = live.respond(request, 16384).unwrap();
+    assert_eq!(count(&reply, b"\"error\":null"), 3);
+    let raw = samples::first_block().unwrap();
+    writer.append(&block::decode(&raw).unwrap()).unwrap();
+    assert_eq!(live.refresh(&writer, 1, true, false), Ok(()));
+    let next = live.respond(request, 16384).unwrap();
+    assert_eq!(count(&next, b"\"error\":null"), 3);
+    assert_eq!(count(&next, b"\"result\":1,"), 1);
+}
+
+fn request_targets(batch: &Batch<'_>) -> Result<Vec<Target>, Error> {
+    if batch.len() > archive::MAX_READ_TARGETS { return Err(Error::Limit); }
+    let mut targets = Vec::new();
+    targets.try_reserve_exact(batch.len()).map_err(|_| Error::Temporary)?;
+    for item in batch.items() {
+        let target = match item.request {
+            Ok(Request::BlockHash { height }) => Target::Height(height),
+            Ok(Request::BlockHeader { hash, .. }) => Target::Hash(hash),
+            Ok(Request::Block { target: BlockTarget::ByHash(hash), .. }) => Target::Hash(hash),
+            Ok(Request::Block { target: BlockTarget::ByHeight(h), .. }) => Target::Height(h),
+            _ => continue,
+        };
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+impl Live {
+    /// Called on the writer after successful recovery or genesis connection.
+    #[unconfined]
+    pub fn open(store: &mut Archive, target: u32) -> Result<Self, Error> {
+        let reader = store.reader()?;
+        let head = reader.summary()?.head;
+        if target < head.height { return Err(Error::Stale); }
+        Ok(Self {
+            reader, target,
+            status: RwLock::new(Status {
+                network: Network { connections: 0, ipv4: false, ipv6: false },
+                rankings: checked_capture(capture(store, head))?,
+            }),
+        })
+    }
+
+    /// Capture before taking the lock. A ranking failure affects only the
+    /// corresponding RPC method. It cannot turn a valid block into a failure.
+    #[unconfined]
+    pub fn refresh(
+        &self, store: &Archive, connections: u32, ipv4: bool, ipv6: bool,
+    ) -> Result<(), Error> {
+        if !blockjson::sync_connections_allowed(connections) { return Err(Error::Limit); }
+        if !blockjson::sync_network_families_consistent(connections, ipv4, ipv6) {
+            return Err(Error::Malformed);
+        }
+        let head = store.head()?;
+        if head != self.reader.summary()?.head { return Err(Error::Stale); }
+        let network = Network { connections, ipv4, ipv6 };
+        let prior = self.status.read().rankings.clone();
+        let rankings = match prior {
+            Ok(cache) if usable_rankings(head.height, cache.head == head, cache.rows.is_empty()) =>
+                Ok(cache),
+            _ => checked_capture(capture(store, head))?,
+        };
+        let mut status = self.status.write();
+        if head != self.reader.summary()?.head { return Err(Error::Stale); }
+        let retired = std::mem::replace(&mut *status, Status { network, rankings });
+        drop(status);
+        drop(retired);
+        Ok(())
+    }
+
+    pub(super) fn pin(&self, batch: &Batch<'_>) -> Result<View<'_>, Error> {
+        let targets = request_targets(batch)?;
+        // The update path takes the locks in this same order. An old archive
+        // pin must never inherit peer counts or rankings from a later commit.
+        let status = self.status.read();
+        let pin = self.reader.pin(&targets)?;
+        let frozen = status.clone();
+        drop(status);
+        Ok(View::Online { pin, target: self.target, status: frozen })
+    }
+
+    /// RPC converts a storage error to a JSON error for that request. Let
+    /// listeners observe the original terminal failure before accepting more.
+    pub fn check_health(&self) -> Result<(), Error> {
+        let _ = self.reader.summary()?;
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn respond(&self, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+        crate::execute(Source::Online(self), body, max_bytes)
+    }
+}
+
+impl<'a> View<'a> {
+    pub(super) fn target(&self) -> Option<u32> {
+        match self {
+            View::Offline(_) => None,
+            View::Online { target, .. } => Some(*target),
+        }
+    }
+
+    pub(super) fn head(&self) -> Result<Receipt, Error> {
+        match self {
+            View::Offline(store) => store.head(),
+            View::Online { pin, .. } => pin.head(),
+        }
+    }
+
+    pub(super) fn summary(&self) -> Result<Summary, Error> {
+        match self {
+            View::Offline(store) => store.summary(),
+            View::Online { pin, .. } => pin.summary(),
+        }
+    }
+
+    pub(super) fn height_of(&self, hash: &[u8; 32]) -> Result<Option<u32>, Error> {
+        match self {
+            View::Offline(store) => store.height_of(hash),
+            View::Online { pin, .. } => pin.height_of(hash),
+        }
+    }
+
+    #[unconfined]
+    pub(super) fn at_height(&self, height: u32) -> Result<Receipt, Error> {
+        match self {
+            View::Offline(store) => store.at_height(height),
+            View::Online { pin, .. } => pin.at_height(height),
+        }
+    }
+
+    #[unconfined]
+    pub(super) fn published_block(&self, height: u32) -> Result<PublishedBlock, Error> {
+        match self {
+            View::Offline(store) => store.published_block(height),
+            View::Online { pin, .. } => pin.published_block(height),
+        }
+    }
+
+    #[unconfined]
+    pub(super) fn check_snapshot(&self) -> Result<(), Error> {
+        match self {
+            View::Offline(store) => store.check_snapshot(),
+            View::Online { pin, .. } => pin.check_snapshot(),
+        }
+    }
+
+    pub(super) fn network(&self, limit: usize) -> Result<Vec<u8>, Error> {
+        match self {
+            View::Offline(_) => blockjson::network_info_json(limit),
+            View::Online { status, .. } => {
+                let n = status.network;
+                blockjson::sync_network_info_json(n.connections, n.ipv4, n.ipv6, limit)
+            }
+        }
+    }
+
+    #[unconfined]
+    pub(super) fn rankings(&self, filter: Option<&[u8]>, limit: usize) -> Result<Vec<u8>, Error> {
+        let head = self.head()?;
+        match self {
+            View::Offline(store) => {
+                let active = store.active()?;
+                let times = ActiveTimes { store };
+                match active {
+                    ActiveChain::Memory(chain) => blockjson::fluxnodes_json(
+                        chain.nodes(), chain.coins(), &times, head.height, filter, limit,
+                    ),
+                    ActiveChain::Disk(disk) => {
+                        if limit < 2 { return Err(Error::Limit); }
+                        if let Some(f) = filter {
+                            if !blockjson::filter_len_allowed(f.len()) { return Err(Error::Limit); }
+                            if std::str::from_utf8(f).is_err() { return Err(Error::Malformed); }
+                        }
+                        let keys = blockjson::ranking_utxo_outpoints(
+                            disk.nodes(), head.height, blockjson::MAX_SNAPSHOT_FLUXNODES,
+                        )?;
+                        let probes = disk.point_probes(&keys)?;
+                        let view = disk.point_view(&probes)?;
+                        blockjson::fluxnodes_json(
+                            disk.nodes(), &view, &times, head.height, filter, limit,
+                        )
+                    }
+                }
+            }
+            View::Online { status, .. } => {
+                let cache = status.rankings.as_ref().map_err(|e| *e)?;
+                if !usable_rankings(head.height, cache.head == head, cache.rows.is_empty()) {
+                    return Err(Error::Temporary);
+                }
+                cache.rows.render(filter, limit)
+            }
+        }
+    }
+}

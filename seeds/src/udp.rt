@@ -1,0 +1,458 @@
+//! Opt-in, bounded UDP DNS seed resolution against a single configured resolver
+//! endpoint using Rattle `std::net::UdpSocket`, monotonic `Instant` deadlines,
+//! and strict RFC 1035 packet and answer count limits.
+//!
+//! Never reads `/etc/resolv.conf`, never falls back to TCP, never invokes shell
+//! helpers or FFI, and fails closed with `Error::Unsupported` unless DNS is
+//! explicitly enabled in `DnsConfig`.
+
+use discovery::{Endpoint, MAINNET_DNS_SEED_HOSTS};
+use outcome::Error;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::time::{Duration, Instant};
+
+use super::dns::{decode_response, encode_query, response_matches_query_id};
+use super::parse::validate_dns_hostname;
+use super::{
+    DnsConfig, DnsResponse, HostResolution, MAX_CONFIGURED_BATCH, MAX_DNS_ANSWERS_LIMIT,
+    MAX_DNS_PACKET_BYTES, MAX_SPURIOUS_DATAGRAMS, RecordType, ResolvedSeedEndpoint,
+    SeedQueryOutcome, SeedResolution, bounded_answer_budget, endpoint_from_ip,
+    is_valid_resolver_addr, validate_enabled_dns_config,
+};
+
+/// Computes an absolute monotonic deadline from `timeout`.
+#[unconfined]
+pub fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now()
+        .map_err(|_| Error::Temporary)?
+        .checked_add(timeout)
+        .ok_or(Error::Limit)
+}
+
+#[unconfined]
+fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+#[unconfined]
+fn random_query_id() -> Result<u16, Error> {
+    for _ in 0..4 {
+        let mut bytes = [0u8; 2];
+        match std::os::linux::getrandom(&mut bytes, 0) {
+            2 => return Ok(u16::from_be_bytes(bytes)),
+            -4 => {}
+            _ => return Err(Error::Temporary),
+        }
+    }
+    Err(Error::Temporary)
+}
+
+#[unconfined]
+fn bind_udp_for_resolver(resolver: SocketAddr) -> Result<UdpSocket, Error> {
+    let local = if resolver.is_ipv4() {
+        if resolver.ip().is_loopback() {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        } else {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        }
+    } else if resolver.ip().is_loopback() {
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0))
+    } else {
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+    };
+    UdpSocket::bind(local).map_err(|_| Error::Temporary)
+}
+
+#[unconfined]
+fn send_datagram_deadline(
+    socket: &UdpSocket,
+    bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    loop {
+        let left = remaining(end)?;
+        socket
+            .set_write_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.send(bytes) {
+            Ok(sent) => {
+                if sent != bytes.len() {
+                    return Err(Error::Temporary);
+                }
+                return Ok(());
+            }
+            Err(err) => match err.kind() {
+                ErrorKind::Interrupted => {}
+                _ => return Err(Error::Temporary),
+            },
+        }
+    }
+}
+
+/// Sends one strict UDP DNS `A` or `AAAA` query to `resolver` and validates
+/// the matching reply before `end`, capping kept answers at `max_answers`.
+///
+/// Rejects oversized datagrams (`> 512` bytes) with `Error::Limit`, truncated
+/// (`TC=1`) replies with `Error::Limit`, timeouts with `Error::Temporary`, and
+/// malformed/mismatched replies with `Error::Malformed` / `Error::Incomplete`.
+#[unconfined]
+pub fn query_udp_deadline(
+    resolver: SocketAddr,
+    host: &str,
+    record_type: RecordType,
+    max_answers: usize,
+    end: Instant,
+) -> Result<DnsResponse, Error> {
+    if !is_valid_resolver_addr(resolver) {
+        return Err(Error::Unsupported);
+    }
+    if max_answers == 0 || max_answers > MAX_DNS_ANSWERS_LIMIT {
+        return Err(Error::Limit);
+    }
+    validate_dns_hostname(host)?;
+    let _ = remaining(end)?;
+
+    let id = random_query_id()?;
+    let query = encode_query(id, host, record_type)?;
+
+    let socket = bind_udp_for_resolver(resolver)?;
+    socket.connect(resolver).map_err(|_| Error::Temporary)?;
+    send_datagram_deadline(&socket, query.as_slice(), end)?;
+
+    // 513-byte buffer detects any >512-byte UDP reply as oversized instead of silently truncating.
+    let mut buf = [0u8; MAX_DNS_PACKET_BYTES + 1];
+    let mut spurious: usize = 0;
+
+    loop {
+        let left = remaining(end)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.recv(buf.as_mut_slice()) {
+            Ok(count) => {
+                if count > MAX_DNS_PACKET_BYTES {
+                    return Err(Error::Limit);
+                }
+                let Some(pkt) = buf.as_slice().get(..count) else {
+                    return Err(Error::Temporary);
+                };
+                if !response_matches_query_id(query.as_slice(), pkt) {
+                    spurious = spurious.saturating_add(1);
+                    if spurious >= MAX_SPURIOUS_DATAGRAMS {
+                        return Err(Error::Limit);
+                    }
+                    continue;
+                }
+                return decode_response(query.as_slice(), pkt, max_answers);
+            }
+            Err(err) => match err.kind() {
+                ErrorKind::Interrupted => {}
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => return Err(Error::Temporary),
+                _ => return Err(Error::Temporary),
+            },
+        }
+    }
+}
+
+#[total]
+fn endpoint_in_slice(items: &[Endpoint], target: Endpoint) -> bool {
+    for &existing in items {
+        if existing == target {
+            return true;
+        }
+    }
+    false
+}
+
+#[total]
+fn endpoint_in_resolved(items: &[ResolvedSeedEndpoint], target: Endpoint) -> bool {
+    for item in items {
+        if item.endpoint == target {
+            return true;
+        }
+    }
+    false
+}
+
+#[total]
+fn merge_response_endpoints(
+    resp: &DnsResponse,
+    port: u16,
+    seed_cap: usize,
+    seen_global: &[ResolvedSeedEndpoint],
+    out: &mut Vec<Endpoint>,
+    outcome: &mut SeedQueryOutcome,
+) -> Result<(), Error> {
+    outcome.duplicates_dropped = outcome
+        .duplicates_dropped
+        .saturating_add(resp.duplicates_dropped);
+    if resp.truncated_by_limit {
+        outcome.truncated_by_limit = true;
+    }
+    for &ip in resp.addresses.as_slice() {
+        let ep = endpoint_from_ip(ip, port);
+        if endpoint_in_slice(out.as_slice(), ep) || endpoint_in_resolved(seen_global, ep) {
+            outcome.duplicates_dropped = outcome.duplicates_dropped.saturating_add(1);
+            continue;
+        }
+        if out.len() >= seed_cap {
+            outcome.truncated_by_limit = true;
+            continue;
+        }
+        if out.try_push(ep).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn resolve_one_host_into(
+    resolver: SocketAddr,
+    config: &DnsConfig,
+    seed_index: usize,
+    host: &str,
+    port: u16,
+    end: Instant,
+    remaining_total: usize,
+    seen_global: &[ResolvedSeedEndpoint],
+) -> Result<HostResolution, Error> {
+    let mut outcome = SeedQueryOutcome::empty(seed_index);
+    let mut endpoints: Vec<Endpoint> = Vec::new();
+    let mut deadline_exceeded = false;
+
+    let seed_cap = bounded_answer_budget(remaining_total, config.max_answers_per_seed);
+    if seed_cap == 0 {
+        outcome.truncated_by_limit = true;
+        return Ok(HostResolution {
+            endpoints,
+            outcome,
+            deadline_exceeded,
+        });
+    }
+
+    if config.query_ipv4 {
+        if remaining(end).is_err() {
+            deadline_exceeded = true;
+            outcome.a_error = Some(Error::Temporary);
+        } else {
+            let ask = bounded_answer_budget(seed_cap, config.max_answers_per_query);
+            match query_udp_deadline(resolver, host, RecordType::A, ask, end) {
+                Ok(resp) => {
+                    outcome.a_answers = resp.addresses.len();
+                    merge_response_endpoints(
+                        &resp,
+                        port,
+                        seed_cap,
+                        seen_global,
+                        &mut endpoints,
+                        &mut outcome,
+                    )?;
+                }
+                Err(err) => {
+                    outcome.a_error = Some(err);
+                    if remaining(end).is_err() {
+                        deadline_exceeded = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // An expired A attempt consumes the common deadline. Record the
+    // skipped AAAA attempt as a timeout too so all_failed stays accurate.
+    if config.query_ipv6 {
+        let rem_seed = seed_cap.saturating_sub(endpoints.len());
+        if rem_seed == 0 {
+            outcome.truncated_by_limit = true;
+        } else if deadline_exceeded || remaining(end).is_err() {
+            deadline_exceeded = true;
+            outcome.aaaa_error = Some(Error::Temporary);
+        } else {
+            let ask = bounded_answer_budget(seed_cap, config.max_answers_per_query);
+            match query_udp_deadline(resolver, host, RecordType::AAAA, ask, end) {
+                Ok(resp) => {
+                    outcome.aaaa_answers = resp.addresses.len();
+                    merge_response_endpoints(
+                        &resp,
+                        port,
+                        seed_cap,
+                        seen_global,
+                        &mut endpoints,
+                        &mut outcome,
+                    )?;
+                }
+                Err(err) => {
+                    outcome.aaaa_error = Some(err);
+                    if remaining(end).is_err() {
+                        deadline_exceeded = true;
+                    }
+                }
+            }
+        }
+    }
+
+    outcome.unique_endpoints = endpoints.len();
+    Ok(HostResolution {
+        endpoints,
+        outcome,
+        deadline_exceeded,
+    })
+}
+
+/// Resolves one hostname via opt-in bounded UDP A/AAAA lookups against the
+/// configured resolver before `end`, deduplicating and capping at
+/// `config.max_answers_per_seed`.
+///
+/// Fails closed with `Error::Unsupported` if `config.enabled == false`.
+/// Returns an error if every enabled address-family query fails.
+#[unconfined]
+pub fn resolve_host_udp(
+    config: &DnsConfig,
+    host: &str,
+    port: u16,
+    end: Instant,
+) -> Result<HostResolution, Error> {
+    let resolver = validate_enabled_dns_config(config)?;
+    if port == 0 {
+        return Err(Error::Limit);
+    }
+    validate_dns_hostname(host)?;
+
+    let res = resolve_one_host_into(
+        resolver,
+        config,
+        0,
+        host,
+        port,
+        end,
+        config.max_answers_per_seed,
+        &[],
+    )?;
+
+    let a_failed = config.query_ipv4 && res.outcome.a_error.is_some();
+    let aaaa_failed = config.query_ipv6 && res.outcome.aaaa_error.is_some();
+    let all_failed = (config.query_ipv4 && config.query_ipv6 && a_failed && aaaa_failed)
+        || (config.query_ipv4 && !config.query_ipv6 && a_failed)
+        || (!config.query_ipv4 && config.query_ipv6 && aaaa_failed);
+
+    if all_failed {
+        if let Some(err) = res.outcome.a_error {
+            return Err(err);
+        }
+        if let Some(err) = res.outcome.aaaa_error {
+            return Err(err);
+        }
+        return Err(Error::Temporary);
+    }
+
+    Ok(res)
+}
+
+/// Resolves a bounded list of DNS seed hostnames via opt-in UDP lookups under
+/// one shared monotonic deadline `end` and cumulative `config.max_total_answers`
+/// ceiling. Individual failing seeds do not abort responding seeds.
+#[unconfined]
+pub fn resolve_seeds_udp(
+    config: &DnsConfig,
+    hosts: &[&str],
+    port: u16,
+    end: Instant,
+) -> Result<SeedResolution, Error> {
+    let resolver = validate_enabled_dns_config(config)?;
+    if port == 0 || hosts.len() > MAX_CONFIGURED_BATCH {
+        return Err(Error::Limit);
+    }
+    for &host in hosts {
+        validate_dns_hostname(host)?;
+    }
+
+    let mut endpoints: Vec<ResolvedSeedEndpoint> = Vec::new();
+    let mut outcomes: Vec<SeedQueryOutcome> = Vec::new();
+    if outcomes.try_reserve(hosts.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut duplicates_dropped: usize = 0;
+    let mut truncated_by_limit = false;
+    let mut deadline_exceeded = false;
+
+    for seed_index in 0..hosts.len() {
+        let Some(&host) = hosts.get(seed_index) else {
+            break;
+        };
+        if endpoints.len() >= config.max_total_answers {
+            truncated_by_limit = true;
+            break;
+        }
+        if remaining(end).is_err() {
+            deadline_exceeded = true;
+            break;
+        }
+        let rem_total = config.max_total_answers.saturating_sub(endpoints.len());
+        let host_res = resolve_one_host_into(
+            resolver,
+            config,
+            seed_index,
+            host,
+            port,
+            end,
+            rem_total,
+            endpoints.as_slice(),
+        )?;
+        duplicates_dropped = duplicates_dropped.saturating_add(host_res.outcome.duplicates_dropped);
+        if host_res.outcome.truncated_by_limit {
+            truncated_by_limit = true;
+        }
+        if host_res.deadline_exceeded {
+            deadline_exceeded = true;
+        }
+        for &ep in host_res.endpoints.as_slice() {
+            if endpoints.len() >= config.max_total_answers {
+                truncated_by_limit = true;
+                break;
+            }
+            if endpoints
+                .try_push(ResolvedSeedEndpoint {
+                    seed_index,
+                    endpoint: ep,
+                })
+                .is_err()
+            {
+                return Err(Error::Temporary);
+            }
+        }
+        if outcomes.try_push(host_res.outcome).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    Ok(SeedResolution {
+        endpoints,
+        outcomes,
+        duplicates_dropped,
+        truncated_by_limit,
+        deadline_exceeded,
+    })
+}
+
+/// Resolves the 3 pinned Flux mainnet DNS seeds (`discovery::MAINNET_DNS_SEED_HOSTS`)
+/// via opt-in bounded UDP lookups against the configured resolver in `config`.
+/// Fails closed with `Error::Unsupported` unless `config.enabled == true`.
+#[unconfined]
+pub fn resolve_mainnet_dns_seeds_udp(
+    config: &DnsConfig,
+    port: u16,
+) -> Result<SeedResolution, Error> {
+    let _ = validate_enabled_dns_config(config)?;
+    if port == 0 {
+        return Err(Error::Limit);
+    }
+    let end = deadline(Duration::from_millis(config.timeout_ms))?;
+    resolve_seeds_udp(config, MAINNET_DNS_SEED_HOSTS.as_slice(), port, end)
+}

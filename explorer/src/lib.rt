@@ -1,0 +1,273 @@
+//! Ordered, bounded replies from one verified archive generation. Live reads
+//! retain immutable receipt marks for the requested blocks and their neighbors.
+#![targets("x86_64-linux")]
+
+mod live;
+pub use live::Live;
+use live::View;
+use archive::Archive;
+use blockjson::{BlockPools, ChainInfo, Meta};
+use outcome::Error;
+use rpc::{Batch, BlockTarget, RawId, ReplyBuilder, Request, RpcError, RpcErrorKind, Verbosity};
+
+#[total]
+fn allowed(size: usize) -> bool
+    ensures { result ≡ specs.allowed size }
+{
+    size <= rpc::DEFAULT_MAX_RESPONSE_BYTES
+}
+
+#[total]
+fn active(target: u32, tip: u32) -> bool
+    ensures { result ≡ specs.active target tip }
+{
+    target <= tip
+}
+
+fn error_batch(batch: &Batch<'_>, err: RpcError, limit: usize) -> Result<Vec<u8>, Error> {
+    let mut reply = ReplyBuilder::for_batch(batch, limit)?;
+    for item in batch.items() {
+        match item.request {
+            Ok(_) => reply.push_error(item.id, err)?,
+            Err(bad) => reply.push_item_error(item.id, bad)?,
+        }
+    }
+    reply.finish()
+}
+
+/// Encoding an unsupported source field must not discard unrelated replies.
+fn push_json(
+    reply: &mut ReplyBuilder, id: RawId<'_>, value: Result<Vec<u8>, Error>,
+) -> Result<(), Error> {
+    match value {
+        Ok(json) => reply.push_ok_raw(id, &json),
+        Err(Error::Unsupported) | Err(Error::Malformed) | Err(Error::NonCanonical) =>
+            reply.push_error(id, rpc::unsupported_data_error()),
+        Err(other) => Err(other),
+    }
+}
+
+#[unconfined]
+fn info(store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>) -> Result<(), Error> {
+    let summary = store.summary()?;
+    let row = summary.head;
+    if store.at_height(row.height)? != row { return Err(Error::Corrupt); }
+    let balances = summary.balances;
+    let details = ChainInfo {
+        height: row.height, tip: row.tip, bits: summary.bits, median: summary.median,
+        work: row.work, transparent: balances.transparent, sprout: balances.sprout,
+        sapling: balances.sapling,
+    };
+    let budget = reply.remaining_result_bytes(id);
+    let result = match store.target() {
+        None => blockjson::chain_info_with_counts(
+            &details, summary.sprout_leaves, summary.sapling_leaves, summary.committed_bytes, budget,
+        ),
+        Some(target) => blockjson::sync_chain_info(
+            &details, summary.sprout_leaves, summary.sapling_leaves, summary.committed_bytes,
+            target, budget,
+        ),
+    };
+    push_json(reply, id, result)
+}
+
+#[unconfined]
+fn metadata(
+    store: &View<'_>, view: &block::Block<'_>, data: &archive::PublishedBlock,
+) -> Result<Meta, Error> {
+    let row = data.receipt();
+    let height = row.height;
+    if row.tip != view.header().id { return Err(Error::Corrupt); }
+    let active_tip = store.head()?.height;
+    let next = if height < active_tip {
+        let n = height.checked_add(1).ok_or(Error::Corrupt)?;
+        Some(store.at_height(n)?.tip)
+    } else {
+        None
+    };
+    Ok(Meta {
+        height, active_tip, work: row.work, median_time: data.median_time(), next,
+    })
+}
+
+#[unconfined]
+fn resolve(store: &View<'_>, target: BlockTarget) -> Result<Option<u32>, Error> {
+    match target {
+        BlockTarget::ByHash(hash) => store.height_of(&hash),
+        BlockTarget::ByHeight(height) => {
+            if active(height, store.head()?.height) { Ok(Some(height)) } else { Ok(None) }
+        }
+    }
+}
+
+fn bad_height() -> RpcError {
+    RpcError::new(RpcErrorKind::InvalidParameter, "Block height out of range")
+}
+
+#[unconfined]
+fn read(
+    store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>, target: BlockTarget,
+    only_header: bool, level: Verbosity,
+) -> Result<(), Error> {
+    let Some(height) = resolve(store, target)? else {
+        let err = match target {
+            BlockTarget::ByHeight(_) => bad_height(),
+            BlockTarget::ByHash(_) => rpc::stale_chain_error(),
+        };
+        return reply.push_error(id, err);
+    };
+    let data = store.published_block(height)?;
+    let raw = data.raw()?;
+    if !only_header && level == Verbosity::RawHex {
+        return reply.push_ok_hex(id, raw);
+    }
+    if level == Verbosity::RawHex {
+        let mut end = 0usize;
+        let h = header::decode(raw, &mut end).map_err(segment::classify_committed_error)?;
+        if h.id != data.receipt().tip { return Err(Error::Corrupt); }
+        return reply.push_ok_hex(id, raw.get(..end).ok_or(Error::Corrupt)?);
+    }
+    let view = block::decode(raw).map_err(segment::classify_committed_error)?;
+    let meta = metadata(store, &view, &data)?;
+    let limit = reply.remaining_result_bytes(id);
+    if only_header {
+        return push_json(reply, id, blockjson::header_json(&view, &meta, limit));
+    }
+    let historical = data.pools();
+    let pools = BlockPools {
+        anchor: historical.anchor, sprout: historical.sprout, sapling: historical.sapling,
+    };
+    let json = blockjson::block_json_with_pools(&view, &meta, level.code(), &pools, limit);
+    push_json(reply, id, json)
+}
+
+// Use the same pinned archive for the registry, collateral and times.
+// A caller cannot supply a timestamp from an orphaned branch.
+#[derive(Clone, Copy)]
+struct ActiveTimes<'a> {
+    store: &'a Archive,
+}
+
+impl<'a> blockjson::HeaderTimes for ActiveTimes<'a> {
+    fn at_height(&self, height: u32) -> Result<u32, Error> {
+        self.store.timestamp(height)
+    }
+}
+
+#[unconfined]
+fn answer(
+    store: &View<'_>, reply: &mut ReplyBuilder, id: RawId<'_>, request: Request<'_>,
+) -> Result<(), Error> {
+    let tip = store.head()?;
+    match request {
+        Request::BlockchainInfo => info(store, reply, id),
+        Request::BlockCount => reply.push_ok_u64(id, tip.height as u64),
+        Request::BestBlockHash => reply.push_ok_hash(id, &tip.tip),
+        Request::BlockHash { height } => {
+            if !active(height, tip.height) { return reply.push_error(id, bad_height()); }
+            reply.push_ok_hash(id, &store.at_height(height)?.tip)
+        }
+        Request::BlockHeader { hash, verbose } => {
+            let level = if verbose { Verbosity::BlockSummary } else { Verbosity::RawHex };
+            read(store, reply, id, BlockTarget::ByHash(hash), true, level)
+        }
+        Request::Block { target, verbosity } => read(store, reply, id, target, false, verbosity),
+        Request::FluxNodes { filter } => {
+            let result = store.rankings(filter, reply.remaining_result_bytes(id));
+            match result {
+                Err(Error::Temporary) => reply.push_error(id, rpc::temporary_unavailable_error()),
+                other => push_json(reply, id, other),
+            }
+        }
+        Request::NetworkInfo => {
+            let result = store.network(reply.remaining_result_bytes(id));
+            push_json(reply, id, result)
+        }
+    }
+}
+
+/// The length of a published raw block is available before any body I/O.
+/// Charge only known raw results and array delimiters up front. Decoded
+/// responses use actual output sizes so small blocks can fill a 100-item batch.
+#[unconfined]
+fn check_raw_budget(store: &View<'_>, batch: &Batch<'_>, limit: usize) -> Result<(), Error> {
+    let mut bytes = if batch.is_batch() {
+        batch.len().checked_add(1).ok_or(Error::Limit)?
+    } else { 0 };
+    for item in batch.items() {
+        if let Ok(Request::Block { target, verbosity: Verbosity::RawHex }) = item.request {
+            let Some(height) = resolve(store, target)? else { continue; };
+            let n = store.at_height(height)?.block_payload_len()?;
+            let size = rpc::raw_block_hex_len(n).ok_or(Error::Corrupt)?;
+            bytes = bytes.checked_add(rpc::OK_ENVELOPE_FIXED_BYTES)
+                .and_then(|n| n.checked_add(item.id.as_bytes().len()))
+                .and_then(|n| n.checked_add(size)).ok_or(Error::Limit)?;
+            if !allowed(bytes) || bytes > limit { return Err(Error::Limit); }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn dispatch(store: &View<'_>, batch: &Batch<'_>, limit: usize) -> Result<Vec<u8>, Error> {
+    // Refuse the entire read on a failed writer, including scalar-only batches.
+    store.check_snapshot()?;
+    check_raw_budget(store, batch, limit)?;
+    let mut reply = ReplyBuilder::for_batch(batch, limit)?;
+    for item in batch.items() {
+        match item.request {
+            Err(bad) => reply.push_item_error(item.id, bad)?,
+            Ok(request) => answer(store, &mut reply, item.id, request)?,
+        }
+    }
+    let bytes = reply.finish()?;
+    store.check_snapshot()?;
+    Ok(bytes)
+}
+
+/// Every item uses the same active generation. No partial result is exposed
+/// when the actual encoded size exceeds the budget or a disk read fails.
+#[unconfined]
+pub fn respond(store: &Archive, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+    execute(Source::Offline(store), body, max_bytes)
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Offline(&'a Archive),
+    Online(&'a Live),
+}
+
+#[unconfined]
+fn execute(source: Source<'_>, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+    if !allowed(max_bytes) { return Err(Error::Limit); }
+    let batch = match rpc::decode_classified(body, rpc::Limits::default_explorer()) {
+        Ok(batch) => batch,
+        Err(err) => return rpc::encode_top_level_error(err, max_bytes),
+    };
+    let result = match source {
+        Source::Offline(store) => dispatch(&View::Offline(store), &batch, max_bytes),
+        Source::Online(live) => match live.pin(&batch) {
+            Ok(view) => dispatch(&view, &batch, max_bytes),
+            Err(err) => Err(err),
+        },
+    };
+    match result {
+        Ok(bytes) => Ok(bytes),
+        Err(Error::Limit) => {
+            let msg = if batch.is_batch() {
+                rpc::batch_budget_error()
+            } else {
+                RpcError::new(RpcErrorKind::MiscError, "Response exceeds byte budget")
+            };
+            error_batch(&batch, msg, max_bytes)
+        }
+        Err(Error::Temporary) => error_batch(&batch, rpc::temporary_unavailable_error(), max_bytes),
+        Err(Error::Stale) => error_batch(&batch, rpc::stale_chain_error(), max_bytes),
+        Err(Error::Corrupt) => error_batch(&batch, rpc::storage_corrupt_error(), max_bytes),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests;
