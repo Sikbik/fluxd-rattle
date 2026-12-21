@@ -1,0 +1,477 @@
+//! Canonical bounded codec and atomic file I/O for `STATE` durable checkpoints.
+//!
+//! Layout for format version 1 (`"FLXS"`, little-endian):
+//!   fixed_header[376] =
+//!     magic("FLXS")[4] | version(u16=1) | flags(u16=0) | network[4] |
+//!     genesis_hash[32] | receipt(manifest::ROW_BYTES=280) |
+//!     marks_gen(u64) | marks_height(u32) | marks_tip_digest[32] |
+//!     next_run_id(u64)
+//!   previous_headers =
+//!     CompactSize count (1..=61) + count * Ancestor(76 bytes each:
+//!       height[4] | id[32] | prev[32] | time[4] | bits[4])
+//!   coin_manifest_section =
+//!     CompactSize byte_len + raw `coinmanifest` (`FLXC` v1) bytes
+//!   shielded_section =
+//!     CompactSize byte_len + raw `ShieldedState::encode_snapshot` bytes
+//!   fluxnode_section =
+//!     CompactSize byte_len + raw `FluxnodeState::encode_snapshot` bytes
+//!   pool_changes_section =
+//!     CompactSize count + count * (height[4] | anchor[32] | sprout[8] | sapling[8])
+//!   checksum[32] = `digest::sha256d` over all preceding bytes
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+use history::Ancestor;
+use manifest::Receipt;
+use outcome::Error;
+
+use crate::rules::{
+    CHECKSUM_BYTES, FLAGS_NONE, FORMAT_VERSION, MAX_PREVIOUS_HEADERS, MAX_STATE_BYTES,
+    MIN_STATE_BYTES, STATE_FILE, STATE_MAGIC, STATE_NEXT, check_marks_gen, check_previous_len,
+    check_state_envelope,
+};
+
+const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
+const MAX_POOL_CHANGES: usize = 8_000_000;
+
+/// One historical shielded value-pool change entry persisted for `Catalog::pools_at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolChangeEntry {
+    pub height: u32,
+    pub anchor: [u8; 32],
+    pub sprout: i64,
+    pub sapling: i64,
+}
+
+/// Complete verified payload of a persisted `STATE` checkpoint file.
+#[derive(Drop)]
+pub struct StateCheckpoint {
+    pub genesis_hash: [u8; 32],
+    pub receipt: Receipt,
+    pub receipt_checksum: [u8; 32],
+    pub marks_gen: u64,
+    pub marks_height: u32,
+    pub marks_tip_digest: [u8; 32],
+    pub next_run_id: u64,
+    pub previous: Vec<Ancestor>,
+    pub coin_manifest_bytes: Vec<u8>,
+    pub shielded_bytes: Vec<u8>,
+    pub fluxnode_bytes: Vec<u8>,
+    pub pool_changes: Vec<PoolChangeEntry>,
+}
+
+#[total]
+fn put_bytes(out: &mut Vec<u8>, src: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if out.len().checked_add(src.len()).is_none() || out.len() + src.len() > MAX_STATE_BYTES {
+        return Err(Error::Limit);
+    }
+    if out.try_extend_from_copies(src).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+#[total]
+fn put_compact(out: &mut Vec<u8>, value: u64) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if out.len().checked_add(9).is_none() || out.len() + 9 > MAX_STATE_BYTES {
+        return Err(Error::Limit);
+    }
+    if out.try_reserve(9).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, value);
+    Ok(())
+}
+
+#[total]
+fn put_section(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    put_compact(out, bytes.len() as u64)?;
+    put_bytes(out, bytes)
+}
+
+#[total]
+fn map_codec_err(err: Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    match err {
+        Error::Temporary => Error::Temporary,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        _ => Error::Corrupt,
+    }
+}
+
+#[total]
+fn read_section(bytes: &[u8], cursor: &mut usize, max_len: usize) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let len = wire::count(bytes, cursor, max_len).map_err(map_codec_err)?;
+    let slice = wire::take(bytes, cursor, len).map_err(map_codec_err)?;
+    let mut out: Vec<u8> = Vec::new();
+    if out.try_extend_from_copies(slice).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(out)
+}
+
+#[total]
+fn validate_previous_chain(
+    receipt: &Receipt,
+    genesis_hash: &[u8; 32],
+    previous: &[Ancestor],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_previous_len(receipt.height, previous.len())?;
+    let first = previous[0];
+    if first.height != receipt.height || first.id != receipt.tip {
+        return Err(Error::Corrupt);
+    }
+    for i in 1usize..previous.len() {
+        let newer = previous[i - 1];
+        let older = previous[i];
+        if older.height.checked_add(1) != Some(newer.height) || newer.prev != older.id {
+            return Err(Error::Corrupt);
+        }
+    }
+    let last = previous[previous.len() - 1];
+    if last.height == 0 {
+        if last.prev != [0u8; 32] || last.id != *genesis_hash || last.time != params::GENESIS_TIME {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn validate_pool_changes(height: u32, changes: &[PoolChangeEntry]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if changes.is_empty() || changes.len() > MAX_POOL_CHANGES {
+        return Err(Error::Corrupt);
+    }
+    if changes[0].height != 0 || changes[0].sprout != 0 || changes[0].sapling != 0 {
+        return Err(Error::Corrupt);
+    }
+    let mut prev_h = 0u32;
+    for i in 0usize..changes.len() {
+        let c = changes[i];
+        if c.height > height {
+            return Err(Error::Corrupt);
+        }
+        if i > 0 && c.height <= prev_h {
+            return Err(Error::Corrupt);
+        }
+        if c.sprout < 0 || c.sapling < 0 {
+            return Err(Error::Corrupt);
+        }
+        prev_h = c.height;
+    }
+    Ok(())
+}
+
+/// Encodes a `StateCheckpoint` into canonical `FLXS` v1 bytes authenticated with a
+/// trailing `SHA256d` checksum. Never emits `Error::Invalid`.
+pub fn encode_state(cp: &StateCheckpoint) -> Result<Vec<u8>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_marks_gen(cp.marks_gen)?;
+    if cp.marks_height != cp.receipt.height || cp.next_run_id == 0 {
+        return Err(Error::Corrupt);
+    }
+    validate_previous_chain(&cp.receipt, &cp.genesis_hash, cp.previous.as_slice())?;
+    validate_pool_changes(cp.receipt.height, cp.pool_changes.as_slice())?;
+    let receipt_bytes = cp.receipt.encode().map_err(map_codec_err)?;
+    let (_, computed_checksum) = manifest::decode_with_checksum(&receipt_bytes).map_err(map_codec_err)?;
+    if computed_checksum != cp.receipt_checksum {
+        return Err(Error::Corrupt);
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    put_bytes(&mut out, &STATE_MAGIC)?;
+    put_bytes(&mut out, &FORMAT_VERSION.to_le_bytes())?;
+    put_bytes(&mut out, &FLAGS_NONE.to_le_bytes())?;
+    put_bytes(&mut out, &params::MESSAGE_START)?;
+    put_bytes(&mut out, &cp.genesis_hash)?;
+    put_bytes(&mut out, &receipt_bytes)?;
+    put_bytes(&mut out, &cp.marks_gen.to_le_bytes())?;
+    put_bytes(&mut out, &cp.marks_height.to_le_bytes())?;
+    put_bytes(&mut out, &cp.marks_tip_digest)?;
+    put_bytes(&mut out, &cp.next_run_id.to_le_bytes())?;
+
+    put_compact(&mut out, cp.previous.len() as u64)?;
+    for anc in cp.previous.as_slice() {
+        put_bytes(&mut out, &anc.height.to_le_bytes())?;
+        put_bytes(&mut out, &anc.id)?;
+        put_bytes(&mut out, &anc.prev)?;
+        put_bytes(&mut out, &anc.time.to_le_bytes())?;
+        put_bytes(&mut out, &anc.bits.to_le_bytes())?;
+    }
+
+    put_section(&mut out, cp.coin_manifest_bytes.as_slice())?;
+    put_section(&mut out, cp.shielded_bytes.as_slice())?;
+    put_section(&mut out, cp.fluxnode_bytes.as_slice())?;
+
+    put_compact(&mut out, cp.pool_changes.len() as u64)?;
+    for ch in cp.pool_changes.as_slice() {
+        put_bytes(&mut out, &ch.height.to_le_bytes())?;
+        put_bytes(&mut out, &ch.anchor)?;
+        put_bytes(&mut out, &ch.sprout.to_le_bytes())?;
+        put_bytes(&mut out, &ch.sapling.to_le_bytes())?;
+    }
+
+    let sum = digest::sha256d(out.as_slice());
+    put_bytes(&mut out, &sum)?;
+    if out.len() < MIN_STATE_BYTES || out.len() > MAX_STATE_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+/// Decodes and cryptographically authenticates a `FLXS` v1 `STATE` buffer against
+/// `expected_genesis`, verifying the whole-file `SHA256d` checksum before parsing
+/// any fields. Never emits `Error::Invalid`.
+pub fn decode_state(bytes: &[u8], expected_genesis: &[u8; 32]) -> Result<StateCheckpoint, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if bytes.len() < MIN_STATE_BYTES {
+        return Err(Error::Corrupt);
+    }
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(Error::Limit);
+    }
+    let body_len = bytes.len() - CHECKSUM_BYTES;
+    let Some(body) = bytes.get(..body_len) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(stored_sum) = bytes.get(body_len..) else {
+        return Err(Error::Corrupt);
+    };
+    let computed_sum = digest::sha256d(body);
+    if stored_sum != computed_sum.as_slice() {
+        return Err(Error::Corrupt);
+    }
+
+    let mut cursor = 0usize;
+    let m = wire::take(body, &mut cursor, 4).map_err(map_codec_err)?;
+    let magic = [m[0], m[1], m[2], m[3]];
+    let version = wire::read_u16(body, &mut cursor).map_err(map_codec_err)?;
+    let flags = wire::read_u16(body, &mut cursor).map_err(map_codec_err)?;
+    let n = wire::take(body, &mut cursor, 4).map_err(map_codec_err)?;
+    let network = [n[0], n[1], n[2], n[3]];
+    check_state_envelope(bytes.len(), magic, version, flags, network)?;
+
+    let genesis_hash = wire::read_hash(body, &mut cursor).map_err(map_codec_err)?;
+    if genesis_hash != *expected_genesis {
+        return Err(Error::Corrupt);
+    }
+    let receipt_slice = wire::take(body, &mut cursor, manifest::ROW_BYTES).map_err(map_codec_err)?;
+    let (receipt, receipt_checksum) =
+        manifest::decode_with_checksum(receipt_slice).map_err(map_codec_err)?;
+    let marks_gen = wire::read_u64(body, &mut cursor).map_err(map_codec_err)?;
+    check_marks_gen(marks_gen)?;
+    let marks_height = wire::read_u32(body, &mut cursor).map_err(map_codec_err)?;
+    if marks_height != receipt.height {
+        return Err(Error::Corrupt);
+    }
+    let marks_tip_digest = wire::read_hash(body, &mut cursor).map_err(map_codec_err)?;
+    let next_run_id = wire::read_u64(body, &mut cursor).map_err(map_codec_err)?;
+    if next_run_id == 0 {
+        return Err(Error::Corrupt);
+    }
+
+    let prev_count =
+        wire::count(body, &mut cursor, MAX_PREVIOUS_HEADERS).map_err(map_codec_err)?;
+    check_previous_len(receipt.height, prev_count)?;
+    let mut previous: Vec<Ancestor> = Vec::new();
+    if previous.try_reserve_exact(prev_count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for _ in 0usize..prev_count {
+        let height = wire::read_u32(body, &mut cursor).map_err(map_codec_err)?;
+        let id = wire::read_hash(body, &mut cursor).map_err(map_codec_err)?;
+        let prev = wire::read_hash(body, &mut cursor).map_err(map_codec_err)?;
+        let time = wire::read_u32(body, &mut cursor).map_err(map_codec_err)?;
+        let bits = wire::read_u32(body, &mut cursor).map_err(map_codec_err)?;
+        if previous.try_push(Ancestor { height, id, prev, time, bits }).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    validate_previous_chain(&receipt, &genesis_hash, previous.as_slice())?;
+
+    let coin_manifest_bytes = read_section(body, &mut cursor, coinmanifest::MAX_MANIFEST_BYTES)?;
+    let shielded_bytes = read_section(body, &mut cursor, MAX_STATE_BYTES)?;
+    let fluxnode_bytes = read_section(body, &mut cursor, MAX_STATE_BYTES)?;
+
+    let change_count = wire::count(body, &mut cursor, MAX_POOL_CHANGES).map_err(map_codec_err)?;
+    let mut pool_changes: Vec<PoolChangeEntry> = Vec::new();
+    if pool_changes.try_reserve_exact(change_count).is_err() {
+        return Err(Error::Temporary);
+    }
+    for _ in 0usize..change_count {
+        let height = wire::read_u32(body, &mut cursor).map_err(map_codec_err)?;
+        let anchor = wire::read_hash(body, &mut cursor).map_err(map_codec_err)?;
+        let sprout = i64::from_le_bytes(
+            wire::read_u64(body, &mut cursor).map_err(map_codec_err)?.to_le_bytes(),
+        );
+        let sapling = i64::from_le_bytes(
+            wire::read_u64(body, &mut cursor).map_err(map_codec_err)?.to_le_bytes(),
+        );
+        if pool_changes
+            .try_push(PoolChangeEntry { height, anchor, sprout, sapling })
+            .is_err()
+        {
+            return Err(Error::Temporary);
+        }
+    }
+    validate_pool_changes(receipt.height, pool_changes.as_slice())?;
+
+    if cursor != body.len() {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(StateCheckpoint {
+        genesis_hash,
+        receipt,
+        receipt_checksum,
+        marks_gen,
+        marks_height,
+        marks_tip_digest,
+        next_run_id,
+        previous,
+        coin_manifest_bytes,
+        shielded_bytes,
+        fluxnode_bytes,
+        pool_changes,
+    })
+}
+
+#[total]
+fn classify_stored_io(err: io::Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    if err.raw_os_error() == Some(40) {
+        return Error::Corrupt;
+    }
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
+            Error::Corrupt
+        }
+        kind => match segment::classify_io_error(kind, true) {
+            Error::Invalid => Error::Corrupt,
+            other => other,
+        },
+    }
+}
+
+#[total]
+fn classify_write_io(err: io::Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    match segment::classify_io_error(err.kind(), false) {
+        Error::Invalid => Error::Temporary,
+        other => other,
+    }
+}
+
+/// Removes any leftover `STATE.next` from an interrupted replacement after verifying
+/// it is a bounded regular file (`nlink == 1`, non-symlink).
+#[unconfined]
+pub fn discard_pending_state(dir_path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let pending = dir_path.join(STATE_NEXT);
+    match fs::symlink_metadata(pending.as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_STATE_BYTES as u64 {
+                return Err(Error::Corrupt);
+            }
+            fs::remove_file(pending.as_path()).map_err(classify_write_io)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(classify_stored_io(err)),
+    }
+}
+
+/// Atomically writes `bytes` to `STATE.next`, fsyncs and closes `STATE.next`,
+/// atomically renames `STATE.next -> STATE`, and fsyncs `dir_file`.
+#[unconfined]
+pub fn write_state_atomic(dir_path: RefPath<'_>, dir_file: &File, bytes: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if bytes.len() < MIN_STATE_BYTES || bytes.len() > MAX_STATE_BYTES {
+        return Err(Error::Limit);
+    }
+    discard_pending_state(dir_path)?;
+    let next_path = dir_path.join(STATE_NEXT);
+    let final_path = dir_path.join(STATE_FILE);
+
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW);
+    let tmp = opts.open(next_path.as_path()).map_err(classify_write_io)?;
+    if let Err(err) = tmp.write_all_at(bytes, 0).map_err(classify_write_io) {
+        let _ = tmp.close();
+        let _ = fs::remove_file(next_path.as_path());
+        return Err(err);
+    }
+    if let Err(err) = tmp.sync_all().map_err(classify_write_io) {
+        let _ = tmp.close();
+        let _ = fs::remove_file(next_path.as_path());
+        return Err(err);
+    }
+    if let Err(err) = tmp.close().map_err(classify_write_io) {
+        let _ = fs::remove_file(next_path.as_path());
+        return Err(err);
+    }
+    fs::rename(next_path.as_path(), final_path.as_path()).map_err(classify_write_io)?;
+    dir_file.sync_all().map_err(classify_write_io)
+}
+
+/// Opens `STATE` (`O_NOFOLLOW | O_NONBLOCK`, regular file, `nlink == 1`), reads it
+/// under `MAX_STATE_BYTES`, and cryptographically validates it against `expected_genesis`.
+#[unconfined]
+pub fn read_state_verified(
+    dir_path: RefPath<'_>,
+    expected_genesis: &[u8; 32],
+) -> Result<StateCheckpoint, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let state_path = dir_path.join(STATE_FILE);
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = opts.open(state_path.as_path()).map_err(classify_stored_io)?;
+    let meta = file.metadata().map_err(classify_stored_io)?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::Corrupt);
+    }
+    let len_u64 = meta.len();
+    if len_u64 < MIN_STATE_BYTES as u64 {
+        return Err(Error::Corrupt);
+    }
+    if len_u64 > MAX_STATE_BYTES as u64 {
+        return Err(Error::Limit);
+    }
+    let len = usize::try_from(len_u64).map_err(|_| Error::Limit)?;
+    let mut raw: Vec<u8> = Vec::new();
+    if raw.try_resize(len, 0u8).is_err() {
+        return Err(Error::Temporary);
+    }
+    file.read_exact_at(raw.as_mut_slice(), 0).map_err(classify_stored_io)?;
+    decode_state(raw.as_slice(), expected_genesis)
+}

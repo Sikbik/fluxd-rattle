@@ -1,16 +1,214 @@
-//! Temporary coin layers are a replay product. Each open derives a new set
-//! outside the archive, even when the archive itself is opened read-only.
-use crate::{ActiveChain, CURRENT, INDEX, NEXT, RECORDS, directory, write_error};
+//! Durable derived-state workspace lifecycle for Disk and RAM-reload modes.
+//!
+//! Each workspace directory is pinned by `(dev, ino)` via `O_NOFOLLOW | O_DIRECTORY`,
+//! locked independently (exclusive for writable opens/creates, shared for read-only
+//! reopens), kept strictly disjoint from archive directories, and bound to committed
+//! archive `CURRENT` via `//statecheckpoint` (`STATE` + chained `marks-*.flx`) and
+//! `//coinmanifest` (`FLXC` v1).
+use crate::{
+    ActiveChain, CURRENT, Catalog, INDEX, NEXT, RECORDS, directory, read_row_checked, stored_error,
+    sync, write_error,
+};
+use coinlayers::{DiskSnapshot, LayerLimits, LayerManifest};
 use connect::{Chain, DiskChain, Transition};
+use fluxnode::FluxnodeState;
+use manifest::Receipt;
 use outcome::Error;
-use std::fs::{self, DirBuilder};
+use shieldedstate::ShieldedState;
+use statecheckpoint::{
+    CheckpointRelation, STATE_FILE, StateCheckpoint, append_marks_file, check_checkpoint_relation,
+    decode_state, discard_pending_state, encode_state, is_workspace_filename, read_marks_file_verified,
+    read_state_verified, reclaim_stale_marks, write_marks_file_fresh, write_state_atomic,
+};
+use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{PathBuf, RefPath};
 
 // A flush at 16 runs merges a contiguous window selected by stored size.
 // At least two old runs become one before the new delta is added.
-const HIGH_WATER: usize = 16;
+pub(super) const HIGH_WATER: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkspaceKind {
+    Disk,
+    Ram,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Workspace {
+    kind: WorkspaceKind,
+    dir_path: PathBuf,
+    dir_file: File,
+    dir_dev: u64,
+    dir_ino: u64,
+    marks_gen: u64,
+    marks_height: u32,
+    marks_tip_digest: [u8; 32],
+    marks_tip_seq: u64,
+    ram_next_run_id: u64,
+    marks_diverged: bool,
+    fast_reopened: bool,
+}
+
+impl Workspace {
+    pub(super) fn mark_diverged(&mut self) {
+        self.marks_diverged = true;
+    }
+
+    pub(super) fn fast_reopened(&self) -> bool {
+        self.fast_reopened
+    }
+
+    #[unconfined]
+    pub(super) fn verify_dir(&self) -> Result<(), Error> {
+        let open_meta = self.dir_file.metadata().map_err(stored_error)?;
+        if !open_meta.is_dir() || open_meta.dev() != self.dir_dev || open_meta.ino() != self.dir_ino {
+            return Err(Error::Stale);
+        }
+        let cur = directory(self.dir_path.as_path())?;
+        let cur_meta = cur.metadata().map_err(stored_error)?;
+        if !cur_meta.is_dir() || cur_meta.dev() != self.dir_dev || cur_meta.ino() != self.dir_ino {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub(super) fn save_checkpoint(
+        &mut self,
+        index: &File,
+        head: &Receipt,
+        chain: &mut ActiveChain,
+        catalog: &Catalog,
+    ) -> Result<(), Error> {
+        self.verify_dir()?;
+        if self.marks_gen > 0
+            && self.marks_tip_seq == head.sequence
+            && self.marks_height == head.height
+            && !self.marks_diverged
+        {
+            return Ok(());
+        }
+
+        let genesis_hash = genesis_id()?;
+        let (_, receipt_checksum) = read_row_checked(index, manifest::row_offset(head.sequence)?)?;
+        let mut layer_limits = LayerLimits::default_bounds();
+        layer_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+
+        let (coin_manifest_bytes, next_run_id, ram_manifest) = match self.kind {
+            WorkspaceKind::Disk => {
+                let (manifest_ref, next_id) = chain.flush_for_checkpoint()?;
+                let encoded = coinmanifest::encode(manifest_ref, head, layer_limits)?;
+                (encoded, next_id, None)
+            }
+            WorkspaceKind::Ram => {
+                let run_id = self.ram_next_run_id;
+                let manifest = chain.export_ram_manifest(self.dir_path.as_path(), run_id)?;
+                let encoded = coinmanifest::encode(&manifest, head, layer_limits)?;
+                let next_id = if manifest.layers.is_empty() {
+                    run_id
+                } else {
+                    run_id.checked_add(1).ok_or(Error::Limit)?
+                };
+                (encoded, next_id, Some(manifest))
+            }
+        };
+
+        let can_append = self.marks_gen > 0
+            && !self.marks_diverged
+            && head.height >= self.marks_height
+            && matches!(catalog.mark_sequence(self.marks_height), Ok(seq) if seq == self.marks_tip_seq);
+
+        let (next_marks_gen, next_marks_digest, reclaim_old_marks) = if can_append {
+            let delta = if head.height > self.marks_height {
+                let start = self.marks_height.checked_add(1).ok_or(Error::Limit)?;
+                catalog.export_marks_range(index, start, head.height)?
+            } else {
+                Vec::new()
+            };
+            let digest = append_marks_file(
+                self.dir_path.as_path(),
+                self.marks_gen,
+                &genesis_hash,
+                self.marks_height,
+                &self.marks_tip_digest,
+                delta.as_slice(),
+            )?;
+            (self.marks_gen, digest, false)
+        } else {
+            let fresh_gen = self.marks_gen.checked_add(1).ok_or(Error::Limit)?;
+            let all_marks = catalog.export_marks_range(index, 0, head.height)?;
+            let digest = write_marks_file_fresh(
+                self.dir_path.as_path(),
+                fresh_gen,
+                &genesis_hash,
+                all_marks.as_slice(),
+            )?;
+            (fresh_gen, digest, self.marks_gen > 0)
+        };
+
+        let mut previous = Vec::new();
+        previous
+            .try_extend_from_copies(chain.history())
+            .map_err(|_| Error::Temporary)?;
+
+        let mut shielded_bytes = Vec::new();
+        chain.shielded().encode_snapshot(&mut shielded_bytes)?;
+
+        let mut fluxnode_bytes = Vec::new();
+        chain.nodes().encode_snapshot(&mut fluxnode_bytes)?;
+
+        let pool_changes = catalog.export_pool_changes()?;
+
+        let cp = StateCheckpoint {
+            genesis_hash,
+            receipt: *head,
+            receipt_checksum,
+            marks_gen: next_marks_gen,
+            marks_height: head.height,
+            marks_tip_digest: next_marks_digest,
+            next_run_id,
+            previous,
+            coin_manifest_bytes,
+            shielded_bytes,
+            fluxnode_bytes,
+            pool_changes,
+        };
+        let encoded_state = encode_state(&cp)?;
+        write_state_atomic(self.dir_path.as_path(), &self.dir_file, encoded_state.as_slice())?;
+
+        // STATE is now durable on disk. Update in-memory checkpoint cursor and ONLY
+        // NOW reclaim superseded runs and marks files.
+        self.marks_gen = next_marks_gen;
+        self.marks_height = head.height;
+        self.marks_tip_digest = next_marks_digest;
+        self.marks_tip_seq = head.sequence;
+        self.marks_diverged = false;
+
+        match self.kind {
+            WorkspaceKind::Disk => {
+                chain.reclaim_retired()?;
+            }
+            WorkspaceKind::Ram => {
+                self.ram_next_run_id = next_run_id;
+                if let Some(manifest) = ram_manifest.as_ref() {
+                    cleanup_orphan_runs(self.dir_path.as_path(), manifest)?;
+                }
+            }
+        }
+        if reclaim_old_marks {
+            reclaim_stale_marks(self.dir_path.as_path(), next_marks_gen)?;
+        }
+        sync(&self.dir_file)
+    }
+}
+
+pub(super) fn genesis_id() -> Result<[u8; 32], Error> {
+    hexcodec::from_display(params::GENESIS_HASH_HEX.as_bytes())
+}
 
 #[unconfined]
 fn reject_archive_ancestors(parent: RefPath<'_>) -> Result<(), Error> {
@@ -20,64 +218,535 @@ fn reject_archive_ancestors(parent: RefPath<'_>) -> Result<(), Error> {
             match fs::symlink_metadata(current.join(marker).as_path()) {
                 Ok(_) => return Err(Error::Malformed),
                 Err(err) => {
-                    if err.kind() != ErrorKind::NotFound { return Err(write_error(err)); }
+                    if err.kind() != ErrorKind::NotFound {
+                        return Err(write_error(err));
+                    }
                 }
             }
         }
-        let Some(next) = current.parent() else { return Ok(()); };
+        let Some(next) = current.parent() else {
+            return Ok(());
+        };
         current = next;
     }
     Err(Error::Limit)
 }
 
-/// Refuse existing names, including dangling symlinks. Resolve parent aliases
-/// before checking that the new directory cannot collide with a new archive.
 #[unconfined]
-pub(super) fn check_fresh(archive: RefPath<'_>, scratch: RefPath<'_>) -> Result<PathBuf, Error> {
-    coinbuffer::check_buffer_dir_path(scratch)?;
-    if !archive.is_absolute() || scratch.starts_with(archive) || archive.starts_with(scratch) {
+fn reject_archive_inside(dir: RefPath<'_>) -> Result<(), Error> {
+    for marker in [CURRENT, INDEX, RECORDS, NEXT] {
+        match fs::symlink_metadata(dir.join(marker).as_path()) {
+            Ok(_) => return Err(Error::Malformed),
+            Err(err) => {
+                if err.kind() != ErrorKind::NotFound {
+                    return Err(write_error(err));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates path disjointness and parent hygiene for a workspace path relative to `archive`,
+/// returning the canonicalized target path and whether it currently exists.
+#[unconfined]
+fn check_workspace_path(archive: RefPath<'_>, workspace: RefPath<'_>) -> Result<(PathBuf, bool), Error> {
+    coinbuffer::check_buffer_dir_path(workspace)?;
+    if !archive.is_absolute() || workspace.starts_with(archive) || archive.starts_with(workspace) {
         return Err(Error::Malformed);
     }
-    let parent = scratch.parent().ok_or(Error::Malformed)?;
+    let parent = workspace.parent().ok_or(Error::Malformed)?;
     let outer = archive.parent().ok_or(Error::Malformed)?;
     let base = fs::canonicalize(parent).map_err(write_error)?;
     let root = fs::canonicalize(outer).map_err(write_error)?;
-    let here = base.as_path().join(RefPath::new(scratch.file_name().ok_or(Error::Malformed)?));
+    let here = base.as_path().join(RefPath::new(workspace.file_name().ok_or(Error::Malformed)?));
     let there = root.as_path().join(RefPath::new(archive.file_name().ok_or(Error::Malformed)?));
     if here.as_path().starts_with(there.as_path()) || there.as_path().starts_with(here.as_path()) {
         return Err(Error::Malformed);
     }
     reject_archive_ancestors(base.as_path())?;
     match fs::symlink_metadata(here.as_path()) {
-        Ok(_) => return Err(Error::Stale),
-        Err(err) => {
-            if err.kind() != ErrorKind::NotFound { return Err(write_error(err)); }
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(Error::Stale);
+            }
+            reject_archive_inside(here.as_path())?;
+            Ok((here, true))
         }
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok((here, false))
+            } else {
+                Err(write_error(err))
+            }
+        }
+    }
+}
+
+/// Refuse existing names, including dangling symlinks. Resolve parent aliases
+/// before checking that the new directory cannot collide with a new archive.
+#[unconfined]
+pub(super) fn check_fresh(archive: RefPath<'_>, scratch: RefPath<'_>) -> Result<PathBuf, Error> {
+    let (here, exists) = check_workspace_path(archive, scratch)?;
+    if exists {
+        return Err(Error::Stale);
     }
     Ok(here)
 }
 
+/// Preflight check for `sync` / `serve` before dialing or binding.
+/// When `archive_present == false`, workspace must not exist yet.
+/// When `archive_present == true`, workspace may either not exist yet or be an
+/// existing non-symlink durable workspace directory (containing `STATE` unless `rebuild`).
 #[unconfined]
-pub(super) fn fresh(archive: RefPath<'_>, scratch: RefPath<'_>) -> Result<(), Error> {
-    let here = check_fresh(archive, scratch)?;
-    let scratch = coinbuffer::rules::trim_dir_trailing_slashes(scratch);
-    DirBuilder::new().mode(0o700).create(scratch).map_err(crate::create_error)?;
-    let held = directory(scratch)?.metadata().map_err(write_error)?;
-    let expected = directory(here.as_path())?.metadata().map_err(write_error)?;
-    if held.dev() != expected.dev() || held.ino() != expected.ino() {
+pub(super) fn check_preflight(
+    archive: RefPath<'_>,
+    workspace: RefPath<'_>,
+    archive_present: bool,
+    rebuild: bool,
+) -> Result<(), Error> {
+    let (here, exists) = check_workspace_path(archive, workspace)?;
+    if !exists {
+        return Ok(());
+    }
+    if !archive_present {
         return Err(Error::Stale);
+    }
+    if rebuild {
+        verify_only_workspace_files(here.as_path())?;
+        return Ok(());
+    }
+    match fs::symlink_metadata(here.as_path().join(STATE_FILE).as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if dir_is_empty(here.as_path())? {
+                Err(Error::Stale)
+            } else {
+                Err(Error::Corrupt)
+            }
+        }
+        Err(err) => Err(stored_error(err)),
+    }
+}
+
+#[unconfined]
+fn dir_is_empty(dir: RefPath<'_>) -> Result<bool, Error> {
+    let mut entries = fs::read_dir(dir).map_err(stored_error)?;
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(err)) => Err(stored_error(err)),
+    }
+}
+
+#[unconfined]
+fn verify_only_workspace_files(dir: RefPath<'_>) -> Result<(), Error> {
+    let entries = fs::read_dir(dir).map_err(stored_error)?;
+    for item in entries {
+        let entry = item.map_err(stored_error)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.as_os_str().to_str() else {
+            return Err(Error::Malformed);
+        };
+        if !is_workspace_filename(name) {
+            return Err(Error::Malformed);
+        }
+        let path = dir.join(name);
+        let meta = fs::symlink_metadata(path.as_path()).map_err(stored_error)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(Error::Corrupt);
+        }
     }
     Ok(())
 }
 
 #[unconfined]
-pub(super) fn start(origin: &Transition<'_>, scratch: Option<RefPath<'_>>)
-    -> Result<ActiveChain, Error>
-{
+fn clear_workspace_files(dir: RefPath<'_>, dir_file: &File) -> Result<(), Error> {
+    verify_only_workspace_files(dir)?;
+    let entries = fs::read_dir(dir).map_err(stored_error)?;
+    for item in entries {
+        let entry = item.map_err(stored_error)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.as_os_str().to_str() else {
+            return Err(Error::Malformed);
+        };
+        let path = dir.join(name);
+        fs::remove_file(path.as_path()).map_err(write_error)?;
+    }
+    sync(dir_file)
+}
+
+#[total]
+fn parse_run_file_id(name: &str) -> Option<u64> {
+    let raw = name.as_bytes();
+    if raw.get(0..9) != Some(b"utxo-run-") || raw.len() < 35 {
+        return None;
+    }
+    let rest = raw.get(25..)?;
+    if rest != b".pages.flx"
+        && rest != b".index.flx"
+        && rest != b".pages.flx.tmp"
+        && rest != b".index.flx.tmp"
+    {
+        return None;
+    }
+    let mut id: u64 = 0;
+    for i in 0usize..16 {
+        let b = *raw.get(9 + i)?;
+        let d = if b >= b'0' && b <= b'9' {
+            (b - b'0') as u64
+        } else if b >= b'a' && b <= b'f' {
+            (10 + (b - b'a')) as u64
+        } else {
+            return None;
+        };
+        id = (id << 4) | d;
+    }
+    if id == 0 {
+        return None;
+    }
+    Some(id)
+}
+
+#[unconfined]
+fn cleanup_orphan_runs(dir: RefPath<'_>, manifest: &LayerManifest) -> Result<(), Error> {
+    let entries = fs::read_dir(dir).map_err(stored_error)?;
+    for item in entries {
+        let entry = item.map_err(stored_error)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.as_os_str().to_str() else {
+            continue;
+        };
+        let Some(run_id) = parse_run_file_id(name) else {
+            continue;
+        };
+        let mut active = false;
+        for layer in manifest.layers.as_slice() {
+            if layer.run_id() == run_id {
+                active = true;
+                break;
+            }
+        }
+        if active {
+            continue;
+        }
+        let path = dir.join(name);
+        let meta = fs::symlink_metadata(path.as_path()).map_err(stored_error)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(Error::Corrupt);
+        }
+        fs::remove_file(path.as_path()).map_err(write_error)?;
+    }
+    Ok(())
+}
+
+/// Creates a fresh workspace directory, pins `(dev, ino)`, and acquires an exclusive lock.
+#[unconfined]
+pub(super) fn create_fresh_workspace(
+    archive: RefPath<'_>,
+    workspace: RefPath<'_>,
+    kind: WorkspaceKind,
+) -> Result<Workspace, Error> {
+    let here = check_fresh(archive, workspace)?;
+    let trimmed = coinbuffer::rules::trim_dir_trailing_slashes(workspace);
+    DirBuilder::new().mode(0o700).create(trimmed).map_err(crate::create_error)?;
+    let dir_file = directory(trimmed)?;
+    let held = dir_file.metadata().map_err(write_error)?;
+    let expected = directory(here.as_path())?.metadata().map_err(write_error)?;
+    if held.dev() != expected.dev() || held.ino() != expected.ino() {
+        return Err(Error::Stale);
+    }
+    dir_file.try_lock().map_err(|_| Error::Temporary)?;
+    Ok(Workspace {
+        kind,
+        dir_path: trimmed.to_path_buf(),
+        dir_file,
+        dir_dev: held.dev(),
+        dir_ino: held.ino(),
+        marks_gen: 0,
+        marks_height: 0,
+        marks_tip_digest: [0u8; 32],
+        marks_tip_seq: 0,
+        ram_next_run_id: 1,
+        marks_diverged: false,
+        fast_reopened: false,
+    })
+}
+
+#[derive(Drop)]
+pub(super) enum PreparedOpen {
+    /// Fresh or explicitly rebuilt empty workspace: caller must run from-genesis replay
+    /// and save the initial `STATE` checkpoint.
+    Rebuild(Workspace),
+    /// Fast-reopened verified checkpoint state (either `Exact` at `head` or `Behind`
+    /// requiring delta replay from `cp_receipt.sequence + 1 ..= head.sequence`).
+    Reopened {
+        workspace: Workspace,
+        chain: ActiveChain,
+        catalog: Catalog,
+        cp_receipt: Receipt,
+        relation: CheckpointRelation,
+    },
+}
+
+/// Inspects and opens/creates a durable workspace for an existing archive at `head`.
+#[unconfined]
+pub(super) fn prepare_workspace_for_open(
+    archive: RefPath<'_>,
+    workspace: RefPath<'_>,
+    kind: WorkspaceKind,
+    writable: bool,
+    rebuild: bool,
+    index: &File,
+    head: &Receipt,
+) -> Result<PreparedOpen, Error> {
+    let (here, exists) = check_workspace_path(archive, workspace)?;
+    let trimmed = coinbuffer::rules::trim_dir_trailing_slashes(workspace);
+
+    if !exists {
+        let ws = create_fresh_workspace(archive, trimmed, kind)?;
+        return Ok(PreparedOpen::Rebuild(ws));
+    }
+
+    if rebuild {
+        if !writable {
+            return Err(Error::Unsupported);
+        }
+        let dir_file = directory(trimmed)?;
+        let held = dir_file.metadata().map_err(stored_error)?;
+        let expected = directory(here.as_path())?.metadata().map_err(stored_error)?;
+        if held.dev() != expected.dev() || held.ino() != expected.ino() {
+            return Err(Error::Stale);
+        }
+        dir_file.try_lock().map_err(|_| Error::Temporary)?;
+        clear_workspace_files(trimmed, &dir_file)?;
+        return Ok(PreparedOpen::Rebuild(Workspace {
+            kind,
+            dir_path: trimmed.to_path_buf(),
+            dir_file,
+            dir_dev: held.dev(),
+            dir_ino: held.ino(),
+            marks_gen: 0,
+            marks_height: 0,
+            marks_tip_digest: [0u8; 32],
+            marks_tip_seq: 0,
+            ram_next_run_id: 1,
+            marks_diverged: false,
+            fast_reopened: false,
+        }));
+    }
+
+    // Reopen existing durable workspace: pin directory and lock (exclusive if writable,
+    // shared if read-only).
+    let dir_file = directory(trimmed)?;
+    let held = dir_file.metadata().map_err(stored_error)?;
+    let expected = directory(here.as_path())?.metadata().map_err(stored_error)?;
+    if held.dev() != expected.dev() || held.ino() != expected.ino() {
+        return Err(Error::Stale);
+    }
+    if writable {
+        dir_file.try_lock().map_err(|_| Error::Temporary)?;
+    } else {
+        dir_file.try_lock_shared().map_err(|_| Error::Temporary)?;
+    }
+
+    // Check STATE presence before decoding.
+    match fs::symlink_metadata(trimmed.join(STATE_FILE).as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(Error::Corrupt);
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if dir_is_empty(trimmed)? {
+                return Err(Error::Stale);
+            }
+            return Err(Error::Corrupt);
+        }
+        Err(err) => return Err(stored_error(err)),
+    }
+
+    if writable {
+        discard_pending_state(trimmed)?;
+    }
+
+    let genesis_hash = genesis_id()?;
+    let cp = read_state_verified(trimmed, &genesis_hash)?;
+    let relation = check_checkpoint_relation(
+        cp.receipt.sequence,
+        head.sequence,
+        cp.receipt.height,
+        head.height,
+        cp.receipt.end,
+        head.end,
+    )?;
+
+    match relation {
+        CheckpointRelation::Exact => {
+            if cp.receipt != *head || cp.receipt_checksum != head.checksum()? {
+                return Err(Error::Corrupt);
+            }
+        }
+        CheckpointRelation::Behind => {
+            let (archive_row, archive_sum) =
+                read_row_checked(index, manifest::row_offset(cp.receipt.sequence)?)?;
+            if archive_row != cp.receipt || archive_sum != cp.receipt_checksum {
+                return Err(Error::Corrupt);
+            }
+            if !writable && kind == WorkspaceKind::Disk {
+                return Err(Error::Stale);
+            }
+        }
+    }
+
+    let mut layer_limits = LayerLimits::default_bounds();
+    layer_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+    let layer_manifest = coinmanifest::decode(
+        cp.coin_manifest_bytes.as_slice(),
+        trimmed,
+        &cp.receipt,
+        layer_limits,
+    )?;
+
+    let shielded = ShieldedState::decode_snapshot(
+        cp.shielded_bytes.as_slice(),
+        shieldedstate::StateLimits::default_mainnet(),
+    )?;
+    let nodes = FluxnodeState::decode_snapshot(
+        cp.fluxnode_bytes.as_slice(),
+        fluxnode::StateLimits::default_bounds(),
+    )?;
+
+    // Cross-check final pool change entry against decoded ShieldedState.
+    let Some(last_pool) = cp.pool_changes.last() else {
+        return Err(Error::Corrupt);
+    };
+    if last_pool.anchor != shielded.sprout_root()
+        || last_pool.sprout != shielded.pools().sprout
+        || last_pool.sapling != shielded.pools().sapling
+    {
+        return Err(Error::Corrupt);
+    }
+
+    // Stream and cryptographically verify every active mark 0..=cp.marks_height.
+    let marks = read_marks_file_verified(
+        trimmed,
+        cp.marks_gen,
+        &genesis_hash,
+        cp.marks_height,
+        &cp.marks_tip_digest,
+    )?;
+    let Some(tip_mark) = marks.last() else {
+        return Err(Error::Corrupt);
+    };
+    if tip_mark.height != cp.receipt.height
+        || tip_mark.sequence != cp.receipt.sequence
+        || tip_mark.checksum != cp.receipt_checksum
+        || tip_mark.tip != cp.receipt.tip
+    {
+        return Err(Error::Corrupt);
+    }
+    // Cross-check genesis mark against receipts.flx row 0.
+    let (gen_row, gen_sum) = read_row_checked(index, 0)?;
+    let Some(first_mark) = marks.first() else {
+        return Err(Error::Corrupt);
+    };
+    if first_mark.sequence != gen_row.sequence
+        || first_mark.checksum != gen_sum
+        || first_mark.tip != gen_row.tip
+    {
+        return Err(Error::Corrupt);
+    }
+    // Cross-check the recent ancestor window against the verified marks.
+    for anc in cp.previous.as_slice() {
+        let Some(m) = marks.get(anc.height as usize) else {
+            return Err(Error::Corrupt);
+        };
+        if m.tip != anc.id || m.time != anc.time {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    let catalog = Catalog::from_checkpoint(marks.as_slice(), cp.pool_changes.as_slice())?;
+
+    // Reclaim any orphan run/marks files from a prior crash between STATE rename and cleanup
+    // ONLY on writable open and ONLY after verifying the active manifest.
+    if writable {
+        cleanup_orphan_runs(trimmed, &layer_manifest)?;
+        reclaim_stale_marks(trimmed, cp.marks_gen)?;
+    }
+
+    let chain = match kind {
+        WorkspaceKind::Disk => ActiveChain::Disk(DiskChain::reopen_durable_ratio(
+            cp.previous,
+            cp.receipt.work,
+            cp.receipt.state,
+            nodes,
+            shielded,
+            trimmed,
+            layer_manifest,
+            cp.next_run_id,
+            HIGH_WATER,
+        )?),
+        WorkspaceKind::Ram => {
+            let snapshot = DiskSnapshot::open_checked(
+                layer_manifest.identity,
+                &layer_manifest,
+                layer_limits,
+            )?;
+            snapshot.check_backing_files()?;
+            snapshot.check_paths()?;
+            ActiveChain::Memory(Chain::restore_from_disk_snapshot(
+                cp.previous,
+                cp.receipt.work,
+                cp.receipt.state,
+                nodes,
+                shielded,
+                &snapshot,
+            )?)
+        }
+    };
+
+    let ws = Workspace {
+        kind,
+        dir_path: trimmed.to_path_buf(),
+        dir_file,
+        dir_dev: held.dev(),
+        dir_ino: held.ino(),
+        marks_gen: cp.marks_gen,
+        marks_height: cp.marks_height,
+        marks_tip_digest: cp.marks_tip_digest,
+        marks_tip_seq: cp.receipt.sequence,
+        ram_next_run_id: cp.next_run_id,
+        marks_diverged: false,
+        fast_reopened: true,
+    };
+
+    Ok(PreparedOpen::Reopened {
+        workspace: ws,
+        chain,
+        catalog,
+        cp_receipt: cp.receipt,
+        relation,
+    })
+}
+
+#[unconfined]
+pub(super) fn start(
+    origin: &Transition<'_>,
+    scratch: Option<RefPath<'_>>,
+) -> Result<ActiveChain, Error> {
     match scratch {
         None => Ok(ActiveChain::Memory(Chain::new(origin)?)),
-        Some(dir) => Ok(ActiveChain::Disk(DiskChain::new_scratch_ratio(
-            origin, dir, HIGH_WATER,
+        Some(dir) => Ok(ActiveChain::Disk(DiskChain::new_durable_ratio(
+            origin,
+            dir,
+            HIGH_WATER,
         )?)),
     }
 }

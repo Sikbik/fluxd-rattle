@@ -10,7 +10,7 @@ use digest::Sha256;
 use fluxnode::FluxnodeState;
 use history::Ancestor;
 use outcome::Error;
-use utxo::{Commitments, OverlayLimits, UtxoDelta, UtxoTable, UtxoTotals};
+use utxo::{Commitments, OverlayLimits, UtxoDelta, UtxoTable, UtxoTableBuilder, UtxoTotals};
 
 pub const WINDOW: usize = 61;
 
@@ -361,6 +361,79 @@ impl Chain {
         Ok(Chain { core: State::new(origin)?, coins: UtxoTable::new() })
     }
 
+    /// Reconstruct an in-memory `Chain` by streaming every verified live coin
+    /// from an authenticated `coinlayers::DiskSnapshot` (verifying every page
+    /// checksum, strict outpoint ordering, coin validity, and exact `UtxoTotals`).
+    #[unconfined]
+    pub fn restore_from_disk_snapshot(
+        previous: Vec<Ancestor>,
+        work: [u8; 32],
+        state: [u8; 32],
+        nodes: FluxnodeState,
+        shielded: ShieldedState,
+        snapshot: &coinlayers::DiskSnapshot,
+    ) -> Result<Self, Error> {
+        let core = State::from_checkpoint(previous, work, state, nodes, shielded)?;
+        let expected = coinlayers::SnapshotIdentity::mainnet(core.tip().id, snapshot.generation());
+        snapshot.verify_identity(&expected)?;
+        let mut builder = UtxoTableBuilder::new(snapshot.generation(), snapshot.totals())?;
+        let mut walk = snapshot.walk_all_checked(&expected)?;
+        loop {
+            match walk.next_live()? {
+                Some(live) => builder.push_next(live.outpoint, live.coin)?,
+                None => break,
+            }
+        }
+        let summary = walk.finish_totals()?;
+        if summary.live_totals != snapshot.totals() {
+            return Err(Error::Corrupt);
+        }
+        let coins = builder.finish()?;
+        Ok(Chain { core, coins })
+    }
+
+    /// Export this in-memory `UtxoTable` into one compact, verified immutable
+    /// `coinfile::DiskRun` inside `dir` under `run_id`, returning the matching
+    /// `LayerManifest` (or a zero-layer manifest at genesis generation 0).
+    #[unconfined]
+    pub fn export_to_disk_run(
+        &self,
+        dir: std::path::RefPath<'_>,
+        run_id: u64,
+    ) -> Result<coinlayers::LayerManifest, Error> {
+        let generation = self.coins.generation();
+        let branch = self.tip().id;
+        let totals = self.coins.totals();
+        let identity = coinlayers::SnapshotIdentity::mainnet(branch, generation);
+        if generation == 0 {
+            if !self.coins.is_empty() || totals != UtxoTotals::empty() {
+                return Err(Error::Corrupt);
+            }
+            return Ok(coinlayers::LayerManifest::new(identity, totals, Vec::new()));
+        }
+        let paths = coinfile::RunPaths::for_run(dir, run_id)?;
+        let run_identity = coinpage::RunIdentity::mainnet(run_id, generation);
+        let mut run_limits = coinpage::RunLimits::default_bounds();
+        run_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+        let mut writer = coinfile::DiskRunWriter::create_batched(paths.clone(), run_identity, run_limits)?;
+        for (outpoint, coin) in self.coins.entries() {
+            let _ = writer.push_coin(*outpoint, coin)?;
+        }
+        let receipt = writer.finish()?;
+        let desc = coinlayers::LayerDescriptor::new(paths, receipt, branch, 0);
+        let mut layers = Vec::new();
+        layers.try_push(desc).map_err(|_| Error::Temporary)?;
+        let manifest = coinlayers::LayerManifest::new(identity, totals, layers);
+        let mut layer_limits = coinlayers::LayerLimits::default_bounds();
+        layer_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+        let snapshot = coinlayers::DiskSnapshot::open_checked(identity, &manifest, layer_limits)?;
+        snapshot.check_backing_files()?;
+        snapshot.check_paths()?;
+        Ok(manifest)
+    }
+
+    pub fn generation(&self) -> u64 { self.coins.generation() }
+
     pub fn tip(&self) -> Ancestor { self.core.tip() }
     pub fn history(&self) -> &[Ancestor] { self.core.history() }
     pub fn work(&self) -> [u8; 32] { self.core.work() }
@@ -449,6 +522,59 @@ impl State {
             tip, previous, work: origin.work(), state: origin.state(),
             nodes: FluxnodeState::default_bounded(),
             shielded: ShieldedState::new(), verifier: OnceLock::new(),
+            key_tables: Mutex::new(transparent::KeyTableCache::new()),
+        })
+    }
+
+    /// Reconstruct `State` from a cryptographically verified durable checkpoint,
+    /// checking header-window contiguity, hash linkage, genesis boundary, and
+    /// non-zero cumulative work and state seal.
+    pub(crate) fn from_checkpoint(
+        previous: Vec<Ancestor>,
+        work: [u8; 32],
+        state: [u8; 32],
+        nodes: FluxnodeState,
+        shielded: ShieldedState,
+    ) -> Result<State, Error> {
+        if previous.is_empty() || previous.len() > WINDOW {
+            return Err(Error::Corrupt);
+        }
+        if work == [0u8; 32] || state == [0u8; 32] {
+            return Err(Error::Corrupt);
+        }
+        let tip = previous[0];
+        let expected_len = if (tip.height as usize) < WINDOW {
+            (tip.height as usize) + 1
+        } else {
+            WINDOW
+        };
+        if previous.len() != expected_len {
+            return Err(Error::Corrupt);
+        }
+        for i in 1usize..previous.len() {
+            let newer = previous[i - 1];
+            let older = previous[i];
+            if older.height.checked_add(1) != Some(newer.height) || newer.prev != older.id {
+                return Err(Error::Corrupt);
+            }
+        }
+        let last = previous[previous.len() - 1];
+        if last.height == 0 && (last.prev != [0u8; 32] || last.time != params::GENESIS_TIME) {
+            return Err(Error::Corrupt);
+        }
+        let mut window = Vec::new();
+        window.try_reserve_exact(WINDOW).map_err(|_| Error::Temporary)?;
+        for anc in previous {
+            window.try_push(anc).map_err(|_| Error::Temporary)?;
+        }
+        Ok(State {
+            tip,
+            previous: window,
+            work,
+            state,
+            nodes,
+            shielded,
+            verifier: OnceLock::new(),
             key_tables: Mutex::new(transparent::KeyTableCache::new()),
         })
     }
