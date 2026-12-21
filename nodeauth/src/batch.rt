@@ -1,0 +1,241 @@
+//! Checks the FluxNode signatures of one block together.
+//!
+//! A node signs every CONFIRM with the same operator key, and the network's
+//! benchmark key signs all of them. `SignerKeys` remembers those keys from
+//! earlier blocks. A remembered key is only a guess for `secp`, which returns
+//! the same key with or without it. Nothing here reads chain state.
+use crate::{
+    BenchmarkAuthVerdict, FLUXNODE_TX_UPGRADEABLE_VERSION, FLUXNODE_TX_VERSION, Fluxnode,
+    FluxnodeConfirm, KAMATA_HEIGHT, MAINNET_BENCHMARKING_PUBKEYS,
+    OutPoint, PrecheckedConfirm, PrecheckedFluxnode, Transaction, benchmark_message_hash,
+    check_fluxnode_tx_envelope, check_fluxnode_version_for_height, confirm_message_hash,
+    is_null_outpoint, is_valid_benchmark_tier, is_valid_update_type,
+    mainnet_benchmarking_key_index, max_confirm_ip_len, precheck_fluxnode_tx,
+    recompute_fluxnode_txid, recovered_matches_pubkey, span_slice_in,
+};
+use outcome::Error;
+use secp::{CompactCheck, PreparedKey, RecoveredPubkey, recover_compact_each};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const SHARDS: usize = 64;
+/// At 2 KiB of multiples for each key, a full store holds 64 MiB.
+const MAX_SHARD_KEYS: usize = 512;
+/// The longest address that `max_confirm_ip_len` allows.
+pub(crate) const MAX_IP_BYTES: usize = 60;
+
+type Shard = HashMap<[u8; 36], Arc<PreparedKey>>;
+
+/// Operator keys by collateral, and the pinned benchmark keys. Threads share it.
+#[derive(Drop)]
+pub struct SignerKeys {
+    operators: Vec<Mutex<Shard>>,
+    benchmark: [OnceLock<Option<PreparedKey>>; 5],
+}
+
+#[total]
+fn collateral_key(point: &OutPoint) -> [u8; 36] {
+    let mut out = [0u8; 36];
+    for i in 0..32usize { out[i] = point.hash[i]; }
+    let index = point.index.to_le_bytes();
+    for i in 0..4usize { out[32 + i] = index[i]; }
+    out
+}
+
+impl SignerKeys {
+    /// Without room for the store, every lookup misses.
+    pub fn new() -> SignerKeys {
+        let mut operators = Vec::new();
+        for _ in 0..SHARDS {
+            if operators.try_push(Mutex::new(HashMap::new())).is_err() { break; }
+        }
+        let benchmark = [
+            OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new(),
+        ];
+        SignerKeys { operators, benchmark }
+    }
+
+    fn shard(&self, point: &OutPoint) -> Option<&Mutex<Shard>> {
+        self.operators.get(point.hash[0] as usize % SHARDS)
+    }
+
+    fn operator(&self, point: &OutPoint) -> Option<Arc<PreparedKey>> {
+        let shard = self.shard(point)?.lock();
+        shard.get(&collateral_key(point)).cloned()
+    }
+
+    /// A full shard starts over, so hostile blocks can only cost time.
+    fn learn(&self, point: &OutPoint, recovered: &RecoveredPubkey) {
+        let Ok(key) = recovered.to_public_key() else { return; };
+        let Some(prepared) = PreparedKey::new(&key, 0) else { return; };
+        let Some(shard) = self.shard(point) else { return; };
+        let mut shard = shard.lock();
+        if shard.len() >= MAX_SHARD_KEYS { shard.clear(); }
+        if shard.try_reserve(1).is_err() { return; }
+        let _ = shard.insert(collateral_key(point), Arc::new(prepared));
+    }
+
+    fn benchmark(&self, index: usize) -> Option<&PreparedKey> {
+        let bytes = MAINNET_BENCHMARKING_PUBKEYS.get(index)?;
+        self.benchmark.get(index)?.get_or_init(|| {
+            let key = secp::parse_pubkey(bytes.as_slice()).ok()?;
+            PreparedKey::new(&key, 2)
+        }).as_ref()
+    }
+
+    pub fn operator_count(&self) -> usize {
+        let mut count = 0usize;
+        for shard in self.operators.iter() { count = count.saturating_add(shard.lock().len()); }
+        count
+    }
+}
+
+/// A CONFIRM that passed every check before its two signatures.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenConfirm<'a> {
+    txid: [u8; 32],
+    version: u32,
+    confirm: FluxnodeConfirm,
+    ip: &'a [u8],
+    sig: &'a [u8],
+    benchmark_sig: &'a [u8],
+    operator_digest: [u8; 32],
+    benchmark_digest: [u8; 32],
+    benchmark_key_index: usize,
+}
+
+impl OpenConfirm<'_> {
+    #[total]
+    pub(crate) fn recover(&self) -> Option<(RecoveredPubkey, RecoveredPubkey)> {
+        let operator = secp::recover_compact(&self.operator_digest, self.sig).ok()?;
+        let benchmark = secp::recover_compact(&self.benchmark_digest, self.benchmark_sig).ok()?;
+        Some((operator, benchmark))
+    }
+}
+
+/// `None` leaves the transaction to the ordered path, which classifies errors.
+#[total]
+pub(crate) fn open_confirm<'a>(raw: &'a [u8], tx: &Transaction, height: u32) -> Option<OpenConfirm<'a>> {
+    if height < KAMATA_HEIGHT || check_fluxnode_tx_envelope(tx).is_err() { return None; }
+    let confirm = match tx.fluxnode.as_ref() {
+        Some(Fluxnode::ConfirmV5(c)) if tx.version == FLUXNODE_TX_VERSION => *c,
+        Some(Fluxnode::ConfirmV6(c)) if tx.version == FLUXNODE_TX_UPGRADEABLE_VERSION => *c,
+        _ => return None,
+    };
+    if check_fluxnode_version_for_height(tx.version, false, 0, height).is_err() { return None; }
+    let txid = recompute_fluxnode_txid(raw, tx).ok()?;
+    if is_null_outpoint(confirm.collateral)
+        || !is_valid_benchmark_tier(confirm.benchmark_tier)
+        || !is_valid_update_type(confirm.update_type)
+    {
+        return None;
+    }
+    let ip = span_slice_in(raw, tx.start, tx.end, confirm.ip).ok()?;
+    if ip.len() > max_confirm_ip_len(confirm.benchmark_sig_time) { return None; }
+    let sig = span_slice_in(raw, tx.start, tx.end, confirm.sig).ok()?;
+    let benchmark_sig = span_slice_in(raw, tx.start, tx.end, confirm.benchmark_sig).ok()?;
+    let operator_digest =
+        confirm_message_hash(confirm.collateral, confirm.update_type, confirm.sig_time);
+    let benchmark_digest =
+        benchmark_message_hash(sig, confirm.benchmark_tier, confirm.benchmark_sig_time, ip).ok()?;
+    Some(OpenConfirm {
+        txid, version: tx.version, confirm, ip, sig, benchmark_sig, operator_digest,
+        benchmark_digest,
+        benchmark_key_index: mainnet_benchmarking_key_index(confirm.benchmark_sig_time),
+    })
+}
+
+/// Only a benchmark signature by the pinned key for its time gives a witness.
+#[total]
+pub(crate) fn close_confirm(
+    open: &OpenConfirm<'_>, operator: RecoveredPubkey, benchmark: RecoveredPubkey,
+) -> Option<PrecheckedConfirm> {
+    let confirm = &open.confirm;
+    if open.ip.len() > MAX_IP_BYTES { return None; }
+    let mut ip = [0u8; 60];
+    for (slot, byte) in ip.iter_mut().zip(open.ip.iter()) { *slot = *byte; }
+    let sig = <[u8; 65]>::try_from(open.sig).ok()?;
+    let benchmark_sig = <[u8; 65]>::try_from(open.benchmark_sig).ok()?;
+    let benchmark_id = legacyhash::hash160(benchmark.as_slice());
+    let expected = MAINNET_BENCHMARKING_PUBKEYS.get(open.benchmark_key_index)?;
+    if !recovered_matches_pubkey(benchmark.as_slice(), &benchmark_id, expected.as_slice()) {
+        return None;
+    }
+    Some(PrecheckedConfirm {
+        txid: open.txid,
+        version: open.version,
+        collateral: confirm.collateral,
+        update_type: confirm.update_type,
+        sig_time: confirm.sig_time,
+        ip,
+        ip_len: open.ip.len(),
+        sig,
+        benchmark_sig,
+        op_recovered: operator,
+        op_recovered_id: legacyhash::hash160(operator.as_slice()),
+        bench_verdict: BenchmarkAuthVerdict {
+            benchmark_key_id: benchmark_id,
+            benchmark_key_index: open.benchmark_key_index,
+            benchmark_tier: confirm.benchmark_tier,
+            benchmark_sig_time: confirm.benchmark_sig_time,
+        },
+    })
+}
+
+/// The witnesses of `precheck_fluxnode_tx` for one block, by transaction index.
+/// A missing entry means the ordered path must check that transaction itself.
+/// Without `keys`, nothing is guessed or learned.
+pub fn precheck_block(
+    raw: &[u8], transactions: &[Transaction], height: u32, keys: Option<&SignerKeys>,
+) -> Result<Vec<(usize, PrecheckedFluxnode)>, Error> {
+    let mut out = Vec::new();
+    if height < KAMATA_HEIGHT { return Ok(out); }
+    let mut open: Vec<(usize, OpenConfirm<'_>)> = Vec::new();
+    let mut guesses: Vec<Option<Arc<PreparedKey>>> = Vec::new();
+    for (index, tx) in transactions.iter().enumerate() {
+        match tx.fluxnode.as_ref() {
+            None => {}
+            Some(Fluxnode::ConfirmV5(_)) | Some(Fluxnode::ConfirmV6(_)) => {
+                let Some(ready) = open_confirm(raw, tx, height) else { continue; };
+                let guess = keys.and_then(|k| k.operator(&ready.confirm.collateral));
+                guesses.try_push(guess).map_err(|_| Error::Temporary)?;
+                open.try_push((index, ready)).map_err(|_| Error::Temporary)?;
+            }
+            Some(_) => {
+                if let Some(start) = precheck_fluxnode_tx(raw, tx, height) {
+                    out.try_push((index, start)).map_err(|_| Error::Temporary)?;
+                }
+            }
+        }
+    }
+    if open.is_empty() { return Ok(out); }
+
+    let mut checks = Vec::new();
+    let mut results = Vec::new();
+    for ((_, ready), guess) in open.iter().zip(guesses.iter()) {
+        let pair = [
+            CompactCheck {
+                message: ready.operator_digest, signature: ready.sig, candidate: guess.as_deref(),
+            },
+            CompactCheck {
+                message: ready.benchmark_digest, signature: ready.benchmark_sig,
+                candidate: keys.and_then(|k| k.benchmark(ready.benchmark_key_index)),
+            },
+        ];
+        for check in pair {
+            checks.try_push(check).map_err(|_| Error::Temporary)?;
+            results.try_push(Err(Error::Temporary)).map_err(|_| Error::Temporary)?;
+        }
+    }
+    recover_compact_each(checks.as_slice(), results.as_mut_slice());
+
+    for (((index, ready), guess), pair) in open.iter().zip(guesses.iter()).zip(results.chunks(2)) {
+        let [Ok(operator), Ok(benchmark)] = pair else { continue; };
+        let known = matches!(guess, Some(key) if operator.is_key(key.key()));
+        let Some(witness) = close_confirm(ready, *operator, *benchmark) else { continue; };
+        if let (false, Some(keys)) = (known, keys) { keys.learn(&ready.confirm.collateral, operator); }
+        out.try_push((*index, PrecheckedFluxnode::Confirm(witness))).map_err(|_| Error::Temporary)?;
+    }
+    out.sort_unstable_by_key(|entry| entry.0);
+    Ok(out)
+}
