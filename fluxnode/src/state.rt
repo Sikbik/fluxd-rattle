@@ -9,6 +9,7 @@
 //! validity. A summary cannot be used as a publication token.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use outcome::Error;
 use transaction::{
@@ -26,7 +27,7 @@ use crate::rules::{
     should_enforce_new_collateral, span_slice_in, start_expiration_blocks,
     tier_collateral_enforced, tier_from_collateral, update_confirm_allowed, within_state_limits,
 };
-use crate::{NodeStatus, Tier, UpdateType};
+use crate::{NodeStatus, SharedBytes, Tier, UpdateType};
 
 /// Secondary index key ordering nodes by height then canonical outpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,11 +80,11 @@ pub struct FluxnodeRecord {
     pub collateral_value: i64,
     pub tx_version: u32,
     pub flux_tx_version: i32,
-    pub operator_pubkey: Vec<u8>,
-    pub collateral_pubkey: Option<Vec<u8>>,
-    pub p2sh_redeem_script: Option<Vec<u8>>,
+    pub operator_pubkey: SharedBytes,
+    pub collateral_pubkey: Option<SharedBytes>,
+    pub p2sh_redeem_script: Option<SharedBytes>,
     /// Exact raw IP wire bytes preserved losslessly (including non-UTF-8).
-    pub ip: Vec<u8>,
+    pub ip: SharedBytes,
 }
 
 impl FluxnodeRecord {
@@ -253,6 +254,9 @@ pub struct BlockSummary {
 /// Intentionally does not implement `Clone` to prevent accidental whole-set cloning.
 #[derive(Drop, PartialEq, Eq)]
 pub struct FluxnodeState {
+    /// Tells this value apart from every other one. With `generation` it names
+    /// one exact content, because every change advances the generation.
+    identity: Arc<()>,
     generation: u64,
     limits: StateLimits,
     records: BTreeMap<OutPointKey, FluxnodeRecord>,
@@ -266,14 +270,98 @@ pub struct FluxnodeState {
     used_bytes: usize,
 }
 
+/// Why a block touches a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    Start,
+    InitialConfirm,
+    UpdateConfirm,
+    /// An expiry, a spent collateral or a payout.
+    BlockEnd,
+}
+
+/// What a block does to one node. The first step that touches the node keeps
+/// its record, so no later step has to look it up again.
 #[derive(Drop)]
-struct StagedBlock {
-    fluxnode_collaterals: BTreeSet<OutPointKey>,
+struct Touched<'a> {
+    before: Option<&'a FluxnodeRecord>,
+    after: Option<FluxnodeRecord>,
+    cause: Cause,
+}
+
+#[derive(Drop)]
+struct StagedBlock<'a> {
+    nodes: BTreeMap<OutPointKey, Touched<'a>>,
     spent_in_block: BTreeSet<OutPointKey>,
-    started_in_block: BTreeMap<OutPointKey, FluxnodeRecord>,
-    initial_confirmed_in_block: BTreeMap<OutPointKey, FluxnodeRecord>,
-    update_confirmed_in_block: BTreeMap<OutPointKey, FluxnodeRecord>,
     delegate_updates: BTreeMap<OutPointKey, Option<StoredDelegates>>,
+    starts_added: usize,
+    initial_confirms: usize,
+    update_confirms: usize,
+}
+
+impl<'a> StagedBlock<'a> {
+    /// The effect of one transaction. Matches C++ CheckBlock
+    /// (`main.cpp:5431-5436`) and Rust `validation.rs:298-304`: at most one
+    /// FluxNode transaction per collateral outpoint in a block.
+    #[total]
+    fn add(
+        &mut self, key: OutPointKey, before: Option<&'a FluxnodeRecord>, after: FluxnodeRecord,
+        cause: Cause,
+    ) -> Result<(), Error> {
+        match self.nodes.try_put(key, Touched { before, after: Some(after), cause }) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(Error::Invalid),
+            Err(_) => return Err(Error::Temporary),
+        }
+        match cause {
+            Cause::Start => self.starts_added = self.starts_added.saturating_add(1),
+            Cause::InitialConfirm => self.initial_confirms = self.initial_confirms.saturating_add(1),
+            Cause::UpdateConfirm => self.update_confirms = self.update_confirms.saturating_add(1),
+            Cause::BlockEnd => {}
+        }
+        Ok(())
+    }
+
+    /// The effect of the end of the block, after every transaction. `before`
+    /// is the record of the parent state.
+    #[total]
+    fn finish(
+        &mut self, key: OutPointKey, before: Option<&'a FluxnodeRecord>, after: Option<FluxnodeRecord>,
+    ) -> Result<(), Error> {
+        if let Some(touched) = self.nodes.get_mut(&key) {
+            touched.after = after;
+            return Ok(());
+        }
+        match self.nodes.try_put(key, Touched { before, after, cause: Cause::BlockEnd }) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(Error::Temporary),
+        }
+    }
+
+    #[total]
+    fn caused(&self, key: &OutPointKey, cause: Cause) -> bool {
+        match self.nodes.get(key) { Some(touched) => touched.cause == cause, None => false }
+    }
+}
+
+/// Where the secondary indexes hold one record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Places {
+    status: NodeStatus,
+    by_height: HeightKey,
+    payee: Option<(Tier, PayeeKey)>,
+}
+
+impl Places {
+    #[total]
+    fn of(key: OutPointKey, rec: &FluxnodeRecord) -> Places {
+        let height = match rec.status {
+            NodeStatus::Started | NodeStatus::DosProtection => rec.start_height,
+            NodeStatus::Confirmed => rec.last_confirmed_height,
+        };
+        let payee = match rec.payee_key() { Some(at) => Some((rec.tier, at)), None => None };
+        Places { status: rec.status, by_height: HeightKey::new(height, key), payee }
+    }
 }
 
 #[derive(Drop)]
@@ -295,11 +383,8 @@ enum NodeChange {
 /// without recomputing `plan_with_payees` or cloning `BlockUndo`.
 #[derive(Drop)]
 pub struct StagedPlan {
+    base: Arc<()>,
     base_generation: u64,
-    base_used_bytes: usize,
-    base_records: usize,
-    base_delegates: usize,
-    base_heads: [Option<PayeeEntry>; 3],
     height: u32,
     undo: BlockUndo,
     next_bytes: usize,
@@ -374,14 +459,14 @@ fn clone_bytes(src: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+
 #[total]
-fn clone_opt_bytes(src: Option<&Vec<u8>>) -> Result<Option<Vec<u8>>, Error> {
+fn share_opt_bytes(src: Option<&Vec<u8>>) -> Result<Option<SharedBytes>, Error> {
     match src {
-        Some(bytes) => Ok(Some(clone_bytes(bytes.as_slice())?)),
+        Some(bytes) => Ok(Some(SharedBytes::copy(bytes.as_slice())?)),
         None => Ok(None),
     }
 }
-
 #[total]
 fn clone_key_list(src: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Error> {
     let mut out = Vec::new();
@@ -395,26 +480,6 @@ fn clone_key_list(src: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Error> {
         }
     }
     Ok(out)
-}
-
-#[total]
-fn clone_record(rec: &FluxnodeRecord) -> Result<FluxnodeRecord, Error> {
-    Ok(FluxnodeRecord {
-        collateral_key: rec.collateral_key,
-        status: rec.status,
-        tier: rec.tier,
-        start_height: rec.start_height,
-        confirmed_height: rec.confirmed_height,
-        last_confirmed_height: rec.last_confirmed_height,
-        last_paid_height: rec.last_paid_height,
-        collateral_value: rec.collateral_value,
-        tx_version: rec.tx_version,
-        flux_tx_version: rec.flux_tx_version,
-        operator_pubkey: clone_bytes(rec.operator_pubkey.as_slice())?,
-        collateral_pubkey: clone_opt_bytes(rec.collateral_pubkey.as_ref())?,
-        p2sh_redeem_script: clone_opt_bytes(rec.p2sh_redeem_script.as_ref())?,
-        ip: clone_bytes(rec.ip.as_slice())?,
-    })
 }
 
 #[total]
@@ -729,6 +794,7 @@ impl FluxnodeState {
     #[total]
     pub fn new(limits: StateLimits) -> FluxnodeState {
         FluxnodeState {
+            identity: Arc::new(()),
             generation: 0,
             limits,
             records: BTreeMap::new(),
@@ -1168,14 +1234,13 @@ impl FluxnodeState {
         self.plan_with_payees(height, ops, self.expected_payees(height))
     }
 
-    /// Compute and seal an opaque `StagedPlan` bound to the current parent
-    /// state fingerprint without mutating `self`. Consumed once by
-    /// `prepare_staged` without recomputing `plan_with_payees` or cloning `BlockUndo`.
+    /// Compute and seal an opaque `StagedPlan` bound to this exact parent
+    /// state without mutating `self`. Consumed once by `prepare_staged` without
+    /// recomputing `plan_with_payees` or cloning `BlockUndo`.
     #[total]
     pub fn stage_resolved(
         &self, height: u32, ops: &[BlockOp], paid: [Option<PayeeEntry>; 3],
     ) -> Result<StagedPlan, Error> {
-        let base_heads = self.expected_payees(height);
         let FinalPlan {
             undo,
             next_bytes,
@@ -1183,11 +1248,8 @@ impl FluxnodeState {
             summary: _,
         } = self.plan_with_payees(height, ops, paid)?;
         Ok(StagedPlan {
+            base: self.identity.clone(),
             base_generation: self.generation,
-            base_used_bytes: self.used_bytes,
-            base_records: self.records.len(),
-            base_delegates: self.delegates.len(),
-            base_heads,
             height,
             undo,
             next_bytes,
@@ -1195,21 +1257,18 @@ impl FluxnodeState {
         })
     }
 
-    /// Lock a preflighted `StagedPlan` against this exact parent state after
-    /// verifying generation, byte/count fingerprint, payee heads, and every
-    /// record and delegate preimage. Moves `BlockUndo` directly without cloning.
+    /// Lock a preflighted `StagedPlan` against its exact parent state. The same
+    /// state at the same generation has the same content as when the plan was
+    /// made, so every preimage in the plan still holds.
     #[total]
     pub fn prepare_staged(&mut self, plan: StagedPlan) -> Result<PreparedNodes<'_>, Error> {
-        if self.generation != plan.base_generation
-            || self.used_bytes != plan.base_used_bytes
-            || self.records.len() != plan.base_records
-            || self.delegates.len() != plan.base_delegates
+        if !Arc::ptr_eq(&self.identity, &plan.base)
+            || self.generation != plan.base_generation
             || self.generation.checked_add(1) != Some(plan.next_gen)
-            || self.expected_payees(plan.height) != plan.base_heads
+            || plan.undo.height != plan.height
         {
             return Err(Error::Stale);
         }
-        self.check_expected_connect_preimages(plan.height, &plan.undo)?;
         Ok(PreparedNodes {
             state: self,
             change: NodeChange::Connect(plan.undo),
@@ -1257,16 +1316,13 @@ impl FluxnodeState {
         self.check_paid_head(heads[0], pre_paid[0])?;
         self.check_paid_head(heads[1], pre_paid[1])?;
         self.check_paid_head(heads[2], pre_paid[2])?;
-        let staged = self.stage_block_ops(height, ops)?;
-        let starts_added = staged.started_in_block.len();
-        let initial_confirms = staged.initial_confirmed_in_block.len();
-        let update_confirms = staged.update_confirmed_in_block.len();
-
-        let (final_records, moved_to_dos, dos_removed, confirmed_removed) =
-            self.build_final_records(height, &staged, &pre_paid)?;
-
-        let (undo, next_bytes) =
-            self.build_undo_and_check_limits(height, &final_records, &staged.delegate_updates)?;
+        let mut staged = self.stage_block_ops(height, ops)?;
+        let (moved_to_dos, dos_removed, confirmed_removed) =
+            self.stage_block_end(height, &mut staged, &pre_paid)?;
+        let StagedBlock {
+            nodes, spent_in_block: _, delegate_updates, starts_added, initial_confirms, update_confirms,
+        } = staged;
+        let (undo, next_bytes) = self.build_undo_and_check_limits(height, nodes, delegate_updates)?;
 
         let summary = BlockSummary {
             height,
@@ -1316,14 +1372,14 @@ impl FluxnodeState {
     }
 
     #[total]
-    fn stage_block_ops(&self, height: u32, ops: &[BlockOp]) -> Result<StagedBlock, Error> {
+    fn stage_block_ops<'a>(&'a self, height: u32, ops: &[BlockOp]) -> Result<StagedBlock<'a>, Error> {
         let mut staged = StagedBlock {
-            fluxnode_collaterals: BTreeSet::new(),
+            nodes: BTreeMap::new(),
             spent_in_block: BTreeSet::new(),
-            started_in_block: BTreeMap::new(),
-            initial_confirmed_in_block: BTreeMap::new(),
-            update_confirmed_in_block: BTreeMap::new(),
             delegate_updates: BTreeMap::new(),
+            starts_added: 0,
+            initial_confirms: 0,
+            update_confirms: 0,
         };
         for op in ops {
             match op {
@@ -1350,11 +1406,11 @@ impl FluxnodeState {
     }
 
     #[total]
-    fn stage_start_op(
-        &self,
+    fn stage_start_op<'a>(
+        &'a self,
         height: u32,
         start: &StartInput,
-        staged: &mut StagedBlock,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<(), Error> {
         if is_null_outpoint(start.collateral) {
             return Err(Error::Invalid);
@@ -1373,14 +1429,6 @@ impl FluxnodeState {
         let key = OutPointKey::from_outpoint(start.collateral);
         let delegate_change = self.validate_start_payload_and_delegates(key, start)?;
 
-        // Matches C++ CheckBlock (`main.cpp:5431-5436`) and Rust `validation.rs:298-304`:
-        // at most one FluxNode transaction per collateral outpoint in a block.
-        match staged.fluxnode_collaterals.try_put(key) {
-            Ok(true) => {}
-            Ok(false) => return Err(Error::Invalid),
-            Err(_) => return Err(Error::Temporary),
-        }
-
         if staged.spent_in_block.contains(&key) || !start.collateral_info.available {
             return Err(Error::Invalid);
         }
@@ -1390,7 +1438,7 @@ impl FluxnodeState {
         let Some(tier) = tier_from_collateral(height, start.collateral_info.value) else {
             return Err(Error::Invalid);
         };
-        if self.records.contains_key(&key) || staged.started_in_block.contains_key(&key) {
+        if self.records.contains_key(&key) {
             return Err(Error::Invalid);
         }
 
@@ -1409,14 +1457,12 @@ impl FluxnodeState {
             } else {
                 0
             },
-            operator_pubkey: clone_bytes(start.operator_pubkey.as_slice())?,
-            collateral_pubkey: clone_opt_bytes(start.collateral_pubkey.as_ref())?,
-            p2sh_redeem_script: clone_opt_bytes(start.p2sh_redeem_script.as_ref())?,
-            ip: Vec::new(),
+            operator_pubkey: SharedBytes::copy(start.operator_pubkey.as_slice())?,
+            collateral_pubkey: share_opt_bytes(start.collateral_pubkey.as_ref())?,
+            p2sh_redeem_script: share_opt_bytes(start.p2sh_redeem_script.as_ref())?,
+            ip: SharedBytes::empty(),
         };
-        if staged.started_in_block.try_put(key, record).is_err() {
-            return Err(Error::Temporary);
-        }
+        staged.add(key, None, record, Cause::Start)?;
         if let Some(next_del) = delegate_change {
             if staged.delegate_updates.try_put(key, next_del).is_err() {
                 return Err(Error::Temporary);
@@ -1524,11 +1570,11 @@ impl FluxnodeState {
     }
 
     #[total]
-    fn stage_confirm_op(
-        &self,
+    fn stage_confirm_op<'a>(
+        &'a self,
         height: u32,
         confirm: &ConfirmInput,
-        staged: &mut StagedBlock,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<(), Error> {
         if is_null_outpoint(confirm.collateral) {
             return Err(Error::Invalid);
@@ -1548,13 +1594,6 @@ impl FluxnodeState {
         }
 
         let key = OutPointKey::from_outpoint(confirm.collateral);
-        // Matches C++ CheckBlock (`main.cpp:5431-5436`) and Rust `validation.rs:298-304`:
-        // at most one FluxNode transaction per collateral outpoint in a block.
-        match staged.fluxnode_collaterals.try_put(key) {
-            Ok(true) => {}
-            Ok(false) => return Err(Error::Invalid),
-            Err(_) => return Err(Error::Temporary),
-        }
         if staged.spent_in_block.contains(&key) || !confirm.collateral_info.available {
             return Err(Error::Invalid);
         }
@@ -1582,24 +1621,16 @@ impl FluxnodeState {
                 if pre.status != NodeStatus::Started {
                     return Err(Error::Invalid);
                 }
-                if staged.initial_confirmed_in_block.contains_key(&key) {
-                    return Err(Error::Invalid);
-                }
                 let mut updated = pre.clone();
                 updated.status = NodeStatus::Confirmed;
                 updated.confirmed_height = height;
                 updated.last_confirmed_height = height;
                 updated.last_paid_height = 0;
-                updated.ip = clone_bytes(confirm.ip.as_slice())?;
-                if staged.initial_confirmed_in_block.try_put(key, updated).is_err() {
-                    return Err(Error::Temporary);
-                }
+                updated.ip = SharedBytes::copy(confirm.ip.as_slice())?;
+                staged.add(key, Some(pre), updated, Cause::InitialConfirm)
             }
             UpdateType::UpdateConfirm => {
                 if pre.status != NodeStatus::Confirmed {
-                    return Err(Error::Invalid);
-                }
-                if staged.update_confirmed_in_block.contains_key(&key) {
                     return Err(Error::Invalid);
                 }
                 let ip_changed = confirm.ip.as_slice() != pre.ip.as_slice();
@@ -1608,54 +1639,31 @@ impl FluxnodeState {
                 }
                 let mut updated = pre.clone();
                 updated.last_confirmed_height = height;
-                updated.ip = clone_bytes(confirm.ip.as_slice())?;
-                if staged.update_confirmed_in_block.try_put(key, updated).is_err() {
-                    return Err(Error::Temporary);
-                }
+                if ip_changed { updated.ip = SharedBytes::copy(confirm.ip.as_slice())?; }
+                staged.add(key, Some(pre), updated, Cause::UpdateConfirm)
             }
         }
-        Ok(())
     }
 
     #[total]
-    fn build_final_records(
-        &self,
+    fn stage_block_end<'a>(
+        &'a self,
         height: u32,
-        staged: &StagedBlock,
+        staged: &mut StagedBlock<'a>,
         pre_paid: &[Option<PayeeEntry>; 3],
-    ) -> Result<(BTreeMap<OutPointKey, Option<FluxnodeRecord>>, usize, usize, usize), Error> {
-        let mut final_records: BTreeMap<OutPointKey, Option<FluxnodeRecord>> = BTreeMap::new();
-
-        for (&key, rec) in staged.started_in_block.iter() {
-            if final_records.try_put(key, Some(rec.clone())).is_err() {
-                return Err(Error::Temporary);
-            }
-        }
-        for (&key, rec) in staged.initial_confirmed_in_block.iter() {
-            if final_records.try_put(key, Some(rec.clone())).is_err() {
-                return Err(Error::Temporary);
-            }
-        }
-        for (&key, rec) in staged.update_confirmed_in_block.iter() {
-            if final_records.try_put(key, Some(rec.clone())).is_err() {
-                return Err(Error::Temporary);
-            }
-        }
-
-        let moved_to_dos = self.stage_expired_starts(height, staged, &mut final_records)?;
-        let dos_removed = self.stage_expired_dos(height, &mut final_records)?;
-        let confirmed_removed = self.stage_expired_confirmed(height, staged, &mut final_records)?;
-        self.stage_paid_updates(height, pre_paid, &mut final_records)?;
-
-        Ok((final_records, moved_to_dos, dos_removed, confirmed_removed))
+    ) -> Result<(usize, usize, usize), Error> {
+        let moved_to_dos = self.stage_expired_starts(height, staged)?;
+        let dos_removed = self.stage_expired_dos(height, staged)?;
+        let confirmed_removed = self.stage_expired_confirmed(height, staged)?;
+        self.stage_paid_updates(height, pre_paid, staged)?;
+        Ok((moved_to_dos, dos_removed, confirmed_removed))
     }
 
     #[total]
-    fn stage_expired_starts(
-        &self,
+    fn stage_expired_starts<'a>(
+        &'a self,
         height: u32,
-        staged: &StagedBlock,
-        final_records: &mut BTreeMap<OutPointKey, Option<FluxnodeRecord>>,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<usize, Error> {
         let start_exp = start_expiration_blocks(height);
         if height < start_exp {
@@ -1668,7 +1676,7 @@ impl FluxnodeState {
             if entry.height != removal_height {
                 break;
             }
-            if staged.initial_confirmed_in_block.contains_key(&entry.outpoint) {
+            if staged.caused(&entry.outpoint, Cause::InitialConfirm) {
                 continue;
             }
             let Some(rec) = self.records.get(&entry.outpoint) else {
@@ -1676,19 +1684,17 @@ impl FluxnodeState {
             };
             let mut moved = rec.clone();
             moved.status = NodeStatus::DosProtection;
-            if final_records.try_put(entry.outpoint, Some(moved)).is_err() {
-                return Err(Error::Temporary);
-            }
+            staged.finish(entry.outpoint, Some(rec), Some(moved))?;
             count = count.checked_add(1).ok_or(Error::Limit)?;
         }
         Ok(count)
     }
 
     #[total]
-    fn stage_expired_dos(
-        &self,
+    fn stage_expired_dos<'a>(
+        &'a self,
         height: u32,
-        final_records: &mut BTreeMap<OutPointKey, Option<FluxnodeRecord>>,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<usize, Error> {
         let rem = dos_remove_blocks(height);
         if height < rem {
@@ -1699,9 +1705,7 @@ impl FluxnodeState {
         if pon_active(height) {
             let end_bound = HeightKey::new(cutoff, OutPointKey::max_key());
             for entry in self.dos_by_height.range(..=end_bound) {
-                if final_records.try_put(entry.outpoint, None).is_err() {
-                    return Err(Error::Temporary);
-                }
+                staged.finish(entry.outpoint, self.records.get(&entry.outpoint), None)?;
                 count = count.checked_add(1).ok_or(Error::Limit)?;
             }
         } else {
@@ -1710,9 +1714,7 @@ impl FluxnodeState {
                 if entry.height != cutoff {
                     break;
                 }
-                if final_records.try_put(entry.outpoint, None).is_err() {
-                    return Err(Error::Temporary);
-                }
+                staged.finish(entry.outpoint, self.records.get(&entry.outpoint), None)?;
                 count = count.checked_add(1).ok_or(Error::Limit)?;
             }
         }
@@ -1720,11 +1722,10 @@ impl FluxnodeState {
     }
 
     #[total]
-    fn stage_expired_confirmed(
-        &self,
+    fn stage_expired_confirmed<'a>(
+        &'a self,
         height: u32,
-        staged: &StagedBlock,
-        final_records: &mut BTreeMap<OutPointKey, Option<FluxnodeRecord>>,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<usize, Error> {
         let mut expired: BTreeSet<OutPointKey> = BTreeSet::new();
 
@@ -1756,7 +1757,7 @@ impl FluxnodeState {
             let expire_below = height - exp_count;
             let end_bound = HeightKey::new(expire_below, OutPointKey::min_key());
             for entry in self.confirmed_by_last_confirm.range(..end_bound) {
-                if staged.update_confirmed_in_block.contains_key(&entry.outpoint) {
+                if staged.caused(&entry.outpoint, Cause::UpdateConfirm) {
                     continue;
                 }
                 if expired.try_put(entry.outpoint).is_err() {
@@ -1779,55 +1780,41 @@ impl FluxnodeState {
 
         let mut count: usize = 0;
         for &key in expired.iter() {
-            if final_records.try_put(key, None).is_err() {
-                return Err(Error::Temporary);
-            }
+            staged.finish(key, self.records.get(&key), None)?;
             count = count.checked_add(1).ok_or(Error::Limit)?;
         }
         Ok(count)
     }
 
     #[total]
-    fn stage_paid_updates(
-        &self,
+    fn stage_paid_updates<'a>(
+        &'a self,
         height: u32,
         pre_paid: &[Option<PayeeEntry>; 3],
-        final_records: &mut BTreeMap<OutPointKey, Option<FluxnodeRecord>>,
+        staged: &mut StagedBlock<'a>,
     ) -> Result<(), Error> {
         for entry_opt in pre_paid {
             let Some(entry) = entry_opt else {
                 continue;
             };
             let key = OutPointKey::from_outpoint(entry.collateral);
-            let next_opt = match final_records.get(&key) {
-                Some(Some(rec)) => {
-                    if rec.status == NodeStatus::Confirmed {
-                        let mut updated = rec.clone();
-                        updated.last_paid_height = height;
-                        Some(updated)
-                    } else {
-                        None
-                    }
+            let (before, current) = match staged.nodes.get(&key) {
+                Some(touched) => (touched.before, touched.after.as_ref()),
+                None => {
+                    let rec = self.records.get(&key);
+                    (rec, rec)
                 }
-                Some(None) => None,
-                None => match self.records.get(&key) {
-                    Some(rec) => {
-                        if rec.status == NodeStatus::Confirmed {
-                            let mut updated = rec.clone();
-                            updated.last_paid_height = height;
-                            Some(updated)
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                },
             };
-            if let Some(updated) = next_opt {
-                if final_records.try_put(key, Some(updated)).is_err() {
-                    return Err(Error::Temporary);
-                }
+            // A node that this block removed gets no payment record.
+            let Some(rec) = current else {
+                continue;
+            };
+            if rec.status != NodeStatus::Confirmed {
+                continue;
             }
+            let mut updated = rec.clone();
+            updated.last_paid_height = height;
+            staged.finish(key, before, Some(updated))?;
         }
         Ok(())
     }
@@ -1836,8 +1823,8 @@ impl FluxnodeState {
     fn build_undo_and_check_limits(
         &self,
         height: u32,
-        final_records: &BTreeMap<OutPointKey, Option<FluxnodeRecord>>,
-        delegate_updates: &BTreeMap<OutPointKey, Option<StoredDelegates>>,
+        nodes: BTreeMap<OutPointKey, Touched<'_>>,
+        delegate_updates: BTreeMap<OutPointKey, Option<StoredDelegates>>,
     ) -> Result<(BlockUndo, usize), Error> {
         let mut removed_nodes: usize = 0;
         let mut added_nodes: usize = 0;
@@ -1847,8 +1834,11 @@ impl FluxnodeState {
         let mut added_bytes: usize = 0;
 
         let mut record_undos: Vec<RecordUndo> = Vec::new();
-        for (&key, after_opt) in final_records.iter() {
-            let before_opt = self.records.get(&key);
+        if record_undos.try_reserve_exact(nodes.len()).is_err() {
+            return Err(Error::Temporary);
+        }
+        for (key, touched) in nodes {
+            let Touched { before: before_opt, after: after_opt, cause: _ } = touched;
             if record_opt_eq(before_opt, after_opt.as_ref()) {
                 continue;
             }
@@ -1890,7 +1880,7 @@ impl FluxnodeState {
                     Some(b) => Some(b.clone()),
                     None => None,
                 },
-                expected_after: after_opt.clone(),
+                expected_after: after_opt,
             };
             if record_undos.try_push(item).is_err() {
                 return Err(Error::Temporary);
@@ -1898,7 +1888,7 @@ impl FluxnodeState {
         }
 
         let mut delegate_undos: Vec<DelegateUndo> = Vec::new();
-        for (&key, after_opt) in delegate_updates.iter() {
+        for (key, after_opt) in delegate_updates {
             let before_opt = self.delegates.get(&key);
             if delegates_opt_eq(before_opt, after_opt.as_ref()) {
                 continue;
@@ -1931,7 +1921,7 @@ impl FluxnodeState {
                     Some(b) => Some(b.clone()),
                     None => None,
                 },
-                expected_after: after_opt.clone(),
+                expected_after: after_opt,
             };
             if delegate_undos.try_push(item).is_err() {
                 return Err(Error::Temporary);
@@ -2207,7 +2197,7 @@ impl FluxnodeState {
         next: Option<&FluxnodeRecord>,
     ) -> Result<(), Error> {
         let next_cloned = match next {
-            Some(rec) => Some(clone_record(rec)?),
+            Some(rec) => Some(rec.clone()),
             None => None,
         };
         let old = self.records.remove(&key);
@@ -2305,61 +2295,70 @@ impl FluxnodeState {
 
     #[total]
     fn remove_record_indexes(&mut self, rec: &FluxnodeRecord) {
-        let key = rec.collateral_key;
-        match rec.status {
-            NodeStatus::Started => {
-                let _ = self
-                    .started_by_height
-                    .remove(&HeightKey::new(rec.start_height, key));
-            }
-            NodeStatus::DosProtection => {
-                let _ = self
-                    .dos_by_height
-                    .remove(&HeightKey::new(rec.start_height, key));
-            }
-            NodeStatus::Confirmed => {
-                let _ = self
-                    .confirmed_by_last_confirm
-                    .remove(&HeightKey::new(rec.last_confirmed_height, key));
-                if let Some(pk) = rec.payee_key() {
-                    let _ = self.payee_set_mut(rec.tier).remove(&pk);
-                }
-            }
+        let places = Places::of(rec.collateral_key, rec);
+        self.leave_height(&places);
+        self.leave_queue(&places);
+    }
+
+    #[total]
+    fn height_index_mut(&mut self, status: NodeStatus) -> &mut BTreeSet<HeightKey> {
+        match status {
+            NodeStatus::Started => &mut self.started_by_height,
+            NodeStatus::DosProtection => &mut self.dos_by_height,
+            NodeStatus::Confirmed => &mut self.confirmed_by_last_confirm,
         }
+    }
+
+    #[total]
+    fn leave_height(&mut self, places: &Places) {
+        let _ = self.height_index_mut(places.status).remove(&places.by_height);
+    }
+
+    #[total]
+    fn leave_queue(&mut self, places: &Places) {
+        if let Some((tier, at)) = places.payee { let _ = self.payee_set_mut(tier).remove(&at); }
+    }
+
+    #[total]
+    fn enter_height(&mut self, places: &Places) {
+        let _ = self.height_index_mut(places.status).insert(places.by_height);
+    }
+
+    #[total]
+    fn enter_queue(&mut self, places: &Places) {
+        if let Some((tier, at)) = places.payee { let _ = self.payee_set_mut(tier).insert(at); }
     }
 
     #[total]
     fn restore_record_unchecked(&mut self, key: OutPointKey, rec: FluxnodeRecord) {
-        match rec.status {
-            NodeStatus::Started => {
-                let _ = self
-                    .started_by_height
-                    .insert(HeightKey::new(rec.start_height, key));
-            }
-            NodeStatus::DosProtection => {
-                let _ = self
-                    .dos_by_height
-                    .insert(HeightKey::new(rec.start_height, key));
-            }
-            NodeStatus::Confirmed => {
-                let _ = self
-                    .confirmed_by_last_confirm
-                    .insert(HeightKey::new(rec.last_confirmed_height, key));
-                if let Some(pk) = rec.payee_key() {
-                    let _ = self.payee_set_mut(rec.tier).insert(pk);
-                }
-            }
-        }
+        let places = Places::of(key, &rec);
+        self.enter_height(&places);
+        self.enter_queue(&places);
         let _ = self.records.insert(key, rec);
     }
 
+    /// Most blocks only move the confirmation height of a node, so its place
+    /// in the payment queue stays as it is.
     #[total]
     fn replace_record(&mut self, key: OutPointKey, next: Option<FluxnodeRecord>) {
-        if let Some(old) = self.records.remove(&key) {
-            self.remove_record_indexes(&old);
-        }
-        if let Some(rec) = next {
+        let Some(rec) = next else {
+            if let Some(old) = self.records.remove(&key) { self.remove_record_indexes(&old); }
+            return;
+        };
+        let Some(slot) = self.records.get_mut(&key) else {
             self.restore_record_unchecked(key, rec);
+            return;
+        };
+        let new = Places::of(key, &rec);
+        let old = Places::of(slot.collateral_key, slot);
+        *slot = rec;
+        if (old.status, old.by_height) != (new.status, new.by_height) {
+            self.leave_height(&old);
+            self.enter_height(&new);
+        }
+        if old.payee != new.payee {
+            self.leave_queue(&old);
+            self.enter_queue(&new);
         }
     }
 
@@ -2483,7 +2482,7 @@ fn fn_put_vec(out: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
 }
 
 #[total]
-fn fn_put_opt_vec(out: &mut Vec<u8>, src: Option<&Vec<u8>>) -> Result<(), Error> {
+fn fn_put_opt_vec(out: &mut Vec<u8>, src: Option<&SharedBytes>) -> Result<(), Error> {
     match src {
         None => fn_put_bytes(out, &[0u8]),
         Some(v) => {
@@ -2630,10 +2629,11 @@ impl FluxnodeState {
             let flux_tx_version = i32::from_le_bytes(
                 wire::read_u32(bytes, &mut cursor).map_err(fn_decode_err)?.to_le_bytes(),
             );
-            let operator_pubkey = fn_read_vec(bytes, &mut cursor, 65)?;
-            let collateral_pubkey = fn_read_opt_vec(bytes, &mut cursor, 65)?;
-            let p2sh_redeem_script = fn_read_opt_vec(bytes, &mut cursor, MAX_REDEEM_SCRIPT_BYTES)?;
-            let ip = fn_read_vec(bytes, &mut cursor, CONFIRM_MAX_IP_V2)?;
+            let operator_pubkey = SharedBytes::from(fn_read_vec(bytes, &mut cursor, 65)?);
+            let collateral_pubkey = fn_read_opt_vec(bytes, &mut cursor, 65)?.map(SharedBytes::from);
+            let p2sh_redeem_script = fn_read_opt_vec(bytes, &mut cursor, MAX_REDEEM_SCRIPT_BYTES)?
+                .map(SharedBytes::from);
+            let ip = SharedBytes::from(fn_read_vec(bytes, &mut cursor, CONFIRM_MAX_IP_V2)?);
 
             let rec = FluxnodeRecord {
                 collateral_key: key,
