@@ -35,7 +35,7 @@ use coinlayers::{
     check_totals_bounds,
 };
 use coinpage::{
-    EntryKind, IndexLocate, MAX_SCRIPT_SIZE, PageExpectation, PageIndexEntry, PageLookup,
+    EntryKind, IndexLocate, MAX_SCRIPT_SIZE, PageExpectation, PageIndexEntry, PageLookup, PageView,
     RunIdentity, RunLimits, coin_entry_encoded_len, compare_outpoint, page_encoded_len,
 };
 use outcome::Error;
@@ -593,22 +593,22 @@ fn find_page_group_end(
     Ok(group_end)
 }
 
-#[unconfined]
-fn verify_page_group(
-    run: &DiskRun,
+#[total]
+fn verify_verified_page_group(
     run_id: &RunIdentity,
     page_entry: &PageIndexEntry,
+    page: &PageView<'_>,
     chunk: &[DeltaEntry],
-    group_slots: &[usize],
-    next_unresolved: &mut Vec<usize>,
-    scratch: &mut Vec<u8>,
+    unresolved: &[usize],
+    group_start: usize,
+    group_end: usize,
+    resolved: &mut [bool; PREIMAGE_CHUNK_KEYS],
 ) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
-    let page = run.read_page_into(run_id, page_entry, scratch)?;
     let expect = PageExpectation::from_index_entry(*run_id, page_entry);
-    for offset in 0..group_slots.len() {
-        let Some(&cur_slot) = group_slots.get(offset) else {
+    for idx in group_start..group_end {
+        let Some(&cur_slot) = unresolved.get(idx) else {
             return Err(Error::Corrupt);
         };
         let Some(delta_entry) = chunk.get(cur_slot) else {
@@ -618,16 +618,64 @@ fn verify_page_group(
             PageLookup::Coin(coin_view) => {
                 let matches = before_matches_coin_view(delta_entry.before.as_ref(), &coin_view);
                 check_preimage_resolution(true, true, matches)?;
+                if let Some(flag) = resolved.as_mut_slice().get_mut(idx) {
+                    *flag = true;
+                } else {
+                    return Err(Error::Corrupt);
+                }
             }
             PageLookup::Tombstone => {
                 let expect_absent = delta_entry.before.is_none();
                 check_preimage_resolution(true, false, expect_absent)?;
+                if let Some(flag) = resolved.as_mut_slice().get_mut(idx) {
+                    *flag = true;
+                } else {
+                    return Err(Error::Corrupt);
+                }
             }
-            PageLookup::AbsentInRange => {
-                push_usize(next_unresolved, cur_slot)?;
-            }
+            PageLookup::AbsentInRange => {}
             PageLookup::OutOfRange => return Err(Error::Corrupt),
         }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn flush_preimage_page_batch(
+    run: &DiskRun,
+    run_id: &RunIdentity,
+    batch_entries: &[PageIndexEntry],
+    batch_ranges: &[(usize, usize); 8],
+    chunk: &[DeltaEntry],
+    unresolved: &[usize],
+    resolved: &mut [bool; PREIMAGE_CHUNK_KEYS],
+    scratches: &mut [Vec<u8>; 8],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = batch_entries.len();
+    if count == 0 || count > 8 {
+        return Err(Error::Corrupt);
+    }
+    let views = run.read_pages_batch_into(run_id, batch_entries, scratches)?;
+    for l in 0usize..count {
+        let Some(entry) = batch_entries.get(l) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(page) = views[l].as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        let (g_start, g_end) = batch_ranges[l];
+        verify_verified_page_group(
+            run_id,
+            entry,
+            page,
+            chunk,
+            unresolved,
+            g_start,
+            g_end,
+            resolved,
+        )?;
     }
     Ok(())
 }
@@ -639,7 +687,7 @@ fn verify_chunk_against_layer(
     chunk: &[DeltaEntry],
     unresolved: &[usize],
     next_unresolved: &mut Vec<usize>,
-    scratch: &mut Vec<u8>,
+    scratches: &mut [Vec<u8>; 8],
 ) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
@@ -648,6 +696,15 @@ fn verify_chunk_against_layer(
     let mut missing = None;
     next_unresolved.clear();
     let unresolved_len = unresolved.len();
+    if unresolved_len > PREIMAGE_CHUNK_KEYS {
+        return Err(Error::Corrupt);
+    }
+    let mut resolved = [false; PREIMAGE_CHUNK_KEYS];
+    let mut batch_entries: Vec<PageIndexEntry> = Vec::new();
+    if batch_entries.try_reserve_exact(8).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut batch_ranges: [(usize, usize); 8] = [(0, 0); 8];
     let mut u: usize = 0;
     let mut prev_page_no: Option<u32> = None;
 
@@ -667,13 +724,11 @@ fn verify_chunk_against_layer(
         let txid = &first_entry.outpoint.txid;
         if missing == Some(*txid) || !parent.may_contain_txid(layer, txid)? {
             missing = Some(*txid);
-            push_usize(next_unresolved, slot)?;
             u = checked_add_usize(u, 1, Error::Corrupt)?;
             continue;
         }
         match run.locate_exact(&run_id, &first_entry.outpoint)? {
             IndexLocate::Absent(_) => {
-                push_usize(next_unresolved, slot)?;
                 u = checked_add_usize(u, 1, Error::Corrupt)?;
             }
             IndexLocate::Page(page_entry) => {
@@ -690,18 +745,27 @@ fn verify_chunk_against_layer(
                     parent.max_total_page_bytes(),
                 )?;
                 let group_end = find_page_group_end(chunk, unresolved, u, &page_entry.max_key)?;
-                let Some(group_slots) = unresolved.get(u..group_end) else {
+                let b_idx = batch_entries.len();
+                if b_idx >= 8 {
                     return Err(Error::Corrupt);
-                };
-                verify_page_group(
-                    run,
-                    &run_id,
-                    &page_entry,
-                    chunk,
-                    group_slots,
-                    next_unresolved,
-                    scratch,
-                )?;
+                }
+                if batch_entries.push_within_capacity(page_entry).is_err() {
+                    return Err(Error::Corrupt);
+                }
+                batch_ranges[b_idx] = (u, group_end);
+                if batch_entries.len() == 8 {
+                    flush_preimage_page_batch(
+                        run,
+                        &run_id,
+                        batch_entries.as_slice(),
+                        &batch_ranges,
+                        chunk,
+                        unresolved,
+                        &mut resolved,
+                        scratches,
+                    )?;
+                    batch_entries.clear();
+                }
                 u = group_end;
             }
         }
@@ -709,6 +773,27 @@ fn verify_chunk_against_layer(
 
     if u != unresolved_len {
         return Err(Error::Corrupt);
+    }
+    if !batch_entries.is_empty() {
+        flush_preimage_page_batch(
+            run,
+            &run_id,
+            batch_entries.as_slice(),
+            &batch_ranges,
+            chunk,
+            unresolved,
+            &mut resolved,
+            scratches,
+        )?;
+        batch_entries.clear();
+    }
+    for idx in 0..unresolved_len {
+        if !resolved[idx] {
+            let Some(&slot) = unresolved.get(idx) else {
+                return Err(Error::Corrupt);
+            };
+            push_usize(next_unresolved, slot)?;
+        }
     }
     Ok(())
 }
@@ -719,7 +804,7 @@ fn verify_chunk_preimages(
     chunk: &[DeltaEntry],
     unresolved: &mut Vec<usize>,
     next_unresolved: &mut Vec<usize>,
-    scratch: &mut Vec<u8>,
+    scratches: &mut [Vec<u8>; 8],
 ) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
@@ -740,7 +825,7 @@ fn verify_chunk_preimages(
             chunk,
             unresolved.as_slice(),
             next_unresolved,
-            scratch,
+            scratches,
         )?;
         mem::swap(unresolved, next_unresolved);
     }
@@ -760,7 +845,8 @@ fn verify_chunk_preimages(
 
 /// Confirm every changed key's `before` preimage against `parent` using bounded
 /// ordered page-grouped reads newest-to-oldest over `<= PREIMAGE_CHUNK_KEYS`
-/// chunks with one reused page scratch buffer and zero scans of untouched rows.
+/// chunks with one reused 8-page verification scratch array and zero scans of
+/// untouched rows.
 #[unconfined]
 fn verify_all_preimages(parent: &DiskSnapshot, entries: &[DeltaEntry]) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
@@ -781,7 +867,16 @@ fn verify_all_preimages(parent: &DiskSnapshot, entries: &[DeltaEntry]) -> Result
     let max_chunk = min_usize(entries.len(), PREIMAGE_CHUNK_KEYS);
     let mut unresolved: Vec<usize> = Vec::new();
     let mut next_unresolved: Vec<usize> = Vec::new();
-    let mut scratch: Vec<u8> = Vec::new();
+    let mut scratches: [Vec<u8>; 8] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     reserve_usize(&mut unresolved, max_chunk)?;
     reserve_usize(&mut next_unresolved, max_chunk)?;
 
@@ -801,7 +896,7 @@ fn verify_all_preimages(parent: &DiskSnapshot, entries: &[DeltaEntry]) -> Result
             chunk,
             &mut unresolved,
             &mut next_unresolved,
-            &mut scratch,
+            &mut scratches,
         )?;
         chunk_start = chunk_end;
     }
@@ -824,61 +919,99 @@ fn verify_cursor_readback(
 ) -> Result<(), Error>
     ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
 {
-    let mut cursor = reopened.cursor_from_start(&out_identity)?;
+    reopened.verify_expected(&out_identity)?;
+    let page_count = reopened.page_count();
     let mut seen_entries: u64 = 0;
     let mut seen_live: u64 = 0;
     let mut seen_tombstones: u64 = 0;
     let mut seen_live_value: i64 = 0;
-    let mut prev_page_idx: usize = 0;
     let mut pages_visited: usize = 0;
+    let mut entry_idx: usize = 0;
 
-    for i in 0..entries.len() {
-        let Some(expected_delta) = entries.get(i) else {
-            return Err(Error::Corrupt);
-        };
-        if !cursor.is_active() {
-            return Err(Error::Corrupt);
+    if page_count > 0 {
+        let mut scratches: [Vec<u8>; 8] = [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        let mut batch_entries: Vec<PageIndexEntry> = Vec::new();
+        if batch_entries.try_reserve_exact(8).is_err() {
+            return Err(Error::Temporary);
         }
-        let cur_page = cursor.page_index();
-        if pages_visited == 0 {
-            if cur_page != 0 {
+        let mut page_start: usize = 0;
+        for _ in 0..page_count {
+            if page_start >= page_count {
+                break;
+            }
+            let rem = checked_sub_usize(page_count, page_start, Error::Corrupt)?;
+            let batch_len = min_usize(rem, 8);
+            if batch_len == 0 || batch_len > 8 {
                 return Err(Error::Corrupt);
             }
-            pages_visited = 1;
-            prev_page_idx = 0;
-        } else if cur_page != prev_page_idx {
-            let expected_next_page = checked_add_usize(prev_page_idx, 1, Error::Corrupt)?;
-            if cur_page != expected_next_page {
-                return Err(Error::Corrupt);
-            }
-            pages_visited = checked_add_usize(pages_visited, 1, Error::Corrupt)?;
-            prev_page_idx = cur_page;
-        }
-
-        let Some(view) = cursor.current_view()? else {
-            return Err(Error::Corrupt);
-        };
-        if view.outpoint != expected_delta.outpoint {
-            return Err(Error::Corrupt);
-        }
-        match (&expected_delta.after, view.kind) {
-            (Some(exp_coin), EntryKind::Coin(disk_coin)) => {
-                if !coin_matches_view(exp_coin, &disk_coin) {
+            batch_entries.clear();
+            for l in 0usize..batch_len {
+                let p = checked_add_usize(page_start, l, Error::Corrupt)?;
+                let pe = reopened.entry_at(p)?;
+                if (pe.page_no as usize) != p {
                     return Err(Error::Corrupt);
                 }
-                seen_live = checked_add_u64(seen_live, 1, Error::Corrupt)?;
-                seen_live_value = checked_add_money_committed(seen_live_value, disk_coin.value)?;
+                if batch_entries.push_within_capacity(pe).is_err() {
+                    return Err(Error::Corrupt);
+                }
             }
-            (None, EntryKind::Tombstone) => {
-                seen_tombstones = checked_add_u64(seen_tombstones, 1, Error::Corrupt)?;
+            let views = reopened.read_pages_batch_into(
+                &out_identity,
+                batch_entries.as_slice(),
+                &mut scratches,
+            )?;
+            for l in 0usize..batch_len {
+                let Some(page) = views[l].as_ref() else {
+                    return Err(Error::Corrupt);
+                };
+                let count = page.entry_count();
+                if count == 0 {
+                    return Err(Error::Corrupt);
+                }
+                pages_visited = checked_add_usize(pages_visited, 1, Error::Corrupt)?;
+                for slot in 0usize..count {
+                    let Some(expected_delta) = entries.get(entry_idx) else {
+                        return Err(Error::Corrupt);
+                    };
+                    let view = page.entry_at(slot)?;
+                    if view.outpoint != expected_delta.outpoint {
+                        return Err(Error::Corrupt);
+                    }
+                    match (&expected_delta.after, view.kind) {
+                        (Some(exp_coin), EntryKind::Coin(disk_coin)) => {
+                            if !coin_matches_view(exp_coin, &disk_coin) {
+                                return Err(Error::Corrupt);
+                            }
+                            seen_live = checked_add_u64(seen_live, 1, Error::Corrupt)?;
+                            seen_live_value =
+                                checked_add_money_committed(seen_live_value, disk_coin.value)?;
+                        }
+                        (None, EntryKind::Tombstone) => {
+                            seen_tombstones = checked_add_u64(seen_tombstones, 1, Error::Corrupt)?;
+                        }
+                        _ => return Err(Error::Corrupt),
+                    }
+                    seen_entries = checked_add_u64(seen_entries, 1, Error::Corrupt)?;
+                    entry_idx = checked_add_usize(entry_idx, 1, Error::Corrupt)?;
+                }
             }
-            _ => return Err(Error::Corrupt),
+            page_start = checked_add_usize(page_start, batch_len, Error::Corrupt)?;
         }
-        seen_entries = checked_add_u64(seen_entries, 1, Error::Corrupt)?;
-        cursor.advance()?;
+        if page_start != page_count {
+            return Err(Error::Corrupt);
+        }
     }
 
-    if cursor.current_key()?.is_some() {
+    if entry_idx != entries.len() {
         return Err(Error::Corrupt);
     }
     let seen_val_u64 = u64_from_i64_committed(seen_live_value)?;
@@ -894,7 +1027,7 @@ fn verify_cursor_readback(
         exp_val_u64,
         pages_visited,
         reopened.page_count(),
-        cursor.is_active(),
+        false,
     )
 }
 

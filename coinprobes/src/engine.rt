@@ -10,8 +10,8 @@ use coinlayers::{
     DiskSnapshot, check_aggregate_page_bytes, check_total_page_bytes_limit,
 };
 use coinpage::{
-    EntryKind, IndexLocate, IndexLowerBound, PageIndexEntry, RunIdentity, compare_outpoint,
-    txid_gap_skippable,
+    EntryKind, IndexLocate, IndexLowerBound, PageExpectation, PageIndexEntry, PageLookup, PageView,
+    RunIdentity, compare_outpoint, txid_gap_skippable,
 };
 use outcome::Error;
 use transaction::{Fluxnode, FluxnodeStartVariantV6, Transaction};
@@ -1151,6 +1151,369 @@ impl PointAccumulator {
     }
 }
 
+#[unconfined]
+fn bip30_all_filtered_absent(
+    snapshot: &DiskSnapshot,
+    bip30_txids: &[[u8; 32]],
+) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let run_count = snapshot.run_count();
+    for layer in 0..run_count {
+        for txid in bip30_txids.iter() {
+            if snapshot.may_contain_txid(layer, txid)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[total]
+fn find_batch_group_end(
+    keys: &[OutPoint],
+    unresolved: &[usize],
+    group_start: usize,
+    page_max_key: &OutPoint,
+) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let total = unresolved.len();
+    if group_start >= total {
+        return Err(Error::Corrupt);
+    }
+    let mut group_end = checked_add_usize(group_start, 1, Error::Corrupt)?;
+    let rem = checked_sub_usize(total, group_end, Error::Corrupt)?;
+    for _ in 0..rem {
+        let Some(&slot) = unresolved.get(group_end) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(key) = keys.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        if compare_outpoint(key, page_max_key).is_gt() {
+            break;
+        }
+        group_end = checked_add_usize(group_end, 1, Error::Corrupt)?;
+    }
+    Ok(group_end)
+}
+
+#[total]
+fn apply_batched_page_lookups(
+    run_id: &RunIdentity,
+    entry: &PageIndexEntry,
+    page: &PageView<'_>,
+    keys: &[OutPoint],
+    unresolved: &[usize],
+    g_start: usize,
+    g_end: usize,
+    limits: Limits,
+    base_key_bytes: usize,
+    pos_count: &mut usize,
+    script_bytes: &mut usize,
+    resolved: &mut [bool],
+    outcomes: &mut [Option<PointOutcome>],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let expect = PageExpectation::from_index_entry(*run_id, entry);
+    for idx in g_start..g_end {
+        let Some(&slot) = unresolved.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(key) = keys.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        match page.lookup(&expect, key)? {
+            PageLookup::Coin(cv) => {
+                if !utxo::money_range(cv.value)
+                    || cv.height == 0
+                    || utxo::is_unspendable_script(cv.script_pubkey)
+                {
+                    return Err(Error::Corrupt);
+                }
+                let extra_key_bytes = checked_add_usize(
+                    base_key_bytes,
+                    (*pos_count).checked_mul(OUTPOINT_BYTES).ok_or(Error::Limit)?,
+                    Error::Limit,
+                )?;
+                let _ = check_positive_admission(
+                    *pos_count,
+                    limits.max_positive_coins,
+                    extra_key_bytes,
+                    limits.max_key_bytes,
+                    cv.script_pubkey.len(),
+                    *script_bytes,
+                    limits.max_script_bytes,
+                )?;
+                let coin = cv.to_coin()?;
+                *pos_count = checked_add_usize(*pos_count, 1, Error::Limit)?;
+                *script_bytes =
+                    checked_add_usize(*script_bytes, coin.script_pubkey.len(), Error::Limit)?;
+                let Some(dest) = outcomes.get_mut(slot) else {
+                    return Err(Error::Corrupt);
+                };
+                *dest = Some(PointOutcome::Coin(coin));
+                let Some(flag) = resolved.get_mut(slot) else {
+                    return Err(Error::Corrupt);
+                };
+                *flag = true;
+            }
+            PageLookup::Tombstone => {
+                let Some(dest) = outcomes.get_mut(slot) else {
+                    return Err(Error::Corrupt);
+                };
+                *dest = Some(PointOutcome::Tombstone);
+                let Some(flag) = resolved.get_mut(slot) else {
+                    return Err(Error::Corrupt);
+                };
+                *flag = true;
+            }
+            PageLookup::AbsentInRange => {}
+            PageLookup::OutOfRange => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn flush_probe_page_batch(
+    run: &DiskRun,
+    run_id: &RunIdentity,
+    batch_entries: &[PageIndexEntry],
+    batch_ranges: &[(usize, usize); 8],
+    keys: &[OutPoint],
+    unresolved: &[usize],
+    limits: Limits,
+    base_key_bytes: usize,
+    pos_count: &mut usize,
+    script_bytes: &mut usize,
+    pages_loaded: &mut usize,
+    page_reuses: &mut usize,
+    resolved: &mut [bool],
+    outcomes: &mut [Option<PointOutcome>],
+    scratches: &mut [Vec<u8>; 8],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = batch_entries.len();
+    if count == 0 || count > 8 {
+        return Err(Error::Corrupt);
+    }
+    let views = run.read_pages_batch_into(run_id, batch_entries, scratches)?;
+    for l in 0usize..count {
+        let Some(entry) = batch_entries.get(l) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(page) = views[l].as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        let (g_start, g_end) = batch_ranges[l];
+        let g_len = checked_sub_usize(g_end, g_start, Error::Corrupt)?;
+        *pages_loaded = checked_add_usize(*pages_loaded, 1, Error::Limit)?;
+        if g_len > 1 {
+            let extra = checked_sub_usize(g_len, 1, Error::Corrupt)?;
+            *page_reuses = checked_add_usize(*page_reuses, extra, Error::Limit)?;
+        }
+        apply_batched_page_lookups(
+            run_id,
+            entry,
+            page,
+            keys,
+            unresolved,
+            g_start,
+            g_end,
+            limits,
+            base_key_bytes,
+            pos_count,
+            script_bytes,
+            resolved,
+            outcomes,
+        )?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn probe_points_batched(
+    snapshot: &DiskSnapshot,
+    keys: &[OutPoint],
+    limits: Limits,
+    points: &mut PointAccumulator,
+) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = keys.len();
+    if n == 0 {
+        return Ok((0, 0));
+    }
+    let max_page_bytes = snapshot.limits().max_page_bytes;
+    let max_total_page_bytes = snapshot.max_total_page_bytes();
+    check_total_page_bytes_limit(max_page_bytes, max_total_page_bytes)?;
+
+    let mut outcomes: Vec<Option<PointOutcome>> = Vec::new();
+    let mut resolved: Vec<bool> = Vec::new();
+    let mut unresolved: Vec<usize> = Vec::new();
+    let mut next_unresolved: Vec<usize> = Vec::new();
+    if outcomes.try_reserve_exact(n).is_err()
+        || resolved.try_reserve_exact(n).is_err()
+        || unresolved.try_reserve_exact(n).is_err()
+        || next_unresolved.try_reserve_exact(n).is_err()
+    {
+        return Err(Error::Temporary);
+    }
+    for i in 0..n {
+        if outcomes.push_within_capacity(None).is_err()
+            || resolved.push_within_capacity(false).is_err()
+            || unresolved.push_within_capacity(i).is_err()
+        {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    let mut scratches: [Vec<u8>; 8] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut batch_entries: Vec<PageIndexEntry> = Vec::new();
+    if batch_entries.try_reserve_exact(8).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut batch_ranges: [(usize, usize); 8] = [(0, 0); 8];
+
+    let mut pos_count: usize = 0;
+    let mut script_bytes: usize = 0;
+    let mut pages_loaded: usize = 0;
+    let mut page_reuses: usize = 0;
+    let base_key_bytes = points.key_bytes;
+    let run_count = snapshot.run_count();
+
+    for layer in 0..run_count {
+        if unresolved.is_empty() {
+            break;
+        }
+        let Some(run) = snapshot.run_at(layer) else {
+            return Err(Error::Corrupt);
+        };
+        let run_id = run.expected();
+        let u_len = unresolved.len();
+        let mut u: usize = 0;
+        let mut missing: Option<[u8; 32]> = None;
+        batch_entries.clear();
+
+        for _ in 0..u_len {
+            if u >= u_len {
+                break;
+            }
+            let Some(&slot) = unresolved.as_slice().get(u) else {
+                return Err(Error::Corrupt);
+            };
+            let Some(key) = keys.get(slot) else {
+                return Err(Error::Corrupt);
+            };
+            if missing == Some(key.txid) || !snapshot.may_contain_txid(layer, &key.txid)? {
+                missing = Some(key.txid);
+                u = checked_add_usize(u, 1, Error::Corrupt)?;
+                continue;
+            }
+            match run.locate_exact(&run_id, key)? {
+                IndexLocate::Absent(_) => {
+                    u = checked_add_usize(u, 1, Error::Corrupt)?;
+                }
+                IndexLocate::Page(page_entry) => {
+                    let _ = check_aggregate_page_bytes(
+                        0,
+                        page_entry.byte_len,
+                        max_page_bytes,
+                        max_total_page_bytes,
+                    )?;
+                    let g_end =
+                        find_batch_group_end(keys, unresolved.as_slice(), u, &page_entry.max_key)?;
+                    let b_idx = batch_entries.len();
+                    if b_idx >= 8 || batch_entries.push_within_capacity(page_entry).is_err() {
+                        return Err(Error::Corrupt);
+                    }
+                    batch_ranges[b_idx] = (u, g_end);
+                    if batch_entries.len() == 8 {
+                        flush_probe_page_batch(
+                            run,
+                            &run_id,
+                            batch_entries.as_slice(),
+                            &batch_ranges,
+                            keys,
+                            unresolved.as_slice(),
+                            limits,
+                            base_key_bytes,
+                            &mut pos_count,
+                            &mut script_bytes,
+                            &mut pages_loaded,
+                            &mut page_reuses,
+                            resolved.as_mut_slice(),
+                            outcomes.as_mut_slice(),
+                            &mut scratches,
+                        )?;
+                        batch_entries.clear();
+                    }
+                    u = g_end;
+                }
+            }
+        }
+        if !batch_entries.is_empty() {
+            flush_probe_page_batch(
+                run,
+                &run_id,
+                batch_entries.as_slice(),
+                &batch_ranges,
+                keys,
+                unresolved.as_slice(),
+                limits,
+                base_key_bytes,
+                &mut pos_count,
+                &mut script_bytes,
+                &mut pages_loaded,
+                &mut page_reuses,
+                resolved.as_mut_slice(),
+                outcomes.as_mut_slice(),
+                &mut scratches,
+            )?;
+            batch_entries.clear();
+        }
+
+        next_unresolved.clear();
+        for idx in 0..u_len {
+            let Some(&slot) = unresolved.as_slice().get(idx) else {
+                return Err(Error::Corrupt);
+            };
+            let Some(&is_done) = resolved.as_slice().get(slot) else {
+                return Err(Error::Corrupt);
+            };
+            if !is_done && next_unresolved.push_within_capacity(slot).is_err() {
+                return Err(Error::Corrupt);
+            }
+        }
+        std::mem::swap(&mut unresolved, &mut next_unresolved);
+    }
+
+    for slot in 0..n {
+        let Some(key) = keys.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(slot_outcome) = outcomes.as_mut_slice().get_mut(slot) else {
+            return Err(Error::Corrupt);
+        };
+        points.record_outcome(key, slot_outcome.take(), limits)?;
+    }
+
+    Ok((pages_loaded, page_reuses))
+}
+
 // ---- Full single-block ordered projection pass
 
 #[unconfined]
@@ -1164,6 +1527,62 @@ pub(crate) fn run_prepare(
 {
     let plan = build_block_plan(view, extras, limits)?;
     let run_count = snapshot.run_count();
+
+    if run_count > 0
+        && plan.unique_refs.len() >= 3
+        && bip30_all_filtered_absent(snapshot, plan.bip30_txids.as_slice())?
+    {
+        let mut points = PointAccumulator::new(plan.key_bytes);
+        let mut probe_keys: Vec<OutPoint> = Vec::new();
+        if probe_keys.try_reserve_exact(plan.unique_refs.len()).is_err() {
+            return Err(Error::Temporary);
+        }
+        let mut same_block_elided: usize = 0;
+        for key in plan.unique_refs.as_slice() {
+            let is_block_txid = contains_txid(plan.bip30_txids.as_slice(), &key.txid)?;
+            let is_extra = if plan.unique_extras.is_empty() {
+                false
+            } else {
+                contains_outpoint(plan.unique_extras.as_slice(), key)?
+            };
+            if should_elide_same_block(is_block_txid, false, is_extra) {
+                same_block_elided = checked_add_usize(same_block_elided, 1, Error::Limit)?;
+            } else if probe_keys.push_within_capacity(*key).is_err() {
+                return Err(Error::Corrupt);
+            }
+        }
+        let (pages_loaded, page_reuses) =
+            probe_points_batched(snapshot, probe_keys.as_slice(), limits, &mut points)?;
+        verify_point_coverage(
+            plan.unique_extras.as_slice(),
+            points.positive_coins.as_slice(),
+            points.absent_outpoints.as_slice(),
+        )?;
+        let stats = Stats {
+            bip30_txids: plan.bip30_txids.len(),
+            bip30_live_keys: 0,
+            referenced_outpoints: plan.unique_refs.len(),
+            fluxnode_collaterals: plan.fluxnode_collaterals,
+            extra_outpoints: plan.unique_extras.len(),
+            same_block_elided,
+            positive_coins: points.positive_coins.len(),
+            absent_outpoints: points.absent_outpoints.len(),
+            tombstone_hits: points.tombstone_hits,
+            key_bytes: points.key_bytes,
+            script_bytes: points.script_bytes,
+            bip30_scan_steps: 0,
+            pages_loaded,
+            page_reuses,
+        };
+        return Ok(PreparedData {
+            bip30_txids: plan.bip30_txids,
+            bip30_live_keys: Vec::new(),
+            positive_coins: points.positive_coins,
+            absent_outpoints: points.absent_outpoints,
+            stats,
+        });
+    }
+
     let mut cache = LayerCache::new(snapshot)?;
 
     let mut remaining_steps =
@@ -1321,12 +1740,16 @@ pub(crate) fn run_prepare_outpoints(
         });
     }
 
-    let mut cache = LayerCache::new(snapshot)?;
     let mut points = PointAccumulator::new(0);
-
-    for key in unique_keys.as_slice() {
-        points.probe_and_record(snapshot, key, limits, &mut cache)?;
-    }
+    let (pages_loaded, page_reuses) = if snapshot.run_count() > 0 && unique_keys.len() >= 3 {
+        probe_points_batched(snapshot, unique_keys.as_slice(), limits, &mut points)?
+    } else {
+        let mut cache = LayerCache::new(snapshot)?;
+        for key in unique_keys.as_slice() {
+            points.probe_and_record(snapshot, key, limits, &mut cache)?;
+        }
+        (cache.pages_loaded, cache.page_reuses)
+    };
 
     check_point_count_conservation(
         points.positive_coins.len(),
@@ -1352,8 +1775,8 @@ pub(crate) fn run_prepare_outpoints(
         key_bytes: points.key_bytes,
         script_bytes: points.script_bytes,
         bip30_scan_steps: 0,
-        pages_loaded: cache.pages_loaded,
-        page_reuses: cache.page_reuses,
+        pages_loaded,
+        page_reuses,
     };
 
     Ok(PreparedPoints {

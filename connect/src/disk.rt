@@ -31,9 +31,16 @@ struct Buffer {
     layers: Layers,
     disk_tip: [u8; 32],
     group: Group,
+    hot: Group,
     reclaim: bool,
     failed: Option<Error>,
 }
+
+// Keep hot-group merges inside L2 cache and below coindelta's 512-entry
+// scratch reservation threshold so ordinary block connects avoid moving the
+// full 12,288-entry cold staging vector on every block.
+const HOT_TARGET_KEYS: usize = 480;
+const HOT_MAX_DELTAS: usize = 32;
 
 // An upper bound before cancellation. A group can occupy fewer bytes
 // than the sum of two deltas, but it can never require more entries.
@@ -94,12 +101,23 @@ fn point_limits() -> coinprobes::Limits {
 }
 
 impl Buffer {
+    fn pending(&self) -> usize {
+        self.group.deltas_pushed().saturating_add(self.hot.deltas_pushed())
+    }
+
     fn expected(&self, tip: [u8; 32]) -> Result<SnapshotIdentity, Error> {
         if let Some(err) = self.failed { return Err(err); }
-        let next = self.group.generation();
         let base = self.group.base_generation();
-        if !generation_matches(base, self.group.deltas_pushed(), next) { return Err(Error::Corrupt); }
-        if self.group.deltas_pushed() == 0 && self.disk_tip != tip { return Err(Error::Stale); }
+        let mid = self.group.generation();
+        if !generation_matches(base, self.group.deltas_pushed(), mid) { return Err(Error::Corrupt); }
+        if self.hot.base_generation() != mid || self.hot.base_totals() != self.group.totals() {
+            return Err(Error::Corrupt);
+        }
+        let next = self.hot.generation();
+        if !generation_matches(mid, self.hot.deltas_pushed(), next) { return Err(Error::Corrupt); }
+        let steps = self.group.deltas_pushed().checked_add(self.hot.deltas_pushed()).ok_or(Error::Corrupt)?;
+        if !generation_matches(base, steps, next) { return Err(Error::Corrupt); }
+        if steps == 0 && self.disk_tip != tip { return Err(Error::Stale); }
         let identity = SnapshotIdentity::mainnet(self.disk_tip, base);
         let snapshot = self.layers.snapshot();
         snapshot.verify_identity(&identity)?;
@@ -107,20 +125,40 @@ impl Buffer {
         Ok(identity)
     }
 
+    fn needs_hot_drain(&self, incoming_entries: usize) -> bool {
+        if self.hot.deltas_pushed() == 0 { return false; }
+        if self.hot.deltas_pushed() >= HOT_MAX_DELTAS { return true; }
+        match self.hot.len().checked_add(incoming_entries) {
+            Some(sum) => sum > HOT_TARGET_KEYS,
+            None => true,
+        }
+    }
+
+    fn drain_hot(&mut self) -> Result<(), Error> {
+        if self.hot.deltas_pushed() == 0 {
+            if !self.hot.is_empty() { return Err(Error::Corrupt); }
+            return Ok(());
+        }
+        self.group.merge_owned_group(&mut self.hot)
+    }
+
     /// A group with no remaining entries may still cover a nonempty
     /// sequence of transitions. Only the step count decides whether to flush.
     #[unconfined]
     fn flush(&mut self, tip: [u8; 32]) -> Result<(), Error> {
         self.expected(tip)?;
-        if self.group.deltas_pushed() == 0 { return Ok(()); }
-        let empty = Group::new(self.group.generation(), self.group.totals(), self.group.limits())?;
+        if self.pending() == 0 { return Ok(()); }
+        self.drain_hot()?;
+        let empty_group = Group::new(self.group.generation(), self.group.totals(), self.group.limits())?;
+        let empty_hot = Group::new(self.group.generation(), self.group.totals(), self.hot.limits())?;
         let retired = if self.reclaim {
             Some(self.layers.flush_scratch(&self.group, tip)?)
         } else {
             self.layers.flush(&self.group, tip)?;
             None
         };
-        self.group = empty;
+        self.group = empty_group;
+        self.hot = empty_hot;
         self.disk_tip = tip;
         self.expected(tip)?;
         // All actual reads borrow this writer. Point probes returned to
@@ -163,11 +201,12 @@ impl DiskChain {
         bounds.max_bytes = coindelta::MAX_BYTES;
         bounds.max_deltas = max_deltas;
         let group = Group::new(0, UtxoTotals::empty(), bounds)?;
+        let hot = Group::new(0, UtxoTotals::empty(), bounds)?;
         let mut limits = LayerLimits::default_bounds();
         limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
         let mut layers = Layers::empty(dir, disk_tip, limits, high_water, low_water)?;
         layers.enable_txid_filters();
-        let coins = Buffer { layers, disk_tip, group, reclaim: false, failed: None };
+        let coins = Buffer { layers, disk_tip, group, hot, reclaim: false, failed: None };
         let chain = DiskChain { core, coins };
         chain.expected()?;
         Ok(chain)
@@ -233,9 +272,9 @@ impl DiskChain {
         self.core.authorize_owned(first, bodies)
     }
 
-    pub fn totals(&self) -> UtxoTotals { self.coins.group.totals() }
-    pub fn generation(&self) -> u64 { self.coins.group.generation() }
-    pub fn pending(&self) -> usize { self.coins.group.deltas_pushed() }
+    pub fn totals(&self) -> UtxoTotals { self.coins.hot.totals() }
+    pub fn generation(&self) -> u64 { self.coins.hot.generation() }
+    pub fn pending(&self) -> usize { self.coins.pending() }
     pub fn layer_count(&self) -> usize { self.coins.layers.snapshot().run_count() }
     pub fn stats(&self) -> coinbuffer::Stats { self.coins.layers.stats() }
     pub fn retained_filter_bytes(&self) -> usize { self.coins.layers.snapshot().retained_filter_bytes() }
@@ -260,16 +299,28 @@ impl DiskChain {
     }
 
     pub fn point_view<'a>(&'a self, probes: &'a coinprobes::PointProbes)
-        -> Result<coindelta::GroupView<'a, coinprobes::PointProbes>, Error>
+        -> Result<coindelta::LayeredView<'a, coinprobes::PointProbes>, Error>
     {
         probes.verify_identity(&self.expected()?)?;
-        self.coins.group.view(probes)
+        coindelta::LayeredView::open(&self.coins.group, &self.coins.hot, probes)
     }
 
     #[unconfined]
     pub fn commitments(&self) -> Result<Commitments, Error> {
+        let identity = self.expected()?;
+        if self.coins.hot.deltas_pushed() == 0 {
+            return coinhash::commitments(
+                self.coins.layers.snapshot(), identity, &self.coins.group, self.tip().height, &self.tip().id,
+            );
+        }
+        if self.coins.group.deltas_pushed() == 0 {
+            return coinhash::commitments(
+                self.coins.layers.snapshot(), identity, &self.coins.hot, self.tip().height, &self.tip().id,
+            );
+        }
+        let merged = self.coins.group.clone_coalesced(&self.coins.hot)?;
         coinhash::commitments(
-            self.coins.layers.snapshot(), self.expected()?, &self.coins.group, self.tip().height, &self.tip().id,
+            self.coins.layers.snapshot(), identity, &merged, self.tip().height, &self.tip().id,
         )
     }
 
@@ -282,11 +333,13 @@ impl DiskChain {
     fn needs_flush(&self, count: usize, bytes: usize) -> Result<bool, Error> {
         let limits = self.coins.group.limits();
         if count > limits.max_entries || bytes > limits.max_bytes { return Err(Error::Limit); }
+        let staged_entries = self.coins.group.len().checked_add(self.coins.hot.len()).ok_or(Error::Limit)?;
+        let staged_bytes = self.coins.group.staged_bytes().checked_add(self.coins.hot.staged_bytes()).ok_or(Error::Limit)?;
         Ok(!space(self.pending(), 1, limits.max_deltas)
-            || !space(self.coins.group.len(), count, limits.max_entries)
+            || !space(staged_entries, count, limits.max_entries)
             || (limits.max_deltas > coindelta::DEFAULT_MAX_DELTAS
-                && crosses_scratch_keys(self.pending(), self.coins.group.len(), count))
-            || crosses_flush_target(self.pending(), self.coins.group.staged_bytes(), bytes))
+                && crosses_scratch_keys(self.pending(), staged_entries, count))
+            || crosses_flush_target(self.pending(), staged_bytes, bytes))
     }
 
     /// Only complete contextual checks may produce a candidate extension.
@@ -355,7 +408,8 @@ impl DiskChain {
         };
         probes.verify_identity(&identity)?;
         probes.verify_block(admission.view())?;
-        let extension = admission.finish(Reads::Buffered(self.coins.group.view(&probes)?))?;
+        let view = coindelta::LayeredView::open(&self.coins.group, &self.coins.hot, &probes)?;
+        let extension = admission.finish(Reads::Buffered(view))?;
         Ok((extension, probes.stats()))
     }
 
@@ -370,8 +424,12 @@ impl DiskChain {
         for entry in next.delta().entries.iter() {
             bytes = charge(bytes, entry.before.as_ref(), entry.after.as_ref())?;
         }
-        if self.needs_flush(next.delta().entries.len(), bytes)? { self.flush()?; }
-        self.core.apply(next, Writes::Buffered(&mut self.coins.group))
+        if self.needs_flush(next.delta().entries.len(), bytes)? {
+            self.flush()?;
+        } else if self.coins.needs_hot_drain(next.delta().entries.len()) {
+            self.coins.drain_hot()?;
+        }
+        self.core.apply(next, Writes::Buffered(&mut self.coins.hot))
     }
 
     /// Reconstruct the exact undo, including omitted older outputs, before
@@ -400,16 +458,17 @@ impl DiskChain {
             // Check the inverse against the pending view before writing anything.
             // A successful flush materializes exactly that generation and totals.
             let mut next = Group::new(self.generation(), self.totals(), self.coins.group.limits())?;
-            let view = self.coins.group.view(&probes)?;
+            let view = coindelta::LayeredView::open(&self.coins.group, &self.coins.hot, &probes)?;
             let coins = next.prepare_disconnect(&view, undo)?;
             let tip = self.tip().id;
             let ready = self.core.prepare_restore(&mut state)?;
             self.coins.flush(tip)?;
             ready.commit(Prepared::Buffered(coins));
-            self.coins.group = next;
+            self.coins.hot = next;
             return Ok(());
         }
-        let coins = self.coins.group.prepare_disconnect(&probes, undo)?;
+        let mid = self.coins.group.view(&probes)?;
+        let coins = self.coins.hot.prepare_disconnect(&mid, undo)?;
         self.core.restore(state, Prepared::Buffered(coins))
     }
 }
@@ -684,7 +743,7 @@ mod tests {
             let again = disk.stage(&view, 2_000_000_000).unwrap();
             disk.apply(again).unwrap();
         }
-        assert!(disk.coins.group.is_empty());
+        assert!(disk.coins.group.is_empty() && disk.coins.hot.is_empty());
         assert_eq!(disk.pending(), 32);
         let seal = disk.state();
         let stats = disk.stats();
