@@ -33,7 +33,7 @@ cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
 cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
   "$runner" --exercise-reorg "$scratch/replacement" 114
 cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  "$runner" --exercise-disk "$scratch/disk-archive" "$scratch/workspaces" 5500
+  "$runner" --exercise-workspace "$scratch/replaced" "$scratch/workspaces" 5500
 ```
 
 Normal replay checks raw bytes as each block is appended, compares each applicable row, drops the writer and recovers from disk. Read-only mode with both files verifies every active block byte and all applicable receipt hashes and work values. It compares the recovered tip against the full state row when present. Supplying only the TSV in read-only mode omits the raw body comparison.
@@ -44,7 +44,7 @@ When outbound sync resumes, the retarget window comes from this verified history
 
 The separate replacement exercise requires a target of at least five. At target 114 it reaches height 113, rewinds to 109 and interrupts the replacement after writing blocks 110 and 111. It checks the original receipt and state, rejects both lower-work and equal-work suffixes, then commits 110 through 114 together. The final five receipts must point into the new physical suffix and link to the correct common ancestor. Recovery verifies the result again. This exercises rollback with real historical bytes. Both branches share their first four blocks, so this test does not cover distinct competing histories.
 
-The disk exercise repeats the same checks and opens a fresh private workspace for each of creation, recovery and read-only verification. Through height 5,500, it checked 5,501 raw blocks and 147 state rows. The resulting `records.flx`, `receipts.flx` and `CURRENT` matched the memory-backed replacement exercise byte for byte. The workspaces are disposable after exit.
+The workspace exercise repeats the same checks and makes a new workspace for each of creation, recovery and read-only verification. Through height 5,500 it checks 5,501 raw blocks and 147 state rows. The resulting `records.flx`, `receipts.flx` and `CURRENT` are those of the replacement exercise at the same height, byte for byte. The workspaces are disposable after exit.
 
 The [recovery tests](../tests/crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
 
@@ -104,4 +104,4 @@ A second three-peer run used `sync-compact` with `compact`, `compact-fallback` a
 | Sprout leaves | 5,806 |
 | Sprout root | `b65c3596ab75f8ac1a5ba81dacb25d741f24a87b2b11a4f59d17c76557a8b179` |
 
-The early prefix establishes agreement for these inputs only. It does not cover later activation boundaries, independent mainnet sync, arbitrary crash points or performance parity. Both backends replay committed history on open. The optional disk writer rebuilds the coin layers in a private workspace. The shielded and FluxNode tables remain in memory. Unusually large combined undo sections can still hit the storage limit and stop publication. See the [measurement protocol](BENCHMARKS.md) before drawing throughput conclusions.
+The early prefix establishes agreement for these inputs only. It does not cover later activation boundaries, independent mainnet sync, arbitrary crash points or performance parity. Without a workspace, committed history is replayed on every open. Unusually large combined undo sections can still hit the storage limit and stop publication. See the [measurement protocol](BENCHMARKS.md) before drawing throughput conclusions.

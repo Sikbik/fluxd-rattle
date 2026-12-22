@@ -1,42 +1,59 @@
 //! The transactions in the block file. A block is part of the chain before its record is
-//! written, so the newest transactions are kept in memory until the file has them.
+//! written, so the newest blocks are kept in memory until the file has them.
+use crate::pieces::Pieces;
+use crate::table::Spot;
+use block::OwnedBlock;
 use outcome::Error;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
+use std::marker::Unconditional;
 use std::os::unix::fs::FileExt;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use transaction::Transaction;
-use utxo::Coin;
+use utxo::{Coin, OutPoint};
 
-/// How much is read first. Most transactions are shorter.
-const FIRST_READ: usize = 2_048;
-const SECOND_READ: usize = 65_536;
-/// No transaction is longer than a block.
-const LAST_READ: usize = 2_000_000;
+/// How much of the file is read until the transaction is complete. Most of them are short,
+/// and none is longer than a block.
+const READS: [usize; 6] = [2_048, 8_192, 32_768, 131_072, 524_288, 2_000_000];
 
-/// A transaction with its bytes.
+/// A transaction with nothing before or behind it.
 #[derive(Drop)]
-pub(crate) struct Text {
+pub(crate) struct Loose {
     pub(crate) raw: Vec<u8>,
     pub(crate) tx: Transaction,
+    /// Without an ID yet, how many of the bytes it covers.
+    pub(crate) open: Option<usize>,
+}
+
+/// A transaction that was found at its place.
+#[derive(Drop)]
+pub(crate) enum Text {
+    Read(Loose),
+    /// One of a block in memory.
+    Held { body: Arc<OwnedBlock>, index: usize },
+}
+
+/// One output of a transaction in `raw`, as a coin that a block at `height` made.
+pub(crate) fn coin_of(raw: &[u8], tx: &Transaction, index: u32, height: u32) -> Result<Coin, Error> {
+    let output = tx.outputs.get(index as usize).ok_or(Error::Corrupt)?;
+    let mut script = Vec::new();
+    script.try_extend_from_copies(output.script_pubkey.slice(raw).ok_or(Error::Corrupt)?).map_err(|_| Error::Temporary)?;
+    Ok(Coin::new(output.value, script, height, tx.coinbase))
 }
 
 impl Text {
-    pub(crate) fn of(mut raw: Vec<u8>) -> Result<Text, Error> {
-        let mut end = 0usize;
-        let tx = transaction::decode(raw.as_slice(), &mut end)?;
-        raw.truncate(end);
-        Ok(Text { raw, tx })
-    }
-
-    /// One of its outputs, as a coin that a block at `height` made.
-    pub(crate) fn coin(&self, index: u32, height: u32) -> Result<Coin, Error> {
-        let output = self.tx.outputs.get(index as usize).ok_or(Error::Corrupt)?;
-        let mut script = Vec::new();
-        script.try_extend_from_copies(output.script_pubkey.slice(self.raw.as_slice()).ok_or(Error::Corrupt)?)
-            .map_err(|_| Error::Temporary)?;
-        Ok(Coin::new(output.value, script, height, self.tx.coinbase))
+    /// What `ask` finds in the transaction and the bytes that it is in.
+    pub(crate) fn look<R: Drop, F>(&self, ask: F) -> Result<R, Error>
+    where F: FnOnce(&[u8], &Transaction) -> Result<R, Error> + Unconditional + Drop
+    {
+        match self {
+            Text::Read(loose) => ask(loose.raw.as_slice(), &loose.tx),
+            Text::Held { body, index } => {
+                let view = body.view().map_err(damaged)?;
+                ask(body.raw(), view.transactions().get(*index).ok_or(Error::Corrupt)?)
+            }
+        }
     }
 }
 
@@ -44,45 +61,68 @@ impl Text {
 struct Fresh {
     /// The file has everything below this offset.
     written: u64,
-    texts: BTreeMap<u64, Vec<u8>>,
+    /// Blocks by the offset where they begin.
+    blocks: BTreeMap<u64, Arc<OwnedBlock>>,
+}
+
+/// The block file, and what is known about its long transactions.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Disk {
+    file: File,
+    pieces: Pieces,
 }
 
 #[derive(Drop)]
 #[partial]
 #[never_panics]
 pub struct Tape {
-    file: Option<File>,
+    disk: Option<Disk>,
     fresh: RwLock<Fresh>,
 }
 
 impl Tape {
     /// `written` is how much of the file has its final content.
-    pub fn new(file: File, written: u64) -> Tape {
-        Tape { file: Some(file), fresh: RwLock::new(Fresh { written, texts: BTreeMap::new() }) }
+    #[unconfined]
+    pub fn new(file: File, written: u64) -> Result<Tape, Error> {
+        let disk = Disk { file, pieces: Pieces::new()? };
+        Ok(Tape { disk: Some(disk), fresh: RwLock::new(Fresh { written, blocks: BTreeMap::new() }) })
     }
 
     /// Without a file. It keeps everything in memory, which is for tests.
     pub fn loose() -> Tape {
-        Tape { file: None, fresh: RwLock::new(Fresh { written: 0, texts: BTreeMap::new() }) }
+        Tape { disk: None, fresh: RwLock::new(Fresh { written: 0, blocks: BTreeMap::new() }) }
     }
 
-    /// Keep a transaction until the file has it.
-    pub fn add(&self, offset: u64, raw: &[u8]) -> Result<(), Error> {
-        let mut copy = Vec::new();
-        copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
-        let mut fresh = self.fresh.write();
-        if offset < fresh.written { return Err(Error::Corrupt); }
-        let _ = fresh.texts.try_put(offset, copy).map_err(|_| Error::Temporary)?;
+    /// Whether a block of `size` bytes from this offset on has to be added.
+    pub fn lacks(&self, offset: u64, size: usize) -> Result<bool, Error> {
+        Ok(offset.checked_add(size as u64).ok_or(Error::Limit)? > self.fresh.read().written)
+    }
+
+    /// Keep a block that begins at this offset, unless the file has it. It should know its
+    /// transactions, so that nobody has to decode them again for each coin.
+    pub fn add(&self, offset: u64, body: Arc<OwnedBlock>) -> Result<(), Error> {
+        if !self.lacks(offset, body.raw().len())? { return Ok(()); }
+        let _ = self.fresh.write().blocks.try_put(offset, body).map_err(|_| Error::Temporary)?;
         Ok(())
     }
 
-    /// The file has everything below `end` now.
+    /// The file has everything below `end` now. Blocks stay in memory until `release`,
+    /// because those that follow them soon spend many of their coins.
     pub fn written(&self, end: u64) {
         let mut fresh = self.fresh.write();
-        if end <= fresh.written { return; }
-        fresh.written = end;
-        while fresh.texts.first_key_value().is_some_and(|(offset, _)| *offset < end) {
-            let _ = fresh.texts.pop_first();
+        fresh.written = fresh.written.max(end);
+    }
+
+    /// Give up the blocks that the file has.
+    pub fn release(&self) {
+        let mut fresh = self.fresh.write();
+        let written = fresh.written;
+        while fresh.blocks.first_key_value()
+            .is_some_and(|(offset, body)| offset.saturating_add(body.raw().len() as u64) <= written)
+        {
+            let _ = fresh.blocks.pop_first();
         }
     }
 
@@ -90,36 +130,54 @@ impl Tape {
     pub fn cut(&self, end: u64) {
         let mut fresh = self.fresh.write();
         fresh.written = fresh.written.min(end);
-        let _ = fresh.texts.split_off(&end);
+        let _ = fresh.blocks.split_off(&end);
     }
 
-    /// How many transactions wait in memory.
-    pub fn waiting(&self) -> usize { self.fresh.read().texts.len() }
+    /// The block that was to begin here is not part of the chain after all.
+    pub fn forget(&self, offset: u64) { let _ = self.fresh.write().blocks.remove(&offset); }
 
-    fn waits(&self, offset: u64) -> Result<Option<Vec<u8>>, Error> {
-        let fresh = self.fresh.read();
-        if offset < fresh.written { return Ok(None); }
-        let mut copy = Vec::new();
-        copy.try_extend_from_copies(fresh.texts.get(&offset).ok_or(Error::Corrupt)?.as_slice())
-            .map_err(|_| Error::Temporary)?;
-        Ok(Some(copy))
+    /// How many blocks wait in memory.
+    pub fn waiting(&self) -> usize { self.fresh.read().blocks.len() }
+
+    /// The transaction, if its block is in memory.
+    fn held(&self, offset: u64) -> Result<Option<Text>, Error> {
+        let (skip, body) = {
+            let fresh = self.fresh.read();
+            let found = fresh.blocks.range(..=offset).next_back()
+                .map(|(start, body)| (offset.saturating_sub(*start), body))
+                .filter(|(skip, body)| *skip < body.raw().len() as u64);
+            match found {
+                Some((skip, body)) => (skip, body.clone()),
+                None if offset < fresh.written => return Ok(None),
+                None => return Err(Error::Corrupt),
+            }
+        };
+        let skip = usize::try_from(skip).map_err(|_| Error::Corrupt)?;
+        let found = body.view().map_err(damaged)?.transactions().binary_search_by(|tx| tx.start.cmp(&skip));
+        Ok(Some(Text::Held { index: found.map_err(|_| Error::Corrupt)?, body }))
     }
 
     /// The transaction that begins at this offset.
     #[unconfined]
     pub(crate) fn read(&self, offset: u64) -> Result<Text, Error> {
-        if let Some(raw) = self.waits(offset)? { return Text::of(raw).map_err(damaged); }
-        let file = self.file.as_ref().ok_or(Error::Corrupt)?;
-        for most in [FIRST_READ, SECOND_READ, LAST_READ] {
-            let raw = read_some(file, offset, most)?;
-            let is_cut = raw.len() >= most;
-            match Text::of(raw) {
-                Err(Error::Temporary) => return Err(Error::Temporary),
-                Err(_) if is_cut => {}
-                result => return result.map_err(damaged),
-            }
-        }
-        Err(Error::Corrupt)
+        if let Some(text) = self.held(offset)? { return Ok(text); }
+        let disk = self.disk.as_ref().ok_or(Error::Corrupt)?;
+        let mut loose = Reader::new(disk).read(offset)?;
+        identify(std::slice::from_mut(&mut loose))?;
+        disk.pieces.keep(offset, &loose.raw, &loose.tx);
+        Ok(Text::Read(loose))
+    }
+
+    /// A coin of a long transaction that was read before.
+    #[unconfined]
+    pub(crate) fn glance(&self, key: &OutPoint, spot: &Spot) -> Option<Coin> {
+        self.disk.as_ref().and_then(|disk| Reader::new(disk).coin(key, spot))
+    }
+
+    /// Reads the part of the file that has its final content, which ends at the offset
+    /// beside the reader.
+    pub(crate) fn reader(&self) -> Option<(Reader<'_>, u64)> {
+        self.disk.as_ref().map(|disk| (Reader::new(disk), self.fresh.read().written))
     }
 }
 
@@ -127,15 +185,68 @@ impl Tape {
 #[total]
 fn damaged(err: Error) -> Error { if err == Error::Temporary { err } else { Error::Corrupt } }
 
-/// Up to `most` bytes, fewer only at the end of the file.
+/// Reads one transaction after the other into the same memory.
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Reader<'a> {
+    disk: &'a Disk,
+    buffer: Vec<u8>,
+}
+
+impl Reader<'_> {
+    fn new(disk: &Disk) -> Reader<'_> { Reader { disk, buffer: Vec::new() } }
+
+    /// A coin of a long transaction that was read before. Without it, nothing is said about
+    /// the coin.
+    #[unconfined]
+    pub(crate) fn coin(&mut self, key: &OutPoint, spot: &Spot) -> Option<Coin> {
+        let piece = self.disk.pieces.get(spot.offset, key.index)?;
+        let length = piece.length as usize;
+        if self.buffer.len() < length { self.buffer.try_resize(length, 0u8).ok()?; }
+        let bytes = self.buffer.get_mut(..length)?;
+        let from = spot.offset.checked_add(u64::from(piece.skip))?;
+        if fill(&self.disk.file, from, &mut *bytes).ok()? != length { return None; }
+        self.disk.pieces.coin(&piece, bytes, key, spot)
+    }
+
+    /// Give a transaction from this offset its place among those that were read before. It
+    /// has to have its ID.
+    pub(crate) fn remember(&self, offset: u64, text: &Loose) { self.disk.pieces.keep(offset, &text.raw, &text.tx); }
+
+    /// The transaction that begins at this offset. It may lack its ID.
+    #[unconfined]
+    pub(crate) fn read(&mut self, offset: u64) -> Result<Loose, Error> {
+        let mut have = 0usize;
+        for most in READS {
+            if self.buffer.len() < most { self.buffer.try_resize(most, 0u8).map_err(|_| Error::Temporary)?; }
+            let rest = self.buffer.get_mut(have..most).ok_or(Error::Corrupt)?;
+            have = have.saturating_add(fill(&self.disk.file, offset.checked_add(have as u64).ok_or(Error::Corrupt)?, rest)?);
+            let bytes = self.buffer.get(..have).ok_or(Error::Corrupt)?;
+            let mut end = 0usize;
+            match transaction::decode_deferred(bytes, &mut end) {
+                Ok((tx, hashed)) => {
+                    let mut raw = Vec::new();
+                    raw.try_extend_from_copies(bytes.get(..end).ok_or(Error::Corrupt)?).map_err(|_| Error::Temporary)?;
+                    // Offsets count from the start of the transaction here.
+                    return Ok(Loose { raw, tx, open: hashed });
+                }
+                Err(Error::Temporary) => return Err(Error::Temporary),
+                // There may be more of it in the file.
+                Err(_) if have >= most => {}
+                Err(_) => return Err(Error::Corrupt),
+            }
+        }
+        Err(Error::Corrupt)
+    }
+}
+
+/// Read until `out` is full or the file ends.
 #[unconfined]
-fn read_some(file: &File, offset: u64, most: usize) -> Result<Vec<u8>, Error> {
-    let mut raw = Vec::new();
-    raw.try_resize(most, 0u8).map_err(|_| Error::Temporary)?;
+fn fill(file: &File, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     let mut have = 0usize;
-    while have < most {
+    while have < out.len() {
         let from = offset.checked_add(have as u64).ok_or(Error::Corrupt)?;
-        let Some(rest) = raw.get_mut(have..) else { break; };
+        let Some(rest) = out.get_mut(have..) else { break; };
         match file.read_at(rest, from) {
             Ok(0) => break,
             Ok(count) => have = have.saturating_add(count),
@@ -143,6 +254,29 @@ fn read_some(file: &File, offset: u64, most: usize) -> Result<Vec<u8>, Error> {
             Err(err) => return Err(segment::classify_io_error(err.kind(), true)),
         }
     }
-    raw.truncate(have);
-    Ok(raw)
+    Ok(have)
+}
+
+/// Give the transactions their IDs that still need one. Eight are hashed at a time, and
+/// those of similar length together.
+pub(crate) fn identify(texts: &mut [Loose]) -> Result<(), Error> {
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for (at, text) in texts.iter().enumerate() {
+        if let Some(length) = text.open { open.try_push((length, at)).map_err(|_| Error::Temporary)?; }
+    }
+    open.sort_unstable();
+    for group in open.chunks(8) {
+        let empty: &[u8] = &[];
+        let mut inputs = [empty; 8];
+        for (input, (length, at)) in inputs.iter_mut().zip(group.iter()) {
+            *input = texts.get(*at).and_then(|text| text.raw.get(..*length)).ok_or(Error::Corrupt)?;
+        }
+        let ids = digest::sha256d_8x(inputs);
+        for (id, (_, at)) in ids.iter().zip(group.iter()) {
+            let text = texts.get_mut(*at).ok_or(Error::Corrupt)?;
+            text.tx.id = *id;
+            text.open = None;
+        }
+    }
+    Ok(())
 }

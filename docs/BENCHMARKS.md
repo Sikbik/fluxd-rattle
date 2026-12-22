@@ -64,17 +64,7 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
   bazel-bin/tools/bench/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
 ```
 
-For a disk-backed trial, start a fresh fixture peer and use its new port. Use separate workspaces for the live writer and the independent recovery.
-
-```sh
-trial="$(mktemp -d)"
-cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  bazel-bin/tools/bench/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
-```
-
-The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
-
-Both coin backends report `sync_ledger` and `recover_ledger`. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
+The lines `sync_ledger` and `recover_ledger` describe the state. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
 
 Use the byte counters to track headroom against the [shielded state limit](../crates/shielded/shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../crates/fluxnode/fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
 
@@ -101,7 +91,7 @@ The arguments are the archive, the first and last height, and the number of link
 
 ```sh
 trial="$(mktemp -d)"
-bazel-bin/daemon/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
+bazel-bin/daemon/fluxd_rattle --workspace "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
 ```
 
 To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
@@ -115,7 +105,7 @@ bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 4
 bazel-bin/daemon/fluxd_rattle run --data "$trial/node" --rpc off --loopback-peers "$ports" --stop-at 12000
 ```
 
-A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
+A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels.
 
 ## Isolate proof verification
 
@@ -158,7 +148,7 @@ Measure the bottleneck for each era. Adjust one parameter at a time and keep the
 
 * If the writer waits on missing blocks, tune peer selection, reassignment, byte windows and gap priority.
 * If it waits on verification, profile per-algorithm cost, worker balance, duplicate work and buffer reuse. Preserve every required check.
-* If state reads dominate, coalesce unique outpoint lookups and prefetch against the exact parent generation. Preserve same-block spend order.
+* If state reads dominate, look for work that is done twice, and let helpers read [earlier](COINS.md#what-makes-it-fast). Preserve same-block spend order.
 * If writes dominate, measure delta coalescing, group commit delay, immutable run size and compaction amplification. Keep durability identical.
 * If explorer reads dominate, first reduce allocations and duplicate decoding. Measure any new range API separately from RPC compatibility.
 

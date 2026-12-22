@@ -133,20 +133,6 @@ bazel-bin/tools/bench/proofbench/proofbench_runner 1 4 < "$ref/crates/node/tests
 
 The unit tests include PHGR transactions from Flux heights 110, 111 and 117 and a Zcash interoperability case at height 396. The timed corpus covers seven Groth16 proofs across six transactions. Key preparation is timed separately. The benchmark excludes chain state, anchors, nullifiers and transparent inputs. The arithmetic contracts cover specific bounds and operations. Known-answer and rejection tests provide additional evidence for the pairing and signature implementations.
 
-## Compare coin lookups and grouped writes
-
-The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
-
-```sh
-bazel build //tools/bench/coinbench:coinbench_runner //tools/replay/diskreplay:diskreplay_runner
-scratch="$(mktemp -d)"
-bazel-bin/tools/bench/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
-# For an archive through height 5,500, compare the final 64 blocks.
-bazel-bin/tools/replay/diskreplay/diskreplay_runner "$archive" "$scratch/check" 5437 5500
-# Compare the same blocks with 32 changesets per immutable run.
-bazel-bin/tools/replay/diskreplay/diskreplay_runner "$archive" "$scratch/grouped" 5437 5500 32
-```
-
 ## Simulate the scheduler
 
 The v1 transport and peer libraries handle bounded framing, handshake control messages, BIP 155 addresses and Flux compact header hints. A compact PoW header lacks the full solution. Its claimed ID cannot grant work. The fixture server binds only to IPv4 loopback and requires an exact public corpus through height 5,500. No live peer or data directory is needed for the scheduler simulations.

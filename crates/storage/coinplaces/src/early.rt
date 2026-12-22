@@ -1,0 +1,185 @@
+//! Coins that are read before the writer asks for them.
+//!
+//! The coins of several blocks are looked up at once, while the chain still ends before
+//! the first of them. Any thread can read what the table knows by then. The writer takes
+//! such a coin only if the table still has it in the same place, and it finds everything
+//! else by itself. So nothing here has to be complete, and no failure here says anything
+//! about a block.
+use crate::fetch::{Found, collateral};
+use crate::table::{Places, Spot, bit};
+use crate::tape::{Loose, Tape, coin_of, identify};
+use block::Block;
+use outcome::Error;
+use std::sync::{Mutex, OnceLock};
+use transaction::Fluxnode;
+use utxo::{Coin, OutPoint};
+
+/// Transactions that are hashed together, and about how many bytes they may have.
+const TOGETHER: usize = 64;
+const TOGETHER_BYTES: usize = 1_048_576;
+
+/// The scripts of all coins of one batch. The writer reads what does not fit.
+const MOST_SCRIPT_BYTES: usize = 8_388_608;
+
+/// Where a coin should be.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Ask {
+    offset: u64,
+    height: u32,
+    key: OutPoint,
+}
+
+impl Ask {
+    fn spot(&self) -> Spot { Spot { height: self.height, offset: self.offset } }
+
+    fn answer(&self, coin: Coin, room: &mut usize, coins: &mut Vec<(OutPoint, Found)>) -> Result<(), Error> {
+        *room = room.checked_sub(coin.script_pubkey.len()).ok_or(Error::Limit)?;
+        coins.try_push((self.key, Found { coin, spot: self.spot() })).map_err(|_| Error::Temporary)
+    }
+}
+
+/// Coins to read. They are unspent, and their transactions are in the file.
+#[derive(Drop)]
+pub struct Asks {
+    list: Vec<Ask>,
+}
+
+/// Coins that were read, in order.
+#[derive(Drop)]
+pub struct Early {
+    coins: Vec<(OutPoint, Found)>,
+}
+
+impl Early {
+    pub const fn none() -> Early { Early { coins: Vec::new() } }
+
+    pub fn len(&self) -> usize { self.coins.len() }
+
+    pub fn is_empty(&self) -> bool { self.coins.is_empty() }
+
+    pub(crate) fn get(&self, key: &OutPoint) -> Option<&Found> {
+        let at = self.coins.binary_search_by(|(other, _)| other.cmp(key)).ok()?;
+        self.coins.get(at).map(|(_, found)| found)
+    }
+}
+
+impl Places {
+    fn ask_for(&self, key: &OutPoint, asks: &mut Asks) -> Result<(), Error> {
+        let bit = bit(key.index);
+        for (_, entry) in self.entries.get(self.tag(&key.txid, key.index)) {
+            if entry.live & bit == 0 { continue; }
+            let Spot { height, offset } = entry.spot();
+            asks.list.try_push(Ask { offset, height, key: *key }).map_err(|_| Error::Temporary)?;
+        }
+        Ok(())
+    }
+
+    /// Ask for the coins that a later block needs, as far as they exist already.
+    pub fn ask(&self, needs: &[OutPoint], asks: &mut Asks) -> Result<(), Error> {
+        for key in needs { self.ask_for(key, asks)?; }
+        Ok(())
+    }
+}
+
+/// The coins that somebody should read before the writer gets to this block. Those of nodes
+/// that confirm again are not among them, because `Known` has them since they started.
+pub fn needs(view: &Block<'_>) -> Result<Vec<OutPoint>, Error> {
+    let mut out = Vec::new();
+    for tx in view.transactions().iter() {
+        if matches!(tx.fluxnode, Some(Fluxnode::StartV5(_) | Fluxnode::StartV6(_))) {
+            if let Some(key) = collateral(tx) { out.try_push(key).map_err(|_| Error::Temporary)?; }
+        }
+        if tx.coinbase { continue; }
+        for input in tx.inputs.iter() {
+            out.try_push(OutPoint::new(input.prevout.hash, input.prevout.index)).map_err(|_| Error::Temporary)?;
+        }
+    }
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+impl Asks {
+    pub const fn new() -> Asks { Asks { list: Vec::new() } }
+
+    pub fn len(&self) -> usize { self.list.len() }
+
+    pub fn is_empty(&self) -> bool { self.list.is_empty() }
+
+    /// Read the coins. Those that can't be read are left out.
+    #[unconfined]
+    pub fn read(mut self, tape: &Tape) -> Early {
+        self.list.sort_unstable();
+        let mut early = Early::none();
+        let _ = self.read_into(tape, &mut early.coins);
+        early.coins.sort_unstable_by(|one, other| one.0.cmp(&other.0));
+        early
+    }
+
+    #[unconfined]
+    fn read_into(&self, tape: &Tape, coins: &mut Vec<(OutPoint, Found)>) -> Result<(), Error> {
+        let Some((mut reader, end)) = tape.reader() else { return Ok(()); };
+        let mut room = MOST_SCRIPT_BYTES;
+        let mut rest = self.list.as_slice();
+        while !rest.is_empty() {
+            let mut texts: Vec<Loose> = Vec::new();
+            let mut groups: Vec<&[Ask]> = Vec::new();
+            let mut size = 0usize;
+            while let Some(first) = rest.first() {
+                if texts.len() >= TOGETHER || size >= TOGETHER_BYTES { break; }
+                let count = rest.iter().take_while(|ask| ask.offset == first.offset).count();
+                let (group, others) = rest.split_at_checked(count).ok_or(Error::Corrupt)?;
+                rest = others;
+                if first.offset >= end { continue; }
+                // Those that are not in a known part of a long transaction.
+                let mut open = 0usize;
+                for ask in group.iter() {
+                    match reader.coin(&ask.key, &ask.spot()) {
+                        Some(coin) => ask.answer(coin, &mut room, coins)?,
+                        None => open = open.saturating_add(1),
+                    }
+                }
+                if open == 0 { continue; }
+                let Ok(text) = reader.read(first.offset) else { continue; };
+                size = size.saturating_add(text.raw.len());
+                texts.try_push(text).map_err(|_| Error::Temporary)?;
+                groups.try_push(group).map_err(|_| Error::Temporary)?;
+            }
+            identify(texts.as_mut_slice())?;
+            for (text, group) in texts.iter().zip(groups.iter()) {
+                if let Some(first) = group.first() { reader.remember(first.offset, text); }
+                for ask in group.iter() {
+                    // Another transaction can have the same tag.
+                    if text.tx.id != ask.key.txid { continue; }
+                    let Ok(coin) = coin_of(text.raw.as_slice(), &text.tx, ask.key.index, ask.height) else { continue; };
+                    ask.answer(coin, &mut room, coins)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The coins of some blocks that follow each other. Whichever thread comes first reads them.
+#[derive(Drop)]
+pub struct Batch {
+    asks: Mutex<Option<Asks>>,
+    early: OnceLock<Early>,
+}
+
+impl Batch {
+    pub fn new(asks: Asks) -> Batch { Batch { asks: Mutex::new(Some(asks)), early: OnceLock::new() } }
+
+    /// Read the coins unless another thread does it.
+    #[unconfined]
+    pub fn read(&self, tape: &Tape) {
+        let asks = self.asks.lock().take();
+        if let Some(asks) = asks { let _ = self.early.set(asks.read(tape)); }
+    }
+
+    /// The coins, as soon as they are read.
+    #[unconfined]
+    pub fn coins(&self, tape: &Tape) -> &Early {
+        self.read(tape);
+        self.early.wait()
+    }
+}

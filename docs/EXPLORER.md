@@ -21,7 +21,7 @@ printf '%s\n' '[{"id":"tip","method":"getblockchaininfo","params":[]},{"id":2,"m
 bazel-bin/daemon/fluxd_rattle serve "$archive" 16124 100 < "$protected_header_file"
 ```
 
-Put `--ram-state ABS_DIR` or `--disk ABS_DIR` in front of the command to start from a [saved state](USAGE.md#reopen-in-seconds) instead of replaying everything. With [coins on disk](COINS.md) the daemon reads just the legacy collateral keys needed for the confirmed FluxNode ranking. Both backends serve the same JSON and use the same request bounds.
+Put `--workspace ABS_DIR` in front of the command to start from a [saved state](USAGE.md#reopen-in-seconds) instead of replaying everything.
 
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
@@ -83,17 +83,17 @@ bazel build //tests/indexercases:indexercases_runner
 bazel-bin/tests/indexercases/indexercases_runner "$archive" 0 5500
 ```
 
-Both benchmark runners accept a disk workspace before the archive path. Each invocation replays the archive under a shared lock and writes its coin layers only in the supplied workspace.
+Both runners accept a workspace in front of the archive path. If it does not exist yet, they replay the archive under a shared lock and save the state there. They never write to the archive.
 
 ```sh
 work="$(mktemp -d)"
-bazel-bin/tools/bench/explorerbench/explorerbench_runner --disk "$work/queries" "$archive" 5301 5500 100 1 6 1
-bazel-bin/tests/indexercases/indexercases_runner --disk "$work/http" "$archive" 0 5500
+bazel-bin/tools/bench/explorerbench/explorerbench_runner --workspace "$work/queries" "$archive" 5301 5500 100 1 6 1
+bazel-bin/tests/indexercases/indexercases_runner --workspace "$work/http" "$archive" 0 5500
 ```
 
 The [loopback client](../tests/indexercases/src/streams.rt) opens three streams against a verified read-only archive. It exercises batches of up to 100 mixed calls, 15 raw blocks per batch, retries and error responses. The service uses a fresh loopback port and synthetic authorization kept in memory. The replay through height 5,500 matched all three streams on 631 connections, including 17 expected HTTP rejections. The archive stayed unchanged. This check uses the built-in workload with a fixed tip.
 
-The [worker tests](../tests/livecases/src/tests.rt) also reopen a two-block extension of genesis with each coin backend. Three client threads submit the same 12-call batch to servers configured for one and three workers. The tests compare the bodies with the in-process response and with each other, count a rejected request toward the connection limit and check that the listener closes at the limit. The fixture has an empty FluxNode registry.
+The [worker tests](../tests/livecases/src/tests.rt) also reopen a two-block extension of genesis, with and without a workspace. Three client threads submit the same 12-call batch to servers configured for one and three workers. The tests compare the bodies with the in-process response and with each other, count a rejected request toward the connection limit and check that the listener closes at the limit. The fixture has an empty FluxNode registry.
 
 ## Reads during publication
 
@@ -109,7 +109,7 @@ The [probe](../tools/peers/liveprobe/src/main.rt) uses a public synthetic author
 bazel build //:fluxd_rattle //tools/peers/liveprobe:liveprobe_runner
 scratch="$(mktemp -d)"
 set +x
-sed -n '/^pub const SYNTHETIC_AUTH: /{n;s/^[^"]*"\([^"]*\)".*/\1/p;}' liveprobe/src/lib.rt |
+sed -n '/^pub const SYNTHETIC_AUTH: /{n;s/^[^"]*"\([^"]*\)".*/\1/p;}' tools/peers/liveprobe/src/lib.rt |
   bazel-bin/daemon/fluxd_rattle sync-serve "$scratch/archive" "$ports" 5500 0 5000
 ```
 
@@ -119,7 +119,7 @@ In a second terminal, set `rpcport` to the reported port and `corpus` to the fix
 bazel-bin/tools/peers/liveprobe/liveprobe_runner "$rpcport" 5500 5000 25 < "$corpus/blocks.dat"
 ```
 
-To repeat the three-client run, add `--rpc-workers 3 --disk "$scratch/coins"` before `sync-serve`, use a connection limit of 15,000 and launch three copies of the probe concurrently. Check each exit status. One writer run served 3,663 batches across 172 publications. Every client reached the same target using raw block bytes, and all three archive files matched a run without live requests. The number of batches depends on scheduling and the polling gap.
+To repeat the three-client run, add `--rpc-workers 3 --workspace "$scratch/state"` before `sync-serve`, use a connection limit of 15,000 and launch three copies of the probe concurrently. Check each exit status. One writer run served 3,663 batches across 172 publications. Every client reached the same target using raw block bytes, and all three archive files matched a run without live requests. The number of batches depends on scheduling and the polling gap.
 
 The last two numbers limit the batch count and set the gap in milliseconds. The probe checks ordered IDs, agreement between tip fields, exact raw blocks, future-height errors and peer status. The fixture is a straight chain, so the probe also requires monotonic heights. A genuine reorganization can reduce height. This test exercises the local HTTP client and server. It does not establish compatibility with an independently running indexer.
 
