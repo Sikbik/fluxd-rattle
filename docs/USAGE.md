@@ -54,7 +54,7 @@ A listener on another address than the loopback one is open to other computers. 
 
 ## Run it in a container
 
-The image holds the daemon and nothing else. It is about 7 MB in size.
+The image holds the daemon and nothing else. It is about 8 MB in size.
 
 ```sh
 bazel build //:fluxd_rattle
