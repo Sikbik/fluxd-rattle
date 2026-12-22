@@ -34,6 +34,8 @@ curl -u explorer:choose-a-password -H 'Content-Type: application/json' \
 
 Stop it with Ctrl+C or `kill`. It ends within a second and continues from there the next time. Even a power cut costs only work: the blocks on the disk stay, and those that came after the last save are checked again.
 
+If the saved state is missing, damaged or from another version of the program, all blocks on the disk are checked again to make a new one. That needs no peers and takes about 8 minutes on a computer with 24 threads. An interruption costs no more than the last minute of it.
+
 Every setting is a flag or a variable of the environment. The flag wins.
 
 | Flag | Variable | Meaning |

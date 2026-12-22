@@ -1,0 +1,493 @@
+//! Checks a stretch of old blocks again, as fast as a sync checks new ones.
+//!
+//! In a stretch every block follows the one before it, in the file and in the chain. One
+//! thread reads the receipts and cuts the stretch into bundles. Helpers read the blocks of a
+//! bundle and parse them. From there on they go the way of new blocks: helpers check each of
+//! them by itself, the writer applies them in their order, and helpers finish the checks that
+//! no later block can observe. Where a sync has a scribe that writes receipts, there is a
+//! proofreader here that compares them with those in the file.
+use crate::branch::{Ahead, Staged};
+use crate::catalog::Catalog;
+use crate::replay::{adjacent, decoded_error};
+use crate::scribe::{Clerk, Desk, Draft};
+use crate::undostore::UndoRing;
+use crate::{ActiveChain as Chain, stored_error};
+use authbatch::{Checker, Lanes, Ticket};
+use block::OwnedBlock;
+use connect::Sealer;
+use manifest::{ROW_BYTES, Receipt};
+use outcome::Error;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::marker::Unconditional;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// So many receipts are read at once.
+const PAGE_ROWS: u64 = 256;
+
+/// How the work is divided.
+#[derive(Clone, Copy)]
+pub(super) struct Portions {
+    /// What one thread reads and parses together ends with the block that gets it here.
+    pub(super) bundle: Load,
+    /// The same for what the writer takes together.
+    pub(super) sheaf: Load,
+    /// Nothing more is read while this much is in memory.
+    pub(super) held: Load,
+    /// Parsed blocks that take more memory than this together are parsed again when somebody
+    /// needs them.
+    pub(super) tables: usize,
+}
+
+/// Every processor uses up this much while the writer is busy with one sheaf.
+const PROCESSOR_BYTES: usize = 2_097_152;
+const LEAST_HELD_BYTES: usize = 16_777_216;
+const MOST_PROCESSORS: usize = 24;
+
+/// How much may be in memory. With less, some processors run out of work.
+#[total]
+fn held_bytes(processors: usize) -> usize
+    ensures { result ≡ specs.held_bytes processors }
+    ensures { (16777216 ≤ result) × (result ≤ 67108864) }
+{
+    let counted = if processors < MOST_PROCESSORS { processors } else { MOST_PROCESSORS };
+    LEAST_HELD_BYTES + counted * PROCESSOR_BYTES
+}
+
+impl Portions {
+    #[total]
+    pub(super) fn usual(processors: usize) -> Portions {
+        let held = held_bytes(processors);
+        Portions {
+            bundle: Load { blocks: 64, bytes: 131_072 },
+            sheaf: Load { blocks: 1_024, bytes: held / 4 },
+            held: Load { blocks: 8_192, bytes: held },
+            tables: held / 2,
+        }
+    }
+}
+
+/// A number of blocks and the size of their records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Load {
+    pub(super) blocks: usize,
+    pub(super) bytes: usize,
+}
+
+impl Load {
+    const NONE: Load = Load { blocks: 0, bytes: 0 };
+
+    #[total]
+    fn reaches(self, limit: Load) -> bool { self.blocks >= limit.blocks || self.bytes >= limit.bytes }
+
+    #[total]
+    fn with(self, row: &Receipt) -> Load {
+        Load { blocks: self.blocks.saturating_add(1), bytes: self.bytes.saturating_add(size_of(row)) }
+    }
+
+    #[total]
+    fn plus(self, other: Load) -> Load {
+        Load { blocks: self.blocks.saturating_add(other.blocks), bytes: self.bytes.saturating_add(other.bytes) }
+    }
+
+    #[total]
+    fn minus(self, other: Load) -> Load {
+        Load { blocks: self.blocks.saturating_sub(other.blocks), bytes: self.bytes.saturating_sub(other.bytes) }
+    }
+}
+
+#[total]
+fn size_of(row: &Receipt) -> usize { row.end.saturating_sub(row.start) as usize }
+
+/// Goes through the receipts in their order.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Rows<'f> {
+    index: &'f File,
+    head: &'f Receipt,
+    last: Receipt,
+    /// The one of the last receipt.
+    checksum: [u8; 32],
+    page: Vec<u8>,
+    at: usize,
+}
+
+impl<'f> Rows<'f> {
+    fn after(index: &'f File, head: &'f Receipt, last: &Receipt) -> Result<Rows<'f>, Error> {
+        Ok(Rows { index, head, last: *last, checksum: last.checksum()?, page: Vec::new(), at: 0 })
+    }
+
+    #[unconfined]
+    fn turn(&mut self) -> Result<(), Error> {
+        let rows = self.head.sequence.saturating_sub(self.last.sequence).min(PAGE_ROWS);
+        let first = self.last.sequence.checked_add(1).ok_or(Error::Corrupt)?;
+        self.page.clear();
+        self.page.try_resize((rows as usize).saturating_mul(ROW_BYTES), 0u8).map_err(|_| Error::Temporary)?;
+        self.index.read_exact_at(self.page.as_mut_slice(), manifest::row_offset(first)?).map_err(stored_error)?;
+        self.at = 0;
+        Ok(())
+    }
+
+    /// The next receipt, or none if the stretch ends before it.
+    #[unconfined]
+    fn next(&mut self) -> Result<Option<Receipt>, Error> {
+        if self.last.sequence >= self.head.sequence { return Ok(None); }
+        if self.at >= self.page.len() { self.turn()?; }
+        let end = self.at.saturating_add(ROW_BYTES);
+        let (row, checksum) = manifest::decode_with_checksum(self.page.get(self.at..end).ok_or(Error::Corrupt)?)?;
+        if row.end > self.head.end { return Err(Error::Corrupt); }
+        row.follows_known(&self.last, &self.checksum)?;
+        let extends = adjacent(row.parent, row.height, self.last.height, row.sequence, self.last.sequence);
+        if !extends || !row.is_block_only() { return Ok(None); }
+        self.last = row;
+        self.checksum = checksum;
+        self.at = end;
+        Ok(Some(row))
+    }
+
+    /// The receipts of the next bundle, which is empty at the end of the stretch.
+    #[unconfined]
+    fn bundle(&mut self, limit: Load) -> Result<Vec<Receipt>, Error> {
+        let (mut rows, mut load) = (Vec::new(), Load::NONE);
+        while !load.reaches(limit) {
+            let Some(row) = self.next()? else { break; };
+            load = load.with(&row);
+            rows.try_push(row).map_err(|_| Error::Temporary)?;
+        }
+        Ok(rows)
+    }
+}
+
+/// The block file, and how much memory the parsed blocks from it take.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Source {
+    records: File,
+    tables: AtomicUsize,
+}
+
+impl Source {
+    #[unconfined]
+    pub(super) fn new(records: &File) -> Result<Arc<Source>, Error> {
+        let records = records.try_clone().map_err(|_| Error::Temporary)?;
+        Ok(Arc::new(Source { records, tables: AtomicUsize::new(0) }))
+    }
+}
+
+/// Neighboring blocks that one thread reads together.
+#[derive(Drop)]
+struct Bundle {
+    rows: Vec<Receipt>,
+    begun: AtomicBool,
+    tickets: OnceLock<Result<Vec<Arc<Ticket>>, Error>>,
+}
+
+impl Bundle {
+    fn new(rows: Vec<Receipt>) -> Arc<Bundle> {
+        Arc::new(Bundle { rows, begun: AtomicBool::new(false), tickets: OnceLock::new() })
+    }
+
+    /// Read the blocks, unless another thread has begun with that.
+    #[unconfined]
+    fn open(&self, source: &Source, most: usize) {
+        if self.begun.swap(true, Ordering::AcqRel) { return; }
+        let _ = self.tickets.set(self.read(source, most));
+    }
+
+    #[unconfined]
+    fn read(&self, source: &Source, most: usize) -> Result<Vec<Arc<Ticket>>, Error> {
+        let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else { return Ok(Vec::new()); };
+        let size = usize::try_from(last.end.saturating_sub(first.start)).map_err(|_| Error::Corrupt)?;
+        let mut records = Vec::new();
+        records.try_resize(size, 0u8).map_err(|_| Error::Temporary)?;
+        source.records.read_exact_at(records.as_mut_slice(), first.start).map_err(stored_error)?;
+        let mut tickets = Vec::new();
+        tickets.try_reserve_exact(self.rows.len()).map_err(|_| Error::Temporary)?;
+        let mut rest = records.as_slice();
+        for row in self.rows.iter() {
+            let (record, behind) = rest.split_at_checked(size_of(row)).ok_or(Error::Corrupt)?;
+            rest = behind;
+            let mut raw = Vec::new();
+            raw.try_extend_from_copies(row.unframe_block(record)?).map_err(|_| Error::Temporary)?;
+            let room = most.saturating_sub(source.tables.load(Ordering::Relaxed));
+            let body = OwnedBlock::decode(raw, room).map_err(decoded_error)?;
+            if body.id() != row.tip { return Err(Error::Corrupt); }
+            source.tables.fetch_add(body.retained_metadata_bytes(), Ordering::Relaxed);
+            // The solution of an old header is checked like everything else.
+            tickets.push(Arc::new(Ticket::new(body, row.height, row.height < params::PON_HEIGHT)?));
+        }
+        Ok(tickets)
+    }
+}
+
+/// Blocks that the writer takes together, with their receipts.
+#[derive(Drop)]
+struct Sheaf {
+    rows: Vec<Receipt>,
+    tickets: Vec<Arc<Ticket>>,
+    load: Load,
+}
+
+#[derive(Drop)]
+struct Stock {
+    blocks: VecDeque<(Receipt, Arc<Ticket>)>,
+    /// How much these are.
+    ready: Load,
+    /// Everything that was read, or is about to be, and that the writer is not done with.
+    held: Load,
+    /// How the reader has ended.
+    ended: Option<Result<(), Error>>,
+    /// The writer needs no more.
+    closed: bool,
+}
+
+impl Stock {
+    /// Whether the writer should go on: it has as much as it takes together, or nothing more
+    /// will come before it has taken what there is.
+    fn suffices(&self, portions: &Portions) -> bool {
+        self.ended.is_some() || self.ready.reaches(portions.sheaf)
+            || (self.held.reaches(portions.held) && self.ready == self.held)
+    }
+}
+
+/// Where the reader puts the blocks for the writer.
+#[derive(Drop)]
+struct Shelf {
+    portions: Portions,
+    stock: Mutex<Stock>,
+    filled: Condvar,
+    emptied: Condvar,
+}
+
+impl Shelf {
+    fn new(portions: Portions) -> Shelf {
+        let stock = Stock { blocks: VecDeque::new(), ready: Load::NONE, held: Load::NONE, ended: None, closed: false };
+        Shelf { portions, stock: Mutex::new(stock), filled: Condvar::new(), emptied: Condvar::new() }
+    }
+
+    fn has_room(&self) -> bool { !self.stock.lock().held.reaches(self.portions.held) }
+
+    /// False if the writer has gone.
+    fn wait_for_room(&self) -> bool {
+        let limit = self.portions.held;
+        !self.emptied.wait_while(self.stock.lock(), |s| !s.closed && s.held.reaches(limit)).closed
+    }
+
+    fn hold(&self, load: Load) {
+        let mut stock = self.stock.lock();
+        stock.held = stock.held.plus(load);
+    }
+
+    /// False if the writer has gone.
+    fn put(&self, rows: &[Receipt], tickets: &[Arc<Ticket>]) -> Result<bool, Error> {
+        if rows.len() != tickets.len() { return Err(Error::Corrupt); }
+        let mut stock = self.stock.lock();
+        stock.blocks.try_reserve(rows.len()).map_err(|_| Error::Temporary)?;
+        for (row, ticket) in rows.iter().zip(tickets.iter()) {
+            stock.blocks.push_back((*row, ticket.clone()));
+            stock.ready = stock.ready.with(row);
+        }
+        let (wake, closed) = (stock.suffices(&self.portions), stock.closed);
+        drop(stock);
+        if wake { self.filled.notify_one(); }
+        Ok(!closed)
+    }
+
+    fn end(&self, how: Result<(), Error>) {
+        self.stock.lock().ended = Some(how);
+        self.filled.notify_one();
+    }
+
+    fn close(&self) {
+        self.stock.lock().closed = true;
+        self.emptied.notify_one();
+    }
+
+    /// What comes next. It is empty at the end of the stretch. An error counts once all
+    /// blocks before it are taken.
+    fn take(&self) -> Result<Sheaf, Error> {
+        let limit = self.portions.sheaf;
+        let mut stock = self.filled.wait_while(self.stock.lock(), |s| !s.suffices(&self.portions));
+        let mut sheaf = Sheaf { rows: Vec::new(), tickets: Vec::new(), load: Load::NONE };
+        while !sheaf.load.reaches(limit) {
+            let Some((row, ticket)) = stock.blocks.pop_front() else { break; };
+            sheaf.load = sheaf.load.with(&row);
+            sheaf.rows.try_push(row).map_err(|_| Error::Temporary)?;
+            sheaf.tickets.try_push(ticket).map_err(|_| Error::Temporary)?;
+        }
+        stock.ready = stock.ready.minus(sheaf.load);
+        match stock.ended {
+            Some(Err(err)) if sheaf.rows.is_empty() => Err(err),
+            _ => Ok(sheaf),
+        }
+    }
+
+    /// The writer is done with so much.
+    fn give_back(&self, load: Load) {
+        let mut stock = self.stock.lock();
+        stock.held = stock.held.minus(load);
+        drop(stock);
+        self.emptied.notify_one();
+    }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Reader<'r> {
+    rows: Rows<'r>,
+    source: &'r Arc<Source>,
+    lanes: &'r Lanes,
+    shelf: &'r Shelf,
+}
+
+impl Reader<'_> {
+    #[unconfined]
+    fn work(mut self) {
+        let shelf = self.shelf;
+        shelf.end(self.read());
+    }
+
+    #[unconfined]
+    fn read(&mut self) -> Result<(), Error> {
+        let Portions { bundle: limit, tables, .. } = self.shelf.portions;
+        let mut open: VecDeque<Arc<Bundle>> = VecDeque::new();
+        // An error in the receipts counts once every block before it is on the shelf.
+        let mut end = None;
+        loop {
+            while end.is_none() && self.shelf.has_room() {
+                match self.rows.bundle(limit) {
+                    Err(err) => end = Some(Err(err)),
+                    Ok(rows) if rows.is_empty() => end = Some(Ok(())),
+                    Ok(rows) => {
+                        self.shelf.hold(rows.iter().fold(Load::NONE, |load, row| load.with(row)));
+                        let bundle = Bundle::new(rows);
+                        open.try_reserve(1).map_err(|_| Error::Temporary)?;
+                        open.push_back(bundle.clone());
+                        let source = self.source.clone();
+                        let _ = self.lanes.submit(Box::new(move || bundle.open(&source, tables)));
+                    }
+                }
+            }
+            let Some(bundle) = open.pop_front() else {
+                if let Some(end) = end { return end; }
+                if !self.shelf.wait_for_room() { return Ok(()); }
+                continue;
+            };
+            // This thread has nothing better to do if no helper has begun.
+            bundle.open(self.source, tables);
+            match bundle.tickets.wait() {
+                Err(err) => return Err(*err),
+                Ok(tickets) => {
+                    for ticket in tickets.iter() { self.lanes.offer(ticket); }
+                    if !self.shelf.put(&bundle.rows, tickets)? { return Ok(()); }
+                }
+            }
+        }
+    }
+}
+
+/// Compares what the blocks lead to with their receipts.
+#[derive(Drop)]
+struct Proofreader<'r> {
+    rows: &'r [Receipt],
+    ring: &'r mut UndoRing,
+    sealer: Sealer,
+}
+
+impl Proofreader<'_> {
+    fn compare(&mut self, row: &Receipt, draft: &Draft) -> Result<(), Error> {
+        let open = draft.open();
+        let at = open.ancestor();
+        let sealed = draft.body().record_seal().is_some_and(|seal| row.is_sealed_by(seal));
+        if !sealed || at.id != row.tip || at.height != row.height || open.work() != row.work
+            || self.sealer.seal(open)? != row.state {
+            return Err(Error::Corrupt);
+        }
+        self.ring.push(row.height, row.sequence, open.undo())
+    }
+}
+
+impl Clerk for Proofreader<'_> {
+    type Done = Sealer;
+
+    #[unconfined]
+    fn write(mut self, desk: &Desk) -> Result<Sealer, Error> {
+        let mut rows = self.rows.iter();
+        loop {
+            let drafts = desk.take();
+            if drafts.is_empty() { return Ok(self.sealer); }
+            for draft in drafts { self.compare(rows.next().ok_or(Error::Corrupt)?, &draft)?; }
+        }
+    }
+}
+
+/// What the writer needs beside the chain.
+#[derive(Clone, Copy)]
+pub(super) struct Hands<'h> {
+    pub(super) lanes: &'h Lanes,
+    pub(super) checker: &'h Arc<Checker>,
+    pub(super) source: &'h Arc<Source>,
+    pub(super) portions: Portions,
+    pub(super) now: u64,
+}
+
+impl Hands<'_> {
+    /// Go on from `row` as long as each block follows the last one and has its undo data in
+    /// another file. `row` ends as the last of them. `pause` runs after each sheaf.
+    #[unconfined]
+    pub(super) fn walk<F>(
+        &self, index: &File, head: &Receipt, row: &mut Receipt, chain: &mut Chain, catalog: &mut Catalog,
+        ring: &mut UndoRing, mut pause: F,
+    ) -> Result<(), Error>
+    where F: FnMut(&Receipt, &mut Chain, &mut Catalog) -> Result<(), Error> + Unconditional + Drop
+    {
+        let shelf = Shelf::new(self.portions);
+        let reader = Reader { rows: Rows::after(index, head, row)?, source: self.source, lanes: self.lanes, shelf: &shelf };
+        std::thread::scope(|scope| {
+            let started = std::thread::Builder::new().spawn_scoped(scope, || reader.work());
+            if started.is_err() { return Err(Error::Temporary); }
+            let mut done = Ok(());
+            while done.is_ok() {
+                let sheaf = match shelf.take() {
+                    Ok(sheaf) if sheaf.rows.is_empty() => break,
+                    Ok(sheaf) => sheaf,
+                    Err(err) => { done = Err(err); break; }
+                };
+                done = self.apply(&sheaf, row, chain, catalog, ring);
+                if done.is_ok() { done = pause(row, chain, catalog); }
+                let load = sheaf.load;
+                drop(sheaf);
+                shelf.give_back(load);
+            }
+            shelf.close();
+            done
+        })
+    }
+
+    #[unconfined]
+    fn apply(
+        &self, sheaf: &Sheaf, row: &mut Receipt, chain: &mut Chain, catalog: &mut Catalog, ring: &mut UndoRing,
+    ) -> Result<(), Error> {
+        let last = *sheaf.rows.last().ok_or(Error::Corrupt)?;
+        let work = Ahead { lanes: self.lanes, checker: self.checker, tickets: &sheaf.tickets, rejected: false, audit: &[] };
+        let reader = Proofreader { rows: &sheaf.rows, ring, sealer: chain.sealer()? };
+        let Staged { entries, clerk, verdict } = work.run(chain, &Desk::new(false), reader, &[], self.now, row)?;
+        // Every check of every block has to succeed before any of this counts.
+        if !verdict?.covers(row.height, last.height) || entries.len() != sheaf.rows.len() { return Err(Error::Corrupt); }
+        chain.adopt(clerk.ok_or(Error::Temporary)?)?;
+        for (row, entry) in sheaf.rows.iter().zip(entries.iter()) { catalog.enter(row, entry)?; }
+        if !crate::replay::bound(chain, &last) { return Err(Error::Corrupt); }
+        catalog.keep()?;
+        chain.tape().written(last.end);
+        chain.tape().release();
+        let tables = sheaf.tickets.iter().fold(0usize, |sum, t| sum.saturating_add(t.body().retained_metadata_bytes()));
+        self.source.tables.fetch_sub(tables, Ordering::Relaxed);
+        *row = last;
+        Ok(())
+    }
+}

@@ -1,12 +1,11 @@
-//! Rebuild the active state and lookup index from the origin. This is also
-//! the validation boundary for a data directory copied from another host.
+//! Makes the state of an archive from its blocks again. This is also the boundary where a
+//! data directory that was copied from another host is validated.
 //!
-//! Contiguous, non-displaced extension rows are grouped under strict block
-//! count and total retained pair byte budgets (including undo) and
-//! pre-authorized with `connect::ActiveChain::authorize_replay` before ordered
-//! `stage_authorized` connection, running the same transaction checks as
-//! `archive::activate_window` while preserving every receipt, parent, work,
-//! undo, seal and catalog check in exact serial order.
+//! Nearly every receipt extends the one before it, and these go through `stretch`, which
+//! checks many blocks at a time. A reorganization leaves receipts of blocks that lost their
+//! place. They are replayed one at a time, in the order of the file, because the blocks
+//! behind them need the state that they left. So are blocks whose undo data is beside them,
+//! which only the first version of the archive did.
 //!
 //! Pinned references:
 //! - Primary engineering baseline: `fluxd-rust` `d8c2e40`
@@ -23,6 +22,9 @@
 //!   and `connect` where modern references skip checkpointed PHGR proofs.
 use crate::{Catalog, read_record_span, read_row, undostore};
 use crate::ActiveChain as Chain;
+use crate::stretch::{Hands, Portions, Source};
+use crate::workspace::Workspace;
+use authbatch::Lanes;
 use coinplaces::Tape;
 use connect::Extension;
 use std::path::RefPath;
@@ -30,17 +32,13 @@ use std::sync::Arc;
 use manifest::Receipt;
 use outcome::Error;
 use std::fs::File;
+use std::thread::Builder;
+use std::time::Instant;
 use undostore::UndoRing;
 
-/// Maximum contiguous extension blocks retained in one replay pre-authorization
-/// group. Uses the small-body cap under the tighter pair byte budget.
-const REPLAY_GROUP_MAX_BLOCKS: usize = authbatch::MAX_SMALL_BLOCKS;
-
-/// Strict total retained byte ceiling across one replay group, counting full
-/// on-disk block-and-undo record pairs (`receipt.end - receipt.start`,
-/// including framing, block payload, undo payload and checksums).
-/// Strictly bounded by `authbatch::MAX_BYTES` so raw block bytes stay in range.
-const REPLAY_GROUP_MAX_BYTES: usize = 8_388_608;
+/// The state is saved about this often while it is being made. So an interruption costs
+/// little, and what is known of old blocks does not pile up in memory.
+const SAVE_SECS: u64 = 60;
 
 #[total]
 pub(crate) fn adjacent(
@@ -50,57 +48,6 @@ pub(crate) fn adjacent(
 {
     parent == prior_seq && prior_height.checked_add(1) == Some(height)
         && prior_seq.checked_add(1) == Some(seq)
-}
-
-#[total]
-fn replay_row_fits(pair_bytes: usize) -> bool
-    ensures { result ≡ specs.replay_row_fits pair_bytes }
-{
-    pair_bytes > 0 && pair_bytes <= REPLAY_GROUP_MAX_BYTES
-}
-
-#[total]
-fn replay_group_can_add(
-    displaced: bool, count: usize, retained_bytes: usize, next_pair_bytes: usize,
-) -> bool
-    ensures { result ≡ specs.replay_group_can_add displaced count retained_bytes next_pair_bytes }
-{
-    if displaced || count >= REPLAY_GROUP_MAX_BLOCKS || !replay_row_fits(next_pair_bytes) {
-        return false;
-    }
-    retained_bytes <= REPLAY_GROUP_MAX_BYTES
-        && next_pair_bytes <= REPLAY_GROUP_MAX_BYTES - retained_bytes
-}
-
-#[total]
-fn replay_group_ready(displaced: bool, count: usize, retained_bytes: usize) -> bool
-    ensures { result ≡ specs.replay_group_ready displaced count retained_bytes }
-{
-    !displaced
-        && count >= 2
-        && count <= REPLAY_GROUP_MAX_BLOCKS
-        && retained_bytes > 0
-        && retained_bytes <= REPLAY_GROUP_MAX_BYTES
-}
-
-/// Only fall back to serial replay when batch pre-authorization rejected
-/// candidate block contents or context, so the exact first failing row in
-/// serial order is blamed. Local integrity (`Corrupt`) and resource
-/// (`Temporary`) failures stop immediately.
-#[total]
-fn replay_batch_fallback(err: Error) -> bool
-    ensures { result ≡ specs.replay_batch_fallback err }
-{
-    match err {
-        Error::Corrupt | Error::Temporary => false,
-        Error::Invalid
-        | Error::Malformed
-        | Error::NonCanonical
-        | Error::Incomplete
-        | Error::Limit
-        | Error::Stale
-        | Error::Unsupported => true,
-    }
 }
 
 /// The parts of a transition that its records name.
@@ -166,10 +113,10 @@ fn block_row(
 }
 
 /// A wire limit on a committed body means that the body is malformed.
-/// Keep other decode errors precise for the ordered fallback. The public
+/// Other errors stay as they are. The public
 /// archive boundary maps them to the corresponding committed-data error.
 #[total]
-fn decoded_error(err: Error) -> Error
+pub(crate) fn decoded_error(err: Error) -> Error
     ensures { result ≡ specs.decoded_error err }
 {
     match err {
@@ -272,110 +219,6 @@ pub(crate) fn replay_next(
     }
 }
 
-#[unconfined]
-fn replay_authorized_one(
-    chain: &mut Chain,
-    row: &Receipt,
-    checked: &authbatch::Authorized<'_>,
-    raw: &[u8],
-    inline_undo: Option<&[u8]>,
-    now: u64,
-    active: u32,
-    ring: Option<&mut UndoRing>,
-) -> Result<(), Error> {
-    if checked.height() != row.height || checked.view().raw() != raw {
-        return Err(Error::Corrupt);
-    }
-    let ready = chain.stage_authorized(checked, now, active)?;
-    verify_and_apply(chain, row, ready, inline_undo, ring)
-}
-
-/// Where the block and its undo bytes are in what the archive has of them.
-#[derive(Clone, Copy)]
-struct Layout {
-    raw: (usize, usize),
-    undo: Option<(usize, usize)>,
-}
-
-#[derive(Drop)]
-struct StagedRow {
-    row: Receipt,
-    pair: Vec<u8>,
-    layout: Layout,
-}
-
-impl StagedRow {
-    fn raw(&self) -> Result<&[u8], Error> {
-        let (start, end) = self.layout.raw;
-        self.pair.get(start..end).ok_or(Error::Corrupt)
-    }
-
-    fn undo(&self) -> Result<Option<&[u8]>, Error> {
-        let Some((start, end)) = self.layout.undo else { return Ok(None); };
-        Ok(Some(self.pair.get(start..end).ok_or(Error::Corrupt)?))
-    }
-}
-
-#[derive(Drop)]
-struct GatheredGroup {
-    items: Vec<StagedRow>,
-    retained_bytes: usize,
-    pending_error: Option<Error>,
-}
-
-fn receipt_pair_bytes(row: &Receipt) -> Result<usize, Error> {
-    if !manifest::receipt_extent_ok(row.start, row.split, row.end) {
-        return Err(Error::Corrupt);
-    }
-    let size = row.end.checked_sub(row.start).ok_or(Error::Corrupt)?;
-    usize::try_from(size).map_err(|_| Error::Corrupt)
-}
-
-fn block_only_layout(row: &Receipt, record: &[u8], raw: &[u8]) -> Result<Layout, Error> {
-    let block_span = row.split.checked_sub(row.start).ok_or(Error::Corrupt)?;
-    let block_len = usize::try_from(block_span).map_err(|_| Error::Corrupt)?;
-    if !row.is_block_only() || record.len() != block_len {
-        return Err(Error::Corrupt);
-    }
-    let raw_end = block_len.checked_sub(segment::CHECKSUM_BYTES).ok_or(Error::Corrupt)?;
-    let raw_start = raw_end.checked_sub(raw.len()).ok_or(Error::Corrupt)?;
-    if raw_start < segment::HEADER_FIXED_BYTES || record.get(raw_start..raw_end) != Some(raw) {
-        return Err(Error::Corrupt);
-    }
-    Ok(Layout { raw: (raw_start, raw_end), undo: None })
-}
-
-fn pair_layout(row: &Receipt, pair: &[u8], raw: &[u8], undo: &[u8]) -> Result<Layout, Error> {
-    let block_span = row.split.checked_sub(row.start).ok_or(Error::Corrupt)?;
-    let block_len = usize::try_from(block_span).map_err(|_| Error::Corrupt)?;
-    let raw_end = block_len.checked_sub(segment::CHECKSUM_BYTES).ok_or(Error::Corrupt)?;
-    let raw_start = raw_end.checked_sub(raw.len()).ok_or(Error::Corrupt)?;
-    let undo_end = pair.len().checked_sub(segment::CHECKSUM_BYTES).ok_or(Error::Corrupt)?;
-    let undo_start = undo_end.checked_sub(undo.len()).ok_or(Error::Corrupt)?;
-    let min_undo_start = block_len
-        .checked_add(segment::HEADER_FIXED_BYTES)
-        .ok_or(Error::Corrupt)?;
-    if raw_start < segment::HEADER_FIXED_BYTES
-        || undo_start < min_undo_start
-        || pair.get(raw_start..raw_end) != Some(raw)
-        || pair.get(undo_start..undo_end) != Some(undo)
-    {
-        return Err(Error::Corrupt);
-    }
-    Ok(Layout { raw: (raw_start, raw_end), undo: Some((undo_start, undo_end)) })
-}
-
-fn unpack_staged(row: Receipt, pair: Vec<u8>) -> Result<StagedRow, Error> {
-    let layout = if row.is_block_only() {
-        let (raw, _) = row.unpack_block_only(&pair)?;
-        block_only_layout(&row, &pair, raw)?
-    } else {
-        let (raw, undo) = row.unpack(&pair)?;
-        pair_layout(&row, &pair, raw, undo)?
-    };
-    Ok(StagedRow { row, pair, layout })
-}
-
 /// A reversal can resolve only the specific active prefix below the tip.
 #[derive(Clone, Copy)]
 struct Parents<'a> {
@@ -459,22 +302,15 @@ pub(crate) fn rewind_to(
     Ok(row)
 }
 
+/// Replay the block behind `row` by itself, wherever its parent is. As long as the chain has
+/// less work than one that it left, `displaced` has the end of that one.
 #[unconfined]
-fn replay_serial_row(
-    dir: RefPath<'_>,
-    index: &File,
-    records: &File,
-    chain: &mut Chain,
-    catalog: &mut Catalog,
-    head: &Receipt,
-    row: &mut Receipt,
-    displaced: &mut Option<Receipt>,
-    seq: u64,
-    now: u64,
-    ring: &mut UndoRing,
-    allow_pruned_stale: bool,
+fn replay_one(
+    files: Files<'_>, chain: &mut Chain, catalog: &mut Catalog, row: &mut Receipt,
+    displaced: &mut Option<Receipt>, now: u64, ring: &mut UndoRing, allow_pruned_stale: bool,
 ) -> Result<(), Error> {
-    let next = read_row(index, manifest::row_offset(seq)?)?;
+    let Files { dir, index, records, head } = files;
+    let next = read_row(index, manifest::row_offset(row.sequence.checked_add(1).ok_or(Error::Corrupt)?)?)?;
     if next.end > head.end { return Err(Error::Corrupt); }
     next.follows(Some(row))?;
     if !adjacent(next.parent, next.height, row.height, next.sequence, row.sequence) {
@@ -491,6 +327,7 @@ fn replay_serial_row(
     }
     let active = match *displaced { Some(old) => old.height, None => row.height };
     let span = read_record_span(records, &next)?;
+    chain.tape().written(next.end);
     replay_next(chain, &next, &span, now, active, Some(ring))?;
     if let Some(old) = *displaced {
         if chainwork::cmp_lt(&old.work, &chain.work()) { *displaced = None; }
@@ -501,492 +338,135 @@ fn replay_serial_row(
     Ok(())
 }
 
-/// Only a logical switch or a size bound ends a group normally. Never
-/// reread a failed row as if the first I/O or verification error had not
-/// happened. Earlier committed rows still take precedence on replay.
-#[unconfined]
-fn read_extension(
-    index: &File, head: &Receipt, prev: &Receipt, seq: u64,
-    count: usize, retained: usize,
-) -> Result<Option<Receipt>, Error> {
-    let cand = read_row(index, manifest::row_offset(seq)?)?;
-    if cand.end > head.end { return Err(Error::Corrupt); }
-    cand.follows(Some(prev))?;
-    if !adjacent(cand.parent, cand.height, prev.height, cand.sequence, prev.sequence) {
-        return Ok(None);
-    }
-    let bytes = receipt_pair_bytes(&cand)?;
-    if !replay_group_can_add(false, count, retained, bytes) { return Ok(None); }
-    Ok(Some(cand))
+/// Hears how far an archive has got that checks old blocks again.
+pub trait Progress {
+    #[unconfined]
+    fn reached(&self, height: u32, head: u32);
 }
 
+impl Progress for () {
+    #[unconfined]
+    fn reached(&self, _height: u32, _head: u32) {}
+}
+
+/// The files of an archive that are read again.
+#[derive(Clone, Copy)]
+pub(crate) struct Files<'f> {
+    pub(crate) dir: RefPath<'f>,
+    pub(crate) index: &'f File,
+    pub(crate) records: &'f File,
+    pub(crate) head: &'f Receipt,
+}
+
+/// How a replay goes on.
 #[derive(Drop)]
-struct PendingRow {
-    orig_idx: usize,
-    pair_len: usize,
-    row: Receipt,
-    checked: Result<StagedRow, Error>,
+pub(crate) struct Plan<'p, P> {
+    /// The time by the clock on the wall.
+    pub(crate) now: u64,
+    pub(crate) portions: Portions,
+    /// Where to save the state in between.
+    workspace: Option<&'p mut Workspace>,
+    /// The seconds from one save to the next.
+    pub(crate) every: u64,
+    saved: Instant,
+    progress: &'p P,
 }
 
-/// Split only the previously bounded range. Positional reads are independent.
-/// Every pair still checks both record digests, receipt binding, framing,
-/// network, height and hash before it can supply an authorization job.
-#[total]
-fn read_split(n: usize) -> usize
-    ensures { result ≡ specs.read_split n }
-    ensures { result ≤ n }
-{
-    n / 2
+impl<'p, P: Progress> Plan<'p, P> {
+    #[unconfined]
+    pub(crate) fn new(now: u64, workspace: Option<&'p mut Workspace>, progress: &'p P) -> Result<Plan<'p, P>, Error> {
+        let saved = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let portions = Portions::usual(machine::processors());
+        Ok(Plan { now, portions, workspace, every: SAVE_SECS, saved, progress })
+    }
+
+    /// The chain has every block up to `row`, and each of them is valid.
+    #[unconfined]
+    fn reached(&mut self, files: Files<'_>, row: &Receipt, chain: &mut Chain, catalog: &mut Catalog) -> Result<(), Error> {
+        self.progress.reached(row.height, files.head.height);
+        let Some(workspace) = self.workspace.as_mut() else { return Ok(()); };
+        if workspace.collect(chain, catalog)? { return Ok(()); }
+        let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+        if now.saturating_duration_since(self.saved).as_secs() < self.every { return Ok(()); }
+        self.saved = now;
+        workspace.begin_checkpoint(files.index, row, chain, catalog).map(|_| ())
+    }
 }
 
-fn sort_pending_by_size(pending: &mut [PendingRow]) {
-    let n = pending.len();
-    let gaps = [132usize, 57, 23, 10, 4, 1];
-    for &gap in &gaps {
-        if gap == 0 || gap >= n {
-            continue;
+/// Replay everything behind `start`, which is where the chain is. The result has the undo
+/// data of the last blocks.
+#[unconfined]
+pub(crate) fn replay_tail<P: Progress>(
+    files: Files<'_>, start: Receipt, chain: &mut Chain, catalog: &mut Catalog, allow_pruned_stale: bool,
+    plan: &mut Plan<'_, P>,
+) -> Result<UndoRing, Error> {
+    let left = files.head.sequence.checked_sub(start.sequence).ok_or(Error::Corrupt)?;
+    // The file has all coins up to here. Later blocks stay in memory until the writer is done
+    // with them, because the next ones spend many of their coins.
+    chain.tape().written(start.end);
+    if left == 0 { return if start == *files.head { Ok(UndoRing::new()) } else { Err(Error::Corrupt) }; }
+    let helpers = authbatch::helper_count(machine::processors()).min(usize::try_from(left).unwrap_or(usize::MAX));
+    let lanes = Lanes::new(helpers);
+    let checker = chain.checker()?;
+    let source = Source::new(files.records)?;
+    let hands = Hands { lanes: &lanes, checker: &checker, source: &source, portions: plan.portions, now: plan.now };
+    let result = std::thread::scope(|scope| {
+        for _ in 0..helpers {
+            // The other threads do all the work if one cannot start.
+            let _ = Builder::new().spawn_scoped(scope, || lanes.work(&checker));
         }
-        for i in gap..n {
-            let mut j = i;
-            while j >= gap && j < pending.len() {
-                let prev = j - gap;
-                let swap = pending[prev].pair_len > pending[j].pair_len
-                    || (pending[prev].pair_len == pending[j].pair_len
-                        && pending[prev].orig_idx > pending[j].orig_idx);
-                if !swap {
-                    break;
-                }
-                pending.swap(prev, j);
-                j = prev;
-            }
-        }
+        let result = replay_all(files, start, chain, catalog, allow_pruned_stale, &hands, plan);
+        lanes.close();
+        result
+    });
+    if let (Err(_), Some(workspace)) = (&result, plan.workspace.as_mut()) {
+        // The caller may want to empty the directory, and a save would still write there.
+        let _ = workspace.finish(chain, catalog);
     }
-}
-
-fn reorder_pending_balanced(pending: Vec<PendingRow>) -> Result<Vec<PendingRow>, Error> {
-    let n = pending.len();
-    let chunks = n / 8;
-    if chunks < 4 {
-        return Ok(pending);
-    }
-    let mut slots: Vec<Option<PendingRow>> = Vec::new();
-    slots.try_reserve_exact(n).map_err(|_| Error::Temporary)?;
-    for item in pending {
-        slots.try_push(Some(item)).map_err(|_| Error::Temporary)?;
-    }
-    let mut out: Vec<PendingRow> = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Error::Temporary)?;
-    // Stripe size-sorted 8-row chunks across 4 quarters so each thread gets an
-    // even mix of small, medium and large chunks while every 8-row chunk keeps
-    // tightly matched payload lengths for 8-way AVX2 SHA-256d.
-    for q in 0usize..4 {
-        for s in 0usize..chunks {
-            let Some(step) = s.checked_mul(4).and_then(|v| v.checked_add(q)) else {
-                break;
-            };
-            if step >= chunks {
-                break;
-            }
-            let base = step * 8;
-            for l in 0usize..8 {
-                let Some(slot) = slots.get_mut(base + l) else {
-                    return Err(Error::Corrupt);
-                };
-                let Some(item) = slot.take() else {
-                    return Err(Error::Corrupt);
-                };
-                out.try_push(item).map_err(|_| Error::Temporary)?;
-            }
-        }
-    }
-    for idx in (chunks * 8)..n {
-        let Some(slot) = slots.get_mut(idx) else {
-            return Err(Error::Corrupt);
-        };
-        let Some(item) = slot.take() else {
-            return Err(Error::Corrupt);
-        };
-        out.try_push(item).map_err(|_| Error::Temporary)?;
-    }
-    Ok(out)
-}
-
-fn restore_pending_order(pending: Vec<PendingRow>) -> Result<Vec<PendingRow>, Error> {
-    let n = pending.len();
-    let mut ordered: Vec<Option<PendingRow>> = Vec::new();
-    ordered.try_reserve_exact(n).map_err(|_| Error::Temporary)?;
-    for _ in 0..n {
-        ordered.try_push(None).map_err(|_| Error::Temporary)?;
-    }
-    for item in pending {
-        let idx = item.orig_idx;
-        let Some(slot) = ordered.get_mut(idx) else {
-            return Err(Error::Corrupt);
-        };
-        if slot.is_some() {
-            return Err(Error::Corrupt);
-        }
-        *slot = Some(item);
-    }
-    let mut out: Vec<PendingRow> = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Error::Temporary)?;
-    for slot in ordered {
-        let Some(item) = slot else {
-            return Err(Error::Corrupt);
-        };
-        out.try_push(item).map_err(|_| Error::Temporary)?;
-    }
-    Ok(out)
-}
-
-/// Check eight records at once. None if they are not all of one kind, or if any is wrong.
-fn eight_layouts(rows: [&Receipt; 8], records: [&[u8]; 8]) -> Option<[Layout; 8]> {
-    let mut layouts = [Layout { raw: (0, 0), undo: None }; 8];
-    if rows.iter().all(|row| row.is_block_only()) {
-        let unpacked = Receipt::unpack_block_only_8(rows, records)?;
-        for l in 0usize..8 { layouts[l] = block_only_layout(rows[l], records[l], unpacked[l].0).ok()?; }
-    } else if !rows.iter().any(|row| row.is_block_only()) {
-        let unpacked = Receipt::unpack_indexed_8(rows, records)?;
-        for l in 0usize..8 { layouts[l] = pair_layout(rows[l], records[l], unpacked[l].0, unpacked[l].1).ok()?; }
-    } else {
-        return None;
-    }
-    Some(layouts)
+    result
 }
 
 #[unconfined]
-fn read_range(records: &File, pending: &mut [PendingRow], depth: u8) {
-    let chunks = pending.len() / 8;
-    if depth != 0 && chunks >= 2 {
-        let mid_chunks = read_split(chunks);
-        let mid = mid_chunks * 8;
-        let (left, right) = pending.split_at_mut(mid);
-        let next = depth.saturating_sub(1);
-        let _ = std::thread::join(
-            || read_range(records, left, next),
-            || read_range(records, right, next),
-        );
-        return;
-    }
-    for c in 0usize..chunks {
-        let base = c * 8;
-        let mut pairs: [Option<Vec<u8>>; 8] = [None, None, None, None, None, None, None, None];
-        let mut had_read_err = false;
-        let mut read_errs: [Option<Error>; 8] = [None; 8];
-        for l in 0usize..8 {
-            match read_record_span(records, &pending[base + l].row) {
-                Ok(pair) => {
-                    pairs[l] = Some(pair);
-                }
-                Err(err) => {
-                    read_errs[l] = Some(err);
-                    had_read_err = true;
-                }
-            }
-        }
-        if had_read_err {
-            for l in 0usize..8 {
-                if let Some(err) = read_errs[l] {
-                    pending[base + l].checked = Err(err);
-                } else if let Some(pair) = pairs[l].take() {
-                    pending[base + l].checked = unpack_staged(pending[base + l].row, pair);
-                }
-            }
-            continue;
-        }
-        let [Some(p0), Some(p1), Some(p2), Some(p3), Some(p4), Some(p5), Some(p6), Some(p7)] = pairs
-        else {
-            continue;
-        };
-        let layouts = eight_layouts(
-            [
-                &pending[base].row, &pending[base + 1].row, &pending[base + 2].row, &pending[base + 3].row,
-                &pending[base + 4].row, &pending[base + 5].row, &pending[base + 6].row, &pending[base + 7].row,
-            ],
-            [&p0, &p1, &p2, &p3, &p4, &p5, &p6, &p7],
-        );
-        let mut owned = [Some(p0), Some(p1), Some(p2), Some(p3), Some(p4), Some(p5), Some(p6), Some(p7)];
-        for l in 0usize..8 {
-            let Some(pair) = owned[l].take() else { continue; };
-            let row = pending[base + l].row;
-            pending[base + l].checked = match &layouts {
-                Some(layouts) => Ok(StagedRow { row, pair, layout: layouts[l] }),
-                None => unpack_staged(row, pair),
-            };
-        }
-    }
-    let tail_start = chunks * 8;
-    for idx in tail_start..pending.len() {
-        pending[idx].checked = match read_record_span(records, &pending[idx].row) {
-            Ok(pair) => unpack_staged(pending[idx].row, pair),
-            Err(err) => Err(err),
-        };
-    }
-}
-
-#[unconfined]
-fn gather_extension_group(
-    index: &File, records: &File, head: &Receipt, base: &Receipt, start_seq: u64,
-) -> Result<GatheredGroup, Error> {
-    let remaining = head.sequence.checked_sub(start_seq)
-        .and_then(|d| d.checked_add(1)).ok_or(Error::Corrupt)?;
-    let capped = remaining.min(REPLAY_GROUP_MAX_BLOCKS as u64);
-    let max_count = usize::try_from(capped).map_err(|_| Error::Corrupt)?;
-    let mut items: Vec<StagedRow> = Vec::new();
-    items.try_reserve_exact(max_count).map_err(|_| Error::Temporary)?;
-    let mut pending = Vec::new();
-    pending.try_reserve_exact(max_count).map_err(|_| Error::Temporary)?;
-    let mut retained_bytes = 0usize;
-    let mut prev = *base;
-    let mut pending_error = None;
-    for offset in 0u64..capped {
-        let seq = start_seq.checked_add(offset).ok_or(Error::Corrupt)?;
-        let staged = match read_extension(
-            index, head, &prev, seq, pending.len(), retained_bytes,
-        ) {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(err) => {
-                if pending.is_empty() { return Err(err); }
-                pending_error = Some(err);
-                break;
-            }
-        };
-        let pair_len = receipt_pair_bytes(&staged)?;
-        retained_bytes = retained_bytes.checked_add(pair_len).ok_or(Error::Corrupt)?;
-        prev = staged;
-        let orig_idx = pending.len();
-        pending.try_push(PendingRow { orig_idx, pair_len, row: staged, checked: Err(Error::Corrupt) })
-            .map_err(|_| Error::Temporary)?;
-    }
-    let reordered = pending.len() >= 16;
-    if reordered {
-        sort_pending_by_size(pending.as_mut_slice());
-        pending = reorder_pending_balanced(pending)?;
-    }
-    read_range(records, pending.as_mut_slice(), 2);
-    if reordered {
-        pending = restore_pending_order(pending)?;
-    }
-    // An earlier pair error takes precedence over a later index error.
-    // Only the complete checked prefix reaches the ordered writer.
-    let mut checked_bytes = 0usize;
-    for job in pending {
-        match job.checked {
-            Ok(item) => {
-                if item.row != job.row || item.pair.len() != receipt_pair_bytes(&item.row)? {
-                    return Err(Error::Corrupt);
-                }
-                checked_bytes = checked_bytes.checked_add(item.pair.len()).ok_or(Error::Corrupt)?;
-                if checked_bytes > retained_bytes { return Err(Error::Corrupt); }
-                items.try_push(item).map_err(|_| Error::Temporary)?;
-            }
-            Err(err) => {
-                if items.is_empty() { return Err(err); }
-                pending_error = Some(err);
-                break;
-            }
-        }
-    }
-    Ok(GatheredGroup { items, retained_bytes: checked_bytes, pending_error })
-}
-
-#[unconfined]
-fn replay_staged_serial(
-    chain: &mut Chain,
-    catalog: &mut Catalog,
-    row: &mut Receipt,
-    group: &[StagedRow],
-    now: u64,
-    ring: &mut UndoRing,
-) -> Result<(), Error> {
-    for item in group {
-        if !adjacent(item.row.parent, item.row.height, row.height, item.row.sequence, row.sequence) {
-            return Err(Error::Corrupt);
-        }
-        let raw = item.raw()?;
-        let undo = item.undo()?;
-        replay_unpacked_serial(chain, &item.row, raw, undo, now, row.height, Some(ring))?;
-        catalog.add(&item.row, chain)?;
-        catalog.keep()?;
-        *row = item.row;
-    }
-    Ok(())
-}
-
-#[unconfined]
-fn replay_staged_group(
-    chain: &mut Chain,
-    catalog: &mut Catalog,
-    row: &mut Receipt,
-    group: &[StagedRow],
-    retained_bytes: usize,
-    now: u64,
-    ring: &mut UndoRing,
-) -> Result<(), Error> {
-    if !replay_group_ready(false, group.len(), retained_bytes) {
-        return replay_staged_serial(chain, catalog, row, group, now, ring);
-    }
-    let first = group.first().ok_or(Error::Corrupt)?;
-    if !adjacent(first.row.parent, first.row.height, row.height, first.row.sequence, row.sequence) {
-        return Err(Error::Corrupt);
-    }
-    let mut bodies = Vec::new();
-    if bodies.try_reserve_exact(group.len()).is_err() {
-        return Err(Error::Temporary);
-    }
-    let mut raw_bytes = 0usize;
-    let mut prev = *row;
-    for item in group {
-        if !adjacent(item.row.parent, item.row.height, prev.height, item.row.sequence, prev.sequence) {
-            return Err(Error::Corrupt);
-        }
-        let raw = item.raw()?;
-        raw_bytes = raw_bytes.checked_add(raw.len()).ok_or(Error::Corrupt)?;
-        if raw_bytes > retained_bytes || raw_bytes > authbatch::MAX_BYTES {
-            return Err(Error::Corrupt);
-        }
-        if bodies.try_push(raw).is_err() {
-            return Err(Error::Temporary);
-        }
-        prev = item.row;
-    }
-    if group.len() > authbatch::MAX_BLOCKS {
-        let checker = chain.checker()?;
-        let result = match authbatch::Pipeline::replay(&checker, first.row.height, bodies.as_slice()) {
-            Err(err) => Err(err),
-            Ok(work) => work.run(|| {
-                for (i, item) in group.iter().enumerate() {
-                    match work.get(i) {
-                        Ok(auth) => apply_checked_row(chain, catalog, row, item, auth, now, ring)?,
-                        Err(err) => {
-                            if !replay_batch_fallback(err) { return Err(err); }
-                            let tail = group.get(i..).ok_or(Error::Corrupt)?;
-                            replay_staged_serial(chain, catalog, row, tail, now, ring)?;
-                            return Err(segment::classify_committed_error(err));
-                        }
-                    }
-                }
-                Ok(())
-            }),
-        };
-        return result;
-    }
-    let checked = match chain.authorize_replay(first.row.height, bodies.as_slice()) {
-        Ok(items) => {
-            if items.len() != group.len() { return Err(Error::Corrupt); }
-            items
-        }
-        Err(err) => {
-            if !replay_batch_fallback(err) { return Err(err); }
-            replay_staged_serial(chain, catalog, row, group, now, ring)?;
-            return Err(segment::classify_committed_error(err));
-        }
-    };
-    for i in 0usize..group.len() {
-        let item = group.get(i).ok_or(Error::Corrupt)?;
-        let auth = checked.as_slice().get(i).ok_or(Error::Corrupt)?;
-        apply_checked_row(chain, catalog, row, item, auth, now, ring)?;
-    }
-    Ok(())
-}
-
-#[unconfined]
-fn apply_checked_row(
-    chain: &mut Chain, catalog: &mut Catalog, row: &mut Receipt,
-    item: &StagedRow, auth: &authbatch::Authorized<'_>, now: u64, ring: &mut UndoRing,
-) -> Result<(), Error> {
-    if !adjacent(item.row.parent, item.row.height, row.height, item.row.sequence, row.sequence) {
-        return Err(Error::Corrupt);
-    }
-    replay_authorized_one(chain, &item.row, auth, item.raw()?, item.undo()?, now, row.height, Some(ring))?;
-    catalog.add(&item.row, chain)?;
-    catalog.keep()?;
-    *row = item.row;
-    Ok(())
-}
-
-#[unconfined]
-pub(crate) fn replay_tail(
-    dir: RefPath<'_>,
-    index: &File,
-    records: &File,
-    head: &Receipt,
-    start_row: Receipt,
-    chain: &mut Chain,
-    catalog: &mut Catalog,
-    now: u64,
-    allow_pruned_stale: bool,
+fn replay_all<P: Progress>(
+    files: Files<'_>, start: Receipt, chain: &mut Chain, catalog: &mut Catalog, allow_pruned_stale: bool,
+    hands: &Hands<'_>, plan: &mut Plan<'_, P>,
 ) -> Result<UndoRing, Error> {
     let mut ring = UndoRing::new();
-    let mut row = start_row;
+    let mut row = start;
     let mut displaced: Option<Receipt> = None;
-    let mut seq = row.sequence.checked_add(1).ok_or(Error::Corrupt)?;
-    let steps = head.sequence.checked_sub(row.sequence).ok_or(Error::Corrupt)?;
-    for _ in 0u64..steps {
-        if seq > head.sequence { break; }
-        if displaced.is_some() || seq == head.sequence {
-            replay_serial_row(
-                dir, index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
-                &mut ring, allow_pruned_stale,
-            )?;
-            seq = seq.checked_add(1).ok_or(Error::Corrupt)?;
-            continue;
+    while row.sequence < files.head.sequence {
+        if displaced.is_none() {
+            hands.walk(files.index, files.head, &mut row, chain, catalog, &mut ring, |row, chain, catalog| {
+                plan.reached(files, row, chain, catalog)
+            })?;
+            if row.sequence >= files.head.sequence { break; }
         }
-        let gathered = gather_extension_group(index, records, head, &row, seq)?;
-        if gathered.items.is_empty() {
-            replay_serial_row(
-                dir, index, records, chain, catalog, head, &mut row, &mut displaced, seq, now,
-                &mut ring, allow_pruned_stale,
-            )?;
-            seq = seq.checked_add(1).ok_or(Error::Corrupt)?;
-        } else {
-            let expected_last = seq.checked_add(gathered.items.len() as u64)
-                .and_then(|s| s.checked_sub(1))
-                .ok_or(Error::Corrupt)?;
-            replay_staged_group(
-                chain, catalog, &mut row,
-                gathered.items.as_slice(), gathered.retained_bytes, now, &mut ring,
-            )?;
-            if row.sequence != expected_last { return Err(Error::Corrupt); }
-            if let Some(err) = gathered.pending_error { return Err(err); }
-            seq = row.sequence.checked_add(1).ok_or(Error::Corrupt)?;
-        }
+        replay_one(files, chain, catalog, &mut row, &mut displaced, plan.now, &mut ring, allow_pruned_stale)?;
     }
-    if displaced.is_some() || row != *head { return Err(Error::Corrupt); }
+    if displaced.is_some() || row != *files.head { return Err(Error::Corrupt); }
     Ok(ring)
 }
 
+/// Replay the whole archive.
 #[unconfined]
-pub(crate) fn rebuild(
-    dir: RefPath<'_>,
-    index: &File,
-    records: &File,
-    head: &Receipt,
-    now: u64,
-    tape: Arc<Tape>,
+pub(crate) fn rebuild<P: Progress>(
+    files: Files<'_>, tape: Arc<Tape>, plan: &mut Plan<'_, P>,
 ) -> Result<(Chain, Catalog, UndoRing), Error> {
-    let row = read_row(index, 0)?;
+    let row = read_row(files.index, 0)?;
     let mut origin_ring = UndoRing::new();
-    let mut chain = replay_origin(
-        &row, &read_record_span(records, &row)?, tape, &mut origin_ring,
-    )?;
+    let mut chain = replay_origin(&row, &read_record_span(files.records, &row)?, tape, &mut origin_ring)?;
     let mut catalog = Catalog::new()?;
     catalog.add(&row, &chain)?;
     catalog.keep()?;
-    let mut ring = replay_tail(
-        dir, index, records, head, row, &mut chain, &mut catalog, now, false,
-    )?;
-    if head.sequence == 1 {
-        ring = origin_ring;
-    }
-    Ok((chain, catalog, ring))
+    let ring = replay_tail(files, row, &mut chain, &mut catalog, false, plan)?;
+    Ok((chain, catalog, if files.head.sequence == 1 { origin_ring } else { ring }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Archive, now_secs};
+    use crate::stretch::Load;
     use std::env;
     use std::fs;
     use std::os::unix::fs::FileExt;
@@ -1000,80 +480,42 @@ mod tests {
         dir
     }
 
-    fn synthetic_receipt(
-        seq: u64, parent: u64, height: u32, start: u64, block_span: u64, undo_span: u64,
-    ) -> Receipt {
-        let split = start.checked_add(block_span).unwrap();
-        let end = split.checked_add(undo_span).unwrap();
-        Receipt {
-            height,
-            sequence: seq,
-            parent,
-            start,
-            split,
-            end,
-            tip: [1; 32],
-            work: [1; 32],
-            state: [2; 32],
-            records: [3; 32],
-            previous: [4; 32],
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct PlannedGroup {
-        count: usize,
-        batched: bool,
-    }
-
-    fn plan_groups(
-        base: Receipt, rows: &[Receipt], displaced_flags: &[bool],
-    ) -> Vec<PlannedGroup> {
-        assert_eq!(rows.len(), displaced_flags.len());
-        let mut out = Vec::new();
-        let mut prior = base;
-        let mut idx = 0usize;
-        while idx < rows.len() {
-            let displaced = *displaced_flags.get(idx).unwrap();
-            let row = *rows.get(idx).unwrap();
-            let last_slot = idx.checked_add(1).unwrap() == rows.len();
-            if displaced || last_slot {
-                out.push(PlannedGroup { count: 1, batched: false });
-                prior = row;
-                idx = idx.checked_add(1).unwrap();
-                continue;
-            }
-            let mut count = 0usize;
-            let mut retained = 0usize;
-            let mut prev = prior;
-            let mut scan = idx;
-            while scan < rows.len() {
-                if *displaced_flags.get(scan).unwrap() { break; }
-                let cand = *rows.get(scan).unwrap();
-                if !adjacent(cand.parent, cand.height, prev.height, cand.sequence, prev.sequence) {
-                    break;
+    /// Every way to divide the work: one block at a time in each place, or more than there are.
+    fn divisions() -> Vec<Portions> {
+        let mut out = vec![Portions::usual(1), Portions::usual(24)];
+        for bundle in [1usize, 2] {
+            for sheaf in [1usize, 2] {
+                for held in [1usize, 2, 9] {
+                    let of = |blocks: usize| Load { blocks, bytes: 1_000_000 };
+                    for tables in [0usize, 1_000_000] {
+                        out.push(Portions { bundle: of(bundle), sheaf: of(sheaf), held: of(held), tables });
+                    }
                 }
-                let pair_bytes = receipt_pair_bytes(&cand).unwrap();
-                if !replay_group_can_add(false, count, retained, pair_bytes) {
-                    break;
-                }
-                count = count.checked_add(1).unwrap();
-                retained = retained.checked_add(pair_bytes).unwrap();
-                prev = cand;
-                scan = scan.checked_add(1).unwrap();
-            }
-            if count == 0 {
-                out.push(PlannedGroup { count: 1, batched: false });
-                prior = row;
-                idx = idx.checked_add(1).unwrap();
-            } else {
-                let batched = replay_group_ready(false, count, retained);
-                out.push(PlannedGroup { count, batched });
-                prior = prev;
-                idx = scan;
             }
         }
         out
+    }
+
+    /// Three blocks, and with `twice` the second one was there before and lost its place.
+    #[unconfined]
+    fn archive(name: &str, twice: bool) -> Archive {
+        let dir = scratch(name);
+        let origin = genesis::block().unwrap();
+        let (first, second) = (samples::first_block().unwrap(), samples::second_block().unwrap());
+        let mut store = Archive::create(dir.as_path(), &connect::origin(&origin).unwrap()).unwrap();
+        if twice { let _ = store.append(&block::decode(&first).unwrap()).unwrap(); }
+        let mut attempted = 0usize;
+        let head = store.activate_window(0, &[first.as_slice(), second.as_slice()], &mut attempted).unwrap();
+        assert_eq!((head.height, head.sequence), (2, if twice { 4 } else { 3 }));
+        store
+    }
+
+    #[unconfined]
+    fn again(store: &Archive, head: &Receipt, portions: Portions) -> Result<(Chain, Catalog, UndoRing), Error> {
+        let files = Files { dir: store.path.as_path(), index: &store.index, records: &store.records, head };
+        let mut plan = Plan::new(now_secs()?, None, &())?;
+        plan.portions = portions;
+        rebuild(files, crate::tape_of(&store.records, 0)?, &mut plan)
     }
 
     #[test]
@@ -1096,384 +538,88 @@ mod tests {
     }
 
     #[test]
-    fn replay_group_bounds_and_fallback_classification() {
-        assert_eq!(REPLAY_GROUP_MAX_BLOCKS, authbatch::MAX_SMALL_BLOCKS);
-        assert_eq!(REPLAY_GROUP_MAX_BLOCKS, 512);
-        assert_eq!(REPLAY_GROUP_MAX_BYTES, 8_388_608);
-        assert!(REPLAY_GROUP_MAX_BYTES <= authbatch::MAX_SMALL_BYTES);
-
-        assert!(adjacent(1, 1, 0, 2, 1));
-        assert!(!adjacent(1, 1, 1, 3, 2));
-        assert!(!adjacent(1, 2, 0, 2, 1));
-        assert!(!adjacent(1, 1, 0, 1, 1));
-        assert!(!adjacent(1, 0, u32::MAX, 2, 1));
-        assert!(!adjacent(u64::MAX, 1, 0, 0, u64::MAX));
-
-        assert!(!replay_row_fits(0));
-        assert!(replay_row_fits(1));
-        assert!(replay_row_fits(REPLAY_GROUP_MAX_BYTES));
-        assert!(!replay_row_fits(REPLAY_GROUP_MAX_BYTES.checked_add(1).unwrap()));
-
-        assert!(replay_group_can_add(false, 0, 0, 1_861));
-        assert!(replay_group_can_add(false, 511, 4_194_304, 4_194_304));
-        assert!(!replay_group_can_add(false, 512, 0, 1_861));
-        assert!(!replay_group_can_add(false, 1, 4_194_304, 4_194_305));
-        assert!(!replay_group_can_add(false, 0, 0, 8_388_609));
-        assert!(!replay_group_can_add(false, 0, 0, 0));
-        assert!(!replay_group_can_add(true, 0, 0, 1_861));
-        assert!(!replay_group_can_add(false, 0, usize::MAX, 1));
-        assert!(!replay_group_can_add(false, 0, 1, usize::MAX));
-
-        assert!(!replay_group_ready(false, 0, 1_861));
-        assert!(!replay_group_ready(false, 1, 1_861));
-        assert!(!replay_group_ready(false, 2, 0));
-        assert!(replay_group_ready(false, 2, 3_722));
-        assert!(replay_group_ready(false, 512, 8_388_608));
-        assert!(!replay_group_ready(false, 513, 1_024));
-        assert!(!replay_group_ready(false, 2, 8_388_609));
-        assert!(!replay_group_ready(true, 2, 3_722));
-
-        assert!(!replay_batch_fallback(Error::Corrupt));
-        assert!(!replay_batch_fallback(Error::Temporary));
-        for err in [
-            Error::Invalid,
-            Error::Malformed,
-            Error::NonCanonical,
-            Error::Incomplete,
-            Error::Limit,
-            Error::Stale,
-            Error::Unsupported,
-        ] {
-            assert!(replay_batch_fallback(err));
-        }
-
-        // Invalid extent_ok receipts never supply a pair byte count.
-        let bad_extent = synthetic_receipt(2, 1, 1, 1_861, 81, 81);
-        assert_eq!(receipt_pair_bytes(&bad_extent), Err(Error::Corrupt));
-        // Valid receipt with large undo exceeding the 8 MiB replay budget.
-        let oversize = synthetic_receipt(2, 1, 1, 1_861, 2_000_000, 6_388_609);
-        assert_eq!(receipt_pair_bytes(&oversize), Ok(8_388_609));
-        assert!(!replay_row_fits(8_388_609));
-    }
-
-    #[test]
-    fn replay_grouping_partitions_cap_budget_oversize_and_branch_edges() {
-        let origin = synthetic_receipt(1, 0, 0, 0, 1_780, 81);
-
-        // 515 small rows split at REPLAY_GROUP_MAX_BLOCKS (512 + 3).
-        let mut many = Vec::new();
-        let mut many_flags = Vec::new();
-        let mut offset = origin.end;
-        for step in 1u32..=515 {
-            let seq = (step as u64).checked_add(1).unwrap();
-            let parent = step as u64;
-            let r = synthetic_receipt(seq, parent, step, offset, 1_000, 1_000);
-            offset = r.end;
-            many.push(r);
-            many_flags.push(false);
-        }
-        assert_eq!(
-            plan_groups(origin, many.as_slice(), many_flags.as_slice()).as_slice(),
-            [
-                PlannedGroup { count: 512, batched: true },
-                PlannedGroup { count: 3, batched: true },
-            ].as_slice(),
-        );
-
-        // Heavy-undo byte budget: 5 MiB + 5 MiB cannot share one 8 MiB group,
-        // so the first runs isolated serially and the second groups with a 2 MiB row.
-        let b1 = synthetic_receipt(2, 1, 1, origin.end, 1_000_000, 4_242_880);
-        let b2 = synthetic_receipt(3, 2, 2, b1.end, 1_000_000, 4_242_880);
-        let b3 = synthetic_receipt(4, 3, 3, b2.end, 1_000_000, 1_097_152);
-        assert_eq!(
-            plan_groups(origin, &[b1, b2, b3], &[false, false, false]).as_slice(),
-            [
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 2, batched: true },
-            ].as_slice(),
-        );
-
-        // Oversize single row (8,388,609 bytes, valid extent_ok) takes the serial path
-        // without blocking contiguous groups before or after it.
-        let o1 = synthetic_receipt(2, 1, 1, origin.end, 1_000, 1_000);
-        let o2 = synthetic_receipt(3, 2, 2, o1.end, 1_000, 1_000);
-        let o3 = synthetic_receipt(4, 3, 3, o2.end, 2_000_000, 6_388_609);
-        let o4 = synthetic_receipt(5, 4, 4, o3.end, 1_000, 1_000);
-        let o5 = synthetic_receipt(6, 5, 5, o4.end, 1_000, 1_000);
-        assert_eq!(
-            plan_groups(origin, &[o1, o2, o3, o4, o5], &[false, false, false, false, false]).as_slice(),
-            [
-                PlannedGroup { count: 2, batched: true },
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 2, batched: true },
-            ].as_slice(),
-        );
-
-        // Branch edge: isolated pre-reorg row, reorg row, displaced adjacent rows
-        // (all serial), then post-recovery contiguous extension group (batched).
-        let r1 = synthetic_receipt(2, 1, 1, origin.end, 1_000, 1_000);
-        let r2 = synthetic_receipt(3, 1, 1, r1.end, 1_000, 1_000);
-        let r3 = synthetic_receipt(4, 3, 2, r2.end, 1_000, 1_000);
-        let r4 = synthetic_receipt(5, 4, 3, r3.end, 1_000, 1_000);
-        let r5 = synthetic_receipt(6, 5, 4, r4.end, 1_000, 1_000);
-        let r6 = synthetic_receipt(7, 6, 5, r5.end, 1_000, 1_000);
-        assert_eq!(
-            plan_groups(origin, &[r1, r2, r3, r4, r5, r6], &[false, false, true, true, false, false]).as_slice(),
-            [
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 1, batched: false },
-                PlannedGroup { count: 2, batched: true },
-            ].as_slice(),
-        );
-    }
-
-
-    #[test]
     #[unconfined]
-    fn independent_reads_preserve_the_ordered_prefix_on_every_split() {
-        let dir = scratch("replay-parallel-prefix");
-        let origin = genesis::block().unwrap();
-        let first = samples::first_block().unwrap();
-        let second = samples::second_block().unwrap();
-        let ready = connect::origin(&origin).unwrap();
-        let mut store = Archive::create(dir.as_path(), &ready).unwrap();
-        let a = store.append(&block::decode(&first).unwrap()).unwrap();
-        let b = store.append(&block::decode(&second).unwrap()).unwrap();
-        // Reusing two real positions here isolates the independent I/O
-        // from the separate sequence and extension checks in gather.
-        let n = REPLAY_GROUP_MAX_BLOCKS;
-        let mid = read_split(n);
-        let quarter = read_split(mid);
-        for bad in [0, 1, quarter - 1, quarter, mid - 1, mid, mid + quarter, n - 1, n] {
-            let mut jobs = Vec::new();
-            for i in 0..n {
-                let mut row = if i % 2 == 0 { a } else { b };
-                let pair_len = receipt_pair_bytes(&row).unwrap();
-                if i == bad { row.records[0] ^= 1; }
-                jobs.try_push(PendingRow {
-                    orig_idx: i,
-                    pair_len,
-                    row,
-                    checked: Err(Error::Incomplete),
-                }).unwrap();
-            }
-            sort_pending_by_size(jobs.as_mut_slice());
-            jobs = reorder_pending_balanced(jobs).unwrap();
-            read_range(&store.records, jobs.as_mut_slice(), 2);
-            jobs = restore_pending_order(jobs).unwrap();
-            for i in 0..bad {
-                let job = jobs.get(i).unwrap();
-                let item = job.checked.as_ref().unwrap();
-                assert_eq!(item.row, job.row);
-                let expected = if i % 2 == 0 { first.as_slice() } else { second.as_slice() };
-                assert_eq!(item.raw().unwrap(), expected);
-            }
-            if bad < n {
-                assert!(matches!(&jobs.get(bad).unwrap().checked, Err(Error::Corrupt)));
+    fn a_replay_ends_with_the_same_state_however_the_work_is_divided() {
+        for twice in [false, true] {
+            let store = archive(if twice { "replay-reorganized" } else { "replay-straight" }, twice);
+            let head = store.head().unwrap();
+            let expected = store.active().unwrap();
+            for portions in divisions() {
+                let (chain, catalog, ring) = again(&store, &head, portions).unwrap();
+                assert_eq!((chain.tip().id, chain.work(), chain.state()), (head.tip, head.work, Ok(head.state)));
+                assert_eq!(chain.commitments().unwrap(), expected.commitments().unwrap());
+                assert_eq!(catalog.height(&store.index, &head.tip), Ok(Some(2)));
+                for height in 0..=2u32 {
+                    let row = store.at_height(height).unwrap();
+                    assert_eq!(catalog.lookup(&store.index, height).unwrap(), row);
+                    // The ring has the undo data of all blocks but the first.
+                    let kept = undostore::read_undo_record(store.path.as_path(), &row, false).unwrap();
+                    assert_eq!(ring.get(row.sequence), if height == 0 { None } else { Some(kept.as_slice()) });
+                }
+                assert_eq!(chain.tape().waiting(), 0);
             }
         }
-        store.check_snapshot().unwrap();
+        // An archive never ends with a chain that has no more work than one that it left.
+        let store = archive("replay-equal-work", true);
+        let left = read_row(&store.index, manifest::row_offset(3).unwrap()).unwrap();
+        assert_eq!((left.height, left.parent), (1, 1));
+        for portions in divisions() { assert!(matches!(again(&store, &left, portions), Err(Error::Corrupt))); }
     }
 
     #[test]
     #[unconfined]
-    fn contiguous_extension_group_rebuilds_exact_state_and_catalog() {
-        let dir = scratch("replay-contiguous-group");
-        let origin = genesis::block().unwrap();
-        let first = samples::first_block().unwrap();
-        let second = samples::second_block().unwrap();
-        let ready = connect::origin(&origin).unwrap();
-        let mut store = Archive::create(dir.as_path(), &ready).unwrap();
-        let genesis_row = store.head().unwrap();
-        let row1 = store.append(&block::decode(&first).unwrap()).unwrap();
-        let head = store.append(&block::decode(&second).unwrap()).unwrap();
-        let expected_commitments = store.active().unwrap().commitments().unwrap();
-
-        let gathered = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        assert_eq!(gathered.items.len(), 2);
-        assert!(replay_group_ready(false, gathered.items.len(), gathered.retained_bytes));
-        let expected_bytes = receipt_pair_bytes(&row1).unwrap()
-            .checked_add(receipt_pair_bytes(&head).unwrap())
-            .unwrap();
-        assert_eq!(gathered.retained_bytes, expected_bytes);
-        assert_eq!(gathered.items.get(0).unwrap().raw().unwrap(), first.as_slice());
-        assert_eq!(gathered.items.get(1).unwrap().raw().unwrap(), second.as_slice());
-
-        let (chain, catalog, _ring) = rebuild(
-            dir.as_path(), &store.index, &store.records, &head, now_secs().unwrap(), store.chain.tape().clone(),
-        ).unwrap();
-        assert_eq!(chain.tip().height, 2);
-        assert_eq!(chain.tip().id, head.tip);
-        assert_eq!(chain.work(), head.work);
-        assert_eq!(chain.state(), Ok(head.state));
-        assert_eq!(chain.commitments().unwrap(), expected_commitments);
-        assert_eq!(catalog.height(&store.index, &head.tip), Ok(Some(2)));
-        assert_eq!(catalog.lookup(&store.index, 1).unwrap(), row1);
-        assert_eq!(catalog.lookup(&store.index, 2).unwrap(), head);
+    fn a_damaged_byte_anywhere_in_a_record_ends_the_replay() {
+        let store = archive("replay-damaged", false);
+        let head = store.head().unwrap();
+        let last = head.end.checked_sub(1).unwrap();
+        let payload = head.payload_start(samples::second_block().unwrap().len()).unwrap();
+        // The frame, the header, its solution, a transaction and the checksum.
+        for at in [head.start, head.start.checked_add(12).unwrap(), payload.checked_sub(1).unwrap(), payload,
+                   payload.checked_add(700).unwrap(), last.checked_sub(40).unwrap(), last] {
+            let mut byte = [0u8; 1];
+            store.records.read_exact_at(&mut byte, at).unwrap();
+            let good = byte;
+            byte[0] ^= 1;
+            store.records.write_all_at(&byte, at).unwrap();
+            for portions in divisions() {
+                let result = again(&store, &head, portions).map(|_| ()).map_err(replay_error);
+                assert_eq!(result, Err(Error::Corrupt));
+            }
+            store.records.write_all_at(&good, at).unwrap();
+        }
+        assert!(again(&store, &head, Portions::usual(2)).is_ok());
     }
 
     #[test]
     #[unconfined]
-    fn reorg_branch_edges_isolate_pre_reorg_and_enforce_terminal_work() {
-        let dir = scratch("replay-reorg-edges");
-        let origin = genesis::block().unwrap();
-        let first = samples::first_block().unwrap();
-        let second = samples::second_block().unwrap();
-        let ready = connect::origin(&origin).unwrap();
-        let mut store = Archive::create(dir.as_path(), &ready).unwrap();
-        let genesis_row = store.head().unwrap();
-        let displaced_row = store.append(&block::decode(&first).unwrap()).unwrap();
-        let mut attempted = 0usize;
-        let head = store
-            .activate_window(0, &[first.as_slice(), second.as_slice()], &mut attempted)
-            .unwrap();
-        assert_eq!(attempted, 2);
-        assert_eq!(displaced_row.sequence, 2);
-        assert_eq!(head.sequence, 4);
-
-        let reorg_row = read_row(&store.index, manifest::row_offset(3).unwrap()).unwrap();
-        assert_eq!(reorg_row.height, 1);
-        assert_eq!(reorg_row.parent, 1);
-
-        // Gathering at seq 2 stops at the non-adjacent reorg row (seq 3), leaving
-        // an isolated single row that must take the serial path.
-        let before_reorg = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        assert_eq!(before_reorg.items.len(), 1);
-        assert!(!replay_group_ready(false, before_reorg.items.len(), before_reorg.retained_bytes));
-
-        // Gathering at the reorg row itself (seq 3) yields empty so rebuild uses
-        // the original serial rewind and displaced-branch path.
-        let at_reorg = gather_extension_group(
-            &store.index, &store.records, &head, &displaced_row, 3,
-        ).unwrap();
-        assert!(at_reorg.items.is_empty());
-
-        let now = now_secs().unwrap();
-        // Ending at seq 3 still leaves seq 2 displaced (equal work), so strict
-        // terminal work must reject it as Corrupt.
-        assert!(matches!(
-            rebuild(dir.as_path(), &store.index, &store.records, &reorg_row, now, store.chain.tape().clone()),
-            Err(Error::Corrupt),
-        ));
-
-        let (chain, catalog, _ring) = rebuild(
-            dir.as_path(), &store.index, &store.records, &head, now, store.chain.tape().clone(),
-        ).unwrap();
-        assert_eq!(chain.tip().height, 2);
-        assert_eq!(chain.work(), head.work);
-        assert_eq!(chain.state(), Ok(head.state));
-        assert_eq!(catalog.lookup(&store.index, 1).unwrap(), reorg_row);
-        assert_eq!(catalog.lookup(&store.index, 2).unwrap(), head);
-    }
-
-    #[test]
-    #[unconfined]
-    fn batch_fallback_preserves_serial_blame_and_exact_undo_check() {
-        let dir = scratch("replay-blame-fallback");
-        let origin = genesis::block().unwrap();
-        let first = samples::first_block().unwrap();
-        let second = samples::second_block().unwrap();
-        let ready = connect::origin(&origin).unwrap();
-        let mut store = Archive::create(dir.as_path(), &ready).unwrap();
-        let genesis_row = store.head().unwrap();
-        let row1 = store.append(&block::decode(&first).unwrap()).unwrap();
-        let head = store.append(&block::decode(&second).unwrap()).unwrap();
-        let now = now_secs().unwrap();
-
-        let genesis_span = read_record_span(&store.records, &genesis_row).unwrap();
-        let mut ring = UndoRing::new();
-        let mut chain = replay_origin(&genesis_row, &genesis_span, store.chain.tape().clone(), &mut ring).unwrap();
-        let mut catalog = Catalog::new().unwrap();
-        catalog.add(&genesis_row, &chain).unwrap();
-        catalog.keep().unwrap();
-        let mut tip = genesis_row;
-
-        // 1. Tampered inline undo byte on row 1 (v1 inline undo check) while raw blocks remain valid:
-        // authorize_replay succeeds, and stage_authorized + verify_and_apply must
-        // still catch the exact undo mismatch before advancing the tip.
-        let mut bad_undo = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        {
-            let item = bad_undo.items.get_mut(0).unwrap();
-            let bogus_start = item.pair.len();
-            item.pair.push(0xfe);
-            let bogus_end = item.pair.len();
-            item.layout.undo = Some((bogus_start, bogus_end));
-        }
-        assert_eq!(
-            replay_staged_group(
-                &mut chain, &mut catalog, &mut tip,
-                bad_undo.items.as_slice(), bad_undo.retained_bytes, now, &mut ring,
-            ),
-            Err(Error::Corrupt),
-        );
-        assert_eq!(chain.tip().height, 0);
-        assert_eq!(tip, genesis_row);
-
-        // 2. Bad state seal on row 1 plus truncated row 2:
-        // authorize_replay fails on row 2 with Incomplete, and serial fallback
-        // must blame row 1 first with Corrupt without applying row 1.
-        let mut row1_seal_and_row2_trunc = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        row1_seal_and_row2_trunc.items.get_mut(0).unwrap().row.state[0] ^= 1;
-        {
-            let item = row1_seal_and_row2_trunc.items.get_mut(1).unwrap();
-            item.layout.raw.1 = item.layout.raw.1.checked_sub(1).unwrap();
-        }
-        assert_eq!(
-            replay_staged_group(
-                &mut chain, &mut catalog, &mut tip,
-                row1_seal_and_row2_trunc.items.as_slice(),
-                row1_seal_and_row2_trunc.retained_bytes,
-                now,
-                &mut ring,
-            ),
-            Err(Error::Corrupt),
-        );
-        assert_eq!(chain.tip().height, 0);
-        assert_eq!(tip, genesis_row);
-
-        // 3. Valid row 1 plus truncated row 2:
-        // serial fallback applies row 1 and blames row 2 with Incomplete.
-        let mut row2_trunc = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        {
-            let item = row2_trunc.items.get_mut(1).unwrap();
-            item.layout.raw.1 = item.layout.raw.1.checked_sub(1).unwrap();
-        }
-        assert_eq!(
-            replay_staged_group(
-                &mut chain, &mut catalog, &mut tip,
-                row2_trunc.items.as_slice(), row2_trunc.retained_bytes, now, &mut ring,
-            ),
-            Err(Error::Incomplete),
-        );
-        assert_eq!(chain.tip().height, 1);
-        assert_eq!(tip, row1);
-
-        // 4. Damaged on-disk record on row 2 stops gathering after row 1 and fails
-        // rebuild with Corrupt.
+    fn an_interrupted_replay_goes_on_from_the_last_save() {
+        let store = archive("replay-interrupted", false);
+        let head = store.head().unwrap();
+        let ws = scratch("replay-interrupted-ws");
+        let dir = store.path.clone();
+        // The last block cannot be read for now.
         let mut byte = [0u8; 1];
         store.records.read_exact_at(&mut byte, head.start).unwrap();
-        byte[0] ^= 1;
+        store.records.write_all_at(&[byte[0] ^ 1], head.start).unwrap();
+        let state = || {
+            let genesis = crate::workspace::genesis_id().unwrap();
+            statecheckpoint::read_state_verified(ws.as_path(), &genesis).map(|state| state.receipt.height)
+        };
+        {
+            let mut workspace = crate::workspace::create_fresh_workspace(dir.as_path(), ws.as_path()).unwrap();
+            let files = Files { dir: dir.as_path(), index: &store.index, records: &store.records, head: &head };
+            let mut plan = Plan::new(now_secs().unwrap(), Some(&mut workspace), &()).unwrap();
+            plan.every = 0;
+            plan.portions.bundle.blocks = 1;
+            plan.portions.sheaf.blocks = 1;
+            let result = rebuild(files, crate::tape_of(&store.records, 0).unwrap(), &mut plan);
+            assert!(matches!(result, Err(Error::Corrupt)));
+        }
+        assert_eq!(state(), Ok(1));
         store.records.write_all_at(&byte, head.start).unwrap();
-        let partial = gather_extension_group(
-            &store.index, &store.records, &head, &genesis_row, 2,
-        ).unwrap();
-        assert_eq!(partial.items.len(), 1);
-        assert_eq!(partial.pending_error, Some(Error::Corrupt));
-        assert!(matches!(
-            rebuild(dir.as_path(), &store.index, &store.records, &head, now, store.chain.tape().clone()),
-            Err(Error::Corrupt),
-        ));
+        drop(store);
+        let store = Archive::recover_with(dir.as_path(), ws.as_path()).unwrap();
+        assert!(store.fast_reopened());
+        assert_eq!((store.head(), state()), (Ok(head), Ok(2)));
     }
 }
