@@ -24,6 +24,7 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/address/{address}/txs?with={address}`](#get-apiv1addressaddresstxswithaddresscursorlimit1100) | What went between two addresses | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
 | [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiescursorlimit1100) | With whom it dealt, and how much | yes |
+| [`GET /api/v1/counterparties`](#get-apiv1counterpartiesofaddressaddresslimit1100) | The same for many addresses at once | yes |
 | [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout1100directioninoutbothbusymonthson) | The addresses around it, up to 4 steps away | yes |
 | [`GET /api/v1/address/{address}/balance`](#get-apiv1addressaddressbalancepoints1500) | What it had over time | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
@@ -286,7 +287,7 @@ What the address can spend, newest first. The pages work in the same way.
 With whom the address dealt in its whole history, those with the largest sums first. There are 25 on a page if you name no limit. Block rewards come from nobody and don't count.
 
 ```ts
-{
+interface Counterparties {
   total: number;                   // how many counterparties it has
   items: {
     address: string;
@@ -300,6 +301,16 @@ With whom the address dealt in its whole history, those with the largest sums fi
 ```
 
 No transaction says who pays whom, so the sums follow a rule. An address gives if a transaction takes more from it than it pays back to it, and gets if it is the other way round. If several give, each counts for its share of what all of them give. So change doesn't count, and fees are in no sum. Coins that go into a shielded pool or come out of one have no counterparty.
+
+## `GET /api/v1/counterparties?of={address},{address},...&limit={1..100}`
+
+The same for up to 200 addresses at once, in the order of the request. It saves a page that shows many of them as many requests.
+
+```ts
+({ address: string } & Counterparties)[]    // each with what the endpoint for one address says
+```
+
+This is always the first page. For more of one address, take its `next` to the endpoint for that address.
 
 ## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..100}&direction={in|out|both}&busy=&months=on`
 
