@@ -5,7 +5,7 @@ A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](htt
 > [!WARNING]
 > **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
 
-![Full sync of the Flux chain: fluxd-rattle 9m 41s, fluxd-rust before 0.5.0 34m 46s, C++ fluxd v9.1.0 22h 20m](docs/images/full-sync.png)
+![Full sync of the Flux chain with fluxd-rattle, fluxd-rust before 0.5.0 and C++ fluxd v9.1.0. Peak memory: 1.19 GiB, 5.71 GiB, 4.00 GiB and 1.9 GiB of swap. Memory once synced: 102, 214 and 3,777 MiB. State database: 0.23, 2.60 and 12.60 GiB. Total disk: 33.98, 35.60 and 49.30 GiB. Compute: 2.77, 4.49 and 21.22 core-hours. Time: 11m 44s, 34m 46s and 22h 20m.](docs/images/full-sync.png)
 
 ## Why it exists
 
@@ -23,9 +23,10 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 | Full sync | **11m 44s**, best 9m 41s | 34m 46s | 22h 20m |
 | Compute | 2.77 core-hours | 4.49 core-hours | 21.22 core-hours |
 | Peak memory | **1.19 GiB** | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
+| Memory once synced | **102 MiB** | 214 MiB | 3,777 MiB |
 | Disk | 33.98 GiB | 35.60 GiB | 49.30 GiB |
 
-One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from midday on December 22, 2026 and ends at height 3,232,789. The best one, in the chart, is from the night before, with an older version that needed 3.54 GiB of memory. Most of the difference comes from the peers, which answer faster at some times than at others. In tests side by side, the smaller memory cost no speed.
+One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from midday on December 22, 2026 and ends at height 3,232,789. The best one is from the night before, with an older version that needed 3.54 GiB of memory. Most of the difference comes from the peers, which answer faster at some times than at others. In tests side by side, the smaller memory cost no speed.
 
 \*Not a matched test. That older Rust version skipped eligible old scripts, Sprout proofs and older undo writes.
 
@@ -42,7 +43,7 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 | [Web API](docs/API.md) for explorers, with live events | | |
 | [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes, and of who pays whom, in 1.2 GB | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
-| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 8 MB | | |
+| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 8.5 MB | | |
 
 ## Quick start
 

@@ -15,6 +15,7 @@ All runs start at genesis, use public Flux peers and end at a fixed height. They
 | Sync time | 11m 44s | 9m 41s | 14m 04s | 1h 47m 44s | 34m 46s | 22h 20m |
 | Compute (core-hours) | 2.77 | 2.65 | 2.67 | 4.28 | 4.49 | 21.22 |
 | Peak memory (GiB) | 1.19 | 3.54 | 2.96 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
+| State database alone (GiB) | 0.23 | 0.96 | 0.96 | 0.96 | 2.60 | 12.60 |
 | Archive and state (GiB) | 33.98 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
 
 Blocks per second in each part of the chain:
@@ -38,6 +39,18 @@ Read these numbers with care:
 * The Rust run is no matched test. It skipped eligible historical scripts, Sprout PHGR proofs and older undo writes, and it is older than version 0.5.0.
 
 The archives of the fluxd-rattle runs to height 3,232,789 are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+
+### Memory once synced
+
+What each node holds while it follows the network, with the parts that the system has moved to swap:
+
+| | fluxd-rattle `46e38b2` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: |
+| Memory (MiB) | 102 | 214 | 3,777 |
+| When | 1h 14m after its start | 1h 14m after its start | over 10 minutes after its sync |
+| What else it did | web API, explorer index, JSON-RPC, no visitors | terminal UI, Tor, Esplora | idle |
+
+A second fluxd-rattle node, which answered some 90 requests of the web API every minute, had 101 MiB at the same time. On two processors, 16 clients that asked for the largest pages without a pause took the later build `d12f0bf` to between 290 and 390 MiB. Five seconds after they stopped it was back at 100.
 
 ## Controls
 

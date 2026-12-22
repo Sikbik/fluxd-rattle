@@ -55,7 +55,7 @@ A listener on another address than the loopback one is open to other computers. 
 
 ## Run it in a container
 
-The image holds the daemon and nothing else. It is about 8 MB in size.
+The image holds the daemon and nothing else. It is about 8.5 MB in size.
 
 ```sh
 bazel build //:fluxd_rattle
@@ -70,7 +70,7 @@ For a Flux app next to an explorer, give the daemon its own component:
 
 * `containerData` is `/data`, without a prefix. Every instance syncs its own copy, which is quicker and safer than to copy a database that is in use.
 * Plan 45 GB of disk with room to grow. The chain takes about 37 GB and grows by some 15 MB per day. The explorer index takes another 1.2 GB.
-* Give it 2 processors or more and 2 GB of memory. Each processor makes the first sync faster and needs some memory of its own: with 2 of them the daemon stayed below 800 MB in tests, with 24 it took 1.2 GB. After that the node needs little of either, about 130 MB with the index. While it answers many large questions at once, it can take a few hundred MB more for some seconds.
+* Give it 2 processors or more and 2 GB of memory. Each processor makes the first sync faster and needs some memory of its own: with 2 of them the daemon stayed below 800 MB in tests, with 24 it took 1.2 GB. After that the node needs little of either, about 100 MB with the index. While it answers many large questions at once, it can take a few hundred MB more for some seconds.
 * For an explorer set `FLUXD_INDEX` to `on`. The daemon makes the index by itself once the chain is complete, and tells in its log when it is ready.
 * The explorer reaches the web API at port 8124 on the network that the components of an app share. Neither port has to be published. Set a login in `environmentParameters` only if something needs the JSON-RPC interface.
 
