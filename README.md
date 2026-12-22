@@ -20,12 +20,12 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 
 | | fluxd-rattle | fluxd-rust before 0.5.0\* | C++ fluxd v9.1.0 |
 | :--- | ---: | ---: | ---: |
-| Full sync | **9m 41s** | 34m 46s | 22h 20m |
-| Compute | 2.65 core-hours | 4.49 core-hours | 21.22 core-hours |
-| Peak memory | 3.54 GiB | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
-| Disk | 34.71 GiB | 35.60 GiB | 49.30 GiB |
+| Full sync | **11m 44s**, best 9m 41s | 34m 46s | 22h 20m |
+| Compute | 2.77 core-hours | 4.49 core-hours | 21.22 core-hours |
+| Peak memory | **1.19 GiB** | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
+| Disk | 33.98 GiB | 35.60 GiB | 49.30 GiB |
 
-One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from December 22, 2026 and ends at height 3,232,789. Other peers and other hardware give other times.
+One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from midday on December 22, 2026 and ends at height 3,232,789. The best one, in the chart, is from the night before, with an older version that needed 3.54 GiB of memory. Most of the difference comes from the peers, which answer faster at some times than at others. In tests side by side, the smaller memory cost no speed.
 
 \*Not a matched test. That older Rust version skipped eligible old scripts, Sprout proofs and older undo writes.
 

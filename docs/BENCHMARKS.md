@@ -8,35 +8,36 @@ The initial engineering goal is to beat the strict Rust median by at least 20% w
 
 All runs start at genesis, use public Flux peers and end at a fixed height. They ran one at a time on the same type of machine: Intel i7-13700K (24 threads), 32 GB of RAM, NVMe SSD, gigabit Ethernet.
 
-| | fluxd-rattle `35e6975` | `484bd55` | `bcb6e9f` | `90f8aac` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| | fluxd-rattle `49a8016` | `35e6975` | `484bd55` | `90f8aac` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Date | Dec 22, 2026 | Dec 21, 2026 | Dec 21, 2026 | Dec 21, 2026 | historical | historical |
+| Date | Dec 22, 2026, midday | Dec 22, 2026, night | Dec 21, 2026 | Dec 21, 2026 | historical | historical |
 | Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,575 | 3,198,751 | 3,201,550 |
-| Sync time | 9m 41s | 14m 04s | 59m 41s | 1h 47m 44s | 34m 46s | 22h 20m |
-| Compute (core-hours) | 2.65 | 2.67 | 4.26 | 4.28 | 4.49 | 21.22 |
-| Peak memory (GiB) | 3.54 | 2.96 | 2.07 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
-| Archive and state (GiB) | 34.71 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
+| Sync time | 11m 44s | 9m 41s | 14m 04s | 1h 47m 44s | 34m 46s | 22h 20m |
+| Compute (core-hours) | 2.77 | 2.65 | 2.67 | 4.28 | 4.49 | 21.22 |
+| Peak memory (GiB) | 1.19 | 3.54 | 2.96 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
+| Archive and state (GiB) | 33.98 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
 
 Blocks per second in each part of the chain:
 
-| Heights | `35e6975` | `484bd55` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
-| :--- | ---: | ---: | ---: | ---: |
-| 0 to 500,000 | 5,351 | 4,018 | 1,435 | 85.1 |
-| 500,000 to 1,000,000 | 4,656 | 3,833 | 1,047 | 50.8 |
-| 1,000,000 to 1,500,000 | 3,867 | 2,608 | 1,090 | 20.6 |
-| 1,500,000 to 2,000,000 | 3,789 | 2,759 | 1,150 | 17.7 |
-| 2,000,000 to 2,020,000 | 4,154 | 3,457 | 2,189 | 27.9 |
-| 2,020,000 to 2,500,000 | 12,630 | 6,857 | 3,437 | 99.4 |
-| 2,500,000 to 3,000,000 | 10,178 | 5,779 | 3,293 | 108.9 |
-| 3,000,000 to the end | 9,477 | 4,330 | 3,303 | 103.8 |
+| Heights | `49a8016` | `35e6975` | `484bd55` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 0 to 500,000 | 4,620 | 5,351 | 4,018 | 1,435 | 85.1 |
+| 500,000 to 1,000,000 | 4,395 | 4,656 | 3,833 | 1,047 | 50.8 |
+| 1,000,000 to 1,500,000 | 3,108 | 3,867 | 2,608 | 1,090 | 20.6 |
+| 1,500,000 to 2,000,000 | 2,653 | 3,789 | 2,759 | 1,150 | 17.7 |
+| 2,000,000 to 2,020,000 | 2,395 | 4,154 | 3,457 | 2,189 | 27.9 |
+| 2,020,000 to 2,500,000 | 11,031 | 12,630 | 6,857 | 3,437 | 99.4 |
+| 2,500,000 to 3,000,000 | 8,610 | 10,178 | 5,779 | 3,293 | 108.9 |
+| 3,000,000 to the end | 10,042 | 9,477 | 4,330 | 3,303 | 103.8 |
 
 Read these numbers with care:
 
-* Every column is a single run. The peers differ from run to run, and two syncs of the same build can differ by some ten percent.
+* Every column is a single run. The peers differ from run to run, and so does their speed over the day. From block 1,000,000 to 2,000,000 the network is the limit. In this part 88 MB per second arrived in the run of `35e6975` at night, and 65 in the one of `49a8016` at midday. A run of its parent `de18a2c` about an hour earlier got 58 and took 12m 58s.
+* `49a8016` keeps at most 256 MB of blocks in flight, where `35e6975` kept up to 1 GB. That costs no speed: six syncs of 40 seconds each from block 1,200,000, by turns over public peers, gave 2,606, 1,755 and 2,045 blocks per second with 256 MB and 2,056, 1,854 and 1,965 with 1 GB.
+* With only 2 processors a sync needs about 400 MB, and works under a hard limit of 512 MB. Parts of the chain from a local peer went at 340 blocks per second from block 1,200,000 on, and at 900 from block 3,000,000 on.
 * The Rust run is no matched test. It skipped eligible historical scripts, Sprout PHGR proofs and older undo writes, and it is older than version 0.5.0.
-* The faster builds keep more blocks in flight and use more memory for it.
 
-The archives of the three newer fluxd-rattle runs are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+The archives of the fluxd-rattle runs to height 3,232,789 are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
 
 ## Controls
 
