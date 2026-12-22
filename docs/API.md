@@ -23,7 +23,7 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxsrewardsonlynonecursorlimit1100) | Its transactions | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
 | [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiescursorlimit1100) | With whom it dealt, and how much | yes |
-| [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout150directioninoutboth) | The addresses around it, up to 4 steps away | yes |
+| [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout1100directioninoutbothbusy) | The addresses around it, up to 4 steps away | yes |
 | [`GET /api/v1/address/{address}/balance`](#get-apiv1addressaddressbalancepoints1500) | What it had over time | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
 | [`GET /api/v1/distribution`](#get-apiv1distribution) | How the coins are spread | yes |
@@ -282,9 +282,9 @@ With whom the address dealt in its whole history, those with the largest sums fi
 
 No transaction says who pays whom, so the sums follow a rule. An address gives if a transaction takes more from it than it pays back to it, and gets if it is the other way round. If several give, each counts for its share of what all of them give. So change doesn't count, and fees are in no sum. Coins that go into a shielded pool or come out of one have no counterparty.
 
-## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..50}&direction={in|out|both}`
+## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..100}&direction={in|out|both}&busy=`
 
-The addresses around this one, step by step: with whom it dealt, with whom those dealt, and so on, for 2 `hops` if you name no number. Each address brings along its `fanout` counterparties with the largest sums, 10 if you name no number. With `direction=in` only the money that came in counts, so you get to those it came from. With `direction=out` you get to those it went to.
+The addresses around this one, step by step: with whom it dealt, with whom those dealt, and so on, for 2 `hops` if you name no number. Each address brings along its `fanout` counterparties with the largest sums, 10 if you name no number. The fanout can differ from step to step: with `fanout=36,8,4,3` the address itself brings 36, each of those brings 8, and so on. If there are more steps than numbers, the last number holds for the rest. With `direction=in` only the money that came in counts for this choice, so you get to those it came from. With `direction=out` you get to those it went to.
 
 ```ts
 {
@@ -297,14 +297,16 @@ The addresses around this one, step by step: with whom it dealt, with whom those
   }[];
   edges: {
     from: string; to: string;
-    value: Zat; txCount: number;   // everything that from ever gave to to
+    value: Zat; txCount: number;   // everything that from ever gave to to, in this direction
     firstSeen: { height: number; time: number }; lastSeen: { height: number; time: number };   // of the two, in either direction
   }[];
   complete: boolean;
 }
 ```
 
-An address with more than 200 counterparties, such as an exchange or a pool, brings nobody along and has `expanded: false`, or every graph would be full of strangers. This doesn't hold for the address that you ask about. Those at the last step bring nobody along either. A graph has at most 1,000 addresses. If there was no room for the counterparties of the next one, the search has ended there, and `complete` is `false`.
+The edges are all that ever went between any two of these addresses, in both directions, whatever the `direction` of the search. A large graph can have more than 10,000 of them.
+
+An address with more than 500 counterparties, such as an exchange or a pool, brings nobody along and has `expanded: false`, or every graph would be full of strangers. Set another limit with `busy`, which goes up to 1000000. The limit doesn't hold for the address that you ask about. Those at the last step bring nobody along either. A graph has at most 1,000 addresses. An address for whose counterparties there is no room brings none of them, the search goes on with the next one, and `complete` is `false`.
 
 ## `GET /api/v1/address/{address}/balance?points={1..500}`
 
