@@ -22,6 +22,7 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/address/{address}`](#get-apiv1addressaddress) | Balance and activity of an address | yes |
 | [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxscursorlimit1100) | Its transactions | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
+| [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiestxs11000limit1100) | With whom it dealt, and how much | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
 | [`GET /api/v1/distribution`](#get-apiv1distribution) | How the coins are spread | yes |
 | [`GET /api/v1/stats/daily`](#get-apiv1statsdailyfromto) | Figures for each day | yes |
@@ -256,6 +257,26 @@ What the address can spend, newest first. The pages work in the same way.
 ```ts
 { items: { txid: string; vout: number; value: Zat; height: number; coinbase: boolean }[]; next: string | null }
 ```
+
+## `GET /api/v1/address/{address}/counterparties?txs={1..1000}&limit={1..100}`
+
+With whom the address dealt in its newest transactions, those with the largest sums first. It looks at 200 transactions if you name no number, and never at rewards, which come from nobody.
+
+```ts
+{
+  txs: number;                     // how many transactions it looked at
+  complete: boolean;               // whether the address has no others
+  total: number;                   // how many counterparties they have. items has the first 25, or limit
+  items: {
+    address: string;
+    received: Zat; sent: Zat;      // what the address got from this one, and what it paid to it
+    txCount: number;               // the transactions with both of them
+    firstSeen: { height: number; time: number }; lastSeen: { height: number; time: number };
+  }[];
+}
+```
+
+If a transaction has several payers, each counts for the part of the payments that its share of the inputs is. So these sums are a good estimate, not a statement of account. For an address with thousands of rewards between its transactions, the answer may stop early, and `complete` is `false`.
 
 ## `GET /api/v1/richlist?cursor=&limit={1..100}`
 
