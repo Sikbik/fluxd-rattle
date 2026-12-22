@@ -35,11 +35,12 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 | Works | Missing | Not planned |
 | :--- | :--- | :--- |
-| Full sync from public peers, with resume | An optional index for transactions and addresses (in work) | Wallet and signing |
-| Staying with the network, block by block | Serving blocks to other peers | Mining and block production |
-| All mainnet rules, including Proof of Node | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
-| Reorganizations and crash recovery | An independent audit | |
-| [Web API](docs/API.md) for explorers: blocks, nodes, live events | | |
+| Full sync from public peers, with resume | Serving blocks to other peers | Wallet and signing |
+| Staying with the network, block by block | Systems other than x86-64 Linux with AVX2 | Mining and block production |
+| All mainnet rules, including Proof of Node | An independent audit | Mempool and transaction relay |
+| Reorganizations and crash recovery | | |
+| [Web API](docs/API.md) for explorers, with live events | | |
+| [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes in 650 MB | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
 | [Running in a container](docs/USAGE.md#run-it-in-a-container) of 7 MB | | |
 
@@ -62,6 +63,8 @@ curl -u explorer:choose-a-password -H 'Content-Type: application/json' \
   --data '{"id":1,"method":"getblockcount"}' http://127.0.0.1:16124/
 ```
 
+For an explorer, add `--api 127.0.0.1:8124 --index on`. The [web API](docs/API.md) then answers questions about every block, transaction, address and node.
+
 The [usage guide](docs/USAGE.md) covers the settings, the container and the other commands.
 
 ## Find your way around
@@ -74,6 +77,7 @@ crates/
   consensus/     blocks, transactions, scripts, difficulty, payouts
   shielded/      Sprout and Sapling: state, signatures, proofs
   fluxnode/      FluxNode registry and Proof of Node
+  index/         the optional explorer index
   storage/       archive, coins, undo data, checkpoints
   network/       peer protocol, discovery, download, sync
   rpc/           HTTP, JSON-RPC, explorer answers

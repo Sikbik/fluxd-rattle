@@ -55,6 +55,21 @@ The writer never waits for a question. After each publication it leaves a copy o
 
 The [web API](API.md) and the [JSON-RPC interface](EXPLORER.md) have separate listeners. Near the tip, the writer also describes each new block for the web API and sends it to everyone who follows the events. This costs a few milliseconds per block. An older block is described when somebody asks, which takes a fraction of a millisecond. At most half of the processors work on such answers at once, so visitors cannot slow a sync down much.
 
+## Keep the explorer index
+
+With `--index on` another thread follows the published blocks and keeps an index of them. The node does not need it: the writer only tells it that there is news, and an error in the index is written to the log and tried again.
+
+The index has two parts. The **base** is a folder of files that are written once and never changed. It ends at a midnight in UTC that is at least 128 blocks deep. The **tail** is everything after that, as plain lists in memory in the order of the chain. A new block is added at the end of the lists. A block that leaves the chain is cut off there, so a reorganization costs nothing on the disk. When the tail has more than eight days, the days that are settled are merged with the base into a new one, which takes the place of the old one once it is safely on the disk.
+
+What makes it small is that nothing is stored that a block can tell:
+
+* Every coin transaction and every output has a number, in the order of the chain. The list of an address has only these numbers, as the distances between them, and the values that it spent. Everything else is read from the block, which takes about 50 microseconds.
+* A transaction is found by 28 bits of its ID. The table stores the distances between the sorted keys and the height of the block, about 30 bits for each. If two transactions have the same bits, both blocks are looked at.
+* A confirmation of a node is found by the group of 64 blocks that it is in. There are 130 million of them, twenty times as many as all others together, and they make up half of the index.
+* The blocks do not say which node a payment is for. That follows from the queue of the nodes, so the index goes through the whole history of the queue once, with the same code as the node itself.
+
+A new index is made in one pass over the chain, with the unspent outputs and the addresses in memory. Up to six threads read ahead, and one puts everything in its order. Every page of the files has a checksum. If one is wrong, the index is made again.
+
 ## Verify shielded transactions
 
 `shieldedverify::Verifier` checks JoinSplit Ed25519 signatures, Sapling spend and binding signatures, and the proof format for the block height. It prepares the three Groth16 keys and the fixed Sprout pairing inputs once. Each Sprout PHGR proof still has five independent pairing checks. Historical Flux transactions require a separate Sprout PHGR verifier. The public key is 1,449 bytes with SHA-256 `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`, pinned by the [historical Flux parameter manifest](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/zcutil/fetch-params.sh#L215).
