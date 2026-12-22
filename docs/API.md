@@ -95,9 +95,9 @@ Each transaction counts as one kind:
 | `shielded` | It has a shielded part |
 | `transfer` | Everything else |
 
-The role of a payout is `fund` for the single payments that the rules name: the exchange and foundation funds and the ten swap pools of 2021 and 2022.
+The role of a payout follows from its amount, because the rules fix the share of each tier. What is left over in a mined block belongs to the miner, usually the first output, for some pools the last one. `fund` stands for the single payments that the rules name: the exchange and foundation funds and the ten swap pools of 2021 and 2022.
 
-A `NodeRef` is filled from what the transaction says and from the list of nodes as it is now. The index remembers what was known of a node when it left the list. Without the index such a node has `null` for what is not known.
+A `NodeRef` is filled from what the transaction says and from the list of nodes as it is now. A start tells the address, but neither the tier nor the IP address, so those are `null` until the node has confirmed. The index remembers what was known of a node when it left the list. Without the index such a node has `null` for what is not known.
 
 ## `GET /api/v1/status`
 
@@ -315,7 +315,9 @@ One row for each day in UTC, as a plain list. `from` and `to` are dates such as 
 }[]
 ```
 
-A missed slot is a time of 30 seconds in which no node made a block. Some slots have two blocks, so a day can have 2,880 blocks and missed slots all the same.
+The days follow the chain. A day begins with the first block whose time lies in it. The blocks after that one belong to it, even if the clock of a miner was a little behind.
+
+A missed slot is a time of 30 seconds in which no node made a block. It counts for the day of the next block. Some slots have two blocks, so a day can have 2,880 blocks and missed slots all the same.
 
 ## `GET /api/v1/stats/producers?blocks={1..100000}`
 
