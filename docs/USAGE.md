@@ -17,12 +17,12 @@ $fluxd run --data "$HOME/flux"
 ```
 
 ```text
-2026-12-22 06:01:31 fluxd-rattle with 24 processors.
-2026-12-22 06:01:31 Opening. Blocks that came after the last save are checked again, which takes as long as it did the first time.
-2026-12-22 06:01:36 Open at block 3,232,789 after 5 s.
-2026-12-22 06:01:36 Answering queries on 127.0.0.1:16124.
-2026-12-22 06:01:39 Up to date at block 3,234,018, 16 peers.
-2026-12-22 06:02:04 Block 3,234,019 34581d3ba0b179a692171bbfb88db376732af25cd62f5565e95822d5a46e571b, 0 s old, 16 peers.
+2026-12-22 17:29:11 fluxd-rattle with 24 processors.
+2026-12-22 17:29:11 Opening. Blocks that came after the last save are checked again.
+2026-12-22 17:29:12 Open at block 3,235,393 after 0 s.
+2026-12-22 17:29:12 Answering queries on 127.0.0.1:16124.
+2026-12-22 17:29:13 Up to date at block 3,235,393, 4 peers.
+2026-12-22 17:29:35 Block 3,235,394 6a742de97a0b91e89e7bd5265583d87eeea633d52f28f3fe16f35b89e356a958, 1 s old, 8 peers.
 ```
 
 Ask it something from another terminal:
@@ -46,7 +46,7 @@ Every setting is a flag or a variable of the environment. The flag wins.
 | `--rpc-login-file FILE` | `FLUXD_RPC_LOGIN_FILE` | A file with one line of the form `user:password`, instead of the two variables below. |
 | | `FLUXD_RPC_USER`, `FLUXD_RPC_PASSWORD` | The login for queries. They have no flags, because other users of a computer can read those. Without a login no query is answered. |
 | `--api 127.0.0.1:8124` | `FLUXD_API` | The address and port of the public [web API](API.md), or `off`, which is the default. It has no login. |
-| `--index on` | `FLUXD_INDEX` | Keep the [explorer index](API.md#the-index) for the web API: transactions, addresses, statistics and the history of the nodes. The default is `off`. It takes about 650 MB on the disk. |
+| `--index on` | `FLUXD_INDEX` | Keep the [explorer index](API.md#the-index) for the web API: transactions, addresses, statistics and the history of the nodes. The default is `off`. It takes about 1.2 GB on the disk. |
 | `--dns 1.1.1.1:53` | `FLUXD_DNS` | The resolver that is asked for the seed names of the network. The default is the one of the computer or the container. `off` starts from a pinned list of addresses. |
 | `--peers IP[:PORT],...` | `FLUXD_PEERS` | Use only these 1 to 16 public peers. |
 | `--stop-at HEIGHT` | `FLUXD_STOP_AT` | End once this block is there. |
@@ -69,8 +69,8 @@ In the image the data folder is `/data`. Other containers of the same private ne
 For a Flux app next to an explorer, give the daemon its own component:
 
 * `containerData` is `/data`, without a prefix. Every instance syncs its own copy, which is quicker and safer than to copy a database that is in use.
-* Plan 45 GB of disk with room to grow. The chain takes about 35 GB and grows by some 15 MB per day. The explorer index takes less than 1 GB of that.
-* Give it 4 GB of memory and 2 processors or more. Each processor makes the first sync faster. After that the node needs little of either.
+* Plan 45 GB of disk with room to grow. The chain takes about 35 GB and grows by some 15 MB per day. The explorer index takes 1.2 GB of that.
+* Give it 2 processors or more and 2 GB of memory. Each processor makes the first sync faster and needs some memory of its own: with 2 of them the daemon stayed below 800 MB in tests, with 24 it took 1.2 GB. After that the node needs little of either, about 130 MB with the index.
 * For an explorer set `FLUXD_INDEX` to `on`. The daemon makes the index by itself once the chain is complete, and tells in its log when it is ready.
 * The explorer reaches the web API at port 8124 on the network that the components of an app share. Neither port has to be published. Set a login in `environmentParameters` only if something needs the JSON-RPC interface.
 
@@ -107,7 +107,7 @@ Without a workspace every command replays the whole archive from genesis. That i
 | `--workspace DIR` | Keeps the state in this directory and starts from it the next time. |
 | `--rebuild` | Added to a writing command, throws the workspace away and derives it again from genesis. It refuses to delete files that it doesn't know. |
 
-Opening the full chain at height 3,232,789 takes about five seconds.
+Opening the full chain at height 3,232,789 takes 0.3 seconds.
 
 A reopened workspace is checked against the archive by checksums, height and block hash. Blocks that it lacks are verified again from the archive. Damage stops the daemon with an error. It is never repaired silently or skipped.
 

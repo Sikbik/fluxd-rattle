@@ -14,7 +14,7 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 * **It checks everything.** Every script, signature, shielded proof, Equihash solution and FluxNode rule, from the first block to the last. No checkpoint, snapshot or remote node replaces a check.
 * **It borrows nothing.** No libraries beyond Rattle's own, no database, no C or C++. Hashing, elliptic curves, zero-knowledge proofs, networking and storage are all in this repository.
 * **It is proved where it can be.** The compiler proves that arithmetic doesn't overflow and that every index is in range, and the crates prove further promises of their own. This rules out whole classes of bugs. It doesn't prove that the consensus rules are the right ones. Tests and comparisons with C++ `fluxd` cover that.
-* **It survives a crash.** Blocks go to append-only files and become visible once they are verified and safely on disk. Reopening the full chain takes about five seconds.
+* **It survives a crash.** Blocks go to append-only files and become visible once they are verified and safely on disk. Reopening the full chain takes less than a second.
 
 ## Speed
 
@@ -40,7 +40,7 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 | All mainnet rules, including Proof of Node | An independent audit | Mempool and transaction relay |
 | Reorganizations and crash recovery | | |
 | [Web API](docs/API.md) for explorers, with live events | | |
-| [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes in 650 MB | | |
+| [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes, and of who pays whom, in 1.2 GB | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
 | [Running in a container](docs/USAGE.md#run-it-in-a-container) of 8 MB | | |
 

@@ -22,7 +22,9 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/address/{address}`](#get-apiv1addressaddress) | Balance and activity of an address | yes |
 | [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxsrewardsonlynonecursorlimit1100) | Its transactions | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
-| [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiestxs11000limit1100) | With whom it dealt, and how much | yes |
+| [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiescursorlimit1100) | With whom it dealt, and how much | yes |
+| [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout150directioninoutboth) | The addresses around it, up to 4 steps away | yes |
+| [`GET /api/v1/address/{address}/balance`](#get-apiv1addressaddressbalancepoints1500) | What it had over time | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
 | [`GET /api/v1/distribution`](#get-apiv1distribution) | How the coins are spread | yes |
 | [`GET /api/v1/stats/daily`](#get-apiv1statsdailyfromto) | Figures for each day | yes |
@@ -34,8 +36,8 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 
 `--index on` makes the daemon keep an index of all addresses, transactions and nodes. It is made from the blocks alone, in the folder `index` beside them, and can be deleted at any time.
 
-* It takes about 650 MB on the disk.
-* The daemon makes it once the chain is complete. On a desktop computer with 24 threads that takes a minute and up to 700 MB of memory. After that it needs about 50 MB, and a few milliseconds for each new block.
+* It takes about 1.2 GB on the disk.
+* The daemon makes it once the chain is complete. On a desktop computer that takes 65 seconds with 24 threads and two and a half minutes with 2, and up to 850 MB of memory. After that it needs about 50 MB, and a few milliseconds for each new block.
 * A restart goes on where it was. When blocks are replaced, the index goes back with the chain.
 
 Until it is ready, the endpoints that need it answer with status 503, and the [status](#get-apiv1status) tells how far it is. Without `--index on` they answer with status 501.
@@ -260,25 +262,62 @@ What the address can spend, newest first. The pages work in the same way.
 { items: { txid: string; vout: number; value: Zat; height: number; coinbase: boolean }[]; next: string | null }
 ```
 
-## `GET /api/v1/address/{address}/counterparties?txs={1..1000}&limit={1..100}`
+## `GET /api/v1/address/{address}/counterparties?cursor=&limit={1..100}`
 
-With whom the address dealt in its newest transactions, those with the largest sums first. It looks at 200 transactions if you name no number, and never at rewards, which come from nobody.
+With whom the address dealt in its whole history, those with the largest sums first. There are 25 on a page if you name no limit. Block rewards come from nobody and don't count.
 
 ```ts
 {
-  txs: number;                     // how many transactions it looked at
-  complete: boolean;               // whether the address has no others
-  total: number;                   // how many counterparties they have. items has the first 25, or limit
+  total: number;                   // how many counterparties it has
   items: {
     address: string;
-    received: Zat; sent: Zat;      // what the address got from this one, and what it paid to it
-    txCount: number;               // the transactions with both of them
+    received: Zat; sent: Zat;      // what the address got from this one, and what it gave to it
+    txCount: number;               // the transactions in which one gave to the other
     firstSeen: { height: number; time: number }; lastSeen: { height: number; time: number };
   }[];
+  next: string | null;
+  txs: number; complete: boolean;  // for older clients: all transactions of the address, and true
 }
 ```
 
-If a transaction has several payers, each counts for the part of the payments that its share of the inputs is. So these sums are a good estimate, not a statement of account. A search ends after 4,000 inputs of others, even if you asked for more transactions.
+No transaction says who pays whom, so the sums follow a rule. An address gives if a transaction takes more from it than it pays back to it, and gets if it is the other way round. If several give, each counts for its share of what all of them give. So change doesn't count, and fees are in no sum. Coins that go into a shielded pool or come out of one have no counterparty.
+
+## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..50}&direction={in|out|both}`
+
+The addresses around this one, step by step: with whom it dealt, with whom those dealt, and so on, for 2 `hops` if you name no number. Each address brings along its `fanout` counterparties with the largest sums, 10 if you name no number. With `direction=in` only the money that came in counts, so you get to those it came from. With `direction=out` you get to those it went to.
+
+```ts
+{
+  nodes: {                         // the nearest first
+    address: string;
+    hop: number;                   // how many steps it is away. The address itself has 0
+    balance: Zat; txCount: number;
+    counterparties: number;        // all that it has, not only those in the graph
+    expanded: boolean;             // whether it has brought its counterparties along
+  }[];
+  edges: {
+    from: string; to: string;
+    value: Zat; txCount: number;   // everything that from ever gave to to
+    firstSeen: { height: number; time: number }; lastSeen: { height: number; time: number };   // of the two, in either direction
+  }[];
+  complete: boolean;
+}
+```
+
+An address with more than 200 counterparties, such as an exchange or a pool, brings nobody along and has `expanded: false`, or every graph would be full of strangers. This doesn't hold for the address that you ask about. Those at the last step bring nobody along either. A graph has at most 1,000 addresses. If there was no room for the counterparties of the next one, the search has ended there, and `complete` is `false`.
+
+## `GET /api/v1/address/{address}/balance?points={1..500}`
+
+What the address had over time, the oldest first, at up to 100 points if you name no number.
+
+```ts
+{
+  complete: boolean;               // whether no change is left out
+  items: { height: number; time: number; balance: Zat }[];
+}
+```
+
+Each item is the balance after this block, and it lasted until the next item. If the address has more transactions than `points`, the time from the first to the last one is cut into so many equal parts, and the last block of each part counts. There is no item for a part in which nothing happened. The last item is always the balance that the address has now.
 
 ## `GET /api/v1/richlist?cursor=&limit={1..100}`
 

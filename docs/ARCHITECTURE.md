@@ -69,9 +69,10 @@ The index has two parts. The **base** is a folder of files that are written once
 
 What makes it small is that nothing is stored that a block can tell:
 
-* Every coin transaction and every output has a number, in the order of the chain. The list of an address has only these numbers, as the distances between them, and the values that it spent. Everything else is read from the block, which takes about 50 microseconds.
+* Every coin transaction and every output has a number, in the order of the chain. The list of an address has only these numbers, as the distances between them, and their values, unless one is the same as the one before. Everything else is read from the block, which takes about 50 microseconds.
+* For every two addresses that ever dealt with each other, the index has what went each way, in how many transactions, and from when to when. There are 21 million such pairs. Each of them takes 9 bytes in the list of either of the two. Most begin when an older address pays a new one for the first time, and then the height is not stored again.
 * A transaction is found by 28 bits of its ID. The table stores the distances between the sorted keys and the height of the block, about 30 bits for each. If two transactions have the same bits, both blocks are looked at.
-* A confirmation of a node is found by the group of 64 blocks that it is in. There are 130 million of them, twenty times as many as all others together, and they make up half of the index.
+* A confirmation of a node is found by the group of 64 blocks that it is in. There are 130 million of them, twenty times as many as all others together, and they make up a quarter of the index.
 * The blocks do not say which node a payment is for. That follows from the queue of the nodes, so the index goes through the whole history of the queue once, with the same code as the node itself.
 
 A new index is made in one pass over the chain, with the unspent outputs and the addresses in memory. Up to six threads read ahead, and one puts everything in its order. Every page of the files has a checksum. If one is wrong, the index is made again.
