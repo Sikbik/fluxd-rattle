@@ -52,6 +52,26 @@ What each node holds while it follows the network, with the parts that the syste
 
 A second fluxd-rattle node, which answered some 90 requests of the web API every minute, had 101 MiB at the same time. On two processors, 16 clients that asked for the largest pages without a pause took the later build `d12f0bf` to between 290 and 390 MiB. Five seconds after they stopped it was back at 100.
 
+### On a small machine
+
+A container with `--cpus 2 --memory 2g` on the same computer did the whole first sync over public peers, with the explorer index, on December 22, 2026 (`d12f0bf`):
+
+| | |
+| :--- | ---: |
+| Chain complete, at height 3,235,811 | 57m 03s |
+| Explorer index ready | 59m 03s |
+| Compute (core-hours) | 1.93 |
+| Private memory during the sync (MiB) | 400 to 690 |
+| Private memory while the index is made (MiB) | up to 1,071 |
+| Read from the disk (GB) | 168 |
+| Written to the disk (GB) | 103 |
+
+The two processors were busy all the time, so they set the pace, from 500 to 700 blocks per second for most of the chain to 4,000 at its end. They are two threads of a fast desktop processor. On a server with slower cores it takes longer.
+
+The disk works more than on a machine with much memory, since only about 1.4 GB are left to keep files in memory, and the coins that a block spends are read from the blocks that made them. More than half of what this version wrote were undo data. The next one keeps them in memory. From block 1,200,000 on it writes 30 KB for each block instead of 71, and on 8 cores it is 6 % faster there.
+
+Afterwards the same data folder went to a container of a newer version. The old one stopped in 0.8 seconds. The new one was up to date again after 4 seconds, and made its own index in 2m 23s.
+
 ## Controls
 
 1. Record source and compiler revisions, build options and proof results. Compare a proved optimized Rattle build to the [pinned Rust release source](https://github.com/Sikbik/fluxd-rust/tree/d8c2e40ca283ad463db83e248f93909326da63ba). Build Rust in release mode with its archive and RPC functionality, no optional explorer indexes, and use `--verify-all-scripts` **from genesis**. Verify effective flags and count executed checks in both builds. Use [C++ v9.1.0](https://github.com/RunOnFlux/fluxd/tree/19eba475e5ae9a28c24105d8d85054bf7da27600) for independent compatibility checks. Track differences in checkpoint, proof and undo behavior.

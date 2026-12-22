@@ -5,6 +5,7 @@
 mod branch;
 mod catalog;
 mod facts;
+mod oldundo;
 mod replay;
 mod saving;
 mod paths;
@@ -13,11 +14,11 @@ mod scribe;
 mod settled;
 mod stretch;
 mod table;
-mod undostore;
+mod wayback;
 mod workspace;
 pub use connect::ActiveChain;
 pub use branch::{
-    AHEAD_BLOCKS, AHEAD_BYTES, BlockSource, DOWNLOAD_BLOCKS, DOWNLOAD_BYTES, MAX_BATCH_BLOCKS,
+    AHEAD_BLOCKS, BlockSource, DOWNLOAD_BLOCKS, DOWNLOAD_BYTES, MAX_BATCH_BLOCKS,
 };
 
 use catalog::Catalog;
@@ -32,6 +33,7 @@ use connect::Transition;
 use manifest::Receipt;
 use outcome::Error;
 use paths::without_slash;
+use wayback::WayBack;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
@@ -64,7 +66,8 @@ pub struct Archive {
     chain: ActiveChain,
     catalog: Catalog,
     workspace: Option<workspace::Workspace>,
-    undo: undostore::UndoWriter,
+    /// How to undo the last blocks.
+    back: WayBack,
     failed: bool,
     // A confirmed failure of the committed data also invalidates readers
     // without a shared catalog, even if the file is later restored in place.
@@ -371,17 +374,15 @@ impl Archive {
         let mut catalog = Catalog::new()?;
         catalog.add(&head, &chain)?;
         catalog.keep()?;
-        let mut undo = undostore::UndoWriter::new();
-        undo.append_record(path, &head, ready.undo())?;
-        undo.sync_active()?;
         install(path, &dir, &records, &index, &head, &record)?;
         chain.tape().written(head.end);
         chain.tape().release();
         sync(&parent)?;
-        if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog)?; }
+        let back = WayBack::new(Some(path.to_path_buf()));
+        if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog, &back)?; }
         Ok(Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, undo, failed: false, corrupt: AtomicBool::new(false), writable: true,
+            chain, catalog, workspace, back, failed: false, corrupt: AtomicBool::new(false), writable: true,
         })
     }
 
@@ -470,7 +471,7 @@ impl Archive {
         self.writer()?;
         self.check_snapshot()?;
         if let Some(ws) = self.workspace.as_mut() {
-            ws.save_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog)?;
+            ws.save_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog, &self.back)?;
         }
         Ok(())
     }
@@ -484,7 +485,7 @@ impl Archive {
         self.writer()?;
         self.check_snapshot()?;
         match self.workspace.as_mut() {
-            Some(ws) => ws.begin_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog),
+            Some(ws) => ws.begin_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog, &self.back),
             None => Ok(true),
         }
     }
@@ -522,33 +523,41 @@ impl Archive {
                 path, ws, writable, rebuild, &index, &head, &tape,
             )?),
         };
-        let files = replay::Files { dir: path, index: &index, records: &records, head: &head };
+        let files = replay::Files { index: &index, records: &records, head: &head };
         let now = now_secs()?;
-        let (mut chain, mut catalog, mut workspace, needs_save, undo_ring) = match prepared {
-            Some(workspace::PreparedOpen::Reopened { mut workspace, mut chain, mut catalog, cp_receipt }) => {
+        // Only somebody who may write here can leave something in a file.
+        let empty = || WayBack::new(if writable { Some(path.to_path_buf()) } else { None });
+        let (mut chain, mut catalog, mut workspace, needs_save, back) = match prepared {
+            Some(workspace::PreparedOpen::Reopened { mut workspace, mut chain, mut catalog, cp_receipt, undo_bytes }) => {
+                let mut back = match &undo_bytes {
+                    Some(bytes) => empty().with(bytes)?,
+                    None => oldundo::way_back(path, &index, &catalog, empty())?,
+                };
+                back.check(&catalog)?;
                 let mut plan = replay::Plan::new(now, if writable { Some(&mut workspace) } else { None }, progress)?;
-                let ring = replay::replay_tail(files, cp_receipt, &mut chain, &mut catalog, true, &mut plan)
+                replay::replay_tail(files, cp_receipt, &mut chain, &mut catalog, &mut back, &mut plan)
                     .map_err(replay::replay_error)?;
-                (chain, catalog, Some(workspace), writable && cp_receipt != head, ring)
+                let is_new = cp_receipt == head && undo_bytes.is_some();
+                (chain, catalog, Some(workspace), writable && !is_new, back)
             }
             other => {
                 let mut workspace = match other {
                     Some(workspace::PreparedOpen::Rebuild(ws)) => Some(ws),
                     _ => None,
                 };
+                let mut back = empty();
                 let mut plan = replay::Plan::new(now, workspace.as_mut(), progress)?;
-                let (chain, catalog, ring) = replay::rebuild(files, tape, &mut plan).map_err(replay::replay_error)?;
-                (chain, catalog, workspace, true, ring)
+                let (chain, catalog) = replay::rebuild(files, tape, &mut back, &mut plan).map_err(replay::replay_error)?;
+                (chain, catalog, workspace, true, back)
             }
         };
 
-        undostore::verify_retained_window(path, &index, &head, &catalog, &undo_ring)?;
         if needs_save {
-            if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog)?; }
+            if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog, &back)?; }
         }
         let mut opened = Archive {
             directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, undo: undostore::UndoWriter::new(),
+            chain, catalog, workspace, back,
             failed: false, corrupt: AtomicBool::new(false), writable,
         };
         opened.check_snapshot()?;
@@ -564,9 +573,8 @@ impl Archive {
                 opened.records.set_len(head.end).map_err(write_error)?;
                 sync(&opened.records)?;
             }
-            undostore::cleanup_uncommitted(path, &opened.directory, &head)?;
-            let keep_epoch = undostore::retention_keep_epoch(&head, &opened.catalog)?;
-            opened.undo.prune_before(path, keep_epoch)?;
+            // The state has the way back by now, or the replay has just made it.
+            oldundo::remove(path)?;
             sync(&opened.directory)?;
         }
         Ok(opened)
@@ -724,8 +732,7 @@ impl Archive {
         self.check_snapshot()?;
         self.require_end(&self.head)?;
         self.failed = true;
-        self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
-        self.undo.sync_active()?;
+        self.back.push_copy(row.sequence, ready.undo())?;
         let start = row.payload_start(ready.raw().len())?;
         self.chain.apply(ready, start)?;
         self.catalog.add(&row, &self.chain)?;
@@ -736,8 +743,7 @@ impl Archive {
         publish(self.path.as_path(), &self.directory, &self.records, &self.index, &row,
                 self.catalog.reader.as_ref())?;
         let published = self.finish_publication(row)?;
-        let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
-        self.undo.prune_before(self.path.as_path(), keep_epoch)?;
+        self.back.shorten(published.height);
         self.checkpoint()?;
         Ok(published)
     }

@@ -78,7 +78,7 @@ For a Flux app next to an explorer, give the daemon its own component:
 
 The other commands work on one part at a time. They serve tests, measurements and repairs, and none of them stays with the network. Stop the node before you use them on its folder.
 
-They take two directories. The **archive** holds the blocks, their receipts and the undo data. It is the source of truth. The **workspace** holds the state derived from the archive, such as the table of the unspent coins and the FluxNodes, and can be rebuilt from it at any time. `run` keeps them in `archive` and `state` inside the data folder. Give absolute paths, and keep the two apart from each other.
+They take two directories. The **archive** holds the blocks and their receipts. It is the source of truth. The **workspace** holds the state derived from the archive, such as the table of the unspent coins and the FluxNodes, and can be rebuilt from it at any time. `run` keeps them in `archive` and `state` inside the data folder. Give absolute paths, and keep the two apart from each other.
 
 ### Sync to a height
 
