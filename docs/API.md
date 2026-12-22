@@ -21,9 +21,10 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/tx/{txid}`](#get-apiv1txtxid) | One transaction, and who spent its outputs | yes |
 | [`GET /api/v1/address/{address}`](#get-apiv1addressaddress) | Balance and activity of an address | yes |
 | [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxsrewardsonlynonecursorlimit1100) | Its transactions | yes |
+| [`GET /api/v1/address/{address}/txs?with={address}`](#get-apiv1addressaddresstxswithaddresscursorlimit1100) | What went between two addresses | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
 | [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiescursorlimit1100) | With whom it dealt, and how much | yes |
-| [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout1100directioninoutbothbusy) | The addresses around it, up to 4 steps away | yes |
+| [`GET /api/v1/address/{address}/graph`](#get-apiv1addressaddressgraphhops14fanout1100directioninoutbothbusymonthson) | The addresses around it, up to 4 steps away | yes |
 | [`GET /api/v1/address/{address}/balance`](#get-apiv1addressaddressbalancepoints1500) | What it had over time | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
 | [`GET /api/v1/distribution`](#get-apiv1distribution) | How the coins are spread | yes |
@@ -254,6 +255,24 @@ interface AddressTx {
 }
 ```
 
+## `GET /api/v1/address/{address}/txs?with={address}&cursor=&limit={1..100}`
+
+What went between two addresses: the transactions in which one of them gave something to the other one, newest first. Who gives and who gets follows the rule that is described [below](#get-apiv1addressaddresscounterpartiescursorlimit1100).
+
+```ts
+{
+  received: Zat; sent: Zat;        // everything the first address ever got from the second one, and gave to it
+  txCount: number;                 // in how many transactions, which is also how many items all pages have
+  firstSeen: { height: number; time: number } | null; lastSeen: { height: number; time: number } | null;
+  items: (AddressTx & {
+    received: Zat; sent: Zat;      // the same for this transaction. One of the two is 0
+  })[];
+  next: string | null;
+}
+```
+
+If they never had to do with each other, the sums are 0 and there are no items. Rewards come from nobody, so `rewards` doesn't go together with `with`.
+
 ## `GET /api/v1/address/{address}/utxos?cursor=&limit={1..100}`
 
 What the address can spend, newest first. The pages work in the same way.
@@ -282,7 +301,7 @@ With whom the address dealt in its whole history, those with the largest sums fi
 
 No transaction says who pays whom, so the sums follow a rule. An address gives if a transaction takes more from it than it pays back to it, and gets if it is the other way round. If several give, each counts for its share of what all of them give. So change doesn't count, and fees are in no sum. Coins that go into a shielded pool or come out of one have no counterparty.
 
-## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..100}&direction={in|out|both}&busy=`
+## `GET /api/v1/address/{address}/graph?hops={1..4}&fanout={1..100}&direction={in|out|both}&busy=&months=on`
 
 The addresses around this one, step by step: with whom it dealt, with whom those dealt, and so on, for 2 `hops` if you name no number. Each address brings along its `fanout` counterparties with the largest sums, 10 if you name no number. The fanout can differ from step to step: with `fanout=36,8,4,3` the address itself brings 36, each of those brings 8, and so on. If there are more steps than numbers, the last number holds for the rest. With `direction=in` only the money that came in counts for this choice, so you get to those it came from. With `direction=out` you get to those it went to.
 
@@ -299,12 +318,15 @@ The addresses around this one, step by step: with whom it dealt, with whom those
     from: string; to: string;
     value: Zat; txCount: number;   // everything that from ever gave to to, in this direction
     firstSeen: { height: number; time: number }; lastSeen: { height: number; time: number };   // of the two, in either direction
+    months?: { month: string; value: Zat; txCount: number }[];   // with months=on
   }[];
   complete: boolean;
 }
 ```
 
 The edges are all that ever went between any two of these addresses, in both directions, whatever the `direction` of the search. A large graph can have more than 10,000 of them.
+
+With `months=on` each edge also tells how much that was in each month, the oldest first, such as `{"month":"2026-12","value":"810000000","txCount":2}`. Months in which nothing went along the edge are left out, and the others add up to exactly the `value` and the `txCount` of the edge. They are months in UTC and change with the first block of a new one. This takes a few times as long, since the daemon reads the whole history of these addresses.
 
 An address with more than 500 counterparties, such as an exchange or a pool, brings nobody along and has `expanded: false`, or every graph would be full of strangers. Set another limit with `busy`, which goes up to 1000000. The limit doesn't hold for the address that you ask about. Those at the last step bring nobody along either. A graph has at most 1,000 addresses. An address for whose counterparties there is no room brings none of them, the search goes on with the next one, and `complete` is `false`.
 
