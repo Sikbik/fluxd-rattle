@@ -1,0 +1,195 @@
+//! Makes an index from nothing, in one pass over all blocks. What the pass has to look
+//! up again and again is in memory: the outputs that are not spent yet and the numbers
+//! of all addresses and nodes. That takes about 250 MB, only while it runs.
+use crate::base::Base;
+use crate::feed::{Feed, Source};
+use crate::known::Known;
+use crate::list::push;
+use crate::merge::Input;
+use crate::nodes::Nodes;
+use crate::resolve::{Coin, Memory, Resolved, Step, name_nodes, resolve};
+use crate::tail::{Marks, NOTHING, Tail};
+use crate::unspent::Unspent;
+use blockfacts::{Facts, Owner};
+use outcome::Error;
+use std::fs;
+use std::path::{PathBuf, RefPath};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use transaction::OutPoint;
+
+/// While the tail is smaller than this, it is not merged.
+const TAIL_BYTES: usize = 128 * 1_048_576;
+/// A block this far below the last one stays where it is. The node itself goes back by
+/// fewer blocks at most.
+pub(crate) const SETTLED: u32 = 128;
+/// Days that begin in the last blocks are remembered. One of them is where the base ends.
+const LAST_BLOCKS: u32 = 10_000;
+
+#[derive(Drop)]
+struct Maps {
+    owners: Known<Owner>,
+    nodes: Known<OutPoint>,
+    unspent: Unspent,
+}
+
+impl Memory for Maps {
+    #[unconfined]
+    fn owner(&mut self, owner: &Owner) -> Result<Option<u32>, Error> { Ok(self.owners.find(owner)) }
+
+    #[unconfined]
+    fn owner_name(&mut self, number: u32) -> Result<Owner, Error> {
+        self.owners.list().get(number as usize).copied().ok_or(Error::Corrupt)
+    }
+
+    #[unconfined]
+    fn node(&mut self, node: &OutPoint) -> Result<Option<u32>, Error> { Ok(self.nodes.find(node)) }
+
+    #[unconfined]
+    fn spend(&mut self, output: &OutPoint) -> Result<Coin, Error> { self.unspent.take(output).ok_or(Error::Corrupt) }
+
+    #[unconfined]
+    fn look(&mut self, output: &OutPoint) -> Result<Coin, Error> { self.unspent.get(output).ok_or(Error::Corrupt) }
+}
+
+impl Maps {
+    fn new(seed: [u64; 2]) -> Maps {
+        Maps { owners: Known::new(seed), nodes: Known::new(seed), unspent: Unspent::new(seed) }
+    }
+
+    /// Remember what a block has made. `Stale` means that another seed is needed.
+    fn learn(&mut self, facts: &Facts, start: &Marks, found: &Resolved, step: &Step) -> Result<(), Error> {
+        for owner in found.fresh.iter() { let _ = self.owners.add(owner)?; }
+        for node in step.fresh.iter() { let _ = self.nodes.add(node)?; }
+        // Some outputs are spent in the block that made them.
+        let mut gone = Vec::new();
+        for coin in found.spent.iter() { if coin.slot >= start.slots { push(&mut gone, coin.slot)?; } }
+        gone.sort_unstable();
+        let (mut slot, mut outputs) = (start.slots, facts.outputs.iter().zip(found.owners.iter()));
+        for tx in facts.coins.iter() {
+            for vout in 0..tx.outputs {
+                let (output, owner) = outputs.next().ok_or(Error::Corrupt)?;
+                let at = slot.checked_add(vout).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+                if !output.is_spendable || gone.binary_search(&at).is_ok() { continue; }
+                let coin = Coin { slot: at, owner: *owner, value: output.value };
+                if !self.unspent.put(&OutPoint { hash: tx.id, index: vout }, coin)? { return Err(Error::Stale); }
+            }
+            slot = slot.checked_add(tx.outputs).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+        }
+        Ok(())
+    }
+}
+
+/// An index that is being made or that is complete.
+#[derive(Drop)]
+pub(crate) struct Made {
+    pub(crate) base: Option<Base>,
+    pub(crate) tail: Tail,
+    pub(crate) nodes: Nodes,
+}
+
+/// Where the base of a height is.
+pub(crate) fn base_name(height: u32) -> String { format!("base-{height}") }
+
+/// Write a new base and open it. The old one is not needed any more after that.
+#[unconfined]
+pub(crate) fn seal(dir: RefPath<'_>, input: &Input<'_>, threads: usize) -> Result<Base, Error> {
+    let next = dir.join("next");
+    if fs::exists(next.as_path()).map_err(|_| Error::Temporary)? {
+        fs::remove_dir_all(next.as_path()).map_err(|_| Error::Temporary)?;
+    }
+    fs::create_dir(next.as_path()).map_err(|_| Error::Temporary)?;
+    let _ = input.merge(next.as_path(), threads)?;
+    let path = dir.join(base_name(input.height));
+    fs::rename(next.as_path(), path.as_path()).map_err(|_| Error::Temporary)?;
+    fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(|_| Error::Temporary)?;
+    let base = Base::open(path.as_path())?;
+    if let Some(old) = input.old {
+        let _ = fs::remove_dir_all(dir.join(base_name(old.head.height)).as_path());
+    }
+    Ok(base)
+}
+
+/// How far the work is, for those who want to know, and whether it should end.
+#[derive(Clone, Copy)]
+pub(crate) struct Watch<'a> {
+    pub(crate) height: &'a AtomicU32,
+    pub(crate) stop: &'a AtomicBool,
+}
+
+#[derive(Drop)]
+struct Pass<'a> {
+    dir: PathBuf,
+    maps: Maps,
+    made: Made,
+    /// The last beginning of a day that is settled, and the registry at that height.
+    midnight: Option<(u32, Vec<u8>)>,
+    end: u32,
+    threads: usize,
+    watch: Watch<'a>,
+}
+
+impl<'a> Pass<'a> {
+    #[unconfined]
+    fn seal(&mut self, height: u32, registry: &[u8]) -> Result<(), Error> {
+        let input = Input { old: self.made.base.as_ref(), tail: &self.made.tail, height, registry };
+        let base = seal(self.dir.as_path(), &input, self.threads)?;
+        self.made.base = Some(base);
+        self.made.tail.drop_front(height);
+        Ok(())
+    }
+
+    #[unconfined]
+    fn add(&mut self, facts: &Facts) -> Result<(), Error> {
+        let height = facts.height;
+        if height > 0 && self.made.tail.begins_day(facts.time) {
+            if self.made.tail.bytes() >= TAIL_BYTES {
+                let registry = self.made.nodes.save()?;
+                self.seal(height, registry.as_slice())?;
+            } else if height.saturating_add(LAST_BLOCKS) > self.end && height.saturating_add(SETTLED) <= self.end {
+                self.midnight = Some((height, self.made.nodes.save()?));
+            }
+        }
+        let start = self.made.tail.end;
+        let found = resolve(facts, &start, &mut self.maps)?;
+        let moves = self.made.nodes.advance(facts, found.collaterals.as_slice(), false)?;
+        let step = name_nodes(facts.producer, &moves, &start, &mut self.maps)?;
+        self.made.tail.add(facts, &found, &step)?;
+        self.maps.learn(facts, &start, &found, &step)
+    }
+
+    #[unconfined]
+    fn run<S: Source + Drop>(&mut self, feed: &Feed<'_, S>) -> Result<(), Error> {
+        while let Some(batch) = feed.next() {
+            for facts in batch?.iter() { self.add(facts)?; }
+            self.watch.height.store(self.made.tail.height(), Ordering::Relaxed);
+            if self.watch.stop.load(Ordering::Relaxed) { return Err(Error::Stale); }
+        }
+        if self.made.tail.height() != self.end { return Err(Error::Incomplete); }
+        if let Some((height, registry)) = self.midnight.take() {
+            if height > self.made.tail.first { self.seal(height, registry.as_slice())?; }
+        }
+        Ok(())
+    }
+}
+
+/// Go through all blocks below `end`. `dir` has no base yet.
+#[unconfined]
+pub(crate) fn build<S: Source + Sync + Drop>(
+    source: &S, dir: RefPath<'_>, end: u32, threads: usize, seed: [u64; 2], watch: Watch<'_>,
+) -> Result<Made, Error> {
+    let made = Made { base: None, tail: Tail::new(0, NOTHING, [0; 3], 0, false), nodes: Nodes::new() };
+    let mut pass = Pass { dir: PathBuf::from(dir), maps: Maps::new(seed), made, midnight: None, end, threads, watch };
+    let helpers = threads.max(1);
+    let feed = Feed::new(source, 0, end, u32::try_from(helpers).unwrap_or(1).saturating_mul(4))?;
+    let result = std::thread::scope(|scope| {
+        let mut started = 0usize;
+        for _ in 0..helpers {
+            if std::thread::Builder::new().spawn_scoped(scope, || feed.work()).is_ok() { started = started.saturating_add(1); }
+        }
+        let result = if started == 0 { Err(Error::Temporary) } else { pass.run(&feed) };
+        feed.close();
+        result
+    });
+    result?;
+    Ok(pass.made)
+}

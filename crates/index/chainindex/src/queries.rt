@@ -1,0 +1,871 @@
+//! What can be asked. A question takes what it needs from the tail at once, so that it
+//! never sees half of a new block, and then reads the base and the blocks.
+use crate::base::{Account, Base, BlockRow, BlockVisitor, Entry, PostingList, richer};
+use crate::feed::Source;
+use crate::index::{Found, Index, slot_of};
+use crate::list::{push, small};
+use crate::nodes::Card;
+use crate::resolve::NOBODY;
+use crate::tail::{Day, Posting, Tail, within};
+use block::OwnedBlock;
+use blockfacts::Owner;
+use fluxnode::NodeKey;
+use outcome::Error;
+use std::sync::Arc;
+use transaction::{OutPoint, Transaction};
+
+/// How many postings one request looks at to find outputs that are not spent.
+const POSTINGS: usize = 20_000;
+/// How many of them are checked together.
+const TOGETHER: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub height: u32,
+    pub time: u32,
+}
+
+/// What an address has and had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub balance: i64,
+    pub received: i64,
+    pub txs: u32,
+    /// Outputs that are not spent.
+    pub unspent: u32,
+    pub first: Seen,
+    pub last: Seen,
+    /// The place in the rich list, 1 for the richest. There is none without a balance.
+    pub rank: Option<u32>,
+}
+
+/// Where a page of postings ends and the next one begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    slot: u32,
+    /// How many bytes of the list in the base are left. This says where to read on, and
+    /// stays right when new postings are put in front.
+    left: Option<u64>,
+}
+
+impl Cursor {
+    pub fn text(&self) -> String {
+        match self.left { Some(left) => format!("{}-{left}", self.slot), None => format!("{}", self.slot) }
+    }
+
+    pub fn parse(text: &str) -> Option<Cursor> {
+        match text.split_once('-') {
+            Some((slot, left)) => Some(Cursor { slot: slot.parse::<u32>().ok()?, left: Some(left.parse::<u64>().ok()?) }),
+            None => Some(Cursor { slot: text.parse::<u32>().ok()?, left: None }),
+        }
+    }
+}
+
+/// What a transaction did to an address.
+#[derive(Drop)]
+pub struct HistoryRow {
+    pub seen: Seen,
+    pub block: Arc<OwnedBlock>,
+    /// The position of the transaction in the block.
+    pub index: usize,
+    /// What the address got, less what it spent.
+    pub delta: i64,
+}
+
+#[derive(Drop)]
+pub struct HistoryPage {
+    pub rows: Vec<HistoryRow>,
+    pub next: Option<Cursor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnspentRow {
+    pub output: OutPoint,
+    pub value: i64,
+    pub height: u32,
+    pub is_coinbase: bool,
+}
+
+#[derive(Drop)]
+pub struct UnspentPage {
+    pub rows: Vec<UnspentRow>,
+    pub next: Option<Cursor>,
+}
+
+/// The postings of an address, the newest first.
+#[derive(Drop)]
+struct Walk<'a> {
+    fresh: Vec<Entry>,
+    at: usize,
+    list: Option<PostingList<'a>>,
+    /// Only postings below this slot count.
+    below: u32,
+    /// A posting that was read too early.
+    ahead: Option<(Entry, Cursor)>,
+    /// Where to go on after the last posting that was given out.
+    mark: Option<Cursor>,
+}
+
+impl<'a> Walk<'a> {
+    #[unconfined]
+    fn pull(&mut self) -> Result<Option<(Entry, Cursor)>, Error> {
+        if let Some(entry) = self.fresh.get(self.at) {
+            self.at = self.at.saturating_add(1);
+            return Ok(Some((*entry, Cursor { slot: entry.slot, left: None })));
+        }
+        let Some(list) = self.list.as_mut() else { return Ok(None); };
+        while let Some(entry) = list.next()? {
+            if entry.slot < self.below { return Ok(Some((entry, Cursor { slot: entry.slot, left: Some(list.left()) }))); }
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    fn peek(&mut self) -> Result<Option<Entry>, Error> {
+        if self.ahead.is_none() { self.ahead = self.pull()?; }
+        Ok(self.ahead.map(|(entry, _)| entry))
+    }
+
+    #[unconfined]
+    fn next(&mut self) -> Result<Option<Entry>, Error> {
+        let next = match self.ahead.take() { Some(next) => Some(next), None => self.pull()? };
+        if let Some((_, cursor)) = &next { self.mark = Some(*cursor); }
+        Ok(next.map(|(entry, _)| entry))
+    }
+
+    /// Where the next page begins, if there is more.
+    #[unconfined]
+    fn end(&mut self) -> Result<Option<Cursor>, Error> { if self.peek()?.is_some() { Ok(self.mark) } else { Ok(None) } }
+}
+
+/// What the tail and the base know of an address.
+#[derive(Drop)]
+struct Side {
+    number: u32,
+    base: Option<Arc<Base>>,
+    /// Its postings in the tail, the oldest first.
+    fresh: Vec<Posting>,
+    /// How many addresses the base has.
+    owners: u32,
+}
+
+impl Side {
+    #[unconfined]
+    fn account(&self) -> Result<Option<Account>, Error> {
+        let mut account = if self.number < self.owners {
+            self.base.as_ref().ok_or(Error::Corrupt)?.account(self.number)?.account
+        } else {
+            let Some(first) = self.fresh.first() else { return Ok(None); };
+            Account { balance: 0, received: 0, txs: 0, unspent: 0, first: first.slot, last: first.slot }
+        };
+        for posting in self.fresh.iter() {
+            account.count(posting)?;
+            account.last = posting.slot;
+        }
+        Ok(Some(account))
+    }
+
+    #[unconfined]
+    fn walk(&self, cursor: Option<Cursor>) -> Result<Walk<'_>, Error> {
+        let below = cursor.map_or(u32::MAX, |cursor| cursor.slot);
+        let mut fresh = Vec::new();
+        for posting in self.fresh.iter().rev() {
+            if posting.slot >= below { continue; }
+            let debit = if posting.is_debit() { Some(posting.value()) } else { None };
+            push(&mut fresh, Entry { slot: posting.slot, debit })?;
+        }
+        let list = match &self.base {
+            Some(base) if self.number < self.owners => {
+                let skip = cursor.and_then(|cursor| Some((cursor.slot, cursor.left?)));
+                Some(base.postings_of(&base.account(self.number)?, skip)?)
+            }
+            _ => None,
+        };
+        Ok(Walk { fresh, at: 0, list, below, ahead: None, mark: None })
+    }
+}
+
+/// The addresses that the tail has changed, for the order of all of them.
+#[derive(Drop)]
+pub(crate) struct Changed {
+    blocks: u32,
+    id: Option<[u8; 32]>,
+    base: Option<Arc<Base>>,
+    /// In the order of their numbers.
+    owners: Vec<u32>,
+    /// What they had, and what they have now, the richest first.
+    before: Vec<(i64, u32)>,
+    after: Vec<(i64, u32)>,
+}
+
+impl Changed {
+    #[unconfined]
+    fn of(tail: &Tail, base: Option<Arc<Base>>) -> Result<Changed, Error> {
+        let mut deltas: Vec<(u32, i64)> = Vec::new();
+        for posting in tail.postings.iter() {
+            push(&mut deltas, (posting.owner, if posting.is_debit() { posting.value().saturating_neg() } else { posting.value() }))?;
+        }
+        deltas.sort_unstable_by_key(|(owner, _)| *owner);
+        let mut out = Changed {
+            blocks: tail.height(), id: tail.rows.last().map(|row| row.id), base, owners: Vec::new(), before: Vec::new(),
+            after: Vec::new(),
+        };
+        let mut deltas = deltas.iter().peekable();
+        while let Some(&(owner, delta)) = deltas.next() {
+            let mut sum = delta;
+            while let Some((_, more)) = deltas.next_if(|(other, _)| *other == owner) { sum = sum.saturating_add(*more); }
+            let before = if owner < tail.start.owners {
+                out.base.as_ref().ok_or(Error::Corrupt)?.account(owner)?.account.balance
+            } else {
+                0
+            };
+            push(&mut out.owners, owner)?;
+            if before > 0 { push(&mut out.before, (before, owner))?; }
+            let after = before.saturating_add(sum);
+            if after > 0 { push(&mut out.after, (after, owner))?; }
+        }
+        out.before.sort_unstable_by(richer);
+        out.after.sort_unstable_by(richer);
+        Ok(out)
+    }
+
+    fn rich(&self) -> &[(i64, u32)] { self.base.as_ref().map_or(&[], |base| base.rich.as_slice()) }
+
+    /// How many addresses are richer than this one.
+    fn above(&self, place: &(i64, u32)) -> usize {
+        let count = |list: &[(i64, u32)]| list.partition_point(|other| richer(other, place).is_lt());
+        count(self.rich()).saturating_sub(count(self.before.as_slice())).saturating_add(count(self.after.as_slice()))
+    }
+
+    /// How many addresses have something.
+    fn len(&self) -> usize { self.rich().len().saturating_sub(self.before.len()).saturating_add(self.after.len()) }
+
+    /// All addresses behind this place, or all there are.
+    fn from(&self, place: Option<(i64, u32)>) -> Richest<'_> {
+        let start = |list: &[(i64, u32)]| match &place {
+            Some(place) => list.partition_point(|other| richer(other, place).is_le()),
+            None => 0,
+        };
+        Richest { all: self, old: start(self.rich()), new: start(self.after.as_slice()) }
+    }
+}
+
+/// Goes through the addresses, the richest first.
+#[derive(Clone, Copy)]
+struct Richest<'a> {
+    all: &'a Changed,
+    old: usize,
+    new: usize,
+}
+
+impl<'a> Richest<'a> {
+    fn next(&mut self) -> Option<(i64, u32)> {
+        let all = self.all;
+        while let Some((_, owner)) = all.rich().get(self.old) {
+            if all.owners.binary_search(owner).is_err() { break; }
+            self.old = self.old.saturating_add(1);
+        }
+        let (old, new) = (all.rich().get(self.old).copied(), all.after.get(self.new).copied());
+        let is_old = match (&old, &new) { (Some(old), Some(new)) => richer(old, new).is_lt(), (Some(_), None) => true, _ => false };
+        if is_old {
+            self.old = self.old.saturating_add(1);
+            return old;
+        }
+        if new.is_some() { self.new = self.new.saturating_add(1); }
+        new
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RichRow {
+    pub rank: u32,
+    pub owner: Owner,
+    pub balance: i64,
+    pub txs: u32,
+}
+
+#[derive(Drop)]
+pub struct RichPage {
+    pub rows: Vec<RichRow>,
+    /// The balance and the number of the last address, if there are more.
+    pub next: Option<(i64, u32)>,
+}
+
+/// How many addresses have at least `min` and less than the next limit, and how much
+/// that is together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    pub min: i64,
+    pub max: Option<i64>,
+    pub count: u32,
+    pub total: i64,
+}
+
+/// What the richest `count` addresses have together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Top {
+    pub count: u32,
+    pub total: i64,
+}
+
+#[derive(Drop)]
+pub struct Distribution {
+    pub addresses: u32,
+    pub buckets: Vec<Bucket>,
+    pub top: Vec<Top>,
+}
+
+const FLUX: i64 = 100_000_000;
+/// In FLUX. The first bucket is for everything below 1.
+const LIMITS: [i64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
+const TOPS: [u32; 4] = [10, 100, 1_000, 10_000];
+
+/// A node, and what was known of it when it last left the list, if it ever did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeName {
+    pub collateral: OutPoint,
+    pub card: Option<Card>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Producer {
+    pub node: NodeName,
+    pub blocks: u32,
+}
+
+#[derive(Drop)]
+pub struct NodeHistory {
+    pub node: NodeName,
+    /// The heights of the blocks that it made.
+    pub produced: Vec<u32>,
+    /// The blocks that paid it, and the number of its tier in them.
+    pub paid: Vec<(Seen, usize)>,
+}
+
+/// The nodes of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockNodes {
+    pub producer: Option<NodeName>,
+    pub payees: [Option<NodeName>; 3],
+}
+
+/// The transaction that spends an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spender {
+    pub id: [u8; 32],
+    pub height: u32,
+}
+
+/// What an input spends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub value: i64,
+    pub owner: Option<Owner>,
+}
+
+#[derive(Drop)]
+struct Tally {
+    counts: Vec<u32>,
+}
+
+impl BlockVisitor for Tally {
+    fn visit(&mut self, _height: u32, row: &BlockRow) -> Result<(), Error> {
+        if let Some(count) = self.counts.get_mut(row.producer as usize) { *count = count.saturating_add(1); }
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct Traces {
+    node: u32,
+    produced: Vec<u32>,
+    paid: Vec<(Seen, usize)>,
+}
+
+impl BlockVisitor for Traces {
+    fn visit(&mut self, height: u32, row: &BlockRow) -> Result<(), Error> {
+        if row.producer == self.node { push(&mut self.produced, height)?; }
+        for (tier, payee) in row.payees.iter().enumerate() {
+            if *payee == self.node { push(&mut self.paid, (Seen { height, time: row.time }, tier))?; }
+        }
+        Ok(())
+    }
+}
+
+fn owner_of(block: &OwnedBlock, index: usize, vout: usize) -> Result<Input, Error> {
+    let view = block.view()?;
+    let output = view.transactions().get(index).and_then(|tx| tx.outputs.get(vout)).ok_or(Error::Corrupt)?;
+    let script = output.script_pubkey.slice(view.raw()).ok_or(Error::Corrupt)?;
+    Ok(Input { value: output.value, owner: Owner::of(script) })
+}
+
+impl<S: Source + Sync + Drop> Index<S> {
+    /// The height after the last block and the ID of that block, which together say what
+    /// an answer is about.
+    pub fn state(&self) -> Option<(u32, [u8; 32])> {
+        let shown = self.shown.read();
+        let shown = shown.as_ref()?;
+        let id = match shown.tail.rows.last() { Some(row) => row.id, None => shown.base.as_ref()?.head.id };
+        Some((shown.tail.height(), id))
+    }
+
+    #[unconfined]
+    fn side(&self, owner: &Owner) -> Result<Option<Side>, Error> {
+        let Some(number) = self.owner_number(owner)? else { return Ok(None); };
+        let shown = self.shown.read();
+        let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+        let mut fresh = Vec::new();
+        for posting in shown.tail.postings.iter() { if posting.owner == number { push(&mut fresh, *posting)?; } }
+        Ok(Some(Side { number, base: shown.base.clone(), fresh, owners: shown.tail.start.owners }))
+    }
+
+    /// The block that has a slot: its height, its time and its first slot.
+    #[unconfined]
+    fn block_of(&self, slot: u32) -> Result<(Seen, u32, Option<[u8; 32]>), Error> {
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            if let Some(height) = shown.tail.height_of(slot) {
+                let row = shown.tail.row(height).ok_or(Error::Corrupt)?;
+                return Ok((Seen { height, time: row.time }, row.marks.slots, Some(row.id)));
+            }
+            shown.base.clone()
+        };
+        let (height, row) = base.ok_or(Error::Stale)?.block_of(slot)?;
+        Ok((Seen { height, time: row.time }, row.first, None))
+    }
+
+    /// The addresses that the tail has changed. This is worked out once for each block, and
+    /// only if somebody asks.
+    #[unconfined]
+    fn changed(&self) -> Result<Arc<Changed>, Error> {
+        let mut kept = self.changed.lock();
+        let shown = self.shown.read();
+        let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+        let id = shown.tail.rows.last().map(|row| row.id);
+        if let Some(changed) = &*kept {
+            let same = match (&changed.base, &shown.base) {
+                (Some(one), Some(two)) => Arc::ptr_eq(one, two),
+                (None, None) => true,
+                _ => false,
+            };
+            if same && changed.blocks == shown.tail.height() && changed.id == id { return Ok(changed.clone()); }
+        }
+        let changed = Arc::new(Changed::of(&shown.tail, shown.base.clone())?);
+        *kept = Some(changed.clone());
+        Ok(changed)
+    }
+
+    #[unconfined]
+    pub fn address(&self, owner: &Owner) -> Result<Option<Address>, Error> {
+        let Some(side) = self.side(owner)? else { return Ok(None); };
+        let Some(account) = side.account()? else { return Ok(None); };
+        let rank = if account.balance > 0 {
+            Some(small(self.changed()?.above(&(account.balance, side.number)))?.saturating_add(1))
+        } else {
+            None
+        };
+        Ok(Some(Address {
+            balance: account.balance, received: account.received, txs: account.txs, unspent: account.unspent,
+            first: self.block_of(account.first)?.0, last: self.block_of(account.last)?.0, rank,
+        }))
+    }
+
+    /// The transactions of an address, the newest first.
+    #[unconfined]
+    pub fn history(&self, owner: &Owner, cursor: Option<Cursor>, limit: usize) -> Result<Option<HistoryPage>, Error> {
+        let Some(side) = self.side(owner)? else { return Ok(None); };
+        let mut walk = side.walk(cursor)?;
+        let mut rows: Vec<HistoryRow> = Vec::new();
+        while rows.len() < limit {
+            let Some(entry) = walk.next()? else { break; };
+            let (seen, first, id) = self.block_of(entry.slot)?;
+            let block = match rows.last() {
+                Some(row) if row.seen.height == seen.height => row.block.clone(),
+                _ => self.load(seen.height, id)?,
+            };
+            let view = block.view()?;
+            let (mut slot, mut found) = (first, None);
+            for (index, tx) in view.transactions().iter().enumerate() {
+                if tx.fluxnode.is_some() { continue; }
+                let next = slot.checked_add(small(tx.outputs.len())?).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+                if entry.slot < next {
+                    found = Some((index, tx));
+                    break;
+                }
+                slot = next;
+            }
+            let (index, tx) = found.ok_or(Error::Corrupt)?;
+            let mut spent = entry.debit.unwrap_or(0);
+            // Everything down to the slot of the transaction belongs to it.
+            while let Some(more) = walk.peek()? {
+                if more.slot < slot { break; }
+                spent = spent.saturating_add(more.debit.unwrap_or(0));
+                let _ = walk.next()?;
+            }
+            let mut delta = spent.saturating_neg();
+            for output in tx.outputs.iter() {
+                if Owner::of(output.script_pubkey.slice(view.raw()).ok_or(Error::Corrupt)?) == Some(*owner) {
+                    delta = delta.saturating_add(output.value);
+                }
+            }
+            drop(view);
+            push(&mut rows, HistoryRow { seen, block, index, delta })?;
+        }
+        Ok(Some(HistoryPage { rows, next: walk.end()? }))
+    }
+
+    /// Which of these slots are spent, in the same order, by the heights of the spenders.
+    #[unconfined]
+    fn heights_of_spenders(&self, slots: &[u32]) -> Result<Vec<u32>, Error> {
+        let mut out: Vec<u32> = Vec::new();
+        out.try_resize(slots.len(), 0u32).map_err(|_| Error::Temporary)?;
+        let mut order: Vec<(u32, usize)> = Vec::new();
+        for (at, slot) in slots.iter().enumerate() { push(&mut order, (*slot, at))?; }
+        order.sort_unstable();
+        let (base, known) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            for spend in shown.tail.spends.iter() {
+                let slot = u32::try_from(spend >> 32).map_err(|_| Error::Corrupt)?;
+                if let Ok(found) = order.binary_search_by_key(&slot, |(slot, _)| *slot) {
+                    if let Some(place) = order.get(found).and_then(|(_, at)| out.get_mut(*at)) {
+                        *place = u32::try_from(spend % 0x1_0000_0000).map_err(|_| Error::Corrupt)?;
+                    }
+                }
+            }
+            (shown.base.clone(), shown.tail.start.slots)
+        };
+        let Some(base) = base else { return Ok(out); };
+        for (slot, at) in order.iter() {
+            if *slot >= known { break; }
+            let Some(place) = out.get_mut(*at) else { continue; };
+            if *place == 0 { *place = base.spenders(*slot, 1)?.first().copied().unwrap_or(0); }
+        }
+        Ok(out)
+    }
+
+    /// The outputs that an address can spend, the newest first. A page may be short, since
+    /// a request only looks at so many postings.
+    #[unconfined]
+    pub fn unspent(&self, owner: &Owner, cursor: Option<Cursor>, limit: usize) -> Result<Option<UnspentPage>, Error> {
+        let Some(side) = self.side(owner)? else { return Ok(None); };
+        let Some(account) = side.account()? else { return Ok(None); };
+        let mut out = UnspentPage { rows: Vec::new(), next: None };
+        if account.unspent == 0 { return Ok(Some(out)); }
+        let mut walk = side.walk(cursor)?;
+        let mut seen = 0usize;
+        while out.rows.len() < limit && seen < POSTINGS {
+            // As many as may be needed, so that none is looked up in vain.
+            let wanted = limit.saturating_sub(out.rows.len()).min(TOGETHER);
+            let mut slots = Vec::new();
+            while slots.len() < wanted {
+                let Some(entry) = walk.next()? else { break; };
+                seen = seen.saturating_add(1);
+                if entry.debit.is_none() { push(&mut slots, entry.slot)?; }
+            }
+            if slots.is_empty() { break; }
+            let spenders = self.heights_of_spenders(slots.as_slice())?;
+            for (slot, spender) in slots.iter().zip(spenders.iter()) {
+                if *spender == 0 { push(&mut out.rows, self.unspent_row(*slot)?)?; }
+            }
+        }
+        let is_all = cursor.is_none() && out.rows.len() >= account.unspent as usize;
+        if !is_all { out.next = walk.end()?; }
+        Ok(Some(out))
+    }
+
+    #[unconfined]
+    fn unspent_row(&self, slot: u32) -> Result<UnspentRow, Error> {
+        let (seen, first, id) = self.block_of(slot)?;
+        let block = self.load(seen.height, id)?;
+        let view = block.view()?;
+        let mut start = first;
+        for tx in view.transactions().iter() {
+            if tx.fluxnode.is_some() { continue; }
+            let index = slot.checked_sub(start).and_then(|at| at.checked_sub(1)).ok_or(Error::Corrupt)?;
+            if let Some(output) = tx.outputs.get(index as usize) {
+                let name = OutPoint { hash: tx.id, index };
+                return Ok(UnspentRow { output: name, value: output.value, height: seen.height, is_coinbase: tx.coinbase });
+            }
+            start = start.checked_add(small(tx.outputs.len())?).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Who spends the outputs of a transaction.
+    #[unconfined]
+    pub fn spenders(&self, found: &Found) -> Result<Vec<Option<Spender>>, Error> {
+        let view = found.block.view()?;
+        let tx = view.transactions().get(found.index).ok_or(Error::Corrupt)?;
+        let mut slots = Vec::new();
+        if tx.fluxnode.is_none() {
+            for vout in 0..small(tx.outputs.len())? {
+                push(&mut slots, found.slot.checked_add(vout).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?)?;
+            }
+        }
+        let heights = self.heights_of_spenders(slots.as_slice())?;
+        let mut out: Vec<Option<Spender>> = Vec::new();
+        out.try_resize(heights.len(), None).map_err(|_| Error::Temporary)?;
+        // Read each block once.
+        let mut order = Vec::new();
+        for height in heights.iter() { if *height > 0 { push(&mut order, *height)?; } }
+        order.sort_unstable();
+        order.dedup();
+        for height in order {
+            let (_, expected) = self.place_of(height)?;
+            let block = self.load(height, expected)?;
+            for other in block.view()?.transactions().iter() {
+                for input in other.inputs.iter() {
+                    if input.prevout.hash != tx.id { continue; }
+                    if let Some(place) = out.get_mut(input.prevout.index as usize) { *place = Some(Spender { id: other.id, height }); }
+                }
+            }
+        }
+        for (height, spender) in heights.iter().zip(out.iter()) { if *height > 0 && spender.is_none() { return Err(Error::Stale); } }
+        Ok(out)
+    }
+
+    /// What the inputs of a transaction spend. A coinbase has nothing to tell.
+    #[unconfined]
+    pub fn inputs(&self, tx: &Transaction) -> Result<Vec<Option<Input>>, Error> {
+        let mut out: Vec<Option<Input>> = Vec::new();
+        out.try_resize(tx.inputs.len(), None).map_err(|_| Error::Temporary)?;
+        if tx.coinbase { return Ok(out); }
+        // Inputs from the same transaction need only one search.
+        let mut order: Vec<usize> = (0..tx.inputs.len()).collect();
+        order.sort_unstable_by_key(|at| tx.inputs.get(*at).map(|input| input.prevout.hash));
+        let mut last: Option<([u8; 32], Found)> = None;
+        for at in order {
+            let input = tx.inputs.get(at).ok_or(Error::Corrupt)?;
+            let is_same = last.as_ref().is_some_and(|(id, _)| *id == input.prevout.hash);
+            if !is_same {
+                let found = self.find_coins(&input.prevout.hash)?.ok_or(Error::Stale)?;
+                last = Some((input.prevout.hash, found));
+            }
+            let (_, found) = last.as_ref().ok_or(Error::Corrupt)?;
+            let spent = owner_of(&found.block, found.index, input.prevout.index as usize)?;
+            if let Some(place) = out.get_mut(at) { *place = Some(spent); }
+        }
+        Ok(out)
+    }
+
+    /// A few of the addresses on the other side of a transaction: those that are paid if
+    /// this address spends, and otherwise those that pay.
+    #[unconfined]
+    pub fn others(&self, row: &HistoryRow, owner: &Owner, most: usize) -> Result<Vec<Owner>, Error> {
+        let mut out = Vec::new();
+        let view = row.block.view()?;
+        let tx = view.transactions().get(row.index).ok_or(Error::Corrupt)?;
+        if tx.coinbase { return Ok(out); }
+        let mut add = |other: Option<Owner>, out: &mut Vec<Owner>| {
+            let Some(other) = other else { return Ok(()); };
+            if other == *owner || out.contains(&other) { return Ok(()); }
+            push(out, other)
+        };
+        if row.delta < 0 {
+            for output in tx.outputs.iter() {
+                if out.len() >= most { break; }
+                add(Owner::of(output.script_pubkey.slice(view.raw()).ok_or(Error::Corrupt)?), &mut out)?;
+            }
+            return Ok(out);
+        }
+        for input in tx.inputs.iter().take(most.saturating_mul(2)) {
+            if out.len() >= most { break; }
+            let Some(found) = self.find_coins(&input.prevout.hash)? else { continue; };
+            add(owner_of(&found.block, found.index, input.prevout.index as usize)?.owner, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// The richest addresses behind a place, or from the start.
+    #[unconfined]
+    pub fn rich(&self, after: Option<(i64, u32)>, limit: usize) -> Result<RichPage, Error> {
+        let changed = self.changed()?;
+        let mut rank = match &after { Some(place) => small(changed.above(place))?.saturating_add(1), None => 0 };
+        let mut all = changed.from(after);
+        let mut out = RichPage { rows: Vec::new(), next: None };
+        let mut last = None;
+        while out.rows.len() < limit {
+            let Some((balance, number)) = all.next() else { return Ok(out); };
+            rank = rank.saturating_add(1);
+            let owner = self.owner_name(number)?;
+            let txs = match self.side(&owner)? { Some(side) => side.account()?.map_or(0, |account| account.txs), None => 0 };
+            push(&mut out.rows, RichRow { rank, owner, balance, txs })?;
+            last = Some((balance, number));
+        }
+        if all.next().is_some() { out.next = last; }
+        Ok(out)
+    }
+
+    #[unconfined]
+    pub fn distribution(&self) -> Result<Distribution, Error> {
+        let changed = self.changed()?;
+        let mut out = Distribution { addresses: small(changed.len())?, buckets: Vec::new(), top: Vec::new() };
+        let mut min = 0i64;
+        for limit in LIMITS {
+            let max = limit.saturating_mul(FLUX);
+            push(&mut out.buckets, Bucket { min, max: Some(max), count: 0, total: 0 })?;
+            min = max;
+        }
+        push(&mut out.buckets, Bucket { min, max: None, count: 0, total: 0 })?;
+        for count in TOPS { push(&mut out.top, Top { count, total: 0 })?; }
+        let mut all = changed.from(None);
+        let (mut place, mut sum) = (0u32, 0i64);
+        while let Some((balance, _)) = all.next() {
+            place = place.saturating_add(1);
+            sum = sum.saturating_add(balance);
+            for top in out.top.iter_mut() { if place <= top.count { top.total = sum; } }
+            if let Some(bucket) = out.buckets.iter_mut().rev().find(|bucket| balance >= bucket.min) {
+                bucket.count = bucket.count.saturating_add(1);
+                bucket.total = bucket.total.saturating_add(balance);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The days from one to another, counted from the first of January 1970. The last day
+    /// of the chain is not over yet.
+    pub fn days(&self, from: u32, to: u32) -> Result<Vec<Day>, Error> {
+        let mut out = Vec::new();
+        let shown = self.shown.read();
+        let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+        let is_wanted = |day: &Day| day.number >= from && day.number <= to;
+        if let Some(base) = &shown.base {
+            for day in base.days.iter() { if is_wanted(day) { push(&mut out, *day)?; } }
+        }
+        for (at, day) in shown.tail.days.iter().enumerate() {
+            if !is_wanted(day) { continue; }
+            let end = shown.tail.days.get(at.saturating_add(1)).map_or(shown.tail.height(), |next| next.first);
+            let mut day = *day;
+            day.active = shown.tail.active(day.first, end)?;
+            push(&mut out, day)?;
+        }
+        Ok(out)
+    }
+
+    #[unconfined]
+    fn node_name(&self, number: u32) -> Result<NodeName, Error> {
+        let (base, fresh, card) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            let card = shown.tail.farewells.iter().rev().find(|(node, _)| *node == number).map(|(_, card)| *card);
+            let fresh = match number.checked_sub(shown.tail.start.nodes) {
+                Some(at) => Some(*shown.tail.nodes.get(at as usize).ok_or(Error::Corrupt)?),
+                None => None,
+            };
+            (shown.base.clone(), fresh, card)
+        };
+        if let Some(collateral) = fresh { return Ok(NodeName { collateral, card }); }
+        let record = base.ok_or(Error::Corrupt)?.node(number)?;
+        Ok(NodeName { collateral: record.collateral, card: card.or(record.card) })
+    }
+
+    /// The key that the maker of a block signed it with. Nobody signs a mined block.
+    #[unconfined]
+    pub fn producer_key(&self, height: u32) -> Result<Option<NodeKey>, Error> {
+        let (base, row) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            (shown.base.clone(), shown.tail.row(height).copied())
+        };
+        let producer = match row { Some(row) => row.producer, None => base.as_ref().ok_or(Error::Stale)?.block(height)?.producer };
+        if producer == NOBODY { return Ok(None); }
+        {
+            let shown = self.shown.read();
+            let tail = &shown.as_ref().ok_or(Error::Incomplete)?.tail;
+            let is_it = |start: &&(u32, u32, NodeKey)| start.0 == producer && start.1 <= height;
+            if let Some((_, _, key)) = tail.starts.iter().rev().find(is_it) { return Ok(Some(*key)); }
+            if producer >= tail.start.nodes { return Ok(None); }
+        }
+        Ok(base.ok_or(Error::Corrupt)?.node(producer)?.key_at(height))
+    }
+
+    #[unconfined]
+    fn maybe_node(&self, number: u32) -> Result<Option<NodeName>, Error> {
+        if number == NOBODY { Ok(None) } else { Ok(Some(self.node_name(number)?)) }
+    }
+
+    /// Who made a block, and which nodes it paid.
+    #[unconfined]
+    pub fn nodes_of(&self, height: u32) -> Result<BlockNodes, Error> {
+        let (base, row) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            (shown.base.clone(), shown.tail.row(height).copied())
+        };
+        let (producer, payees) = match row {
+            Some(row) => (row.producer, row.payees),
+            None => {
+                let base = base.ok_or(Error::Stale)?;
+                if height >= base.head.height { return Err(Error::Stale); }
+                let row = base.block(height)?;
+                (row.producer, row.payees)
+            }
+        };
+        let [one, two, three] = payees;
+        Ok(BlockNodes {
+            producer: self.maybe_node(producer)?,
+            payees: [self.maybe_node(one)?, self.maybe_node(two)?, self.maybe_node(three)?],
+        })
+    }
+
+    /// Show the rows of all blocks from `first` on, those of the tail too.
+    #[unconfined]
+    fn visit<V: BlockVisitor>(&self, first: u32, visitor: &mut V) -> Result<(), Error> {
+        let (base, rows, start) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            let skip = within(first, shown.tail.first);
+            let mut rows = Vec::new();
+            for row in shown.tail.rows.iter().skip(skip) { push(&mut rows, *row)?; }
+            (shown.base.clone(), rows, shown.tail.first.max(first))
+        };
+        if let Some(base) = &base { if first < base.head.height { base.each_block(first, visitor)?; } }
+        for (height, row) in (start..u32::MAX).zip(rows.iter()) {
+            visitor.visit(height, &BlockRow { time: row.time, first: row.marks.slots, slots: 0, producer: row.producer, payees: row.payees })?;
+        }
+        Ok(())
+    }
+
+    /// The nodes that made the last blocks, the busiest first.
+    #[unconfined]
+    pub fn producers(&self, blocks: u32) -> Result<Vec<Producer>, Error> {
+        let (height, nodes) = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            (shown.tail.height(), shown.tail.end.nodes)
+        };
+        let mut tally = Tally { counts: Vec::new() };
+        tally.counts.try_resize(nodes as usize, 0u32).map_err(|_| Error::Temporary)?;
+        self.visit(height.saturating_sub(blocks), &mut tally)?;
+        let mut order: Vec<(u32, u32)> = Vec::new();
+        for (node, count) in (0..nodes).zip(tally.counts.iter()) { if *count > 0 { push(&mut order, (*count, node))?; } }
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut out = Vec::new();
+        for (blocks, node) in order { push(&mut out, Producer { node: self.node_name(node)?, blocks })?; }
+        Ok(out)
+    }
+
+    /// What a node did, from the first block on.
+    #[unconfined]
+    pub fn node(&self, collateral: &OutPoint) -> Result<Option<NodeHistory>, Error> {
+        let Some(number) = self.node_number(collateral)? else { return Ok(None); };
+        let mut traces = Traces { node: number, produced: Vec::new(), paid: Vec::new() };
+        self.visit(0, &mut traces)?;
+        let Traces { produced, paid, .. } = traces;
+        Ok(Some(NodeHistory { node: self.node_name(number)?, produced, paid }))
+    }
+
+    /// Whether the chain has ever seen this node.
+    #[unconfined]
+    pub fn knows_node(&self, collateral: &OutPoint) -> Result<bool, Error> { Ok(self.node_number(collateral)?.is_some()) }
+
+    /// Whether the chain has ever seen this address.
+    #[unconfined]
+    pub fn knows_address(&self, owner: &Owner) -> Result<bool, Error> { Ok(self.owner_number(owner)?.is_some()) }
+
+    /// The first slot of a transaction and all of its outputs, for tests.
+    #[cfg(test)]
+    pub(crate) fn slot(&self, block: &OwnedBlock, index: usize, first: u32) -> Result<u32, Error> { slot_of(&block.view()?, index, first) }
+}

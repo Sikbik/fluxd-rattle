@@ -1,0 +1,558 @@
+//! The index in use. One thread keeps it up to date, and all others ask it.
+use crate::base::{Base, GROUP};
+use crate::build::{SETTLED, Watch, base_name, build, seal};
+use crate::feed::{Feed, Source};
+use crate::list::push;
+use crate::merge::Input;
+use crate::nodes::{Card, Nodes};
+use crate::queries::Changed;
+use crate::resolve::{Coin, Memory, NOBODY, name_nodes, resolve};
+use crate::tail::{Marks, Restore, Tail, within};
+use block::{Block, OwnedBlock};
+use blockfacts::{AppDesk, Facts, Owner, id_key};
+use fluxnode::BlockUndo;
+use outcome::Error;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use transaction::OutPoint;
+
+/// The tail is merged into the base when it has this many days.
+const DAYS: usize = 8;
+/// From this many blocks on, several threads read ahead.
+const FAR: u32 = 512;
+/// How many seeds are tried to build an index.
+const SEEDS: usize = 3;
+
+/// What can be asked: a base and the blocks after it.
+#[derive(Drop)]
+pub(crate) struct Shown {
+    pub(crate) base: Option<Arc<Base>>,
+    pub(crate) tail: Tail,
+}
+
+#[derive(Drop)]
+pub struct Index<S: Drop> {
+    pub(crate) source: S,
+    dir: PathBuf,
+    threads: usize,
+    /// There is nothing to ask until the index is complete.
+    pub(crate) shown: RwLock<Option<Shown>>,
+    height: AtomicU32,
+    stop: AtomicBool,
+    /// The files are wrong, so that they have to be made again.
+    broken: AtomicBool,
+    /// What the tail has changed in the order of the rich list.
+    pub(crate) changed: Mutex<Option<Arc<Changed>>>,
+    news: Mutex<bool>,
+    change: Condvar,
+}
+
+/// How far an index is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// How many blocks it knows.
+    pub blocks: u32,
+    /// Whether it can be asked.
+    pub ready: bool,
+}
+
+/// A transaction with the block that has it.
+#[derive(Drop)]
+pub struct Found {
+    pub height: u32,
+    pub block: Arc<OwnedBlock>,
+    /// Its position in the block.
+    pub index: usize,
+    /// Its own slot. A transaction of a node has none.
+    pub(crate) slot: u32,
+}
+
+/// The slot of a coin transaction in a block that starts at `first`.
+pub(crate) fn slot_of(view: &Block<'_>, index: usize, first: u32) -> Result<u32, Error> {
+    let mut slot = first;
+    for tx in view.transactions().iter().take(index) {
+        if tx.fluxnode.is_some() { continue; }
+        let outputs = u32::try_from(tx.outputs.len()).map_err(|_| Error::Limit)?;
+        slot = slot.checked_add(outputs).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+    }
+    Ok(slot)
+}
+
+impl<S: Source + Sync + Drop> Index<S> {
+    /// An index in this folder, which may not exist yet. `work` does the rest.
+    pub fn new(source: S, dir: PathBuf, threads: usize) -> Index<S> {
+        Index {
+            source, dir, threads: threads.max(1), shown: RwLock::new(None), height: AtomicU32::new(0),
+            stop: AtomicBool::new(false), broken: AtomicBool::new(false), changed: Mutex::new(None),
+            news: Mutex::new(false), change: Condvar::new(),
+        }
+    }
+
+    pub fn progress(&self) -> Progress {
+        let shown = self.shown.read();
+        match &*shown {
+            Some(shown) => Progress { blocks: shown.tail.height(), ready: true },
+            None => Progress { blocks: self.height.load(Ordering::Relaxed), ready: false },
+        }
+    }
+
+    /// There may be new blocks.
+    pub fn wake(&self) {
+        *self.news.lock() = true;
+        self.change.notify_all();
+    }
+
+    /// Let `work` return soon.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+
+    fn is_stopped(&self) -> bool { self.stop.load(Ordering::Relaxed) }
+
+    fn wait(&self) {
+        let mut news = self.change.wait_while(self.news.lock(), |news| !*news);
+        *news = false;
+    }
+
+    /// Keep the index up to date until `stop`. The first `wake` starts it. After an error
+    /// it can be called again, and makes the index anew if that is what it takes.
+    #[unconfined]
+    pub fn work(&self) -> Result<(), Error> {
+        self.wait();
+        let result = if self.is_stopped() { Ok(()) } else { self.keep() };
+        if let Err(error) = result {
+            *self.shown.write() = None;
+            if self.is_stopped() { return Ok(()); }
+            if error != Error::Temporary && error != Error::Incomplete { self.broken.store(true, Ordering::Relaxed); }
+            // Whoever calls this again does not have to wait for another block.
+            self.wake();
+        }
+        result
+    }
+
+    #[unconfined]
+    fn keep(&self) -> Result<(), Error> {
+        let mut keeper = self.open()?;
+        loop {
+            keeper.catch_up()?;
+            if self.is_stopped() { return Ok(()); }
+            keeper.seal_days()?;
+            self.wait();
+        }
+    }
+
+    /// The heights of all bases in the folder, the highest first.
+    #[unconfined]
+    fn bases(&self) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.dir.as_path()).map_err(|_| Error::Temporary)? {
+            let name = entry.map_err(|_| Error::Temporary)?.file_name();
+            let Some(height) = name.to_str().and_then(|name| name.strip_prefix("base-")) else { continue; };
+            if let Ok(height) = height.parse::<u32>() { push(&mut out, height)?; }
+        }
+        out.sort_unstable();
+        out.reverse();
+        Ok(out)
+    }
+
+    #[unconfined]
+    fn remove(&self, height: u32) -> Result<(), Error> {
+        fs::remove_dir_all(self.dir.as_path().join(base_name(height)).as_path()).map_err(|_| Error::Temporary)
+    }
+
+    /// Whether a base belongs to the chain and is worth going on from.
+    #[unconfined]
+    fn fits(&self, base: &Base, tip: u32) -> Result<bool, Error> {
+        let blocks = tip.saturating_add(1);
+        let Some(missing) = blocks.checked_sub(base.head.height) else { return Ok(false); };
+        let Some(last) = base.head.height.checked_sub(1) else { return Ok(false); };
+        // To go on looks up every coin on the disk. For many blocks a new pass is faster.
+        if missing > FAR.saturating_mul(64) && missing > blocks / 4 { return Ok(false); }
+        Ok(self.source.id(last)? == Some(base.head.id))
+    }
+
+    #[unconfined]
+    fn open(&self) -> Result<Keeper<'_, S>, Error> {
+        fs::create_dir_all(self.dir.as_path()).map_err(|_| Error::Temporary)?;
+        let (tip, _) = self.source.tip()?;
+        let is_broken = self.broken.load(Ordering::Relaxed);
+        let mut found = None;
+        for height in self.bases()? {
+            if found.is_none() && !is_broken {
+                if let Ok(base) = Base::open(self.dir.as_path().join(base_name(height)).as_path()) {
+                    if self.fits(&base, tip)? {
+                        found = Some(base);
+                        continue;
+                    }
+                }
+            }
+            self.remove(height)?;
+        }
+        self.broken.store(false, Ordering::Relaxed);
+        let (base, tail, nodes) = match found {
+            Some(base) => {
+                let head = &base.head;
+                let size = usize::try_from(base.registry.size()).map_err(|_| Error::Limit)?;
+                let nodes = Nodes::load(base.registry.read(0, size)?.as_slice())?;
+                let tail = Tail::new(head.height, head.marks, head.supply, head.time, head.by_node);
+                (Some(base), tail, nodes)
+            }
+            None => self.build(tip.saturating_add(1).saturating_sub(SETTLED))?,
+        };
+        *self.shown.write() = Some(Shown { base: base.map(Arc::new), tail });
+        Ok(Keeper { index: self, nodes, undo: VecDeque::new(), midnights: Vec::new(), desk: AppDesk::new()? })
+    }
+
+    #[unconfined]
+    fn build(&self, end: u32) -> Result<(Option<Base>, Tail, Nodes), Error> {
+        let watch = Watch { height: &self.height, stop: &self.stop };
+        for _ in 0..SEEDS {
+            match build(&self.source, self.dir.as_path(), end, self.threads, seed()?, watch) {
+                Ok(made) => {
+                    let crate::build::Made { base, tail, nodes } = made;
+                    return Ok((base, tail, nodes));
+                }
+                Err(Error::Stale) if !self.is_stopped() => {
+                    for height in self.bases()? { self.remove(height)?; }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Stale)
+    }
+
+    /// Run `read` on what can be asked at the moment.
+    pub(crate) fn base(&self) -> Result<Option<Arc<Base>>, Error> {
+        Ok(self.shown.read().as_ref().ok_or(Error::Incomplete)?.base.clone())
+    }
+
+    /// The first slot of a block, and its ID if it is in the tail.
+    #[unconfined]
+    pub(crate) fn place_of(&self, height: u32) -> Result<(u32, Option<[u8; 32]>), Error> {
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            if let Some(row) = shown.tail.row(height) { return Ok((row.marks.slots, Some(row.id))); }
+            shown.base.clone()
+        };
+        let base = base.ok_or(Error::Stale)?;
+        if height >= base.head.height { return Err(Error::Stale); }
+        Ok((base.block(height)?.first, None))
+    }
+
+    /// Read a block. It has to be the one that the index knows.
+    #[unconfined]
+    pub(crate) fn load(&self, height: u32, id: Option<[u8; 32]>) -> Result<Arc<OwnedBlock>, Error> {
+        let block = OwnedBlock::decode(self.source.block(height)?, usize::MAX)?;
+        if let Some(id) = id { if block.id() != id { return Err(Error::Stale); } }
+        Ok(Arc::new(block))
+    }
+
+    #[unconfined]
+    fn look_in(&self, height: u32, id: &[u8; 32]) -> Result<Option<Found>, Error> {
+        let (first, expected) = self.place_of(height)?;
+        let block = self.load(height, expected)?;
+        let view = block.view()?;
+        let Some(index) = view.transactions().iter().position(|tx| tx.id == *id) else { return Ok(None); };
+        let slot = slot_of(&view, index, first)?;
+        drop(view);
+        Ok(Some(Found { height, block, index, slot }))
+    }
+
+    /// Heights of blocks that may have a transaction with this key.
+    #[unconfined]
+    fn candidates(&self, key: u32, of_nodes: bool) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::new();
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            let tail = &shown.tail;
+            let (keys, start) = if of_nodes { (&tail.node_keys, tail.start.node_txs) } else { (&tail.coin_keys, tail.start.coin_txs) };
+            for (at, other) in keys.iter().enumerate() {
+                if *other != key { continue; }
+                let after = tail.rows.partition_point(|row| {
+                    within(if of_nodes { row.marks.node_txs } else { row.marks.coin_txs }, start) <= at
+                });
+                let row = u32::try_from(after.saturating_sub(1)).map_err(|_| Error::Limit)?;
+                push(&mut out, tail.first.saturating_add(row))?;
+            }
+            shown.base.clone()
+        };
+        let Some(base) = base else { return Ok(out); };
+        if !of_nodes {
+            for height in base.coin_txs.find(key)? { push(&mut out, height)?; }
+            return Ok(out);
+        }
+        for group in base.node_txs.find(key)? {
+            let first = group.saturating_mul(GROUP);
+            for height in first..first.saturating_add(GROUP).min(base.head.height) { push(&mut out, height)?; }
+        }
+        Ok(out)
+    }
+
+    /// A transaction that can move coins.
+    #[unconfined]
+    pub(crate) fn find_coins(&self, id: &[u8; 32]) -> Result<Option<Found>, Error> {
+        for height in self.candidates(id_key(id), false)? {
+            if let Some(found) = self.look_in(height, id)? { return Ok(Some(found)); }
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    pub fn find_tx(&self, id: &[u8; 32]) -> Result<Option<Found>, Error> {
+        if let Some(found) = self.find_coins(id)? { return Ok(Some(found)); }
+        for height in self.candidates(id_key(id), true)? {
+            if let Some(found) = self.look_in(height, id)? { return Ok(Some(found)); }
+        }
+        Ok(None)
+    }
+
+    #[unconfined]
+    pub(crate) fn owner_number(&self, owner: &Owner) -> Result<Option<u32>, Error> {
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            if let Some(at) = shown.tail.owners.iter().position(|other| other == owner) {
+                let at = u32::try_from(at).map_err(|_| Error::Limit)?;
+                return Ok(Some(shown.tail.start.owners.saturating_add(at)));
+            }
+            shown.base.clone()
+        };
+        match base { Some(base) => base.find_owner(owner), None => Ok(None) }
+    }
+
+    #[unconfined]
+    pub(crate) fn owner_name(&self, number: u32) -> Result<Owner, Error> {
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            if let Some(at) = number.checked_sub(shown.tail.start.owners) {
+                return shown.tail.owners.get(at as usize).copied().ok_or(Error::Corrupt);
+            }
+            shown.base.clone()
+        };
+        base.ok_or(Error::Corrupt)?.owner_name(number)
+    }
+
+    #[unconfined]
+    pub(crate) fn node_number(&self, node: &OutPoint) -> Result<Option<u32>, Error> {
+        let base = {
+            let shown = self.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            if let Some(at) = shown.tail.nodes.iter().position(|other| other == node) {
+                let at = u32::try_from(at).map_err(|_| Error::Limit)?;
+                return Ok(Some(shown.tail.start.nodes.saturating_add(at)));
+            }
+            shown.base.clone()
+        };
+        match base { Some(base) => base.find_node(node), None => Ok(None) }
+    }
+
+    /// An output of a transaction that is known to exist.
+    #[unconfined]
+    fn coin(&self, output: &OutPoint) -> Result<Coin, Error> {
+        let found = self.find_coins(&output.hash)?.ok_or(Error::Corrupt)?;
+        let view = found.block.view()?;
+        let tx = view.transactions().get(found.index).ok_or(Error::Corrupt)?;
+        let made = tx.outputs.get(output.index as usize).ok_or(Error::Corrupt)?;
+        let owner = match Owner::of(made.script_pubkey.slice(view.raw()).ok_or(Error::Corrupt)?) {
+            Some(owner) => self.owner_number(&owner)?.ok_or(Error::Corrupt)?,
+            None => NOBODY,
+        };
+        let slot = found.slot.checked_add(output.index).and_then(|slot| slot.checked_add(1)).ok_or(Error::Limit)?;
+        Ok(Coin { slot, owner, value: made.value })
+    }
+}
+
+#[unconfined]
+fn seed() -> Result<[u64; 2], Error> {
+    let mut out = [0u64; 2];
+    for word in out.iter_mut() {
+        let mut bytes = [0u8; 8];
+        if std::os::linux::getrandom(&mut bytes, 0) != 8 { return Err(Error::Temporary); }
+        *word = u64::from_le_bytes(bytes);
+    }
+    Ok(out)
+}
+
+/// Looks everything up in the index itself.
+#[derive(Drop)]
+struct Lookup<'a, S: Drop> {
+    index: &'a Index<S>,
+}
+
+impl<'a, S: Source + Sync + Drop> Memory for Lookup<'a, S> {
+    #[unconfined]
+    fn owner(&mut self, owner: &Owner) -> Result<Option<u32>, Error> { self.index.owner_number(owner) }
+
+    #[unconfined]
+    fn owner_name(&mut self, number: u32) -> Result<Owner, Error> { self.index.owner_name(number) }
+
+    #[unconfined]
+    fn node(&mut self, node: &OutPoint) -> Result<Option<u32>, Error> { self.index.node_number(node) }
+
+    #[unconfined]
+    fn spend(&mut self, output: &OutPoint) -> Result<Coin, Error> { self.index.coin(output) }
+
+    #[unconfined]
+    fn look(&mut self, output: &OutPoint) -> Result<Coin, Error> { self.index.coin(output) }
+}
+
+/// What it takes to forget a block.
+#[derive(Drop)]
+struct Undo {
+    tail: Restore,
+    nodes: Option<BlockUndo>,
+    farewells: Vec<Card>,
+}
+
+/// The thread that writes.
+#[derive(Drop)]
+struct Keeper<'a, S: Drop> {
+    index: &'a Index<S>,
+    nodes: Nodes,
+    /// For the last blocks, the newest one at the back.
+    undo: VecDeque<Undo>,
+    /// The heights at which the last days began, and the registry at each of them.
+    midnights: Vec<(u32, Vec<u8>)>,
+    desk: AppDesk,
+}
+
+impl<'a, S: Source + Sync + Drop> Keeper<'a, S> {
+    /// How many blocks the index has, and the ID of the last one.
+    fn last(&self) -> Result<(u32, Option<[u8; 32]>), Error> {
+        let shown = self.index.shown.read();
+        let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+        let id = match shown.tail.rows.last() {
+            Some(row) => Some(row.id),
+            None => shown.base.as_ref().map(|base| base.head.id),
+        };
+        Ok((shown.tail.height(), id))
+    }
+
+    /// Follow the chain to its last block.
+    #[unconfined]
+    fn catch_up(&mut self) -> Result<(), Error> {
+        while !self.index.is_stopped() {
+            let (next, last) = self.last()?;
+            let (tip, _) = self.index.source.tip()?;
+            if let Some(height) = next.checked_sub(1) {
+                if self.index.source.id(height)? != last {
+                    self.go_back()?;
+                    continue;
+                }
+            }
+            if next > tip { return Ok(()); }
+            let settled = tip.saturating_add(1).saturating_sub(SETTLED);
+            if settled.saturating_sub(next) >= FAR && self.index.threads > 1 {
+                self.run(next, settled)?;
+                continue;
+            }
+            let raw = self.index.source.block(next)?;
+            let facts = Facts::of(&block::decode(&raw)?, next, &self.desk)?;
+            // The chain may have changed since then. The next round finds out.
+            if last.is_some_and(|last| last != facts.previous) { continue; }
+            self.add(&facts)?;
+        }
+        Ok(())
+    }
+
+    /// Add many blocks that will not change any more, with the help of other threads.
+    #[unconfined]
+    fn run(&mut self, first: u32, end: u32) -> Result<(), Error> {
+        let threads = self.index.threads;
+        let feed = Feed::new(&self.index.source, first, end, u32::try_from(threads).unwrap_or(1).saturating_mul(4))?;
+        std::thread::scope(|scope| {
+            let mut started = 0usize;
+            for _ in 0..threads {
+                if std::thread::Builder::new().spawn_scoped(scope, || feed.work()).is_ok() { started = started.saturating_add(1); }
+            }
+            let result = if started == 0 { Err(Error::Temporary) } else { self.take(&feed) };
+            feed.close();
+            result
+        })
+    }
+
+    #[unconfined]
+    fn take(&mut self, feed: &Feed<'_, S>) -> Result<(), Error> {
+        while let Some(batch) = feed.next() {
+            for facts in batch?.iter() { self.add(facts)?; }
+            if self.index.is_stopped() { return Ok(()); }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn add(&mut self, facts: &Facts) -> Result<(), Error> {
+        let (start, begins_day, restore): (Marks, bool, Restore) = {
+            let shown = self.index.shown.read();
+            let tail = &shown.as_ref().ok_or(Error::Incomplete)?.tail;
+            (tail.end, tail.begins_day(facts.time), tail.restore_point())
+        };
+        if begins_day && facts.height > 0 {
+            // The last one that is settled is enough. Those after it are not settled yet.
+            let settled = facts.height.saturating_sub(SETTLED);
+            let last = self.midnights.iter().rposition(|(height, _)| *height <= settled).unwrap_or(0);
+            let _ = self.midnights.drain(..last);
+            push(&mut self.midnights, (facts.height, self.nodes.save()?))?;
+        }
+        let mut memory = Lookup { index: self.index };
+        let found = resolve(facts, &start, &mut memory)?;
+        let mut moves = self.nodes.advance(facts, found.collaterals.as_slice(), true)?;
+        let step = name_nodes(facts.producer, &moves, &start, &mut memory)?;
+        let mut farewells = Vec::new();
+        for (_, card) in moves.farewells.iter() { push(&mut farewells, *card)?; }
+        self.index.shown.write().as_mut().ok_or(Error::Incomplete)?.tail.add(facts, &found, &step)?;
+        if self.undo.len() >= SETTLED as usize { let _ = self.undo.pop_front(); }
+        self.undo.push_back(Undo { tail: restore, nodes: moves.undo.take(), farewells });
+        Ok(())
+    }
+
+    /// Forget the last block, which is not in the chain any more.
+    fn go_back(&mut self) -> Result<(), Error> {
+        let undo = self.undo.pop_back().ok_or(Error::Stale)?;
+        if let Some(nodes) = &undo.nodes { self.nodes.go_back(nodes, undo.farewells.as_slice())?; }
+        let mut shown = self.index.shown.write();
+        let tail = &mut shown.as_mut().ok_or(Error::Incomplete)?.tail;
+        tail.restore(&undo.tail);
+        let blocks = tail.height();
+        drop(shown);
+        self.midnights.retain(|(height, _)| *height <= blocks);
+        Ok(())
+    }
+
+    /// Move the days that are over from the tail into a new base, once there are enough.
+    #[unconfined]
+    fn seal_days(&mut self) -> Result<(), Error> {
+        let (first, blocks, days, base) = {
+            let shown = self.index.shown.read();
+            let shown = shown.as_ref().ok_or(Error::Incomplete)?;
+            (shown.tail.first, shown.tail.height(), shown.tail.days.len(), shown.base.clone())
+        };
+        if days <= DAYS { return Ok(()); }
+        let settled = blocks.saturating_sub(SETTLED);
+        let Some(at) = self.midnights.iter().rposition(|(height, _)| *height <= settled && *height > first) else { return Ok(()); };
+        let (height, registry) = self.midnights.get(at).ok_or(Error::Corrupt)?;
+        let next = {
+            // Nobody else writes, so others can still ask while this goes on.
+            let shown = self.index.shown.read();
+            let tail = &shown.as_ref().ok_or(Error::Incomplete)?.tail;
+            let input = Input { old: base.as_ref().map(|base| &**base), tail, height: *height, registry: registry.as_slice() };
+            seal(self.index.dir.as_path(), &input, self.index.threads.min(4))?
+        };
+        let height = *height;
+        let mut shown = self.index.shown.write();
+        let shown = shown.as_mut().ok_or(Error::Incomplete)?;
+        shown.base = Some(Arc::new(next));
+        shown.tail.drop_front(height);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

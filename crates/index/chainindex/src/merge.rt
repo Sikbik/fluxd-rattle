@@ -1,0 +1,474 @@
+//! Makes a new base from an old one and the first blocks of a tail.
+//!
+//! Each file of the new base is written from start to end, while the old one is read in
+//! the same way. The files do not depend on each other, so several threads share them.
+use crate::base::{
+    ACCOUNTS, ACCOUNTS_AT_ONCE, Account, AccountRows, BLOCKS, BLOCKS_AT_ONCE, Base, BlockRow, BlockRows, COIN_TXS, DAYS,
+    GROUP, HEAD, HEAD_BYTES, Head, Listed, NODES, NODE_NUMBERS, NODE_TXS, OWNERS, OWNER_BYTES, OWNER_NUMBERS, POSTINGS,
+    REGISTRY, SLOTS_AT_ONCE, SPENDERS, file_name, put_account, put_block, put_day, put_spenders, take_spenders,
+};
+use crate::list::{push, put, small};
+use crate::nodes::{Card, NodeRecord};
+use crate::tail::{Marks, Posting, Tail, within};
+use blockfacts::output_key;
+use indexfile::{ChunkWriter, Entry, PageWriter, TableWriter, put_number, take_number};
+use outcome::Error;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::RefPath;
+use std::sync::Mutex;
+
+/// Parts of old files that are copied at once.
+const COPY: usize = 261_632;
+
+/// What goes into a new base.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    pub(crate) old: Option<&'a Base>,
+    pub(crate) tail: &'a Tail,
+    /// The new base knows all blocks below this height. It has to be the first block of a
+    /// day, or the height behind the tail.
+    pub(crate) height: u32,
+    /// The registry of the nodes at this height.
+    pub(crate) registry: &'a [u8],
+}
+
+#[total]
+fn part<T>(list: &[T], mark: u32, start: u32) -> Result<&[T], Error> { list.get(..within(mark, start)).ok_or(Error::Corrupt) }
+
+impl<'a> Input<'a> {
+    fn marks(&self) -> Marks { self.tail.marks_at(self.height) }
+
+    fn rows(&self) -> usize { within(self.height, self.tail.first) }
+
+    /// Write one table: the old entries and new ones, in one order.
+    #[unconfined]
+    fn table(
+        &self, path: RefPath<'_>, old: Option<&indexfile::Table>, mut fresh: Vec<Entry>, most: u32,
+    ) -> Result<u64, Error> {
+        fresh.sort_unstable();
+        let count = old.map_or(0, |table| table.entries()).saturating_add(fresh.len() as u64);
+        let mut writer = TableWriter::create(path, count, most)?;
+        let mut fresh = fresh.iter().copied().peekable();
+        if let Some(old) = old {
+            let mut stream = old.stream()?;
+            let mut entries = Vec::new();
+            while stream.next(&mut entries)? {
+                for entry in entries.iter() {
+                    while let Some(next) = fresh.next_if(|next| next < entry) { writer.push(next)?; }
+                    writer.push(*entry)?;
+                }
+                entries.clear();
+            }
+        }
+        for entry in fresh { writer.push(entry)?; }
+        writer.finish()
+    }
+
+    /// The transactions of all blocks, each with its height divided by `group`.
+    fn transactions(&self, keys: &[u32], group: u32, of_nodes: bool) -> Result<Vec<Entry>, Error> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(keys.len()).map_err(|_| Error::Temporary)?;
+        let start = if of_nodes { self.tail.start.node_txs } else { self.tail.start.coin_txs };
+        let mut keys = keys.iter();
+        let mut done = 0usize;
+        for height in self.tail.first..self.height {
+            let marks = self.tail.marks_at(height.saturating_add(1));
+            let end = within(if of_nodes { marks.node_txs } else { marks.coin_txs }, start);
+            for _ in done..end { out.push(Entry::new(*keys.next().ok_or(Error::Corrupt)?, height / group.max(1))); }
+            done = end;
+        }
+        Ok(out)
+    }
+
+    #[unconfined]
+    fn coin_txs(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let keys = part(self.tail.coin_keys.as_slice(), self.marks().coin_txs, self.tail.start.coin_txs)?;
+        self.table(path, self.old.map(|old| &old.coin_txs), self.transactions(keys, 1, false)?, self.height.saturating_sub(1))
+    }
+
+    #[unconfined]
+    fn node_txs(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let keys = part(self.tail.node_keys.as_slice(), self.marks().node_txs, self.tail.start.node_txs)?;
+        let last = self.height.saturating_sub(1) / GROUP;
+        self.table(path, self.old.map(|old| &old.node_txs), self.transactions(keys, GROUP, true)?, last)
+    }
+
+    #[unconfined]
+    fn owner_numbers(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut fresh = Vec::new();
+        let marks = self.marks();
+        let owners = part(self.tail.owners.as_slice(), marks.owners, self.tail.start.owners)?;
+        for (number, owner) in (self.tail.start.owners..marks.owners).zip(owners.iter()) {
+            push(&mut fresh, Entry::new(owner.key(), number))?;
+        }
+        self.table(path, self.old.map(|old| &old.owner_numbers), fresh, marks.owners)
+    }
+
+    #[unconfined]
+    fn node_numbers(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut fresh = Vec::new();
+        let marks = self.marks();
+        let nodes = part(self.tail.nodes.as_slice(), marks.nodes, self.tail.start.nodes)?;
+        for (number, node) in (self.tail.start.nodes..marks.nodes).zip(nodes.iter()) {
+            push(&mut fresh, Entry::new(output_key(node), number))?;
+        }
+        self.table(path, self.old.map(|old| &old.node_numbers), fresh, marks.nodes)
+    }
+
+    #[unconfined]
+    fn owners(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut writer = PageWriter::create(path)?;
+        if let Some(old) = self.old {
+            let mut stream = old.owners.stream(0, old.owners.size());
+            while stream.left() > 0 {
+                let len = usize::try_from(stream.left()).unwrap_or(COPY).min(COPY);
+                writer.write(stream.take(len)?)?;
+            }
+        }
+        for owner in part(self.tail.owners.as_slice(), self.marks().owners, self.tail.start.owners)? { writer.write(&owner.0)?; }
+        writer.finish()
+    }
+
+    /// Write the accounts and their postings, which go into two files. The new postings
+    /// of an account stand in front of its old ones.
+    #[unconfined]
+    fn accounts(&self, accounts: RefPath<'_>, postings: RefPath<'_>) -> Result<(u64, u64), Error> {
+        let marks = self.marks();
+        let fresh = part(self.tail.postings.as_slice(), marks.postings, self.tail.start.postings)?;
+        // By owner, and the last one first.
+        let mut order: Vec<u64> = Vec::new();
+        order.try_reserve_exact(fresh.len()).map_err(|_| Error::Temporary)?;
+        for (index, posting) in fresh.iter().enumerate() {
+            order.push((u64::from(posting.owner) << 32) | u64::from(u32::MAX.saturating_sub(small(index)?)));
+        }
+        order.sort_unstable();
+        let mut order = order.iter().peekable();
+        let mut lists = Lists {
+            accounts: ChunkWriter::create(accounts)?, postings: PageWriter::create(postings)?, piece: Vec::new(), count: 0,
+            before: 0, list: Vec::new(),
+        };
+        let mut old_accounts = match self.old { Some(old) => Some(old.accounts.stream(0)?), None => None };
+        let mut old_postings = self.old.map(|old| old.postings.stream(0, old.postings.size()));
+        let mut old_rows: Vec<Listed> = Vec::new();
+        for owner in 0..marks.owners {
+            let mut mine: Vec<Posting> = Vec::new();
+            while let Some(entry) = order.next_if(|entry| **entry >> 32 == u64::from(owner)) {
+                let index = u64::from(u32::MAX).saturating_sub(*entry % 0x1_0000_0000);
+                push(&mut mine, *fresh.get(usize::try_from(index).map_err(|_| Error::Corrupt)?).ok_or(Error::Corrupt)?)?;
+            }
+            if owner >= self.tail.start.owners {
+                lists.add(None, mine.as_slice())?;
+                continue;
+            }
+            let at = owner % ACCOUNTS_AT_ONCE;
+            if at == 0 {
+                old_rows.clear();
+                let bytes = old_accounts.as_mut().ok_or(Error::Corrupt)?.next()?.ok_or(Error::Corrupt)?;
+                let mut rows = AccountRows::open(bytes)?;
+                while let Some(listed) = rows.next()? { push(&mut old_rows, listed)?; }
+            }
+            let listed = old_rows.get(at as usize).ok_or(Error::Corrupt)?;
+            let len = usize::try_from(listed.len).map_err(|_| Error::Limit)?;
+            let bytes = old_postings.as_mut().ok_or(Error::Corrupt)?.take(len)?;
+            lists.add(Some((listed.account, bytes)), mine.as_slice())?;
+        }
+        lists.finish()
+    }
+
+    #[unconfined]
+    fn spenders(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let marks = self.marks();
+        let mut fresh = part(self.tail.spends.as_slice(), marks.spends, self.tail.start.spends)?.to_vec();
+        fresh.sort_unstable();
+        let mut fresh = fresh.iter().copied().peekable();
+        let mut old = match self.old { Some(old) => Some(old.spenders.stream(0)?), None => None };
+        let mut writer = ChunkWriter::create(path)?;
+        let (mut heights, mut out) = (Vec::new(), Vec::new());
+        let mut first = 0u32;
+        while first < marks.slots {
+            let end = first.saturating_add(SLOTS_AT_ONCE).min(marks.slots);
+            let is_touched = fresh.peek().is_some_and(|entry| *entry >> 32 < u64::from(end));
+            heights.clear();
+            let base = if first < self.tail.start.slots {
+                let bytes = old.as_mut().ok_or(Error::Corrupt)?.next()?.ok_or(Error::Corrupt)?;
+                if !is_touched && end <= self.tail.start.slots {
+                    writer.push(bytes)?;
+                    first = end;
+                    continue;
+                }
+                take_spenders(bytes, &mut heights)?
+            } else {
+                self.tail.height_of(first).ok_or(Error::Corrupt)?
+            };
+            heights.try_resize(end.saturating_sub(first) as usize, 0u32).map_err(|_| Error::Temporary)?;
+            while let Some(entry) = fresh.next_if(|entry| *entry >> 32 < u64::from(end)) {
+                let slot = u32::try_from(entry >> 32).map_err(|_| Error::Corrupt)?;
+                let place = heights.get_mut(slot.checked_sub(first).ok_or(Error::Corrupt)? as usize).ok_or(Error::Corrupt)?;
+                *place = u32::try_from(entry % 0x1_0000_0000).map_err(|_| Error::Corrupt)?;
+            }
+            out.clear();
+            put_spenders(&mut out, base, heights.as_slice())?;
+            writer.push(out.as_slice())?;
+            first = end;
+        }
+        if fresh.next().is_some() { return Err(Error::Corrupt); }
+        writer.finish()
+    }
+
+    #[unconfined]
+    fn blocks(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut writer = ChunkWriter::create(path)?;
+        // The time of the block before.
+        let mut before = self.old.map_or(0, |old| old.head.time);
+        let (mut piece, mut count) = (Vec::new(), 0u32);
+        if let Some(old) = self.old {
+            let mut stream = old.blocks.stream(0)?;
+            for _ in 0..old.head.height / BLOCKS_AT_ONCE { writer.push(stream.next()?.ok_or(Error::Corrupt)?)?; }
+            // The last piece may have room for more blocks.
+            count = old.head.height % BLOCKS_AT_ONCE;
+            if count > 0 { piece = stream.next()?.ok_or(Error::Corrupt)?.to_vec(); }
+        }
+        for height in self.tail.first..self.height {
+            let row = self.tail.row(height).ok_or(Error::Corrupt)?;
+            let first = row.marks.slots;
+            let slots = self.tail.marks_at(height.saturating_add(1)).slots.checked_sub(first).ok_or(Error::Corrupt)?;
+            if count == 0 {
+                piece.clear();
+                put_number(&mut piece, u64::from(first))?;
+                put_number(&mut piece, u64::from(row.time))?;
+                before = row.time;
+            }
+            let (producer, payees) = (row.producer, row.payees);
+            put_block(&mut piece, before, &BlockRow { time: row.time, first, slots, producer, payees })?;
+            before = row.time;
+            count = count.saturating_add(1);
+            if count == BLOCKS_AT_ONCE {
+                writer.push(piece.as_slice())?;
+                count = 0;
+            }
+        }
+        if count > 0 { writer.push(piece.as_slice())?; }
+        writer.finish()
+    }
+
+    /// The collaterals of all nodes, each with the last farewell and the keys so far.
+    #[unconfined]
+    fn nodes(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let marks = self.marks();
+        let mut cards: BTreeMap<u32, Card> = BTreeMap::new();
+        for (node, card) in part(self.tail.farewells.as_slice(), marks.farewells, self.tail.start.farewells)? {
+            let _ = cards.try_put(*node, *card).map_err(|_| Error::Temporary)?;
+        }
+        let mut starts = part(self.tail.starts.as_slice(), marks.starts, self.tail.start.starts)?.to_vec();
+        starts.sort_unstable_by_key(|(node, height, _)| (*node, *height));
+        let mut starts = starts.iter().peekable();
+        let mut old = match self.old { Some(old) => Some(old.nodes.stream(0)?), None => None };
+        let mut writer = ChunkWriter::create(path)?;
+        let mut out = Vec::new();
+        for number in 0..marks.nodes {
+            let card = cards.get(&number);
+            let has_started = starts.peek().is_some_and(|(node, _, _)| *node == number);
+            let mut record = if number < self.tail.start.nodes {
+                let bytes = old.as_mut().ok_or(Error::Corrupt)?.next()?.ok_or(Error::Corrupt)?;
+                if card.is_none() && !has_started {
+                    writer.push(bytes)?;
+                    continue;
+                }
+                NodeRecord::decode(bytes)?
+            } else {
+                NodeRecord::new(*self.tail.nodes.get(within(number, self.tail.start.nodes)).ok_or(Error::Corrupt)?)
+            };
+            if card.is_some() { record.card = card.copied(); }
+            while let Some((_, height, key)) = starts.next_if(|(node, _, _)| *node == number) { record.start(*height, *key)?; }
+            out.clear();
+            record.encode(&mut out)?;
+            writer.push(out.as_slice())?;
+        }
+        writer.finish()
+    }
+
+    /// All days that are over.
+    #[unconfined]
+    fn days(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut out = Vec::new();
+        if let Some(old) = self.old { for day in old.days.iter() { put_day(&mut out, day)?; } }
+        for (index, day) in self.tail.days.iter().enumerate() {
+            if day.first >= self.height { break; }
+            let next = self.tail.days.get(index.saturating_add(1)).map_or(self.height, |next| next.first);
+            let mut day = *day;
+            day.active = self.tail.active(day.first, next.min(self.height))?;
+            put_day(&mut out, &day)?;
+        }
+        let mut writer = PageWriter::create(path)?;
+        writer.write(out.as_slice())?;
+        writer.finish()
+    }
+
+    #[unconfined]
+    fn registry(&self, path: RefPath<'_>) -> Result<u64, Error> {
+        let mut writer = PageWriter::create(path)?;
+        writer.write(self.registry)?;
+        writer.finish()
+    }
+}
+
+/// Writes accounts and postings together.
+#[derive(Drop)]
+struct Lists {
+    accounts: ChunkWriter,
+    postings: PageWriter,
+    piece: Vec<u8>,
+    /// How many accounts the piece has.
+    count: u32,
+    /// The first slot of the account before.
+    before: u32,
+    list: Vec<u8>,
+}
+
+impl Lists {
+    /// Add the next account: how it was, with its postings, and what is new, the last
+    /// one first.
+    #[unconfined]
+    fn add(&mut self, old: Option<(Account, &[u8])>, fresh: &[Posting]) -> Result<(), Error> {
+        let mut account = match (&old, fresh.last()) {
+            (Some((account, _)), _) => *account,
+            (None, Some(oldest)) => {
+                Account { balance: 0, received: 0, txs: 0, unspent: 0, first: oldest.slot, last: oldest.slot }
+            }
+            (None, None) => return Err(Error::Corrupt),
+        };
+        // In the order of the chain, since nothing can be spent before it is there.
+        for posting in fresh.iter().rev() { account.count(posting)?; }
+        let start = self.postings.size();
+        if let Some(newest) = fresh.first() {
+            self.list.clear();
+            let mut slot = newest.slot;
+            for posting in fresh {
+                let back = slot.checked_sub(posting.slot).ok_or(Error::Corrupt)?;
+                slot = posting.slot;
+                put_number(&mut self.list, u64::from(back).saturating_mul(2).saturating_add(u64::from(posting.is_debit())))?;
+                if posting.is_debit() { put_number(&mut self.list, posting.value().unsigned_abs())?; }
+            }
+            if let Some((before, bytes)) = &old {
+                // What was the first posting has a distance of 0, and gets a real one.
+                let mut at = 0usize;
+                let first = take_number(bytes, &mut at)?;
+                if first > 1 { return Err(Error::Corrupt); }
+                let back = slot.checked_sub(before.last).ok_or(Error::Corrupt)?;
+                put_number(&mut self.list, u64::from(back).saturating_mul(2).saturating_add(first))?;
+                put(&mut self.list, bytes.get(at..).ok_or(Error::Corrupt)?)?;
+            }
+            account.last = newest.slot;
+            self.postings.write(self.list.as_slice())?;
+        } else if let Some((_, bytes)) = &old {
+            self.postings.write(bytes)?;
+        }
+        if self.count == 0 {
+            self.piece.clear();
+            put_number(&mut self.piece, u64::from(account.first))?;
+            put_number(&mut self.piece, start)?;
+            self.before = account.first;
+        }
+        let len = self.postings.size().saturating_sub(start);
+        put_account(&mut self.piece, self.before, &Listed { account, start, len })?;
+        self.before = account.first;
+        self.count = self.count.saturating_add(1);
+        if self.count == ACCOUNTS_AT_ONCE { self.close_piece()?; }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn close_piece(&mut self) -> Result<(), Error> {
+        self.count = 0;
+        self.accounts.push(self.piece.as_slice())
+    }
+
+    #[unconfined]
+    fn finish(mut self) -> Result<(u64, u64), Error> {
+        if self.count > 0 { self.close_piece()?; }
+        let Lists { accounts, postings, .. } = self;
+        Ok((accounts.finish()?, postings.finish()?))
+    }
+}
+
+/// The files, those that take longest first. The accounts bring the postings along.
+const JOBS: [usize; 11] = [
+    NODE_TXS, ACCOUNTS, SPENDERS, COIN_TXS, BLOCKS, OWNERS, OWNER_NUMBERS, NODES, NODE_NUMBERS, DAYS, REGISTRY,
+];
+
+#[derive(Clone, Copy)]
+struct Progress {
+    next: usize,
+    sizes: [u64; 12],
+    failed: Option<Error>,
+}
+
+impl<'a> Input<'a> {
+    #[unconfined]
+    fn write(&self, file: usize, dir: RefPath<'_>) -> Result<(u64, u64), Error> {
+        let path = dir.join(file_name(file));
+        let path = path.as_path();
+        let size = match file {
+            NODE_TXS => self.node_txs(path)?,
+            COIN_TXS => self.coin_txs(path)?,
+            ACCOUNTS => return self.accounts(path, dir.join(file_name(POSTINGS)).as_path()),
+            SPENDERS => self.spenders(path)?,
+            BLOCKS => self.blocks(path)?,
+            OWNERS => self.owners(path)?,
+            OWNER_NUMBERS => self.owner_numbers(path)?,
+            NODES => self.nodes(path)?,
+            NODE_NUMBERS => self.node_numbers(path)?,
+            DAYS => self.days(path)?,
+            REGISTRY => self.registry(path)?,
+            _ => return Err(Error::Corrupt),
+        };
+        Ok((size, 0))
+    }
+
+    /// Write one file after the other until there are none left.
+    #[unconfined]
+    fn work(&self, progress: &Mutex<Progress>, dir: RefPath<'_>) {
+        loop {
+            let mut now = progress.lock();
+            let Some(file) = JOBS.get(now.next).copied() else { return; };
+            if now.failed.is_some() { return; }
+            now.next = now.next.saturating_add(1);
+            drop(now);
+            let result = self.write(file, dir);
+            let mut now = progress.lock();
+            match result {
+                Ok((size, postings)) => {
+                    if let Some(place) = now.sizes.get_mut(file) { *place = size; }
+                    if file == ACCOUNTS { if let Some(place) = now.sizes.get_mut(POSTINGS) { *place = postings; } }
+                }
+                Err(error) => now.failed = Some(error),
+            }
+        }
+    }
+
+    /// Write all files into an empty folder. Once this is done, the disk has them.
+    #[unconfined]
+    pub(crate) fn merge(&self, dir: RefPath<'_>, threads: usize) -> Result<Head, Error> {
+        let last = self.tail.row(self.height.checked_sub(1).ok_or(Error::Incomplete)?).ok_or(Error::Incomplete)?;
+        let progress = Mutex::new(Progress { next: 0, sizes: [0; 12], failed: None });
+        std::thread::scope(|scope| {
+            for _ in 1..threads.max(1) {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, || self.work(&progress, dir));
+            }
+            self.work(&progress, dir);
+        });
+        let progress = *progress.lock();
+        if let Some(error) = progress.failed { return Err(error); }
+        let after = self.tail.state_at(self.height).ok_or(Error::Corrupt)?;
+        let head = Head {
+            height: self.height, id: last.id, time: after.time, by_node: after.by_node, marks: self.marks(),
+            supply: after.supply, sizes: progress.sizes,
+        };
+        let mut writer = PageWriter::create(dir.join(HEAD).as_path())?;
+        writer.write(head.encode()?.as_slice())?;
+        if writer.finish()? != HEAD_BYTES as u64 { return Err(Error::Corrupt); }
+        File::open(dir).and_then(|dir| dir.sync_all()).map_err(|_| Error::Temporary)?;
+        Ok(head)
+    }
+}
