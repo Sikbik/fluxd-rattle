@@ -11,17 +11,24 @@
 #![targets("x86_64-linux")]
 
 mod blocks;
+mod chain;
+mod indexed;
 mod json;
 mod nodes;
 mod subject;
+mod txs;
 
 use archive::{ActiveChain, Archive, MAX_READ_TARGETS, Pinned, PublishedBlock, Reader, Summary, Target};
 use blockfacts::{AppDesk, TIERS, tier_name};
 use blocks::{Described, Setting};
+use chain::Blocks;
+use chainindex::Index;
+pub use chainindex::Progress;
 use json::Json;
-use nodes::{Registry, unknown, write_node};
+use nodes::{Names, Registry, unknown};
 use outcome::Error;
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use webserve::{Answer, Body, Hub, Lasts, Page, Request, Site};
 
@@ -66,9 +73,15 @@ enum Fault {
     Missing(&'static str),
     /// It needs all blocks.
     Early,
-    /// It needs the index.
+    /// The index is not complete.
+    Building,
+    /// It needs the index, and there is none.
     Unindexed,
     Failed(Error),
+}
+
+impl From<Error> for Fault {
+    fn from(error: Error) -> Fault { Fault::Failed(error) }
 }
 
 impl Fault {
@@ -77,6 +90,7 @@ impl Fault {
             Fault::Wrong(text) => trouble(400, "bad_request", text),
             Fault::Missing(text) => trouble(404, "not_found", text),
             Fault::Early => trouble(503, "syncing", "This node still downloads blocks. Its status tells how far it is."),
+            Fault::Building => trouble(503, "index_building", "This node still makes its explorer index. Its status tells how far it is."),
             Fault::Unindexed => trouble(501, "index_disabled", "This needs the explorer index, which this node does not have."),
             Fault::Failed(Error::Temporary | Error::Stale | Error::Incomplete) =>
                 trouble(503, "unavailable", "This cannot be answered right now. Try again."),
@@ -106,10 +120,17 @@ fn number(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
+/// How many items the page of a list may have.
+fn limit_of(request: &Request<'_>) -> Result<u32, Fault> {
+    let Some(text) = request.field("limit") else { return Ok(PAGE); };
+    match number(text) {
+        Some(limit) if limit >= 1 && limit <= MAX_READ_TARGETS as u32 => Ok(limit),
+        _ => Err(Fault::Wrong("The limit is a number from 1 to 100.")),
+    }
+}
+
 /// What answers the requests of an explorer.
 #[derive(Drop)]
-#[partial]
-#[never_panics]
 pub struct Api {
     reader: Reader,
     version: &'static str,
@@ -121,6 +142,7 @@ pub struct Api {
     /// The last blocks that were told, to notice when one is replaced.
     told: Mutex<VecDeque<(u32, [u8; 32])>>,
     hub: Hub,
+    index: Option<Index<Blocks>>,
 }
 
 /// Copy the list of nodes. In disk mode some coins have to be read for it.
@@ -139,22 +161,45 @@ fn capture(store: &Archive, height: u32) -> Result<Arc<Registry>, Error> {
 
 impl Api {
     /// Called on the writer once the archive is open. `version` is the one of the
-    /// program.
+    /// program. `index` is the folder of the explorer index, if there is to be one, and
+    /// the number of threads that may read blocks for it. `work` does what it needs.
     #[unconfined]
-    pub fn open(store: &mut Archive, version: &'static str) -> Result<Api, Error> {
+    pub fn open(store: &mut Archive, version: &'static str, index: Option<(PathBuf, usize)>) -> Result<Api, Error> {
         let reader = store.reader()?;
         let tip = store.summary()?;
         let time = store.timestamp(tip.head.height)?;
         let moment = Moment { tip, time, best: tip.head.height, current: false, nodes: None };
+        let index = index.map(|(dir, threads)| Index::new(Blocks(reader.clone()), dir, threads));
+        // What was there before can be asked again at once. A new one waits for the blocks.
+        if let Some(index) = &index { if index.is_begun() { index.wake(); } }
         Ok(Api {
             reader, version, desk: AppDesk::new()?, now: RwLock::new(Arc::new(moment)),
             recent: RwLock::new(BTreeMap::new()), list: Mutex::new(None), told: Mutex::new(VecDeque::new()),
-            hub: Hub::new(),
+            hub: Hub::new(), index,
         })
     }
 
     /// Where the news is published, for the server.
     pub fn hub(&self) -> &Hub { &self.hub }
+
+    /// Keep the index up to date, on a thread of its own. This returns after `rest`, or
+    /// with an error after which it can be called again.
+    #[unconfined]
+    pub fn work(&self) -> Result<(), Error> {
+        match &self.index { Some(index) => index.work(), None => Ok(()) }
+    }
+
+    /// Let `work` return soon.
+    #[unconfined]
+    pub fn rest(&self) { if let Some(index) = &self.index { index.stop(); } }
+
+    /// How far the index is, if there is one.
+    #[unconfined]
+    pub fn progress(&self) -> Option<Progress> { self.index.as_ref().map(|index| index.progress()) }
+
+    /// The index as long as it can be asked.
+    #[unconfined]
+    fn ready(&self) -> Option<&Index<Blocks>> { self.index.as_ref().filter(|index| index.progress().ready) }
 
     /// Called on the writer after each publication and when the peers have more
     /// blocks. `best` is the height that they have.
@@ -173,7 +218,9 @@ impl Api {
         let time = store.timestamp(tip.head.height)?;
         let moment = Arc::new(Moment { tip, time, best, current, nodes });
         *self.now.write() = moment.clone();
-        if is_near { self.tell(store, &moment) } else { Ok(()) }
+        if !is_near { return Ok(()); }
+        if let Some(index) = &self.index { index.wake(); }
+        self.tell(store, &moment)
     }
 
     fn moment(&self) -> Arc<Moment> { self.now.read().clone() }
@@ -201,7 +248,9 @@ impl Api {
         for height in first..head.height.saturating_add(1) {
             let data = store.published_block(height)?;
             let view = block::decode(data.raw()?).map_err(segment::classify_committed_error)?;
-            let block = Described { view: &view, height, desk: &self.desk, registry: moment.nodes.as_deref() };
+            // The index does not have this block yet, and the list knows all of its nodes.
+            let names = Names { registry: moment.nodes.as_deref(), index: None };
+            let block = Described { view: &view, height, desk: &self.desk, names };
             let text = Arc::new(block.summary()?);
             self.remember(height, data.receipt().tip, &text);
             if self.hub.is_followed() { self.hub.publish("block", &block.news(&text)?); }
@@ -220,18 +269,32 @@ impl Api {
         }
     }
 
-    /// The tag of everything that depends on the tip.
+    /// The tag of everything that depends on the chain, on the list of nodes or on the index.
+    #[unconfined]
     fn tag(&self, moment: &Moment) -> String {
         let id = hexcodec::to_display(&moment.tip.head.tip);
         let end = id.get(48..).unwrap_or("");
         let nodes = if moment.nodes.is_some() { "n" } else { "" };
-        format!("{EDITION}{nodes}-{end}")
+        match self.ready().and_then(|index| index.state()) {
+            Some((blocks, id)) => {
+                let index = hexcodec::to_display(&id);
+                format!("{EDITION}{nodes}-{end}-{blocks}-{}", index.get(56..).unwrap_or(""))
+            }
+            None => format!("{EDITION}{nodes}-{end}"),
+        }
     }
 
+    /// Who knows the names of nodes at this moment.
+    #[unconfined]
+    fn names<'a>(&'a self, now: &'a Moment) -> Names<'a> { Names { registry: now.nodes.as_deref(), index: self.ready() } }
+
+    #[unconfined]
     fn status(&self, request: &Request<'_>) -> Result<Answer, Fault> {
         let now = self.moment();
         let head = now.tip.head;
-        let tag = format!("{}-{}-{}", self.tag(&now), now.best, now.current);
+        let progress = self.progress();
+        let blocks = progress.as_ref().map_or(0, |progress| progress.blocks);
+        let tag = format!("{}-{}-{}-{blocks}", self.tag(&now), now.best, now.current);
         if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
         let mut out = Json::new();
         out.open();
@@ -247,6 +310,7 @@ impl Api {
         out.key("sapling").amount(now.tip.balances.sapling);
         out.close();
         let nodes = now.nodes.as_deref();
+        let names = Names { registry: nodes, index: None };
         out.key("nodes").open();
         let counts = nodes.map_or([0; 3], |nodes| nodes.counts());
         for (tier, count) in TIERS.iter().zip(counts.iter()) { out.key(tier_name(*tier)).number(*count as u64); }
@@ -254,19 +318,25 @@ impl Api {
         out.key("nextPayees").open();
         for tier in TIERS.iter() {
             if let Some(node) = nodes.and_then(|nodes| nodes.next(*tier)) {
-                write_node(out.key(tier_name(*tier)), &unknown(node.collateral), nodes).map_err(Fault::Failed)?;
+                names.write(out.key(tier_name(*tier)), &unknown(node.collateral))?;
             }
         }
         out.close();
         out.key("version").text(self.version);
+        if let Some(progress) = &progress {
+            out.key("index").open();
+            out.key("height").number(u64::from(progress.blocks.saturating_sub(1)));
+            out.key("ready").flag(progress.ready);
+            out.close();
+        }
         out.close();
-        let text = out.finish().map_err(Fault::Failed)?;
+        let text = out.finish()?;
         Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), Lasts::Compared)))
     }
 
     /// The description of a pinned block, from memory if it is there.
     #[unconfined]
-    fn summary(&self, pin: &Pinned<'_>, height: u32, nodes: Option<&Registry>) -> Result<Arc<Vec<u8>>, Error> {
+    fn summary(&self, pin: &Pinned<'_>, height: u32, names: Names<'_>) -> Result<Arc<Vec<u8>>, Error> {
         let tip = pin.at_height(height)?.tip;
         let known = match self.recent.read().get(&height) {
             Some(sheet) if sheet.tip == tip => Some(sheet.text.clone()),
@@ -275,22 +345,18 @@ impl Api {
         if let Some(text) = known { return Ok(text); }
         let data = pin.published_block(height)?;
         let view = block::decode(data.raw()?).map_err(segment::classify_committed_error)?;
-        let block = Described { view: &view, height, desk: &self.desk, registry: nodes };
+        let block = Described { view: &view, height, desk: &self.desk, names };
         let text = Arc::new(block.summary()?);
         let is_recent = height.saturating_add(KEPT) > pin.head()?.height;
-        if is_recent && nodes.is_some() { self.remember(height, tip, &text); }
+        // A description with gaps is not worth keeping.
+        let is_whole = names.registry.is_some() && (names.index.is_some() || self.index.is_none());
+        if is_recent && is_whole { self.remember(height, tip, &text); }
         Ok(text)
     }
 
     #[unconfined]
     fn blocks(&self, request: &Request<'_>) -> Result<Answer, Fault> {
-        let limit = match request.field("limit") {
-            None => PAGE,
-            Some(text) => match number(text) {
-                Some(limit) if limit >= 1 && limit <= MAX_READ_TARGETS as u32 => limit,
-                _ => return Err(Fault::Wrong("The limit is a number from 1 to 100.")),
-            },
-        };
+        let limit = limit_of(request)?;
         let before = match request.field("before") {
             None => u32::MAX,
             Some(text) => number(text).ok_or(Fault::Wrong("Blocks are listed before a height, which is a number."))?,
@@ -302,17 +368,17 @@ impl Api {
         if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
         let mut targets = Vec::new();
         for height in start..end { targets.push(Target::Height(height)); }
-        let pin = self.reader.pin(&targets).map_err(Fault::Failed)?;
+        let pin = self.reader.pin(&targets)?;
         let mut out = Json::new();
         out.open();
         out.key("items").list();
         for height in (start..end).rev() {
-            out.raw(&self.summary(&pin, height, now.nodes.as_deref()).map_err(Fault::Failed)?);
+            out.raw(&self.summary(&pin, height, self.names(&now))?);
         }
         out.end();
         if start == 0 { out.key("next").null(); } else { out.key("next").text(&format!("{start}")); }
         out.close();
-        let text = out.finish().map_err(Fault::Failed)?;
+        let text = out.finish()?;
         Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), Lasts::Compared)))
     }
 
@@ -331,28 +397,29 @@ impl Api {
         let now = self.moment();
         let tag = self.tag(&now);
         if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
-        let pin = self.reader.pin(&[target]).map_err(Fault::Failed)?;
-        let head = pin.head().map_err(Fault::Failed)?;
+        let pin = self.reader.pin(&[target])?;
+        let head = pin.head()?;
         let height = match target {
             Target::Height(height) if height <= head.height => height,
             Target::Height(_) => return Err(missing),
-            Target::Hash(hash) => pin.height_of(&hash).map_err(Fault::Failed)?.ok_or(missing)?,
+            Target::Hash(hash) => pin.height_of(&hash)?.ok_or(missing)?,
         };
-        let data = pin.published_block(height).map_err(Fault::Failed)?;
-        let text = self.write_block(&pin, &data, now.nodes.as_deref()).map_err(Fault::Failed)?;
+        let data = pin.published_block(height)?;
+        let text = self.write_block(&pin, &data, self.names(&now))?;
         let lasts = if height.saturating_add(SETTLED) < head.height { Lasts::Seconds(300) } else { Lasts::Compared };
         Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), lasts)))
     }
 
     #[unconfined]
-    fn write_block(&self, pin: &Pinned<'_>, data: &PublishedBlock, nodes: Option<&Registry>) -> Result<Vec<u8>, Error> {
+    fn write_block(&self, pin: &Pinned<'_>, data: &PublishedBlock, names: Names<'_>) -> Result<Vec<u8>, Error> {
         let (height, tip) = (data.receipt().height, pin.head()?.height);
         let view = block::decode(data.raw()?).map_err(segment::classify_committed_error)?;
         let next = if height < tip { Some(pin.at_height(height.saturating_add(1))?.tip) } else { None };
         let confirmations = tip.saturating_sub(height).saturating_add(1);
-        Described { view: &view, height, desk: &self.desk, registry: nodes }.page(&Setting { next, confirmations })
+        Described { view: &view, height, desk: &self.desk, names }.page(&Setting { next, confirmations })
     }
 
+    #[unconfined]
     fn nodes(&self, request: &Request<'_>) -> Result<Answer, Fault> {
         let now = self.moment();
         let Some(nodes) = &now.nodes else { return Err(Fault::Early); };
@@ -367,7 +434,7 @@ impl Api {
         let text = match ready {
             Some(text) => text,
             None => {
-                let text = Arc::new(nodes.json().map_err(Fault::Failed)?);
+                let text = Arc::new(nodes.json()?);
                 *list = Some((now.tip.head.tip, text.clone()));
                 text
             }
@@ -386,11 +453,22 @@ impl Api {
                 "blocks" => self.blocks(request),
                 "nodes" => self.nodes(request),
                 "events" => Ok(Answer::News),
-                "richlist" | "distribution" | "search" => Err(Fault::Unindexed),
+                "richlist" => self.rich_list(request),
+                "distribution" => self.distribution(request),
+                "search" => self.search(request),
                 _ => Err(nothing),
             },
             Some(("blocks", id)) => self.block(request, id),
-            Some(("tx" | "address" | "nodes" | "stats", _)) => Err(Fault::Unindexed),
+            Some(("tx", id)) => self.transaction(request, id),
+            Some(("nodes", name)) => self.node(request, name),
+            Some(("stats", "daily")) => self.days(request),
+            Some(("stats", "producers")) => self.producers(request),
+            Some(("address", rest)) => match rest.split_once('/') {
+                None => self.address(request, rest),
+                Some((address, "txs")) => self.history(request, address),
+                Some((address, "utxos")) => self.unspent(request, address),
+                Some(_) => Err(nothing),
+            },
             Some(_) => Err(nothing),
         }
     }
