@@ -19,21 +19,22 @@ use std::time::{Duration, Instant};
 
 /// Hints that fit in 128 MiB, enough for the whole chain.
 pub(super) const MAX_HINTS: usize = 4_194_304;
-/// Links that walk at the same time.
+/// Links that walk at the same time, and legs that each of them walks.
 pub(super) const MAX_SCOUTS: usize = 4;
+const MAX_WALKS: usize = 4;
 const REPLY_MS: u64 = 5_000;
 /// Some peers ignore a request for names. They get one for headers instead.
 const NAMES_MS: u64 = 3_000;
 const POLL_MS: u32 = 50;
 const READ_BUDGET: usize = framing::PROVISIONAL_MAX_MESSAGE_BYTES + framing::FRAME_HEADER_BYTES;
 
-/// The largest reply must fit before a scout asks for it.
+/// The largest replies must fit before a scout asks for them.
 #[total]
 fn has_room(hints: usize) -> bool
     ensures { result ≡ specs.trail_room hints }
-    ensures { result ≡ true → hints + 2000 ≤ 4194304 }
+    ensures { result ≡ true → hints + 32000 ≤ 4194304 }
 {
-    hints <= MAX_HINTS - peer::MAX_CMPHEADERS_ITEMS
+    hints <= MAX_HINTS - MAX_SCOUTS * MAX_WALKS * peer::MAX_CMPHEADERS_ITEMS
 }
 
 /// A peer with more blocks fills every reply.
@@ -296,10 +297,7 @@ impl Trail {
         Some(Spot { height: leg.reach(walk.start), last: leg.last(), from: leg.from })
     }
 
-    fn stopped(&self, walk: Walk) -> bool {
-        let mut state = self.state.lock();
-        state.closed || state.walked(walk).is_none()
-    }
+    fn is_closed(&self) -> bool { self.state.lock().closed }
 
     /// Append one reply. False ends the walk.
     fn extend(&self, walk: Walk, found: &Found) -> Result<bool, Error> {
@@ -339,100 +337,185 @@ impl Trail {
         }
     }
 
+    /// Walk open legs until none is left that this link can extend.
     #[unconfined]
     fn walk(&self, link: &mut Link) -> Result<(), Error> {
         let best = link.best_height()?;
-        while let Some(walk) = self.claim(best) {
-            let end = self.walk_leg(link, walk, best);
-            self.release(walk, end);
-            end?;
-        }
-        Ok(())
-    }
-
-    #[unconfined]
-    fn walk_leg(&self, link: &mut Link, walk: Walk, best: u32) -> Result<(), Error> {
-        while let Some(spot) = self.spot(walk) {
-            let Some(found) = self.ask(link, walk, &spot, best)? else { break; };
-            if !self.extend(walk, &found)? { break; }
-        }
-        Ok(())
-    }
-
-    #[unconfined]
-    fn ask(&self, link: &mut Link, walk: Walk, spot: &Spot, best: u32) -> Result<Option<Found>, Error> {
-        if link.gives_names {
-            let end = transport::deadline(Duration::from_millis(NAMES_MS))?;
-            let locator = [spot.last, spot.from];
-            let known = if spot.last == spot.from { 1 } else { 2 };
-            link.names(locator.get(..known).ok_or(Error::Corrupt)?, end)?;
-            let left = best.saturating_sub(spot.height) as usize;
-            let request = Request::Names(left.min(peer::MAX_GETBLOCKS_ITEMS));
-            match self.reply(link, walk, request, end) {
-                Err(Error::Temporary) if !link.failed() && link.retained_bytes() == 0 => link.gives_names = false,
-                other => return other,
-            }
-        }
         let end = transport::deadline(Duration::from_millis(REPLY_MS))?;
-        link.headers(&[spot.last], end)?;
-        self.reply(link, walk, Request::Headers(spot.last), end)
+        let mut walker = Walker { trail: self, link, best, asked: VecDeque::new(), spare: Vec::new(), end };
+        let result = walker.run();
+        // Other links go on where this one stopped.
+        for question in walker.asked { self.release(question.walk, Ok(())); }
+        result
+    }
+}
+
+/// A request for identifiers that the peer has not answered yet.
+#[derive(Clone, Copy)]
+struct Question {
+    walk: Walk,
+    request: Request,
+}
+
+/// One link that walks several legs at the same time. Its peer answers in the
+/// order of the requests, so an answer always belongs to the oldest question.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Walker<'a> {
+    trail: &'a Trail,
+    link: &'a mut Link,
+    best: u32,
+    asked: VecDeque<Question>,
+    /// Names that arrived together with the answer to an earlier question.
+    spare: Vec<[u8; 32]>,
+    /// When the oldest question must have its answer.
+    end: Instant,
+}
+
+impl<'a> Walker<'a> {
+    #[unconfined]
+    fn run(&mut self) -> Result<(), Error> {
+        while !self.trail.is_closed() {
+            while self.asked.len() < MAX_WALKS {
+                let Some(walk) = self.trail.claim(self.best) else { break; };
+                self.ask(walk)?;
+            }
+            let Some(question) = self.asked.front().copied() else { break; };
+            let Some(found) = self.answer(question.request)? else { continue; };
+            self.restart_clock()?;
+            let _ = self.asked.pop_front();
+            match self.trail.extend(question.walk, &found) {
+                Ok(true) => self.ask(question.walk)?,
+                Ok(false) => self.trail.release(question.walk, Ok(())),
+                Err(err) => {
+                    self.trail.release(question.walk, Err(err));
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[unconfined]
-    fn reply(&self, link: &mut Link, walk: Walk, request: Request, end: Instant)
-        -> Result<Option<Found>, Error>
-    {
-        loop {
-            if self.stopped(walk) { return Ok(None); }
-            if !link.readable(POLL_MS)? {
-                if Instant::try_now().map_err(|_| Error::Temporary)? >= end { return Err(Error::Temporary); }
-                continue;
-            }
-            let (event, _packet) = link.next(READ_BUDGET, end)?;
-            let mut links = Vec::new();
-            match event {
-                SessionEvent::InvBlocks(ids) => {
-                    // A peer may announce its newest block at any time.
-                    if matches!(request, Request::Names(count) if ids.len() > 1 || ids.len() >= count) {
-                        let more = !at_peer_tip(ids.len(), peer::MAX_GETBLOCKS_ITEMS);
-                        return Ok(Some(Found { ids, more }));
-                    }
-                    continue;
-                }
-                SessionEvent::Headers(batch) => {
-                    for h in batch.headers.iter() {
-                        links.try_push((h.prev, h.id)).map_err(|_| Error::Temporary)?;
-                    }
-                }
-                SessionEvent::CmpHeaders(batch) => {
-                    for h in batch.hints.iter() {
-                        links.try_push((h.prev, h.hint_id())).map_err(|_| Error::Temporary)?;
-                    }
-                }
-                SessionEvent::GetDataBlocks(hashes) => {
-                    if !hashes.is_empty() { link.not_found(&hashes, end)?; }
-                    continue;
-                }
-                _ => continue,
-            }
-            let Request::Headers(tip) = request else { continue; };
-            match follow(&tip, links.as_slice()) {
-                Some(ids) => {
-                    let more = !at_peer_tip(ids.len(), peer::MAX_HEADERS_ITEMS);
-                    return Ok(Some(Found { ids, more }));
-                }
-                None if links.len() == 1 => {}
-                None => return Err(Error::Stale),
-            }
+    fn restart_clock(&mut self) -> Result<(), Error> {
+        let wait = if self.link.gives_names { NAMES_MS } else { REPLY_MS };
+        self.end = transport::deadline(Duration::from_millis(wait))?;
+        Ok(())
+    }
+
+    /// Ask what follows the last identifier of a leg.
+    #[unconfined]
+    fn ask(&mut self, walk: Walk) -> Result<(), Error> {
+        let Some(spot) = self.trail.spot(walk) else {
+            self.trail.release(walk, Ok(()));
+            return Ok(());
+        };
+        let left = self.best.saturating_sub(spot.height) as usize;
+        // Only a peer with more blocks can go on from here.
+        if left == 0 {
+            self.trail.release(walk, Ok(()));
+            return Ok(());
         }
+        let request = if self.link.gives_names {
+            Request::Names(left.min(peer::MAX_GETBLOCKS_ITEMS))
+        } else {
+            Request::Headers(spot.last)
+        };
+        if self.asked.is_empty() { self.restart_clock()?; }
+        // A leg whose request fails is released with the others.
+        self.asked.push_back(Question { walk, request });
+        let end = transport::deadline(Duration::from_millis(REPLY_MS))?;
+        let locator = [spot.last, spot.from];
+        let known = if spot.last == spot.from { 1 } else { 2 };
+        match request {
+            Request::Names(_) => self.link.names(locator.get(..known).ok_or(Error::Corrupt)?, end),
+            Request::Headers(last) => self.link.headers(&[last], end),
+        }
+    }
+
+    /// Take the answer to the oldest question if it is there.
+    #[unconfined]
+    fn answer(&mut self, request: Request) -> Result<Option<Found>, Error> {
+        if let Request::Names(count) = request {
+            if let Some(found) = self.take_names(count)? { return Ok(Some(found)); }
+        }
+        if !self.link.readable(POLL_MS)? {
+            if Instant::try_now().map_err(|_| Error::Temporary)? < self.end { return Ok(None); }
+            return self.give_up_names();
+        }
+        let (event, _packet) = self.link.next(READ_BUDGET, self.end)?;
+        let mut links = Vec::new();
+        match event {
+            SessionEvent::InvBlocks(ids) => {
+                // A peer may announce its newest block at any time.
+                if matches!(request, Request::Names(count) if ids.len() > 1 || ids.len() >= count) {
+                    self.spare = ids;
+                }
+                return Ok(None);
+            }
+            SessionEvent::Headers(batch) => {
+                for h in batch.headers.iter() {
+                    links.try_push((h.prev, h.id)).map_err(|_| Error::Temporary)?;
+                }
+            }
+            SessionEvent::CmpHeaders(batch) => {
+                for h in batch.hints.iter() {
+                    links.try_push((h.prev, h.hint_id())).map_err(|_| Error::Temporary)?;
+                }
+            }
+            SessionEvent::GetDataBlocks(hashes) => {
+                if !hashes.is_empty() { self.link.not_found(&hashes, self.end)?; }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+        let Request::Headers(tip) = request else { return Ok(None); };
+        match follow(&tip, links.as_slice()) {
+            Some(ids) => {
+                let more = !at_peer_tip(ids.len(), peer::MAX_HEADERS_ITEMS);
+                Ok(Some(Found { ids, more }))
+            }
+            None if links.len() == 1 => Ok(None),
+            None => Err(Error::Stale),
+        }
+    }
+
+    /// A peer can put the answers to several questions into one message. Each
+    /// but the last has the full number of names.
+    fn take_names(&mut self, count: usize) -> Result<Option<Found>, Error> {
+        let names = std::mem::take(&mut self.spare);
+        if names.len() < 2 && names.len() < count || names.is_empty() { return Ok(None); }
+        let Some(first) = names.get(..peer::MAX_GETBLOCKS_ITEMS) else {
+            return Ok(Some(Found { ids: names, more: false }));
+        };
+        let mut ids = Vec::new();
+        ids.try_extend_from_copies(first).map_err(|_| Error::Temporary)?;
+        self.spare.try_extend_from_copies(names.get(first.len()..).ok_or(Error::Corrupt)?)
+            .map_err(|_| Error::Temporary)?;
+        Ok(Some(Found { ids, more: true }))
+    }
+
+    /// Ask for headers instead of names, once. Any other silence ends the walk.
+    #[unconfined]
+    fn give_up_names(&mut self) -> Result<Option<Found>, Error> {
+        if !self.link.gives_names || self.link.retained_bytes() != 0 { return Err(Error::Temporary); }
+        self.link.gives_names = false;
+        self.restart_clock()?;
+        // A leg whose request fails is still in the queue.
+        for _ in 0..self.asked.len() {
+            let Some(question) = self.asked.pop_front() else { break; };
+            self.ask(question.walk)?;
+        }
+        Ok(None)
     }
 }
 
 /// Bodies worth two long publications wait at most. More would only cost
 /// memory, and parsed tables that do not fit their budget are parsed again.
-const QUEUED_BYTES: usize = 67_108_864;
+const QUEUED_BYTES: usize = 134_217_728;
 const MIN_WATER: usize = 2_048;
-const MAX_WATER: usize = 6_144;
+const MAX_WATER: usize = 8_000;
 /// The newest blocks can still change, so ordinary headers name them.
 const OPEN_TAIL: u32 = 128;
 /// Blocks after which an old fault no longer counts.
@@ -475,7 +558,7 @@ impl Guide {
 #[total]
 fn high_water(blocks: usize, bytes: usize) -> usize
     ensures { result ≡ specs.high_water blocks bytes }
-    ensures { (2048 ≤ result) × (result ≤ 6144) }
+    ensures { (2048 ≤ result) × (result ≤ 8000) }
 {
     let average = if blocks == 0 { QUEUED_BYTES } else { bytes / blocks };
     if average == 0 { return MAX_WATER; }
@@ -766,6 +849,69 @@ mod tests {
             answer(&mut server, headers.get(1..3).unwrap());
             assert_eq!(returned(&trail).1, Err(Error::Stale));
             trail.close();
+        });
+    }
+
+    #[test]
+    #[unconfined]
+    fn one_link_walks_several_legs_and_takes_answers_in_order() {
+        let first = anchors::after(0).unwrap();
+        let second = anchors::after(first.height).unwrap();
+        let third = anchors::after(second.height).unwrap();
+        let start = [7u8; 32];
+        let trail = Trail::new();
+        trail.restart(19_990, &start, 0, 70_000);
+        let (link, mut server) = crate::tests::pair_at_height(504, false, 60_300);
+        // The peer goes on past the known block that ends the first leg.
+        let mut low = names(0, 9);
+        low.push(first.id);
+        let middle = names(1_000, 600);
+        let high = names(3_000, 500);
+        let tail = names(5_000, 300);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new().spawn_scoped(scope, || trail.scout()).unwrap();
+            assert!(trail.send(link).is_ok());
+            for id in [start, first.id, second.id, third.id] {
+                assert_eq!(asked(&mut server, Command::GetBlocks), vec![id]);
+            }
+            // Two answers arrive as one message, and an announcement between others.
+            let mut both = low.clone();
+            both.extend_from_copies(middle.get(..490).unwrap());
+            both.extend_from_copies(middle.get(..500).unwrap());
+            tell(&mut server, &both);
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&middle, 499), first.id]);
+            tell(&mut server, &[[9; 32]]);
+            tell(&mut server, &high);
+            assert_eq!(asked(&mut server, Command::GetBlocks), vec![nth(&high, 499), second.id]);
+            tell(&mut server, &tail);
+            assert_eq!(trail.opening(), None);
+            for _ in 0..500 {
+                if trail.after(third.height, &third.id, 1_000).unwrap() == tail { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(trail.after(third.height, &third.id, 1_000).unwrap(), tail);
+            assert_eq!(trail.after(second.height, &second.id, 1_000).unwrap(), high);
+
+            // The second leg belongs to the oldest question. An answer that
+            // misses its known block ends this walk, and other legs keep theirs.
+            tell(&mut server, middle.get(..500).unwrap());
+            let (link, end) = returned(&trail);
+            assert_eq!(end, Err(Error::Stale));
+            assert!(link.gives_names);
+            let read = trail.after(19_990, &start, 1_000).unwrap();
+            assert_eq!(read, low);
+            assert_eq!(trail.after(second.height, &second.id, 1_000).unwrap(), high);
+            assert_eq!(trail.opening(), Some(first.height));
+
+            // Silence turns every open question into one for headers.
+            let (quiet, mut silent) = crate::tests::pair_at_height(505, false, 60_300);
+            assert!(trail.send(quiet).is_ok());
+            let open = [vec![first.id], vec![nth(&high, 499), second.id]];
+            for locator in open.clone() { assert_eq!(asked(&mut silent, Command::GetBlocks), locator); }
+            for locator in open { assert_eq!(asked(&mut silent, Command::GetHeaders), vec![nth(&locator, 0)]); }
+            trail.close();
+            assert_eq!(returned(&trail).1, Ok(()));
+            assert_eq!(trail.after(second.height, &second.id, 1_000).unwrap(), high);
         });
     }
 
