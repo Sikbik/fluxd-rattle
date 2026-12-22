@@ -1,0 +1,201 @@
+//! Which links a discovering session keeps. Public nodes differ a hundredfold
+//! in what they deliver. The scheduler asks a slow one for less, but the blocks
+//! that it does owe still hold the writer up. Another address takes its place.
+use crate::{Download, Link, MAX_LINKS};
+use crate::outbound::MAX_SPARES;
+use crate::pool::Pool;
+use crate::runner::epoch;
+use outcome::Error;
+
+/// How often the driver looks for links that are missing.
+const DIAL_MS: u64 = 250;
+/// How often it judges the links that it has, and how many blocks others may
+/// have to deliver for a link in that time.
+const JUDGE_MS: u64 = 4_000;
+const PATIENCE: u64 = 4;
+
+#[derive(Drop)]
+pub(super) struct Roster {
+    /// The blocks that others delivered for each link until it was last judged.
+    marks: Vec<(u64, u64)>,
+    /// Links that others may replace, the slowest first.
+    slow: Vec<u64>,
+    dial_after: u64,
+    judge_after: u64,
+}
+
+impl Roster {
+    pub(super) fn new() -> Roster {
+        Roster { marks: Vec::new(), slow: Vec::new(), dial_after: 0, judge_after: JUDGE_MS }
+    }
+}
+
+impl Pool {
+    /// True while a link that is not here yet may still come.
+    pub(super) fn awaits_links(&self) -> bool {
+        self.away() > 0 || matches!(&self.dialer, Some(dialer) if dialer.open() > 0)
+    }
+
+    /// Take in the links that opened and keep attempts under way for those
+    /// that are missing. Nothing here waits for the network.
+    #[unconfined]
+    pub(super) fn tend_links(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+        if self.dialer.is_none() { return Ok(()); }
+        self.judge_links(download, now)?;
+        loop {
+            let Some(dialer) = self.dialer.as_mut() else { break; };
+            let Some(link) = dialer.collect(self.peers.as_slice())? else { break; };
+            self.welcome(download, link)?;
+        }
+        if now < self.roster.dial_after && !self.peers.is_empty() { return Ok(()); }
+        self.roster.dial_after = now.saturating_add(DIAL_MS);
+        let links = self.peers.len().saturating_add(self.away());
+        let slow = self.roster.slow.len();
+        let height = self.report.tip.height;
+        match self.dialer.as_mut() {
+            Some(dialer) => dialer.fill(links, slow, height),
+            None => Ok(()),
+        }
+    }
+
+    /// A new link takes a free place or that of the slowest one.
+    #[unconfined]
+    fn welcome(&mut self, download: &mut Download, link: Link) -> Result<(), Error> {
+        let cap = self.dialer.as_ref().map_or(0, |dialer| dialer.cap()).min(MAX_LINKS);
+        if self.peers.len().saturating_add(self.away()) >= cap && !self.retire_slowest(download) {
+            // They all recovered while this one opened.
+            if let Some(dialer) = self.dialer.as_mut() { dialer.dismissed(&link, epoch()?)?; }
+            return Ok(());
+        }
+        let place = self.peers.len();
+        self.peers.try_push(link).map_err(|_| Error::Temporary)?;
+        self.report.peers = self.report.peers.saturating_add(1);
+        self.attach_from(download, place)
+    }
+
+    /// Close the slowest link and return what it owes to the queue.
+    #[unconfined]
+    fn retire_slowest(&mut self, download: &mut Download) -> bool {
+        while !self.roster.slow.is_empty() {
+            let id = self.roster.slow.remove(0);
+            if matches!(self.waiting, Some((sender, _)) if sender == id) { continue; }
+            let Some(index) = self.find_peer_index(id) else { continue; };
+            if index >= self.peers.len() { continue; }
+            let link = self.peers.swap_remove(index);
+            let before = download.stats().pending_blocks;
+            let _ = download.detach(&link);
+            self.count_returns(download, before);
+            if let Some(dialer) = self.dialer.as_mut() { dialer.retired(&link); }
+            self.report.replaced = self.report.replaced.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Find the links that keep the writer waiting. The rate of a link would
+    /// say less, because the scheduler asks the nearest links first.
+    fn judge_links(&mut self, download: &Download, now: u64) -> Result<(), Error> {
+        if now < self.roster.judge_after { return Ok(()); }
+        self.roster.judge_after = now.saturating_add(JUDGE_MS);
+        let old = std::mem::replace(&mut self.roster.marks, Vec::new());
+        let mut slow: Vec<(u64, u64)> = Vec::new();
+        for link in self.peers.as_slice() {
+            let id = link.id();
+            let Some(peer) = download.queue.peer_snapshot(id) else { continue; };
+            self.roster.marks.try_push((id, peer.overtaken)).map_err(|_| Error::Temporary)?;
+            let before = old.iter().find(|mark| mark.0 == id).map_or(0, |mark| mark.1);
+            let blocks = peer.overtaken.saturating_sub(before);
+            if blocks >= PATIENCE { slow.try_push((blocks, id)).map_err(|_| Error::Temporary)?; }
+        }
+        slow.sort_unstable_by_key(|entry| u64::MAX - entry.0);
+        self.roster.slow.clear();
+        for &(_, id) in slow.iter().take(MAX_SPARES) {
+            self.roster.slow.try_push(id).map_err(|_| Error::Temporary)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::local_spare_dialer;
+    use crate::tests::{greeting_from, pair};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[unconfined]
+    fn tend_until_open(pool: &mut Pool, d: &mut Download) {
+        for _ in 0..1_000 {
+            pool.tend_links(d, JUDGE_MS).unwrap();
+            if !pool.awaits_links() { return; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the link never opened");
+    }
+
+    #[test]
+    #[unconfined]
+    fn a_new_link_takes_the_place_of_one_that_keeps_the_writer_waiting() {
+        let (mut session, mut d, _server) = crate::pool::linear_session("roster", true);
+        let pool = &mut session.pool;
+        d.target = 60;
+        let mut prev = d.best_header().header.id;
+        for i in 3u8..=60 {
+            assert_eq!(d.enqueue(i as u32, prev, [i; 32]), Ok(true));
+            prev = [i; 32];
+        }
+        let mut wires = Vec::new();
+        for (id, count) in [(812, 5), (813, 1), (814, 1)] {
+            let (link, wire) = pair(id);
+            d.attach(&link).unwrap();
+            assert_eq!(d.queue.plan_for_peer(id, 10, count).unwrap().len(), count);
+            pool.peers.push(link);
+            wires.push(wire);
+        }
+        // Link 811 delivers what the others owe for too long.
+        let generation = d.stats().generation;
+        for item in d.queue.plan_download(811, 3_000, 16).unwrap() {
+            d.queue.record_delivery(811, generation, item.height, item.hash, 1_500, 3_010).unwrap();
+        }
+        assert_eq!(d.queue.peer_snapshot(812).unwrap().overtaken, 5);
+        assert!(d.queue.peer_snapshot(813).unwrap().overtaken < PATIENCE);
+        assert_eq!(d.queue.plan_for_peer(812, 3_020, 3).unwrap().len(), 3);
+        pool.judge_links(&d, JUDGE_MS - 1).unwrap();
+        assert!(pool.roster.slow.is_empty());
+        pool.judge_links(&d, JUDGE_MS).unwrap();
+        assert_eq!(pool.roster.slow, vec![812]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let end = seeds::endpoint_from_socket_addr(listener.local_addr().unwrap()).unwrap();
+        pool.dialer = Some(local_spare_dialer(&[end], 4));
+        let before = d.stats();
+        pool.tend_links(&mut d, JUDGE_MS).unwrap();
+        assert!(pool.awaits_links());
+        assert_eq!(d.stats(), before);
+        let _first = greeting_from(&listener, 77);
+        tend_until_open(pool, &mut d);
+        assert_eq!((pool.report.replaced, pool.report.disconnected, pool.peers.len()), (1, 0, 4));
+        assert_eq!(pool.find_peer_index(812), None);
+        assert!(d.queue.peer_snapshot(812).is_none());
+        assert_eq!(d.stats().pending_blocks, before.pending_blocks.saturating_add(3));
+        assert!(pool.roster.slow.is_empty());
+
+        // The link is not needed any more when it opens.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let end = seeds::endpoint_from_socket_addr(listener.local_addr().unwrap()).unwrap();
+        pool.dialer = Some(local_spare_dialer(&[end], 4));
+        pool.roster.slow.push(813);
+        pool.roster.dial_after = 0;
+        pool.tend_links(&mut d, JUDGE_MS).unwrap();
+        pool.roster.slow.clear();
+        let _second = greeting_from(&listener, 78);
+        tend_until_open(pool, &mut d);
+        assert_eq!((pool.report.replaced, pool.report.disconnected, pool.peers.len()), (1, 0, 4));
+        assert!(pool.find_peer_index(813).is_some());
+        assert!(d.queue.verify_accounting());
+        // Old counts do not matter for ever.
+        pool.judge_links(&d, 2 * JUDGE_MS).unwrap();
+        assert!(pool.roster.slow.is_empty());
+    }
+}

@@ -3,8 +3,9 @@
 use crate::{BODY_RESERVE, Download, Link, Progress, archive_config};
 use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
                     epoch, local_link, progress_deadline};
-use crate::outbound::{Dialer, PeerSource};
+use crate::outbound::{DIAL_POLL_MS, Dialer, PeerSource};
 use crate::replacement::{Replacement, Step, replacement_required};
+use crate::roster::Roster;
 use crate::trail::{Guide, MAX_SCOUTS, Trail};
 use archive::Archive;
 use authbatch::Lanes;
@@ -37,6 +38,8 @@ pub struct SyncReport {
     pub tip: Receipt,
     pub peers: usize,
     pub disconnected: usize,
+    /// Links that were too slow and gave their place to others.
+    pub replaced: u64,
     pub header_requests: u64,
     pub block_requests: u64,
     pub requested_blocks: u64,
@@ -55,7 +58,7 @@ pub struct SyncReport {
 impl SyncReport {
     fn new(tip: Receipt, peers: usize) -> SyncReport {
         SyncReport {
-            tip, peers, disconnected: 0, header_requests: 0, block_requests: 0,
+            tip, peers, disconnected: 0, replaced: 0, header_requests: 0, block_requests: 0,
             requested_blocks: 0, publications: 0, max_publication: 0,
             requeued: 0, hedges: 0, hedges_won: 0, peak_reserved_bytes: 0,
             compact_requested: 0, compact_prefilled: 0, compact_followups: 0, compact_fallbacks: 0,
@@ -231,6 +234,7 @@ pub(super) struct Pool {
     saved_through: Option<u32>,
     pub(super) peers: Vec<Link>,
     pub(super) dialer: Option<Dialer>,
+    pub(super) roster: Roster,
     pub(super) waiting: Option<(u64, u64)>,
     pub(super) cursor: usize,
     started: Instant,
@@ -278,7 +282,7 @@ impl Pool {
     /// Only seed mode exchanges addresses. Register ready streams before
     /// the first getaddr so every failing write is detached normally.
     #[unconfined]
-    fn attach_from(&mut self, download: &mut Download, from: usize) -> Result<(), Error> {
+    pub(super) fn attach_from(&mut self, download: &mut Download, from: usize) -> Result<(), Error> {
         let discover = self.dialer.as_mut().and_then(|d| d.registry()).is_some();
         for index in (from..self.peers.len()).rev() {
             let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
@@ -291,27 +295,6 @@ impl Pool {
             }
         }
         Ok(())
-    }
-
-    /// Connect in pairs when idle or when the peer pool drops below 6 links.
-    /// Dial time is excluded from local peer timeout accounting.
-    #[unconfined]
-    fn refresh(&mut self, download: &mut Download) -> Result<bool, Error> {
-        let low_peers = self.peers.len() < 6;
-        if self.waiting.is_some() || (!low_peers && download.stats().in_flight_blocks != 0) {
-            return Ok(false);
-        }
-        let away = self.away();
-        let Some(dialer) = self.dialer.as_mut() else { return Ok(false); };
-        let before = self.peers.len();
-        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
-        let dialed = dialer.dial_pair(&mut self.peers, away, self.report.tip.height);
-        self.account_local(start)?;
-        if !dialed? { return Ok(false); }
-        let added = self.peers.len().saturating_sub(before);
-        self.report.peers = self.report.peers.saturating_add(added);
-        self.attach_from(download, before)?;
-        Ok(true)
     }
 
     fn connections(&self) -> Connections {
@@ -723,12 +706,11 @@ impl Pool {
         }
         let now = self.ticks()?;
         if self.pressure(download, now) { return Ok(()); }
-        let can_expand = matches!(&self.dialer, Some(d) if d.can_expand(self.peers.len().saturating_add(self.away())));
         if stats.pending_blocks != 0 {
             // Works for full headers, cmpheaders hints, and straight PoN routes:
             // top up peer getdata pipelines before the writer starts verifying/fsyncing.
             self.schedule(download, now, false)?;
-            if !can_expand && !self.peers.is_empty() && self.waiting.is_none()
+            if !self.peers.is_empty() && self.waiting.is_none()
                 && (linear_pon || download.graph.candidates() == stats.tracked_blocks) {
                 let (ahead_height, ahead_stored) = match &download.routing {
                     Some(path) if linear_pon => (path.tip().height, path.path().len()),
@@ -741,11 +723,6 @@ impl Pool {
                     self.ask_headers(download, store, now)?;
                 }
             }
-            return Ok(());
-        }
-        // Refresh before choosing another header source whenever the
-        // dialer has room. An outstanding request would suppress refresh.
-        if can_expand {
             return Ok(());
         }
         let best = if let Some(path) = &download.routing {
@@ -918,6 +895,7 @@ impl Pool {
             }
             if self.report.tip.height > target { return Err(Error::Corrupt); }
             let now = self.ticks()?;
+            self.tend_links(&mut download, now)?;
             let expired = download.expire(now);
             self.report.requeued = self.report.requeued.saturating_add(expired as u64);
             self.tend_trail(&mut download)?;
@@ -937,16 +915,13 @@ impl Pool {
             if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
             if pressure { self.relieve(&mut download, now)?; }
             if self.peers.is_empty() {
-                if self.refresh(&mut download)? { continue; }
-                return Err(self.last_error);
+                if !self.awaits_links() { return Err(self.last_error); }
+                std::thread::sleep(Duration::from_millis(DIAL_POLL_MS));
+                continue;
             }
             if download.stats().tracked_blocks == 0 {
-                let _ = self.refresh(&mut download)?;
                 self.ask_headers(&mut download, store, self.ticks()?)?;
             } else {
-                if self.peers.len() < 6 {
-                    let _ = self.refresh(&mut download)?;
-                }
                 self.maybe_pipeline_headers(&mut download, store, target)?;
                 self.schedule(&mut download, now, !pressure)?;
                 if download.stats().in_flight_blocks == 0 {
@@ -958,11 +933,10 @@ impl Pool {
                     // A timeout is retryable. While all eligible suppliers
                     // cool down, continue polling and enforce progress time.
                     if download.queue.frontier_retry_at(now).is_none() {
-                        if self.refresh(&mut download)? { continue; }
                         if self.leave_trail(&mut download)? || self.try_alternate(&mut download, now)? {
                             continue;
                         }
-                        return Err(self.last_error);
+                        if !self.awaits_links() { return Err(self.last_error); }
                     }
                 }
             }
@@ -1330,7 +1304,8 @@ fn prepare(
     report.disconnected = count.saturating_sub(peers.len());
     let pool = Pool {
         path: path.to_path_buf(), replacement: None, saved_through: None,
-        peers, dialer, waiting: None, cursor: 0, report, started: Instant::try_now().map_err(|_| Error::Temporary)?,
+        peers, dialer, roster: Roster::new(), waiting: None, cursor: 0, report,
+        started: Instant::try_now().map_err(|_| Error::Temporary)?,
         last_progress: 0, local_ms: 0, served_ms: 0, last_error: Error::Incomplete, guide: None,
     };
     Ok(SyncSession { store, pool, target })
@@ -1417,7 +1392,7 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
 
 #[cfg(test)]
 #[unconfined]
-fn linear_session(name: &str, both: bool) -> (SyncSession, Download, transport::Stream) {
+pub(super) fn linear_session(name: &str, both: bool) -> (SyncSession, Download, transport::Stream) {
     let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
     let path = tmp.as_path().join(name);
     let raw = genesis::block().unwrap();
@@ -1524,13 +1499,6 @@ fn last_body_can_request_one_checked_locator_before_publication() {
     let old = session.store.head().unwrap();
     let tip = d.best_header().header;
     let stats = d.stats();
-    // The full peer set has priority when there is still room to expand.
-    let a = discovery::Endpoint::ipv4([127, 0, 0, 1], 16125);
-    let b = discovery::Endpoint::ipv4([127, 0, 0, 1], 16126);
-    session.pool.dialer = Some(crate::outbound::local_test_dialer(&[a, b]));
-    session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
-    assert_eq!(session.pool.report.header_requests, 0);
-    session.pool.dialer = None;
     d.refill = true;
     session.pool.send_ahead(&mut d, &session.store, 1).unwrap();
     assert_eq!(session.pool.report.header_requests, 0);
