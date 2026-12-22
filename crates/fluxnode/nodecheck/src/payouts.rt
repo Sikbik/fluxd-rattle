@@ -1,0 +1,341 @@
+//! Pre-block deterministic FluxNode payee script derivation and coinbase payout verification.
+//!
+//! Matches Flux C++ v9.1.0 `FluxnodeCache::GetNextPayment` (`fluxnode.cpp:713-778`)
+//! and `FluxnodeCache::CheckFluxnodePayout` (`fluxnode.cpp:789-890`) and cross-checks
+//! against pinned `fluxd-rust` d8c2e40 (`crates/chainstate/src/state.rs:3841-4126`),
+//! keeping C++ destination extraction for legacy V5 P2SH payees via `payments`.
+
+use fluxnode::{
+    FluxnodeRecord, FluxnodeState, NodeStatus, PayeeEntry, Tier, v6_has_normal_bit, v6_has_p2sh_bit,
+};
+use nodeauth::is_valid_cpubkey;
+use outcome::Error;
+use payments::{
+    FluxnodePayeeSource, MAX_REDEEM_SCRIPT_LEN, PayeeScript, ScheduledPayees, TierSchedule,
+    check_scheduled, derive_fluxnode_payee_script, is_legacy_p2sh_pubkey,
+};
+use transaction::Transaction;
+use utxo::{OutPoint as UtxoOutPoint, UtxoView};
+
+use crate::rules::{
+    PAYEE_MODE_LEGACY_V5_P2SH, PAYEE_MODE_NORMAL, PAYEE_MODE_UPGRADED_P2SH, ResolvedBlockPayees,
+    ResolvedPayee, check_consensus_height, check_generation_unchanged, classify_payee_record_mode,
+    outpoint_eq, requires_fluxnode_payments, to_utxo_outpoint,
+};
+
+#[derive(Clone, Copy)]
+enum TierPayeeSource<'a> {
+    UpgradedP2sh(&'a [u8]),
+    Normal(&'a [u8]),
+    LegacyV5P2sh(UtxoOutPoint),
+}
+
+/// Select and validate the front confirmed payee entry and backing record for `tier`
+/// without mutating `state` or advancing past the selected tier head.
+#[total]
+fn select_tier_head<'a>(
+    tier: Tier,
+    state: &'a FluxnodeState,
+) -> Result<Option<(PayeeEntry, &'a FluxnodeRecord)>, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ specs.err_corrupt
+        ]
+    }
+{
+    let Some(entry) = state.next_payee(tier) else {
+        if state.tier_confirmed_count(tier) > 0 {
+            return Err(Error::Corrupt);
+        }
+        return Ok(None);
+    };
+    if entry.tier != tier {
+        return Err(Error::Corrupt);
+    }
+    let Some(rec) = state.get_record(&entry.collateral) else {
+        return Err(Error::Corrupt);
+    };
+    if !outpoint_eq(rec.collateral(), entry.collateral)
+        || rec.status != NodeStatus::Confirmed
+        || rec.tier != tier
+        || rec.confirmed_height == 0
+        || rec.confirmed_height != entry.confirmed_height
+        || rec.last_paid_height != entry.last_paid_height
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(Some((entry, rec)))
+}
+
+/// Validate a confirmed `FluxnodeRecord`'s payee-derivation fields and determine
+/// whether resolving its payout script requires a parent UTXO lookup.
+#[total]
+fn classify_tier_payee<'a>(rec: &'a FluxnodeRecord) -> Result<TierPayeeSource<'a>, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ specs.err_corrupt
+        ]
+    }
+{
+    let is_legacy = match rec.collateral_pubkey.as_ref() {
+        Some(cpk) => is_legacy_p2sh_pubkey(cpk.as_slice()),
+        None => false,
+    };
+    let mode = classify_payee_record_mode(
+        rec.tx_version,
+        rec.flux_tx_version == 0,
+        v6_has_p2sh_bit(rec.flux_tx_version),
+        v6_has_normal_bit(rec.flux_tx_version),
+        rec.collateral_pubkey.is_some(),
+        rec.p2sh_redeem_script.is_some(),
+        is_legacy,
+    )?;
+    if mode == PAYEE_MODE_UPGRADED_P2SH {
+        let Some(rs) = rec.p2sh_redeem_script.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        if rs.is_empty() || rs.len() > MAX_REDEEM_SCRIPT_LEN {
+            return Err(Error::Corrupt);
+        }
+        return Ok(TierPayeeSource::UpgradedP2sh(rs.as_slice()));
+    }
+    if mode == PAYEE_MODE_LEGACY_V5_P2SH {
+        return Ok(TierPayeeSource::LegacyV5P2sh(to_utxo_outpoint(rec.collateral())));
+    }
+    if mode == PAYEE_MODE_NORMAL {
+        let Some(cpk) = rec.collateral_pubkey.as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        if !is_valid_cpubkey(cpk.as_slice()) {
+            return Err(Error::Corrupt);
+        }
+        return Ok(TierPayeeSource::Normal(cpk.as_slice()));
+    }
+    Err(Error::Corrupt)
+}
+
+/// Shared tier-head selection and record integrity check for both
+/// `payee_utxo_outpoints` and `resolve_block_payees`.
+#[total]
+fn select_tier_payee_source<'a>(
+    tier: Tier,
+    state: &'a FluxnodeState,
+) -> Result<Option<(PayeeEntry, TierPayeeSource<'a>)>, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ specs.err_corrupt
+        ]
+    }
+{
+    let Some((entry, rec)) = select_tier_head(tier, state)? else {
+        return Ok(None);
+    };
+    let source = classify_tier_payee(rec)?;
+    Ok(Some((entry, source)))
+}
+
+#[total]
+fn tier_payee_utxo_outpoint(
+    tier: Tier,
+    state: &FluxnodeState,
+) -> Result<Option<UtxoOutPoint>, Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ ⊤
+            | Err err ↦ err ≡ specs.err_corrupt
+        ]
+    }
+{
+    let Some((_, source)) = select_tier_payee_source(tier, state)? else {
+        return Ok(None);
+    };
+    match source {
+        TierPayeeSource::LegacyV5P2sh(utxo_op) => Ok(Some(utxo_op)),
+        TierPayeeSource::UpgradedP2sh(_) | TierPayeeSource::Normal(_) => Ok(None),
+    }
+}
+
+#[total]
+fn push_opt_outpoint(out: &mut Vec<UtxoOutPoint>, item: Option<UtxoOutPoint>) -> Result<(), Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ length out.new ≤ length out.old + 1
+            | Err err ↦ (err ≡ specs.err_temporary) × (out.new ≡ out.old)
+        ]
+    }
+{
+    match item {
+        Some(op) => match out.try_push(op) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(Error::Temporary),
+        },
+        None => Ok(()),
+    }
+}
+
+/// Collect the exact parent payment UTXO outpoints required to resolve
+/// deterministic FluxNode coinbase payees at `height` from verified parent `state`,
+/// without mutating `state` or reading beyond each tier's selected head.
+///
+/// Returns at most 3 `utxo::OutPoint` keys in tier order (`Cumulus`, `Nimbus`,
+/// `Stratus`), containing only confirmed V5 legacy P2SH tier heads (including
+/// keys whose parent UTXO may be absent or unextractable, leaving that tier
+/// unpaid). Returns empty before `START_PAYMENTS_HEIGHT` (`560_000`),
+/// `Err(Error::Unsupported)` above `MAX_CONSENSUS_HEIGHT`, `Err(Error::Corrupt)`
+/// on inconsistent state or record invariants, and `Err(Error::Temporary)` on
+/// allocation failure.
+#[total]
+pub fn payee_utxo_outpoints(
+    height: u32,
+    state: &FluxnodeState,
+) -> Result<Vec<UtxoOutPoint>, Error>
+    ensures ok_bounds {
+        elim result [
+            | Ok ops ↦ (length ops ≤ specs.max_payee_utxo_outpoints)
+                × (height ≤ specs.max_consensus_height)
+            | Err err ↦ specs.is_payee_utxo_error err ≡ true
+        ]
+    }
+    ensures pre_activation_empty {
+        (height ≤ specs.max_consensus_height)
+            → specs.requires_fluxnode_payments height ≡ false
+            → result ≡ Ok []
+    }
+    ensures above_max_unsupported {
+        specs.max_consensus_height < height → result ≡ Err specs.err_unsupported
+    }
+{
+    check_consensus_height(height)?;
+    if !requires_fluxnode_payments(height) {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<UtxoOutPoint> = Vec::new();
+    let cumulus = tier_payee_utxo_outpoint(Tier::Cumulus, state)?;
+    push_opt_outpoint(&mut out, cumulus)?;
+    let nimbus = tier_payee_utxo_outpoint(Tier::Nimbus, state)?;
+    push_opt_outpoint(&mut out, nimbus)?;
+    let stratus = tier_payee_utxo_outpoint(Tier::Stratus, state)?;
+    push_opt_outpoint(&mut out, stratus)?;
+    Ok(out)
+}
+
+/// Derive the exact consensus coinbase payout script for one classified tier
+/// payee source against the pre-block parent `UtxoView`.
+///
+/// A spent legacy V5 P2SH collateral has no destination. Its tier remains
+/// unpaid. Lookup failures still abort the block.
+#[total]
+fn derive_source_payee_script<V: UtxoView>(
+    source: TierPayeeSource<'_>,
+    height: u32,
+    utxos: &V,
+) -> Result<Option<PayeeScript>, Error> {
+    match source {
+        TierPayeeSource::UpgradedP2sh(redeem_script) => {
+            match derive_fluxnode_payee_script(FluxnodePayeeSource::UpgradedP2sh {
+                redeem_script,
+            }) {
+                Ok(script) => Ok(Some(script)),
+                Err(_) => Err(Error::Corrupt),
+            }
+        }
+        TierPayeeSource::Normal(collateral_pubkey) => {
+            match derive_fluxnode_payee_script(FluxnodePayeeSource::Normal {
+                collateral_pubkey,
+            }) {
+                Ok(script) => Ok(Some(script)),
+                Err(_) => Err(Error::Corrupt),
+            }
+        }
+        TierPayeeSource::LegacyV5P2sh(utxo_op) => {
+            let Some(coin) = utxos.get_coin(&utxo_op)? else {
+                return Ok(None);
+            };
+            if coin.height > height || !utxo::money_range(coin.value) {
+                return Err(Error::Corrupt);
+            }
+            // GetFluxNodeP2SHDestination also returns false for a script without
+            // a single extractable destination. Never advance to a later payee.
+            Ok(payments::extract_destination_script(&coin.script_pubkey))
+        }
+    }
+}
+
+/// Resolve the front deterministic payee and payout script for one tier from the
+/// pre-block `FluxnodeState` and parent `UtxoView` without mutating either.
+#[total]
+fn resolve_tier_payee<V: UtxoView>(
+    tier: Tier,
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+) -> Result<Option<ResolvedPayee>, Error> {
+    let Some((entry, source)) = select_tier_payee_source(tier, state)? else {
+        return Ok(None);
+    };
+    let Some(script) = derive_source_payee_script(source, height, utxos)? else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedPayee::new(tier, entry, script)))
+}
+
+/// Resolve all pre-block deterministic FluxNode payees for `height` from verified
+/// parent `utxos` and `state`, without mutating either.
+///
+/// Returns empty payees before `START_PAYMENTS_HEIGHT` (`560_000`). Fails closed with
+/// `Error::Unsupported` above `MAX_CONSENSUS_HEIGHT`, `Error::Stale` if `utxos`
+/// changes generation mid-resolution, and `Error::Corrupt` on inconsistent records.
+#[total]
+pub fn resolve_block_payees<V: UtxoView>(
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+) -> Result<ResolvedBlockPayees, Error> {
+    check_consensus_height(height)?;
+    if !requires_fluxnode_payments(height) {
+        return Ok(ResolvedBlockPayees::empty(height));
+    }
+    let base_gen = utxos.generation();
+    let cumulus = resolve_tier_payee(Tier::Cumulus, height, utxos, state)?;
+    let nimbus = resolve_tier_payee(Tier::Nimbus, height, utxos, state)?;
+    let stratus = resolve_tier_payee(Tier::Stratus, height, utxos, state)?;
+    check_generation_unchanged(base_gen, utxos.generation())?;
+    Ok(ResolvedBlockPayees::new(height, cumulus, nimbus, stratus))
+}
+
+/// Verify coinbase payouts, total cap, special funding, deterministic FluxNode tier
+/// payees, and PoN development fund remainder against exact `resolved` payees.
+#[total]
+pub(crate) fn check_coinbase_payouts(
+    raw: &[u8],
+    coinbase: &Transaction,
+    height: u32,
+    fees: i64,
+    resolved: &ResolvedBlockPayees,
+) -> Result<(), Error> {
+    check_consensus_height(height)?;
+    if resolved.height() != height {
+        return Err(Error::Corrupt);
+    }
+    let cumulus_opt = resolved.cumulus();
+    let nimbus_opt = resolved.nimbus();
+    let stratus_opt = resolved.stratus();
+    let scheduled = ScheduledPayees {
+        cumulus: match cumulus_opt.as_ref() {
+            Some(p) => TierSchedule::Pay(p.script_bytes()),
+            None => TierSchedule::Empty,
+        },
+        nimbus: match nimbus_opt.as_ref() {
+            Some(p) => TierSchedule::Pay(p.script_bytes()),
+            None => TierSchedule::Empty,
+        },
+        stratus: match stratus_opt.as_ref() {
+            Some(p) => TierSchedule::Pay(p.script_bytes()),
+            None => TierSchedule::Empty,
+        },
+    };
+    check_scheduled(raw, coinbase, height, fees, &scheduled)
+}

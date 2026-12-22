@@ -1,0 +1,858 @@
+//! Deterministic discrete-tick simulated-peer harness driving `scheduler`.
+//!
+//! Exercises `Scheduler::plan_for_peer` and `Scheduler::plan_download` (with
+//! hedges disabled vs enabled) on identical synthetic block catalogs and peer
+//! schedules, verifying `Scheduler::verify_accounting()`, exact ordered
+//! consumption, high-water bounds, stale/late wire arrivals, bounded steps and
+//! `QuietTip` sync pacing.
+
+use digest::Sha256;
+use outcome::Error;
+use scheduler::{
+    Assignment, BlockState, DEFAULT_IDLE_SLEEP_TICKS, HedgePolicy, HedgeStats, IdleFlushState,
+    QuietTip, Scheduler, SchedulerStats, config_is_valid, hedge_cap_valid,
+};
+use std::collections::BTreeSet;
+
+use crate::{
+    MAX_BATCH_PIPELINE, MAX_BLOCKS, MAX_PEERS_IN_FIXTURE, ModeMetrics, PairedComparison, PeerSpec,
+    PlannerMode, RawModeMetrics, ScenarioSpec, accounting_complete, effective_hedge_cap,
+    high_water_within_limits, is_valid_max_ticks, skip_busy,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireKind {
+    Block(usize),
+    NotFound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WireEvent {
+    seq: u64,
+    arrive_tick: u64,
+    peer_id: u64,
+    generation: u64,
+    height: u32,
+    hash: [u8; 32],
+    kind: WireKind,
+}
+
+#[derive(Drop)]
+struct PeerRuntime {
+    tx_busy_until: u64,
+    active_batches: Vec<Vec<u32>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HighWater {
+    peak_in_flight_blocks: usize,
+    peak_buffered_blocks: usize,
+    peak_in_flight_bytes: usize,
+    peak_buffered_bytes: usize,
+    peak_total_bytes: usize,
+    peak_active_hedges: usize,
+}
+
+impl HighWater {
+    fn new() -> HighWater {
+        HighWater {
+            peak_in_flight_blocks: 0,
+            peak_buffered_blocks: 0,
+            peak_in_flight_bytes: 0,
+            peak_buffered_bytes: 0,
+            peak_total_bytes: 0,
+            peak_active_hedges: 0,
+        }
+    }
+
+    fn observe(&mut self, stats: SchedulerStats, hedges: HedgeStats) {
+        self.peak_in_flight_blocks = self.peak_in_flight_blocks.max(stats.in_flight_blocks);
+        self.peak_buffered_blocks = self.peak_buffered_blocks.max(stats.buffered_blocks);
+        self.peak_in_flight_bytes = self.peak_in_flight_bytes.max(stats.in_flight_bytes);
+        self.peak_buffered_bytes = self.peak_buffered_bytes.max(stats.buffered_bytes);
+        self.peak_total_bytes = self.peak_total_bytes.max(stats.total_reserved_bytes);
+        self.peak_active_hedges = self.peak_active_hedges.max(hedges.active_hedges);
+    }
+}
+
+#[derive(Drop)]
+struct SimState {
+    sched: Scheduler,
+    peers: Vec<PeerRuntime>,
+    wire: Vec<WireEvent>,
+    next_seq: u64,
+    next_enqueue: usize,
+    connected: usize,
+    useful_bytes: u64,
+    duplicate_bytes: u64,
+    replenished_blocks: usize,
+    frontier_stall_ticks: u64,
+    out_of_order_deliveries: u64,
+    stale_late_arrivals: u64,
+    timeouts: u64,
+    notfounds: u64,
+    oversized_rollbacks: u64,
+    high_water: HighWater,
+    digest: Sha256,
+}
+
+/// Validates a `ScenarioSpec` upfront and returns its exact expected total bytes.
+pub fn validate_scenario(spec: &ScenarioSpec) -> Result<u64, Error> {
+    if !config_is_valid(&spec.config) {
+        return Err(Error::Limit);
+    }
+    if spec.hedge_policy.inflight_chunks_per_peer == 0
+        || !hedge_cap_valid(
+            spec.hedge_policy.max_concurrent_hedges,
+            spec.config.max_global_in_flight_blocks,
+        )
+    {
+        return Err(Error::Limit);
+    }
+    if !is_valid_max_ticks(spec.max_ticks) {
+        return Err(Error::Limit);
+    }
+    if spec.batch_max_items == 0 {
+        return Err(Error::Invalid);
+    }
+    if spec.blocks.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if spec.blocks.len() > MAX_BLOCKS {
+        return Err(Error::Limit);
+    }
+    if spec.peers.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if spec.peers.len() > spec.config.max_peers || spec.peers.len() > MAX_PEERS_IN_FIXTURE {
+        return Err(Error::Limit);
+    }
+
+    for i in 0usize..spec.peers.len() {
+        let p = *spec.peers.as_slice().get(i).ok_or(Error::Corrupt)?;
+        if p.base_latency_ticks == 0 || p.per_block_ticks == 0 || p.max_inflight_batches == 0 {
+            return Err(Error::Invalid);
+        }
+        if p.max_inflight_batches > MAX_BATCH_PIPELINE {
+            return Err(Error::Limit);
+        }
+        if p.busy_end < p.busy_start {
+            return Err(Error::Invalid);
+        }
+        for j in 0usize..i {
+            let prev = *spec.peers.as_slice().get(j).ok_or(Error::Corrupt)?;
+            if prev.id == p.id {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+
+    let mut seen_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut expected_height = spec.start_height;
+    let mut total_bytes: u64 = 0;
+    for i in 0usize..spec.blocks.len() {
+        let blk = *spec.blocks.as_slice().get(i).ok_or(Error::Corrupt)?;
+        if blk.height != expected_height {
+            return Err(Error::Invalid);
+        }
+        if !params::block_length_allowed(blk.estimated_bytes)
+            || !params::block_length_allowed(blk.actual_bytes)
+        {
+            return Err(Error::Limit);
+        }
+        if !seen_hashes.insert(blk.hash) {
+            return Err(Error::Invalid);
+        }
+        total_bytes = total_bytes
+            .checked_add(blk.actual_bytes as u64)
+            .ok_or(Error::Limit)?;
+        if i < spec.blocks.len().saturating_sub(1) {
+            expected_height = expected_height.checked_add(1).ok_or(Error::Limit)?;
+        }
+    }
+    Ok(total_bytes)
+}
+
+fn flight_owned_by_peer(sched: &Scheduler, height: u32, peer_id: u64) -> bool {
+    if let Some(snap) = sched.block_snapshot(height) {
+        if snap.state == BlockState::InFlight && snap.assigned_peer == Some(peer_id) {
+            return true;
+        }
+    }
+    if let Some(hedge) = sched.hedge_snapshot(height) {
+        if hedge.peer == peer_id {
+            return true;
+        }
+    }
+    false
+}
+
+fn sync_peer_batches(peer_id: u64, runtime: &mut PeerRuntime, sched: &Scheduler) -> Result<(), Error> {
+    let mut kept_batches: Vec<Vec<u32>> = Vec::new();
+    for b_idx in 0usize..runtime.active_batches.len() {
+        let Some(batch) = runtime.active_batches.as_slice().get(b_idx) else {
+            continue;
+        };
+        let mut kept_heights: Vec<u32> = Vec::new();
+        for h_idx in 0usize..batch.len() {
+            let Some(&h) = batch.as_slice().get(h_idx) else {
+                continue;
+            };
+            if flight_owned_by_peer(sched, h, peer_id) {
+                if kept_heights.try_push(h).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+        if !kept_heights.is_empty() {
+            if kept_batches.try_push(kept_heights).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+    }
+    runtime.active_batches = kept_batches;
+    Ok(())
+}
+
+fn sync_all_peer_batches(state: &mut SimState, spec: &ScenarioSpec) -> Result<(), Error> {
+    for idx in 0usize..spec.peers.len() {
+        let peer_id = spec.peers.as_slice().get(idx).ok_or(Error::Corrupt)?.id;
+        let runtime = state.peers.as_mut_slice().get_mut(idx).ok_or(Error::Corrupt)?;
+        sync_peer_batches(peer_id, runtime, &state.sched)?;
+    }
+    Ok(())
+}
+
+fn enqueue_while_room(
+    state: &mut SimState,
+    spec: &ScenarioSpec,
+    count_replenished: bool,
+) -> Result<(), Error> {
+    let remaining = spec.blocks.len().saturating_sub(state.next_enqueue);
+    for _ in 0usize..remaining {
+        if !state.sched.has_window_room() {
+            break;
+        }
+        let blk = *spec.blocks.as_slice().get(state.next_enqueue).ok_or(Error::Corrupt)?;
+        let inserted = state.sched.enqueue(blk.height, blk.hash, blk.estimated_bytes)?;
+        if !inserted {
+            return Err(Error::Corrupt);
+        }
+        state.next_enqueue = state.next_enqueue.checked_add(1).ok_or(Error::Limit)?;
+        if count_replenished {
+            state.replenished_blocks = state
+                .replenished_blocks
+                .checked_add(1)
+                .ok_or(Error::Limit)?;
+        }
+        if !state.sched.verify_accounting() {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+fn deliver_event(
+    state: &mut SimState,
+    ev: WireEvent,
+    tick: u64,
+    post_completion: bool,
+) -> Result<(), Error> {
+    match ev.kind {
+        WireKind::Block(actual_bytes) => {
+            match state.sched.record_delivery(
+                ev.peer_id,
+                ev.generation,
+                ev.height,
+                ev.hash,
+                actual_bytes,
+                tick,
+            ) {
+                Ok(outcome) => {
+                    if post_completion {
+                        return Err(Error::Corrupt);
+                    }
+                    if !outcome.ready_to_connect {
+                        state.out_of_order_deliveries = state
+                            .out_of_order_deliveries
+                            .checked_add(1)
+                            .ok_or(Error::Limit)?;
+                    }
+                }
+                Err(Error::Stale) => {
+                    state.stale_late_arrivals = state
+                        .stale_late_arrivals
+                        .checked_add(1)
+                        .ok_or(Error::Limit)?;
+                    state.duplicate_bytes = state
+                        .duplicate_bytes
+                        .checked_add(actual_bytes as u64)
+                        .ok_or(Error::Limit)?;
+                }
+                Err(Error::Limit) => {
+                    if post_completion {
+                        return Err(Error::Corrupt);
+                    }
+                    state.oversized_rollbacks = state
+                        .oversized_rollbacks
+                        .checked_add(1)
+                        .ok_or(Error::Limit)?;
+                    state.duplicate_bytes = state
+                        .duplicate_bytes
+                        .checked_add(actual_bytes as u64)
+                        .ok_or(Error::Limit)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        WireKind::NotFound => {
+            match state
+                .sched
+                .record_notfound(ev.peer_id, ev.generation, ev.height, ev.hash)
+            {
+                Ok(()) => {
+                    if post_completion {
+                        return Err(Error::Corrupt);
+                    }
+                    state.notfounds = state.notfounds.checked_add(1).ok_or(Error::Limit)?;
+                }
+                Err(Error::Stale) => {
+                    state.stale_late_arrivals = state
+                        .stale_late_arrivals
+                        .checked_add(1)
+                        .ok_or(Error::Limit)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    if !state.sched.verify_accounting() {
+        return Err(Error::Corrupt);
+    }
+    state
+        .high_water
+        .observe(state.sched.stats(), state.sched.hedge_stats());
+    Ok(())
+}
+
+fn deliver_due_events(state: &mut SimState, tick: u64) -> Result<(), Error> {
+    let mut has_due = false;
+    for idx in 0usize..state.wire.len() {
+        if let Some(ev) = state.wire.as_slice().get(idx) {
+            if ev.arrive_tick <= tick {
+                has_due = true;
+                break;
+            }
+        }
+    }
+    if !has_due {
+        return Ok(());
+    }
+
+    let mut due: Vec<WireEvent> = Vec::new();
+    let mut kept: Vec<WireEvent> = Vec::new();
+    for idx in 0usize..state.wire.len() {
+        let ev = *state.wire.as_slice().get(idx).ok_or(Error::Corrupt)?;
+        if ev.arrive_tick <= tick {
+            if due.try_push(ev).is_err() {
+                return Err(Error::Temporary);
+            }
+        } else if kept.try_push(ev).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    state.wire = kept;
+
+    for idx in 0usize..due.len() {
+        let ev = *due.as_slice().get(idx).ok_or(Error::Corrupt)?;
+        deliver_event(state, ev, tick, false)?;
+    }
+    Ok(())
+}
+
+fn ready_writer_backlog(sched: &Scheduler, max_scan: usize) -> (usize, usize) {
+    let mut blocks: usize = 0;
+    let mut bytes: usize = 0;
+    let mut h = sched.next_connect_height();
+    for _ in 0usize..max_scan {
+        let Some(snap) = sched.block_snapshot(h) else {
+            break;
+        };
+        if snap.state != BlockState::Buffered {
+            break;
+        }
+        blocks = blocks.saturating_add(1);
+        bytes = bytes.saturating_add(snap.buffered_bytes);
+        let Some(next_h) = h.checked_add(1) else {
+            break;
+        };
+        h = next_h;
+    }
+    (blocks, bytes)
+}
+
+fn drain_ordered_ready(state: &mut SimState, spec: &ScenarioSpec) -> Result<(), Error> {
+    let limit = if spec.writer_blocks_per_tick == 0 {
+        spec.blocks.len()
+    } else {
+        spec.writer_blocks_per_tick
+    };
+    for _ in 0usize..limit {
+        let Some(ready) = state.sched.next_ready() else {
+            break;
+        };
+        let expected = *spec.blocks.as_slice().get(state.connected).ok_or(Error::Corrupt)?;
+        if ready.generation != state.sched.generation()
+            || ready.height != expected.height
+            || ready.hash != expected.hash
+            || ready.buffered_bytes != expected.actual_bytes
+        {
+            return Err(Error::Corrupt);
+        }
+        let freed = state
+            .sched
+            .mark_connected(ready.generation, ready.height, ready.hash)?;
+        if freed != expected.actual_bytes {
+            return Err(Error::Corrupt);
+        }
+        state.digest.update(ready.height.to_le_bytes().as_slice());
+        state.digest.update(ready.hash.as_slice());
+        state.digest.update((freed as u64).to_le_bytes().as_slice());
+        state.connected = state.connected.checked_add(1).ok_or(Error::Limit)?;
+        state.useful_bytes = state
+            .useful_bytes
+            .checked_add(freed as u64)
+            .ok_or(Error::Limit)?;
+        if !state.sched.verify_accounting() {
+            return Err(Error::Corrupt);
+        }
+    }
+    if spec.writer_blocks_per_tick > 0 {
+        let (backlog_blocks, backlog_bytes) =
+            ready_writer_backlog(&state.sched, spec.config.max_buffered_blocks);
+        state.sched.set_writer_backlog(backlog_blocks, backlog_bytes);
+    } else {
+        state.sched.set_writer_backlog(0, 0);
+    }
+    state
+        .high_water
+        .observe(state.sched.stats(), state.sched.hedge_stats());
+    Ok(())
+}
+
+fn actual_bytes_for_height(spec: &ScenarioSpec, height: u32) -> Result<usize, Error> {
+    let offset = height.checked_sub(spec.start_height).ok_or(Error::Corrupt)? as usize;
+    let blk = spec.blocks.as_slice().get(offset).ok_or(Error::Corrupt)?;
+    if blk.height != height {
+        return Err(Error::Corrupt);
+    }
+    Ok(blk.actual_bytes)
+}
+
+fn peer_is_busy(peer: PeerSpec, tick: u64) -> bool {
+    peer.busy_start < peer.busy_end && peer.busy_start <= tick && tick < peer.busy_end
+}
+
+fn dispatch_batch(
+    state: &mut SimState,
+    spec: &ScenarioSpec,
+    peer_idx: usize,
+    peer: PeerSpec,
+    assignments: &[Assignment],
+    tick: u64,
+) -> Result<(), Error> {
+    let mut heights: Vec<u32> = Vec::new();
+    if heights.try_reserve_exact(assignments.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for idx in 0usize..assignments.len() {
+        let a = *assignments.get(idx).ok_or(Error::Corrupt)?;
+        if heights.try_push(a.height).is_err() {
+            return Err(Error::Temporary);
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.checked_add(1).ok_or(Error::Limit)?;
+
+        let (arrive_tick, kind) = if peer.notfound_height == Some(a.height) {
+            let base = skip_busy(tick, peer.busy_start, peer.busy_end);
+            let delay = peer.notfound_delay_ticks.max(1);
+            let arrive = skip_busy(base.saturating_add(delay), peer.busy_start, peer.busy_end);
+            (arrive, WireKind::NotFound)
+        } else {
+            let actual_bytes = actual_bytes_for_height(spec, a.height)?;
+            let runtime = state
+                .peers
+                .as_mut_slice()
+                .get_mut(peer_idx)
+                .ok_or(Error::Corrupt)?;
+            let ready_at = skip_busy(
+                tick.saturating_add(peer.base_latency_ticks),
+                peer.busy_start,
+                peer.busy_end,
+            );
+            let queued_base = skip_busy(runtime.tx_busy_until, peer.busy_start, peer.busy_end);
+            let queued_at = queued_base.saturating_add(peer.per_block_ticks);
+            let mut finish = ready_at.max(queued_at);
+            if peer.stall_height_a == Some(a.height) || peer.stall_height_b == Some(a.height) {
+                finish = finish.saturating_add(peer.stall_extra_ticks);
+            }
+            finish = skip_busy(finish, peer.busy_start, peer.busy_end);
+            runtime.tx_busy_until = finish;
+            (finish, WireKind::Block(actual_bytes))
+        };
+
+        let ev = WireEvent {
+            seq,
+            arrive_tick,
+            peer_id: a.peer,
+            generation: a.generation,
+            height: a.height,
+            hash: a.hash,
+            kind,
+        };
+        if state.wire.try_push(ev).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    let runtime = state
+        .peers
+        .as_mut_slice()
+        .get_mut(peer_idx)
+        .ok_or(Error::Corrupt)?;
+    if runtime.active_batches.try_push(heights).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn poll_peers(
+    state: &mut SimState,
+    spec: &ScenarioSpec,
+    mode: PlannerMode,
+    tick: u64,
+) -> Result<(), Error> {
+    let mut max_passes: usize = 1;
+    for idx in 0usize..spec.peers.len() {
+        if let Some(p) = spec.peers.as_slice().get(idx) {
+            max_passes = max_passes.max(p.max_inflight_batches);
+        }
+    }
+    for _pass in 0usize..max_passes {
+        let mut scheduled_any = false;
+        for idx in 0usize..spec.peers.len() {
+            let peer = *spec.peers.as_slice().get(idx).ok_or(Error::Corrupt)?;
+            if peer_is_busy(peer, tick) {
+                continue;
+            }
+            let active_count = state
+                .peers
+                .as_slice()
+                .get(idx)
+                .ok_or(Error::Corrupt)?
+                .active_batches
+                .len();
+            if active_count >= peer.max_inflight_batches {
+                continue;
+            }
+            let planned = match mode {
+                PlannerMode::PlanForPeer => {
+                    state.sched.plan_for_peer(peer.id, tick, spec.batch_max_items)?
+                }
+                PlannerMode::AdaptiveNoHedge | PlannerMode::AdaptiveHedged => {
+                    state.sched.plan_download(peer.id, tick, spec.batch_max_items)?
+                }
+            };
+            if !state.sched.verify_accounting() {
+                return Err(Error::Corrupt);
+            }
+            if planned.is_empty() {
+                continue;
+            }
+            scheduled_any = true;
+            state
+                .high_water
+                .observe(state.sched.stats(), state.sched.hedge_stats());
+            dispatch_batch(state, spec, idx, peer, planned.as_slice(), tick)?;
+        }
+        if !scheduled_any {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn drain_post_completion_wire(state: &mut SimState) -> Result<(), Error> {
+    let total = state.wire.len();
+    for _ in 0usize..total {
+        if state.wire.is_empty() {
+            break;
+        }
+        let mut best_idx: usize = 0;
+        let mut best_ev = *state.wire.as_slice().get(0).ok_or(Error::Corrupt)?;
+        for idx in 1usize..state.wire.len() {
+            let cand = *state.wire.as_slice().get(idx).ok_or(Error::Corrupt)?;
+            if cand.arrive_tick < best_ev.arrive_tick
+                || (cand.arrive_tick == best_ev.arrive_tick && cand.seq < best_ev.seq)
+            {
+                best_idx = idx;
+                best_ev = cand;
+            }
+        }
+        if best_idx >= state.wire.len() {
+            return Err(Error::Corrupt);
+        }
+        let _ = state.wire.swap_remove(best_idx);
+        deliver_event(state, best_ev, best_ev.arrive_tick, true)?;
+    }
+    if !state.wire.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+fn verify_quiet_tip_pacing(quiet_tip: &mut QuietTip, tip_height: u32, completion_tick: u64) -> Result<u64, Error> {
+    // Mirror sync_pacing.rs: a flush rotation sequence trims exactly once on Idle,
+    // and quiet-tip readiness requires 2 * DEFAULT_IDLE_SLEEP_TICKS without work.
+    if quiet_tip.trim_after_flush(IdleFlushState::Rotated(1)) {
+        return Err(Error::Corrupt);
+    }
+    if quiet_tip.trim_after_flush(IdleFlushState::Deferred) {
+        return Err(Error::Corrupt);
+    }
+    if !quiet_tip.trim_after_flush(IdleFlushState::Idle) {
+        return Err(Error::Corrupt);
+    }
+    if quiet_tip.trim_after_flush(IdleFlushState::Idle) {
+        return Err(Error::Corrupt);
+    }
+
+    let step = DEFAULT_IDLE_SLEEP_TICKS;
+    if quiet_tip.ready(tip_height, false, completion_tick, step) {
+        return Err(Error::Corrupt);
+    }
+    let mid_tick = completion_tick.checked_add(step).ok_or(Error::Limit)?;
+    if quiet_tip.ready(tip_height, false, mid_tick, step) {
+        return Err(Error::Corrupt);
+    }
+    let ready_tick = mid_tick.checked_add(step).ok_or(Error::Limit)?;
+    if !quiet_tip.ready(tip_height, false, ready_tick, step) {
+        return Err(Error::Corrupt);
+    }
+    Ok(ready_tick)
+}
+
+/// Runs one deterministic planner mode on `spec` using the actual `scheduler`.
+///
+/// Fails explicitly with `Err(Error::Incomplete)` if all blocks are not
+/// connected in exact height order within `spec.max_ticks`, or `Err(Error::Corrupt)`
+/// if any accounting, identity or high-water invariant is violated.
+pub fn run_mode(spec: &ScenarioSpec, mode: PlannerMode) -> Result<ModeMetrics, Error> {
+    let expected_bytes = validate_scenario(spec)?;
+    let mut sched = Scheduler::new(spec.config, spec.start_height)?;
+    let active_hedge_cap = effective_hedge_cap(mode.code(), spec.hedge_policy.max_concurrent_hedges);
+    sched.set_hedge_policy(HedgePolicy {
+        hedge_delay_ticks: spec.hedge_policy.hedge_delay_ticks,
+        max_concurrent_hedges: active_hedge_cap,
+        inflight_chunks_per_peer: spec.hedge_policy.inflight_chunks_per_peer,
+    })?;
+
+    let mut peers: Vec<PeerRuntime> = Vec::new();
+    if peers.try_reserve_exact(spec.peers.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for idx in 0usize..spec.peers.len() {
+        let p = *spec.peers.as_slice().get(idx).ok_or(Error::Corrupt)?;
+        sched.register_peer(p.id, p.best_height)?;
+        let rt = PeerRuntime {
+            tx_busy_until: 0,
+            active_batches: Vec::new(),
+        };
+        if peers.try_push(rt).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+
+    let mut state = SimState {
+        sched,
+        peers,
+        wire: Vec::new(),
+        next_seq: 0,
+        next_enqueue: 0,
+        connected: 0,
+        useful_bytes: 0,
+        duplicate_bytes: 0,
+        replenished_blocks: 0,
+        frontier_stall_ticks: 0,
+        out_of_order_deliveries: 0,
+        stale_late_arrivals: 0,
+        timeouts: 0,
+        notfounds: 0,
+        oversized_rollbacks: 0,
+        high_water: HighWater::new(),
+        digest: Sha256::new(),
+    };
+
+    let mut quiet_tip = QuietTip::new();
+    let total_blocks = spec.blocks.len();
+    let tick_limit = spec.max_ticks.checked_add(1).ok_or(Error::Limit)?;
+    let mut completion_tick: Option<u64> = None;
+
+    for tick in 0u64..tick_limit {
+        enqueue_while_room(&mut state, spec, tick > 0)?;
+        deliver_due_events(&mut state, tick)?;
+
+        let expired = state.sched.expire_deadlines(tick);
+        if !expired.is_empty() {
+            state.timeouts = state
+                .timeouts
+                .checked_add(expired.len() as u64)
+                .ok_or(Error::Limit)?;
+            if !state.sched.verify_accounting() {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        drain_ordered_ready(&mut state, spec)?;
+        if state.connected == total_blocks {
+            completion_tick = Some(tick);
+            break;
+        }
+
+        if state.sched.next_ready().is_none() && state.sched.stats().buffered_blocks > 0 {
+            state.frontier_stall_ticks = state
+                .frontier_stall_ticks
+                .checked_add(1)
+                .ok_or(Error::Limit)?;
+        }
+
+        enqueue_while_room(&mut state, spec, tick > 0)?;
+        sync_all_peer_batches(&mut state, spec)?;
+        poll_peers(&mut state, spec, mode, tick)?;
+
+        // While blocks remain in-flight or pending, QuietTip must stay non-ready.
+        if quiet_tip.ready(
+            state.sched.next_connect_height(),
+            true,
+            tick,
+            DEFAULT_IDLE_SLEEP_TICKS,
+        ) {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    let Some(done_tick) = completion_tick else {
+        return Err(Error::Incomplete);
+    };
+
+    // Drain any already-dispatched in-transit wire packets and verify every one
+    // is rejected as Stale without corrupting scheduler accounting.
+    drain_post_completion_wire(&mut state)?;
+
+    let final_stats = state.sched.stats();
+    let final_hedges = state.sched.hedge_stats();
+    let wire_bytes = state
+        .useful_bytes
+        .checked_add(state.duplicate_bytes)
+        .ok_or(Error::Limit)?;
+
+    if total_blocks > (u32::MAX as usize) {
+        return Err(Error::Limit);
+    }
+    let expected_end_height = spec
+        .start_height
+        .checked_add(total_blocks as u32)
+        .ok_or(Error::Limit)?;
+    if final_stats.next_connect_height != expected_end_height {
+        return Err(Error::Corrupt);
+    }
+    if !state.sched.verify_accounting() {
+        return Err(Error::Corrupt);
+    }
+    if !accounting_complete(
+        state.connected,
+        total_blocks,
+        state.useful_bytes,
+        expected_bytes,
+        state.duplicate_bytes,
+        wire_bytes,
+        final_stats.tracked_blocks,
+        final_stats.in_flight_blocks,
+        final_stats.buffered_blocks,
+        final_hedges.active_hedges,
+    ) {
+        return Err(Error::Corrupt);
+    }
+    if !high_water_within_limits(
+        state.high_water.peak_in_flight_blocks,
+        spec.config.max_global_in_flight_blocks,
+        state.high_water.peak_buffered_blocks,
+        spec.config.max_buffered_blocks,
+        state.high_water.peak_buffered_bytes,
+        spec.config.max_buffered_bytes,
+        state.high_water.peak_total_bytes,
+        spec.config.max_total_bytes,
+        state.high_water.peak_active_hedges,
+        active_hedge_cap,
+    ) {
+        return Err(Error::Corrupt);
+    }
+
+    let quiet_tip_ready_tick =
+        verify_quiet_tip_pacing(&mut quiet_tip, final_stats.next_connect_height, done_tick)?;
+
+    let consumed_digest = state.digest.finalize();
+    ModeMetrics::build(RawModeMetrics {
+        mode_code: mode.code(),
+        total_blocks,
+        connected_blocks: state.connected,
+        expected_bytes,
+        useful_bytes: state.useful_bytes,
+        duplicate_bytes: state.duplicate_bytes,
+        completion_tick: done_tick,
+        max_ticks: spec.max_ticks,
+        peak_in_flight_blocks: state.high_water.peak_in_flight_blocks,
+        peak_buffered_blocks: state.high_water.peak_buffered_blocks,
+        peak_in_flight_bytes: state.high_water.peak_in_flight_bytes,
+        peak_buffered_bytes: state.high_water.peak_buffered_bytes,
+        peak_total_bytes: state.high_water.peak_total_bytes,
+        peak_active_hedges: state.high_water.peak_active_hedges,
+        max_global_in_flight_blocks: spec.config.max_global_in_flight_blocks,
+        max_buffered_blocks: spec.config.max_buffered_blocks,
+        max_buffered_bytes: spec.config.max_buffered_bytes,
+        max_total_bytes: spec.config.max_total_bytes,
+        max_concurrent_hedges: active_hedge_cap,
+        replenished_blocks: state.replenished_blocks,
+        frontier_stall_ticks: state.frontier_stall_ticks,
+        out_of_order_deliveries: state.out_of_order_deliveries,
+        stale_late_arrivals: state.stale_late_arrivals,
+        timeouts: state.timeouts,
+        notfounds: state.notfounds,
+        oversized_rollbacks: state.oversized_rollbacks,
+        hedges_scheduled: final_hedges.hedges_scheduled,
+        hedges_cancelled: final_hedges.hedges_cancelled,
+        hedges_won: final_hedges.hedges_won,
+        hedges_promoted: final_hedges.hedges_promoted,
+        quiet_tip_ready_tick,
+        consumed_digest,
+    })
+}
+
+/// Runs all three paired modes (`plan_for_peer`, `adaptive_no_hedge`,
+/// `adaptive_hedged`) on the exact same `ScenarioSpec` and proves identical
+/// ordered consumption digests.
+pub fn run_paired(spec: &ScenarioSpec) -> Result<PairedComparison, Error> {
+    let expected_bytes = validate_scenario(spec)?;
+    let p = run_mode(spec, PlannerMode::PlanForPeer)?;
+    let n = run_mode(spec, PlannerMode::AdaptiveNoHedge)?;
+    let h = run_mode(spec, PlannerMode::AdaptiveHedged)?;
+    PairedComparison::build(
+        spec.kind.code(),
+        spec.seed,
+        spec.blocks.len(),
+        expected_bytes,
+        p,
+        n,
+        h,
+    )
+}

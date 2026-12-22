@@ -1,0 +1,392 @@
+//! A single committed tip. These amounts belong to this tip only.
+//!
+//! Offline `getblockchaininfo` serializers matching `fluxd-rust` d8c2e40
+//! (`crates/node/src/rpc.rs:8443-8549`, `41427-41571`) and Flux C++ v9.1.0
+//! (`src/rpc/blockchain.cpp:939-1100`):
+//! - `valuePools` includes `transparent`, `sprout`, and `sapling` (preventing
+//!   explorers from defaulting an omitted transparent pool to zero).
+//! - `commitments` reports the Sprout note commitment tree size per both C++
+//!   (`blockchain.cpp:1065`) and Rust (`rpc.rs:8503`); `sapling_commitments`
+//!   is validated against depth-32 capacity (`2^32`) and not merged into
+//!   `commitments`.
+//! - `upgrades` follows Rust `build_upgrade_info` (`rpc.rs:41427-41451`),
+//!   emitting unique branch-ID keys (`"00000000"` Base, `"76b809bb"` PON)
+//!   rather than C++ `UniValue` duplicate `"76b809bb"` keys.
+//! - `softforks` uses mainnet `MIN_BLOCK_VERSION = 4`, so every valid block in
+//!   the 4,000-block window counts toward `bip34`/`bip66`/`bip65`.
+//! - `verificationprogress` is `0` at genesis and `1` relative to recovered
+//!   local headers above genesis; `initialblockdownload` is conservatively `true`.
+use crate::writer::JsonWriter;
+use crate::{
+    CLIENT_VERSION, SOFTFORK_ENFORCE_REQUIRED, SOFTFORK_REJECT_REQUIRED, SOFTFORK_WINDOW,
+    SYNC_PROGRESS_SCALE, commitments_within_bounds, consensus_branch_id, next_block_branch_id,
+    offline_verification_progress, pool_balance_valid, softfork_found_count,
+    sync_connections_allowed, sync_network_families_consistent, sync_verification_progress_scaled,
+};
+use outcome::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressMode {
+    Offline,
+    SyncTarget(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChainInfo {
+    pub height: u32,
+    pub tip: [u8; 32],
+    pub bits: u32,
+    pub median: u32,
+    pub work: [u8; 32],
+    pub transparent: i64,
+    pub sprout: i64,
+    pub sapling: i64,
+}
+
+fn pool(w: &mut JsonWriter, name: &[u8], value: i64) -> Result<(), Error> {
+    if value < 0 { return Err(Error::Corrupt); }
+    w.begin_object()?;
+    w.field_str_literal(true, b"id", name)?;
+    w.field_bool(false, b"monitored", true)?;
+    w.field_zatoshi(false, b"chainValue", value)?;
+    w.field_i64(false, b"chainValueZat", value)?;
+    w.end_object()
+}
+
+/// This offline view knows only the active headers recovered from disk.
+/// Verification progress is relative to these headers. It cannot establish
+/// freshness relative to peers, so the offline node always reports IBD.
+pub fn chain_info_json(info: &ChainInfo, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    let shielded = info.sprout.checked_add(info.sapling).ok_or(Error::Corrupt)?;
+    let supply = info.transparent.checked_add(shielded).ok_or(Error::Corrupt)?;
+    if supply < 0 || supply > rpc::MAX_MONEY_ZATOSHIS { return Err(Error::Corrupt); }
+    let mut w = JsonWriter::new(max_bytes)?;
+    w.begin_object()?;
+    w.field_str_literal(true, b"chain", b"main")?;
+    w.field_u32(false, b"blocks", info.height)?;
+    w.field_u32(false, b"headers", info.height)?;
+    w.field_display_hash(false, b"bestblockhash", &info.tip)?;
+    w.field_key(false, b"difficulty")?;
+    w.write_difficulty(info.bits)?;
+    w.field_u32(false, b"mediantime", info.median)?;
+    w.field_u32(false, b"verificationprogress", if info.height == 0 { 0 } else { 1 })?;
+    w.field_bool(false, b"initialblockdownload", true)?;
+    w.field_display_hash(false, b"chainwork", &info.work)?;
+    w.field_bool(false, b"pruned", false)?;
+    w.field_key(false, b"valuePools")?;
+    w.begin_array()?;
+    pool(&mut w, b"transparent", info.transparent)?;
+    w.comma()?;
+    pool(&mut w, b"sprout", info.sprout)?;
+    w.comma()?;
+    pool(&mut w, b"sapling", info.sapling)?;
+    w.end_array()?;
+    w.field_zatoshi(false, b"total_supply", supply)?;
+    w.field_i64(false, b"total_supply_zat", supply)?;
+    w.end_object()?;
+    w.finish()
+}
+
+fn write_softfork_majority(
+    w: &mut JsonWriter,
+    found: u32,
+    required: u32,
+    window: u32,
+) -> Result<(), Error> {
+    w.begin_object()?;
+    w.field_bool(true, b"status".as_slice(), found >= required)?;
+    w.field_u32(false, b"found".as_slice(), found)?;
+    w.field_u32(false, b"required".as_slice(), required)?;
+    w.field_u32(false, b"window".as_slice(), window)?;
+    w.end_object()
+}
+
+fn write_softfork_entry(
+    w: &mut JsonWriter,
+    id: &[u8],
+    version: u32,
+    found: u32,
+) -> Result<(), Error> {
+    w.begin_object()?;
+    w.field_str_literal(true, b"id".as_slice(), id)?;
+    w.field_u32(false, b"version".as_slice(), version)?;
+    w.field_key(false, b"enforce".as_slice())?;
+    write_softfork_majority(w, found, SOFTFORK_ENFORCE_REQUIRED, SOFTFORK_WINDOW)?;
+    w.field_key(false, b"reject".as_slice())?;
+    write_softfork_majority(w, found, SOFTFORK_REJECT_REQUIRED, SOFTFORK_WINDOW)?;
+    w.end_object()
+}
+
+fn write_softforks(w: &mut JsonWriter, height: u32) -> Result<(), Error> {
+    let found = softfork_found_count(height);
+    w.field_key(false, b"softforks".as_slice())?;
+    w.begin_array()?;
+    write_softfork_entry(w, b"bip34".as_slice(), 2, found)?;
+    w.comma()?;
+    write_softfork_entry(w, b"bip66".as_slice(), 3, found)?;
+    w.comma()?;
+    write_softfork_entry(w, b"bip65".as_slice(), 4, found)?;
+    w.end_array()
+}
+
+fn write_upgrade_entry(
+    w: &mut JsonWriter,
+    first: bool,
+    branch_hex: &[u8],
+    name: &[u8],
+    activation_height: u32,
+    active: bool,
+    info_text: &[u8],
+) -> Result<(), Error> {
+    let status = if active {
+        b"active".as_slice()
+    } else {
+        b"pending".as_slice()
+    };
+    w.field_key(first, branch_hex)?;
+    w.begin_object()?;
+    w.field_str_literal(true, b"name".as_slice(), name)?;
+    w.field_u32(false, b"activationheight".as_slice(), activation_height)?;
+    w.field_str_literal(false, b"status".as_slice(), status)?;
+    w.field_str_literal(false, b"info".as_slice(), info_text)?;
+    w.end_object()
+}
+
+fn write_upgrades(w: &mut JsonWriter, height: u32) -> Result<(), Error> {
+    w.field_key(false, b"upgrades".as_slice())?;
+    w.begin_object()?;
+    write_upgrade_entry(
+        w,
+        true,
+        b"00000000".as_slice(),
+        b"Base".as_slice(),
+        0,
+        true,
+        b"The Zelcash network at launch".as_slice(),
+    )?;
+    write_upgrade_entry(
+        w,
+        false,
+        b"76b809bb".as_slice(),
+        b"PON".as_slice(),
+        params::PON_HEIGHT,
+        params::pon_active(height),
+        b"Proof of Node activation".as_slice(),
+    )?;
+    w.end_object()
+}
+
+fn write_consensus(w: &mut JsonWriter, height: u32) -> Result<(), Error> {
+    let tip_branch = consensus_branch_id(height);
+    let next_branch = next_block_branch_id(height);
+    w.field_key(false, b"consensus".as_slice())?;
+    w.begin_object()?;
+    w.field_hex_u32(true, b"chaintip".as_slice(), tip_branch)?;
+    w.field_hex_u32(false, b"nextblock".as_slice(), next_branch)?;
+    w.end_object()
+}
+
+fn build_chain_info_extended(
+    info: &ChainInfo,
+    sprout_commitments: u64,
+    sapling_commitments: u64,
+    archive_bytes: u64,
+    progress_mode: ProgressMode,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    if max_bytes == 0 {
+        return Err(Error::Limit);
+    }
+    if info.tip == [0u8; 32] || info.work == [0u8; 32] || info.median == 0 {
+        return Err(Error::Incomplete);
+    }
+    if chainwork::decode_compact_u256(info.bits).is_err() {
+        return Err(Error::Malformed);
+    }
+    if !commitments_within_bounds(sprout_commitments, sapling_commitments) {
+        return Err(Error::Corrupt);
+    }
+    if !pool_balance_valid(info.transparent)
+        || !pool_balance_valid(info.sprout)
+        || !pool_balance_valid(info.sapling)
+    {
+        return Err(Error::Corrupt);
+    }
+    let shielded = info.sprout.checked_add(info.sapling).ok_or(Error::Corrupt)?;
+    let supply = info.transparent.checked_add(shielded).ok_or(Error::Corrupt)?;
+    if !pool_balance_valid(supply) {
+        return Err(Error::Corrupt);
+    }
+    let sync_progress = match progress_mode {
+        ProgressMode::Offline => None,
+        ProgressMode::SyncTarget(target_height) => {
+            let Some(scaled) = sync_verification_progress_scaled(info.height, target_height) else {
+                return Err(Error::Stale);
+            };
+            if scaled > SYNC_PROGRESS_SCALE {
+                return Err(Error::Corrupt);
+            }
+            let scaled_i64 = match i64::try_from(scaled) {
+                Ok(v) => v,
+                Err(_) => return Err(Error::Corrupt),
+            };
+            Some(scaled_i64)
+        }
+    };
+
+    let mut w = JsonWriter::new(max_bytes)?;
+    w.begin_object()?;
+    w.field_str_literal(true, b"chain".as_slice(), b"main".as_slice())?;
+    w.field_u32(false, b"blocks".as_slice(), info.height)?;
+    w.field_u32(false, b"headers".as_slice(), info.height)?;
+    w.field_display_hash(false, b"bestblockhash".as_slice(), &info.tip)?;
+    w.field_key(false, b"difficulty".as_slice())?;
+    w.write_difficulty(info.bits)?;
+    w.field_u32(false, b"mediantime".as_slice(), info.median)?;
+    match sync_progress {
+        None => w.field_u32(
+            false,
+            b"verificationprogress".as_slice(),
+            offline_verification_progress(info.height),
+        )?,
+        Some(scaled_i64) => {
+            w.field_zatoshi(false, b"verificationprogress".as_slice(), scaled_i64)?
+        }
+    }
+    w.field_bool(false, b"initialblockdownload".as_slice(), true)?;
+    w.field_display_hash(false, b"chainwork".as_slice(), &info.work)?;
+    w.field_bool(false, b"pruned".as_slice(), false)?;
+    w.field_u64(false, b"size_on_disk".as_slice(), archive_bytes)?;
+    w.field_u64(false, b"commitments".as_slice(), sprout_commitments)?;
+    w.field_key(false, b"valuePools".as_slice())?;
+    w.begin_array()?;
+    pool(&mut w, b"transparent".as_slice(), info.transparent)?;
+    w.comma()?;
+    pool(&mut w, b"sprout".as_slice(), info.sprout)?;
+    w.comma()?;
+    pool(&mut w, b"sapling".as_slice(), info.sapling)?;
+    w.end_array()?;
+    w.field_zatoshi(false, b"total_supply".as_slice(), supply)?;
+    w.field_i64(false, b"total_supply_zat".as_slice(), supply)?;
+    write_softforks(&mut w, info.height)?;
+    write_upgrades(&mut w, info.height)?;
+    write_consensus(&mut w, info.height)?;
+    w.end_object()?;
+    w.finish()
+}
+
+pub(crate) fn build_chain_info_with_counts(
+    info: &ChainInfo,
+    sprout_commitments: u64,
+    sapling_commitments: u64,
+    archive_bytes: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    build_chain_info_extended(
+        info,
+        sprout_commitments,
+        sapling_commitments,
+        archive_bytes,
+        ProgressMode::Offline,
+        max_bytes,
+    )
+}
+
+pub(crate) fn build_sync_chain_info(
+    info: &ChainInfo,
+    sprout_commitments: u64,
+    sapling_commitments: u64,
+    committed_bytes: u64,
+    target_height: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    build_chain_info_extended(
+        info,
+        sprout_commitments,
+        sapling_commitments,
+        committed_bytes,
+        ProgressMode::SyncTarget(target_height),
+        max_bytes,
+    )
+}
+
+fn write_network_entry(
+    w: &mut JsonWriter,
+    name: &[u8],
+    limited: bool,
+    reachable: bool,
+    proxy: &[u8],
+) -> Result<(), Error> {
+    w.begin_object()?;
+    w.field_str_literal(true, b"name".as_slice(), name)?;
+    w.field_bool(false, b"limited".as_slice(), limited)?;
+    w.field_bool(false, b"reachable".as_slice(), reachable)?;
+    w.field_escaped_str(false, b"proxy".as_slice(), proxy)?;
+    w.end_object()
+}
+
+/// Truthful offline or active sync `getnetworkinfo` result matching `fluxd-rust`
+/// d8c2e40 (`crates/node/src/rpc.rs:28044-28079`) and cross-checked with Flux C++
+/// v9.1.0 (`src/rpc/net.cpp:387-500`, `src/net.cpp:283-328`, `clientversion.h`).
+///
+/// Reports `0..=16` actual connected outbound peers, session-supported IPv4/IPv6
+/// outbound families (`limited = !enabled`, `reachable = enabled`, `onion` always
+/// limited/unreachable), outbound-only v1 client identity from `peer`, and no
+/// inbound services, public addresses, proxy, listeners, or mempool relay.
+pub(crate) fn build_sync_network_info_json(
+    connections: u32,
+    ipv4: bool,
+    ipv6: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    if max_bytes == 0 {
+        return Err(Error::Limit);
+    }
+    if !sync_connections_allowed(connections) {
+        return Err(Error::Limit);
+    }
+    if !sync_network_families_consistent(connections, ipv4, ipv6) {
+        return Err(Error::Malformed);
+    }
+    let local_services: u64 = peer::LOCAL_SERVICES;
+    if local_services != 0 {
+        return Err(Error::Unsupported);
+    }
+    let local_services_be = local_services.to_be_bytes();
+
+    let mut w = JsonWriter::new(max_bytes)?;
+    w.begin_object()?;
+    w.field_u32(true, b"version".as_slice(), CLIENT_VERSION)?;
+    w.field_escaped_str(false, b"subversion".as_slice(), peer::DEFAULT_USER_AGENT)?;
+    w.field_i32(false, b"protocolversion".as_slice(), peer::PROTOCOL_VERSION)?;
+    w.field_hex_str(
+        false,
+        b"localservices".as_slice(),
+        local_services_be.as_slice(),
+    )?;
+    w.field_key(false, b"localservicesnames".as_slice())?;
+    w.begin_array()?;
+    w.end_array()?;
+    w.field_i64(false, b"timeoffset".as_slice(), 0)?;
+    w.field_u32(false, b"connections".as_slice(), connections)?;
+    w.field_key(false, b"networks".as_slice())?;
+    w.begin_array()?;
+    write_network_entry(&mut w, b"ipv4".as_slice(), !ipv4, ipv4, b"".as_slice())?;
+    w.comma()?;
+    write_network_entry(&mut w, b"ipv6".as_slice(), !ipv6, ipv6, b"".as_slice())?;
+    w.comma()?;
+    write_network_entry(&mut w, b"onion".as_slice(), true, false, b"".as_slice())?;
+    w.end_array()?;
+    w.field_zatoshi(false, b"relayfee".as_slice(), 0)?;
+    w.field_key(false, b"localaddresses".as_slice())?;
+    w.begin_array()?;
+    w.end_array()?;
+    w.field_null(false, b"local_onion".as_slice())?;
+    w.field_str_literal(false, b"warnings".as_slice(), b"".as_slice())?;
+    w.end_object()?;
+    w.finish()
+}
+
+pub(crate) fn build_network_info_json(max_bytes: usize) -> Result<Vec<u8>, Error> {
+    build_sync_network_info_json(0, false, false, max_bytes)
+}

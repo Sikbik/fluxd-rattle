@@ -1,0 +1,658 @@
+//! Pure Rattle mainnet FluxNode transaction authorization, collateral, lifecycle,
+//! and coinbase payout verification over exact block and transaction bytes.
+//!
+//! Integrates `block`, `transaction`, `txrules`, `utxo`, `fluxnode`,
+//! `nodeauth`, `payments`, `economics`, `params`, and `outcome` against
+//! the pinned `fluxd-rust` d8c2e40 baseline (`crates/chainstate/src/state.rs`,
+//! `crates/fluxnode/src/{cache,validation}.rs`) and Flux C++ v9.1.0 (`src/main.cpp`,
+//! `src/coins.cpp`, `src/fluxnode/fluxnode.cpp`, `src/primitives/transaction.h`).
+//!
+//! Guarantees and trust boundaries:
+//! - Derives every START/CONFIRM authorization context (`StartContext`,
+//!   `ConfirmContext`), collateral UTXO check, deterministic payee script, block
+//!   fee total, and `fluxnode::BlockOp` directly from exact wire bytes, verified
+//!   parent `utxo::UtxoView`, and verified parent `fluxnode::FluxnodeState`.
+//! - Never accepts caller verification flags, skip switches, or custom key
+//!   overrides in any public API.
+//! - Rejects unavailable/future rules with `Error::Unsupported`, missing parent
+//!   state with `Error::Incomplete`, storage or
+//!   generation errors verbatim (`Temporary`, `Stale`, `Corrupt`), non-hash-committed
+//!   signature failures with `Error::Malformed` (never poisoning tx/block hashes),
+//!   and consensus violations with `Error::Invalid`.
+//! - Applies reversible `FluxnodeState` mutations ONLY after every authorization,
+//!   collateral, lifecycle, ordering, and coinbase payout check succeeds.
+//! - Explicit scope limits: does NOT verify PoW Equihash or PoN block headers
+//!   (slots, targets, PoN header signatures), transparent `scriptSig` execution,
+//!   or Sprout/Sapling zk-SNARK proofs/anchors/nullifiers. Passing `nodecheck`
+//!   NEVER authorizes full block publication on its own.
+#![targets("x86_64-linux")]
+
+mod payouts;
+mod roll;
+mod rules;
+mod txcheck;
+
+use std::collections::BTreeSet;
+
+use block::Block;
+use fluxnode::{BlockOp, BlockUndo, CollateralInfo, Draft, FluxnodeState, OutPointKey, StagedPlan};
+#[cfg(test)]
+use nodeauth::TimedPubKey;
+use outcome::Error;
+use transaction::Transaction;
+use utxo::{
+    BulkView, Coin, OutPoint as UtxoOutPoint, OverlayLimits, UtxoDelta, UtxoOverlay, UtxoView,
+    is_genesis_excluded, is_unspendable_script,
+};
+
+pub use nodeauth::PrecheckedFluxnode;
+pub use payouts::{payee_utxo_outpoints, resolve_block_payees};
+pub use roll::Roll;
+pub use rules::{
+    BlockCheckReport, BlockTransition, FluxnodeTxVerdict, KAMATA_HEIGHT, MAX_CONSENSUS_HEIGHT,
+    MIN_COLLATERAL_CONFIRMATIONS, ResolvedBlockPayees, ResolvedPayee, START_PAYMENTS_HEIGHT,
+    VerifiedFluxnodeTx, check_block_op_limits, check_consensus_height, check_generation_unchanged,
+    check_state_presence, collateral_age_allowed, from_utxo_outpoint, is_null_outpoint,
+    requires_fluxnode_payments, requires_fluxnode_state, to_utxo_outpoint,
+    verify_full_block_publication_unsupported,
+};
+pub use txcheck::{verify_confirm_tx, verify_fluxnode_tx, verify_start_tx};
+
+use payouts::check_coinbase_payouts;
+use rules::{clone_bytes, span_slice_in};
+use txcheck::{
+    KeyPolicy, check_fluxnode_tx_version_gate, fluxnode_collateral_outpoint,
+    verify_fluxnode_tx_in_block, verify_fluxnode_tx_with_coin,
+};
+
+#[derive(Drop)]
+struct VerifiedPlan {
+    block_id: [u8; 32],
+    height: u32,
+    base_generation: u64,
+    fees: i64,
+    payees: ResolvedBlockPayees,
+    verdicts: Vec<FluxnodeTxVerdict>,
+    ops: Vec<BlockOp>,
+    fluxnode_ops: usize,
+    spend_ops: usize,
+}
+
+/// Every node change of one verified block. Borrows the parent state, which
+/// this never changes.
+#[derive(Drop)]
+pub struct Staged<'s> {
+    fees: i64,
+    draft: Draft<'s>,
+}
+
+impl<'s> Staged<'s> {
+    pub fn fees(&self) -> i64 { self.fees }
+    pub fn draft(&self) -> &Draft<'s> { &self.draft }
+
+    /// The changes for `FluxnodeState::prepare_staged`, which accepts them
+    /// only for the exact parent state.
+    pub fn into_plan(self) -> Result<StagedPlan, Error> { self.draft.plan() }
+}
+
+/// Validate against the parent while the other ledger changes are still private.
+pub fn stage_block<'s, V: UtxoView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState,
+) -> Result<Staged<'s>, Error> {
+    let plan = plan_block_with_policy(view, height, utxos, state, KeyPolicy::mainnet())?;
+    let draft = state.draft(height, &plan.ops, plan.payees.as_entries(), Vec::new())?;
+    check_generation_unchanged(plan.base_generation, utxos.generation())?;
+    Ok(Staged { fees: plan.fees, draft })
+}
+
+/// Validate FluxNode operations and coinbase payouts after `transparent` has already
+/// verified BIP30, transparent spends/creates, and exact `transparent_fees` against
+/// the same pinned `utxos` generation (`transparent_delta.base_generation`).
+///
+/// `roll` holds what a helper has found out about this body. Whatever it does
+/// not cover is checked here in full, so it changes the cost and never the
+/// result.
+pub fn stage_block_after_transparent<'s, V: BulkView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &'s FluxnodeState,
+    transparent_delta: &UtxoDelta,
+    transparent_fees: i64,
+    roll: Option<&Roll>,
+) -> Result<Staged<'s>, Error> {
+    if !economics::money_range(transparent_fees) {
+        return Err(Error::Corrupt);
+    }
+    let base_gen = utxos.generation();
+    check_generation_unchanged(base_gen, transparent_delta.base_generation)?;
+    let staged = match roll.and_then(|roll| stage_sorted(view, height, utxos, state, transparent_fees, roll)) {
+        Some(staged) => staged,
+        None => stage_in_order(view, height, utxos, state, transparent_fees, roll)?,
+    };
+    check_generation_unchanged(base_gen, utxos.generation())?;
+    Ok(staged)
+}
+
+/// Take the nodes of a roll that confirm again all at once. Each check has the
+/// same outcome as in `stage_in_order`, or none: `None` is not a verdict.
+fn stage_sorted<'s, V: BulkView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState, fees: i64, roll: &Roll,
+) -> Option<Staged<'s>> {
+    let sorted = roll.sorted(view, height)?;
+    let coinbase = view.transactions().first()?;
+    let payees = resolve_block_payees(height, utxos, state).ok()?;
+
+    let coins = utxos.coin_terms(sorted.points.as_slice()).ok()?;
+    if coins.len() != sorted.entries.len() { return None; }
+    let mut renewals = Vec::new();
+    renewals.try_reserve_exact(coins.len()).ok()?;
+    for (entry, coin) in sorted.entries.iter().zip(coins.iter()) {
+        let coin = coin.as_ref()?;
+        if !utxo::money_range(coin.value) { return None; }
+        let info = CollateralInfo { value: coin.value, height: coin.height, available: true };
+        let renewed = state.renew(height, &entry.renewal, info)?;
+        if !entry.signer.is_operator(renewed.before().operator_pubkey.as_slice()) { return None; }
+        renewals.push(renewed);
+    }
+
+    let mut ops: Vec<BlockOp> = Vec::new();
+    for at in sorted.rest.iter() {
+        let tx = view.transactions().get(*at)?;
+        let collateral = to_utxo_outpoint(fluxnode_collateral_outpoint(tx).ok()?);
+        let coin = utxos.get_coin(&collateral).ok()?;
+        let verified = verify_fluxnode_tx_with_coin(
+            view.raw(), tx, height, coin, state, KeyPolicy::mainnet(), roll.key(*at),
+        ).ok()?;
+        let (_verdict, op) = verified.into_parts();
+        ops.try_push(op).ok()?;
+    }
+    for out in sorted.spends.iter() {
+        if state.get_record(out).is_some() {
+            ops.try_push(BlockOp::SpendCollateral(*out)).ok()?;
+        }
+    }
+
+    check_coinbase_payouts(view.raw(), coinbase, height, fees, &payees).ok()?;
+    let draft = state.draft(height, &ops, payees.as_entries(), renewals).ok()?;
+    Some(Staged { fees, draft })
+}
+
+/// Check every transaction in the order of the block, so that the first error
+/// is the one that every node reports.
+fn stage_in_order<'s, V: UtxoView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState, fees: i64,
+    roll: Option<&Roll>,
+) -> Result<Staged<'s>, Error> {
+    check_block_fluxnode_versions(view, height)?;
+    let mut fluxnode_collaterals: BTreeSet<OutPointKey> = BTreeSet::new();
+    for tx in view.transactions() {
+        if tx.fluxnode.is_some() {
+            let col = fluxnode_collateral_outpoint(tx)?;
+            let key = OutPointKey::from_outpoint(col);
+            match fluxnode_collaterals.try_put(key) {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::Invalid),
+                Err(_) => return Err(Error::Temporary),
+            }
+        }
+    }
+
+    let payees = resolve_block_payees(height, utxos, state)?;
+
+    let raw = view.raw();
+    let Some((coinbase, rest)) = view.transactions().split_first() else {
+        return Err(Error::Invalid);
+    };
+
+    let limits = state.limits();
+    let mut ops: Vec<BlockOp> = Vec::new();
+    let mut emitted_spends: BTreeSet<OutPointKey> = BTreeSet::new();
+    let mut spent_in_block: BTreeSet<OutPointKey> = BTreeSet::new();
+    let mut fluxnode_ops: usize = 0;
+    let mut spend_ops: usize = 0;
+    let has_fn_txs = !fluxnode_collaterals.is_empty();
+
+    for (rest_idx, tx) in rest.iter().enumerate() {
+        let tx_index = rest_idx.checked_add(1).ok_or(Error::Limit)?;
+        if tx.fluxnode.is_some() {
+            let Some(next_fn) = fluxnode_ops.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            check_block_op_limits(next_fn, spend_ops, limits)?;
+            let col = fluxnode_collateral_outpoint(tx)?;
+            let col_key = OutPointKey::from_outpoint(col);
+            let coin_opt = if spent_in_block.contains(&col_key) {
+                None
+            } else {
+                utxos.get_coin(&to_utxo_outpoint(col))?
+            };
+            let verified = verify_fluxnode_tx_with_coin(
+                raw,
+                tx,
+                height,
+                coin_opt,
+                state,
+                KeyPolicy::mainnet(),
+                roll.and_then(|roll| roll.key(tx_index)),
+            )?;
+            let (_verdict, op) = verified.into_parts();
+            if ops.try_push(op).is_err() {
+                return Err(Error::Temporary);
+            }
+            fluxnode_ops = next_fn;
+        } else {
+            for inp in tx.inputs.as_slice() {
+                if is_null_outpoint(inp.prevout) {
+                    return Err(Error::Invalid);
+                }
+                let key = OutPointKey::from_outpoint(inp.prevout);
+                let in_block_col = has_fn_txs && fluxnode_collaterals.contains(&key);
+                if in_block_col && spent_in_block.try_put(key).is_err() {
+                    return Err(Error::Temporary);
+                }
+                if in_block_col || state.get_record(&inp.prevout).is_some() {
+                    match emitted_spends.try_put(key) {
+                        Ok(true) => {
+                            let Some(next_sp) = spend_ops.checked_add(1) else {
+                                return Err(Error::Limit);
+                            };
+                            check_block_op_limits(fluxnode_ops, next_sp, limits)?;
+                            if ops.try_push(BlockOp::SpendCollateral(inp.prevout)).is_err() {
+                                return Err(Error::Temporary);
+                            }
+                            spend_ops = next_sp;
+                        }
+                        Ok(false) => {}
+                        Err(_) => return Err(Error::Temporary),
+                    }
+                }
+            }
+        }
+    }
+
+    check_coinbase_payouts(raw, coinbase, height, fees, &payees)?;
+    let draft = state.draft(height, &ops, payees.as_entries(), Vec::new())?;
+    Ok(Staged { fees, draft })
+}
+
+#[total]
+fn check_block_fluxnode_versions(view: &Block<'_>, height: u32) -> Result<(), Error> {
+    check_consensus_height(height)?;
+    let Some((coinbase, rest)) = view.transactions().split_first() else {
+        return Err(Error::Invalid);
+    };
+    if !coinbase.coinbase || coinbase.fluxnode.is_some() {
+        return Err(Error::Invalid);
+    }
+    check_fluxnode_tx_version_gate(coinbase, height)?;
+    for tx in rest {
+        if tx.coinbase {
+            return Err(Error::Invalid);
+        }
+        check_fluxnode_tx_version_gate(tx, height)?;
+    }
+    Ok(())
+}
+
+/// Enforce BIP30 against immutable parent UTXO state before same-block spends and
+/// collect in-block FluxNode collateral outpoints. Intra-block txid and FluxNode
+/// outpoint uniqueness are already enforced by `block::decode`.
+fn collect_block_identities<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+) -> Result<BTreeSet<OutPointKey>, Error> {
+    let mut fluxnode_collaterals: BTreeSet<OutPointKey> = BTreeSet::new();
+
+    for tx in view.transactions() {
+        if !is_genesis_excluded(height) && utxos.next_outpoint_for_txid(&tx.id, 0)?.is_some() {
+            return Err(Error::Invalid);
+        }
+        if tx.fluxnode.is_some() {
+            let col = fluxnode_collateral_outpoint(tx)?;
+            let key = OutPointKey::from_outpoint(col);
+            match fluxnode_collaterals.try_put(key) {
+                Ok(true) => {}
+                Ok(false) => return Err(Error::Invalid),
+                Err(_) => return Err(Error::Temporary),
+            }
+        }
+    }
+    Ok(fluxnode_collaterals)
+}
+
+fn stage_outputs_in_overlay<V: UtxoView>(
+    overlay: &mut UtxoOverlay,
+    utxos: &V,
+    raw: &[u8],
+    tx: &Transaction,
+    height: u32,
+) -> Result<(), Error> {
+    if tx.start >= tx.end || tx.end > raw.len() {
+        return Err(Error::Corrupt);
+    }
+    let mut next_index: Option<u32> = Some(0);
+    for out in tx.outputs.as_slice() {
+        let Some(index) = next_index else {
+            return Err(Error::Limit);
+        };
+        next_index = index.checked_add(1);
+        if !economics::money_range(out.value) {
+            return Err(Error::Invalid);
+        }
+        let spk = span_slice_in(raw, tx.start, tx.end, out.script_pubkey)?;
+        if is_genesis_excluded(height) || is_unspendable_script(spk) {
+            continue;
+        }
+        let owned = clone_bytes(spk)?;
+        let coin = Coin::new(out.value, owned, height, tx.coinbase);
+        overlay.create(utxos, UtxoOutPoint::new(tx.id, index), coin)?;
+    }
+    Ok(())
+}
+
+fn plan_block_with_policy<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+    policy: KeyPolicy<'_>,
+) -> Result<VerifiedPlan, Error> {
+    check_block_fluxnode_versions(view, height)?;
+    view.check_transaction_context(height)?;
+
+    // Pin parent UTXO generation before any BIP30, payee, or spend reads.
+    let base_gen = utxos.generation();
+    let fluxnode_collaterals = collect_block_identities(view, height, utxos)?;
+    check_generation_unchanged(base_gen, utxos.generation())?;
+
+    // Resolve pre-block deterministic payees BEFORE processing any same-block spends,
+    // matching C++ ConnectBlock (`main.cpp:3878-3885`, `fluxnode.cpp:754-758`) and
+    // Rust `connect_block_inner` (`state.rs:4333-4337`).
+    let payees = resolve_block_payees(height, utxos, state)?;
+    check_generation_unchanged(base_gen, utxos.generation())?;
+
+    let raw = view.raw();
+    let Some((coinbase, rest)) = view.transactions().split_first() else {
+        return Err(Error::Invalid);
+    };
+
+    let mut overlay = UtxoOverlay::for_block(utxos, OverlayLimits::default_bounds())?;
+    check_generation_unchanged(base_gen, overlay.base_generation())?;
+    stage_outputs_in_overlay(&mut overlay, utxos, raw, coinbase, height)?;
+
+    let limits = state.limits();
+    let mut fees: i64 = 0;
+    let mut ops: Vec<BlockOp> = Vec::new();
+    let mut verdicts: Vec<FluxnodeTxVerdict> = Vec::new();
+    let mut emitted_spends: BTreeSet<OutPointKey> = BTreeSet::new();
+    let mut fluxnode_ops: usize = 0;
+    let mut spend_ops: usize = 0;
+
+    for tx in rest {
+        if tx.fluxnode.is_some() {
+            let Some(next_fn) = fluxnode_ops.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            check_block_op_limits(next_fn, spend_ops, limits)?;
+            let verified =
+                verify_fluxnode_tx_in_block(raw, tx, height, utxos, &overlay, state, policy)?;
+            let (verdict, op) = verified.into_parts();
+            if verdicts.try_push(verdict).is_err() {
+                return Err(Error::Temporary);
+            }
+            if ops.try_push(op).is_err() {
+                return Err(Error::Temporary);
+            }
+            fluxnode_ops = next_fn;
+        } else {
+            let mut transparent_in: i64 = 0;
+            for inp in tx.inputs.as_slice() {
+                if is_null_outpoint(inp.prevout) {
+                    return Err(Error::Invalid);
+                }
+                let spent = overlay.spend(utxos, to_utxo_outpoint(inp.prevout))?;
+                if spent.height > height || !utxo::money_range(spent.value) {
+                    return Err(Error::Corrupt);
+                }
+                utxo::check_coin_spend_rules(&spent, height)?;
+                if spent.coinbase
+                    && economics::coinbase_must_be_protected(height)
+                    && !tx.outputs.is_empty()
+                {
+                    return Err(Error::Invalid);
+                }
+                transparent_in = economics::checked_add_money(transparent_in, spent.value)?;
+                let key = OutPointKey::from_outpoint(inp.prevout);
+                if state.get_record(&inp.prevout).is_some() || fluxnode_collaterals.contains(&key)
+                {
+                    match emitted_spends.try_put(key) {
+                        Ok(true) => {
+                            let Some(next_sp) = spend_ops.checked_add(1) else {
+                                return Err(Error::Limit);
+                            };
+                            check_block_op_limits(fluxnode_ops, next_sp, limits)?;
+                            if ops.try_push(BlockOp::SpendCollateral(inp.prevout)).is_err() {
+                                return Err(Error::Temporary);
+                            }
+                            spend_ops = next_sp;
+                        }
+                        Ok(false) => {}
+                        Err(_) => return Err(Error::Temporary),
+                    }
+                }
+            }
+            stage_outputs_in_overlay(&mut overlay, utxos, raw, tx, height)?;
+            let totals = txrules::tx_value_totals(raw, tx)?;
+            let total_in = economics::checked_add_money(transparent_in, totals.shielded_value_in)?;
+            let tx_fee = economics::transaction_fee(total_in, totals.value_out)?;
+            fees = economics::checked_add_money(fees, tx_fee)?;
+        }
+    }
+
+    overlay.check_final_total()?;
+    check_coinbase_payouts(raw, coinbase, height, fees, &payees)?;
+    check_generation_unchanged(base_gen, utxos.generation())?;
+
+    Ok(VerifiedPlan {
+        block_id: view.header().id,
+        height,
+        base_generation: base_gen,
+        fees,
+        payees,
+        verdicts,
+        ops,
+        fluxnode_ops,
+        spend_ops,
+    })
+}
+
+fn verify_block_with_policy<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+    policy: KeyPolicy<'_>,
+) -> Result<BlockCheckReport, Error> {
+    let plan = plan_block_with_policy(view, height, utxos, state, policy)?;
+    check_generation_unchanged(plan.base_generation, utxos.generation())?;
+    let _ = state.plan_resolved(height, &plan.ops, plan.payees.as_entries())?;
+    check_generation_unchanged(plan.base_generation, utxos.generation())?;
+    Ok(BlockCheckReport::new(
+        plan.block_id,
+        plan.height,
+        plan.fees,
+        plan.payees,
+        plan.verdicts,
+        plan.fluxnode_ops,
+        plan.spend_ops,
+    ))
+}
+
+fn connect_block_with_policy<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &mut FluxnodeState,
+    policy: KeyPolicy<'_>,
+) -> Result<BlockTransition, Error> {
+    let plan = plan_block_with_policy(view, height, utxos, state, policy)?;
+    check_generation_unchanged(plan.base_generation, utxos.generation())?;
+    let (undo, summary) = state.connect_resolved(height, &plan.ops, plan.payees.as_entries())?;
+    Ok(BlockTransition::new(
+        plan.block_id,
+        plan.height,
+        plan.fees,
+        plan.payees,
+        plan.verdicts,
+        summary,
+        undo,
+    ))
+}
+
+/// Read-only verification of all FluxNode authorization, collateral, lifecycle,
+/// ordering, coinbase payout, and `FluxnodeState::check_connect_block` state
+/// preflight rules for a decoded `block::Block` against verified parent `(utxos, state)`,
+/// without mutating either.
+pub fn verify_block<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+) -> Result<BlockCheckReport, Error> {
+    verify_block_with_policy(view, height, utxos, state, KeyPolicy::mainnet())
+}
+
+/// Decode exact serialized block bytes with `block::decode` and run read-only `verify_block`.
+pub fn verify_block_bytes<V: UtxoView>(
+    raw: &[u8],
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+) -> Result<BlockCheckReport, Error> {
+    let view = block::decode(raw)?;
+    verify_block(&view, height, utxos, state)
+}
+
+/// Read-only verification over optionally present parent `(utxos, state)`, explicitly
+/// separating unavailable rules (`Error::Unsupported`) and pre-Kamata consensus errors
+/// (`Error::Invalid`) from absent parent state (`Error::Incomplete`).
+pub fn verify_block_optional_state<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: Option<&V>,
+    state: Option<&FluxnodeState>,
+) -> Result<BlockCheckReport, Error> {
+    check_block_fluxnode_versions(view, height)?;
+    let has_non_coinbase = view.transactions().len() > 1;
+    check_state_presence(height, utxos.is_some(), state.is_some(), has_non_coinbase)?;
+
+    match (utxos, state) {
+        (Some(u), Some(s)) => verify_block(view, height, u, s),
+        (Some(u), None) => {
+            let empty_state = FluxnodeState::default_bounded();
+            verify_block(view, height, u, &empty_state)
+        }
+        (None, state_opt) => {
+            view.check_transaction_context(height)?;
+            let Some((coinbase, _)) = view.transactions().split_first() else {
+                return Err(Error::Invalid);
+            };
+            let payees = ResolvedBlockPayees::empty(height);
+            check_coinbase_payouts(view.raw(), coinbase, height, 0, &payees)?;
+            if let Some(s) = state_opt {
+                let empty_ops: [BlockOp; 0] = [];
+                s.check_connect_block(height, empty_ops.as_slice())?;
+            }
+            Ok(BlockCheckReport::new(
+                view.header().id,
+                height,
+                0,
+                payees,
+                Vec::new(),
+                0,
+                0,
+            ))
+        }
+    }
+}
+
+/// Verify all FluxNode authorization, collateral, lifecycle, ordering, and coinbase
+/// payout rules for `view` against verified parent `(utxos, state)` and, ONLY after
+/// every check succeeds, atomically commit the reversible transition to `state`.
+///
+/// On any failure (`Invalid`, `Malformed`, `Incomplete`, `Unsupported`, `Limit`,
+/// `Stale`, `Temporary`, `Corrupt`), `state` remains completely unchanged.
+/// Never certifies PoW/PoN headers, transparent scripts, or shielded proofs.
+pub fn connect_block<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &mut FluxnodeState,
+) -> Result<BlockTransition, Error> {
+    connect_block_with_policy(view, height, utxos, state, KeyPolicy::mainnet())
+}
+
+/// Decode exact serialized block bytes with `block::decode` and run atomic `connect_block`.
+pub fn connect_block_bytes<V: UtxoView>(
+    raw: &[u8],
+    height: u32,
+    utxos: &V,
+    state: &mut FluxnodeState,
+) -> Result<BlockTransition, Error> {
+    let view = block::decode(raw)?;
+    connect_block(&view, height, utxos, state)
+}
+
+/// Atomically reverse a previously connected `BlockTransition` using exact preimages.
+pub fn disconnect_block(
+    state: &mut FluxnodeState,
+    transition: &BlockTransition,
+) -> Result<(), Error> {
+    state.disconnect_block(transition.undo())
+}
+
+/// Atomically reverse a previously connected block using its `fluxnode::BlockUndo`.
+pub fn disconnect_block_undo(state: &mut FluxnodeState, undo: &BlockUndo) -> Result<(), Error> {
+    state.disconnect_block(undo)
+}
+
+#[cfg(test)]
+fn verify_block_with_test_keys<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &FluxnodeState,
+    p2sh_keys: Option<&[TimedPubKey<'_>]>,
+    bench_keys: Option<&[TimedPubKey<'_>]>,
+) -> Result<BlockCheckReport, Error> {
+    verify_block_with_policy(
+        view,
+        height,
+        utxos,
+        state,
+        KeyPolicy::for_test(p2sh_keys, bench_keys),
+    )
+}
+
+#[cfg(test)]
+fn connect_block_with_test_keys<V: UtxoView>(
+    view: &Block<'_>,
+    height: u32,
+    utxos: &V,
+    state: &mut FluxnodeState,
+    p2sh_keys: Option<&[TimedPubKey<'_>]>,
+    bench_keys: Option<&[TimedPubKey<'_>]>,
+) -> Result<BlockTransition, Error> {
+    connect_block_with_policy(
+        view,
+        height,
+        utxos,
+        state,
+        KeyPolicy::for_test(p2sh_keys, bench_keys),
+    )
+}
+
+#[cfg(test)]
+mod tests;

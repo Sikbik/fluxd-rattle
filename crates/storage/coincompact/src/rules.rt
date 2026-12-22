@@ -1,0 +1,1108 @@
+//! Compaction plan/result types, pure AnTT-spec-checked policy, run-ID,
+//! tombstone-scope, budget, generation-coverage and conservation rules,
+//! and checked arithmetic helpers for `coincompact`.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::ffi::RefOsStr;
+use std::path::RefPath;
+
+use coinfile::{LINUX_PATH_MAX, check_data_dir_path};
+use coinlayers::{
+    CompactionScope, LayerDescriptor, LayerLimits, LayerManifest, MAX_RUNS, MAX_TOTAL_INDEX_BYTES,
+    check_aggregate_index_bytes, check_compaction_scope, check_layer_continuity,
+    check_layer_membership, check_layer_order_pair, check_manifest_binding,
+    check_receipt_consistency, check_stack_coverage, check_totals_bounds,
+};
+use coinpage::{
+    DEFAULT_TARGET_PAGE_BYTES, INDEX_ENTRY_BYTES, INDEX_FIXED_OVERHEAD, MAX_ENTRIES_PER_PAGE,
+    MAX_INDEX_BYTES, MAX_MONEY_U64, MAX_PAGE_BYTES, MAX_RUN_BYTES, MAX_SCRIPT_SIZE,
+    MIN_INDEX_BYTES, MIN_PAGE_BYTES, RunLimits,
+};
+use outcome::Error;
+
+/// Linux x86-64 `openat` flag refusing final symlinks.
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
+/// Linux x86-64 `openat` flag requiring a directory target.
+pub(crate) const O_DIRECTORY: i32 = 0o200000;
+
+/// Deterministic compaction range and scope chosen by the bounded merge policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionPlan {
+    /// Inclusive newest index in `manifest.layers` selected for compaction.
+    pub start_layer: usize,
+    /// Exclusive oldest index in `manifest.layers` selected for compaction.
+    pub end_layer: usize,
+    /// Number of layers in the input manifest before compaction.
+    pub input_runs: usize,
+    /// Number of contiguous layers merged (`end_layer - start_layer >= 2`).
+    pub merged_runs: usize,
+    /// Number of layers in the resulting manifest (<= target layer bound).
+    pub output_runs: usize,
+    /// Oldest base generation covered by the compacted layer.
+    pub base_generation: u64,
+    /// Newest generation covered by the compacted layer.
+    pub generation: u64,
+    /// Tombstone retention scope (`FullDropTombstones` only when no older runs remain at base 0).
+    pub scope: CompactionScope,
+    /// True when the full stack (`0..input_runs`) is compacted via `compact_full_into`.
+    pub full_stack: bool,
+}
+
+/// Exact measured bytes, entries, run counts and lockstep parity stats for one compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactStats {
+    /// Number of contiguous input runs merged (`>= 2`).
+    pub runs_read: usize,
+    /// Number of new compacted runs written (always `1`).
+    pub runs_written: usize,
+    /// Total layer count in the input manifest before compaction.
+    pub layers_before: usize,
+    /// Total layer count in the returned manifest after compaction.
+    pub layers_after: usize,
+    /// Sum of `pages_file_bytes` across the merged input runs.
+    pub page_bytes_read: u64,
+    /// Sum of `index_file_bytes` across the merged input runs.
+    pub index_bytes_read: u64,
+    /// Total stored bytes read across the merged input runs (`page_bytes_read + index_bytes_read`).
+    pub bytes_read: u64,
+    /// `pages_file_bytes` written for the new compacted run.
+    pub page_bytes_written: u64,
+    /// `index_file_bytes` written for the new compacted run.
+    pub index_bytes_written: u64,
+    /// Total stored bytes written for the new compacted run (`page_bytes_written + index_bytes_written`).
+    pub bytes_written: u64,
+    /// Total entries read across the merged input runs.
+    pub entries_read: u64,
+    /// Total entries written into the new compacted run (`output_live + output_tombstones`).
+    pub entries_written: u64,
+    /// Live coin entries written into the new compacted run.
+    pub output_live: u64,
+    /// Tombstone entries retained in the new compacted run (`0` under `FullDropTombstones`).
+    pub output_tombstones: u64,
+    /// Older duplicate entries shadowed during the merge.
+    pub shadowed_entries: u64,
+    /// Tombstone entries dropped during the merge (`0` under `PartialRetainTombstones`).
+    pub dropped_tombstones: u64,
+    /// Total pages written into the new compacted run.
+    pub pages_written: usize,
+    /// All live inputs for standalone checks, or live output rows for compact_snapshot.
+    pub verified_live_coins: u64,
+    /// Script bytes corresponding to the verified live count.
+    pub verified_script_bytes: u64,
+}
+
+/// Verified output of one bounded compaction step.
+///
+/// Old layer files remain untouched on disk and no manifest file is published.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct Compacted {
+    pub manifest: LayerManifest,
+    pub plan: CompactionPlan,
+    pub output_run_id: u64,
+    pub stats: CompactStats,
+}
+
+// ---- Pure AnTT-spec-checked policy, run-ID, scope, budget and conservation rules
+
+/// Check `max_runs`, `max_layers` and `layer_count` against hard ceilings, returning
+/// `Ok(None)` when `layer_count <= max_layers` (no-op) or `Ok(Some(merge_width))`
+/// with exact contiguous merge width `(layer_count - max_layers) + 1`.
+#[total]
+pub fn check_policy_bounds(
+    layer_count: usize,
+    max_runs: usize,
+    max_layers: usize,
+) -> Result<Option<usize>, Error>
+    ensures exact { result ≡ specs.check_policy_bounds layer_count max_runs max_layers }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_runs == 0 || max_runs > MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    if max_layers == 0 || max_layers > max_runs {
+        return Err(Error::Limit);
+    }
+    if layer_count > max_runs {
+        return Err(Error::Limit);
+    }
+    if layer_count <= max_layers {
+        return Ok(None);
+    }
+    let width = (layer_count - max_layers) + 1;
+    Ok(Some(width))
+}
+
+/// Check `max_runs`, `high_water` (`2..=max_runs <= MAX_RUNS`) and `layer_count`
+/// against hard ceilings for 1:1 size-ratio compaction, returning `Ok(None)`
+/// when `layer_count < high_water` (no-op), `Ok(Some(high_water - 1))` as the
+/// maximum resulting layer bound when `layer_count == high_water`, and
+/// `Err(Error::Limit)` when `layer_count > high_water` or bounds are invalid.
+#[total]
+pub fn check_ratio_policy_bounds(
+    layer_count: usize,
+    max_runs: usize,
+    high_water: usize,
+) -> Result<Option<usize>, Error>
+    ensures exact { result ≡ specs.check_ratio_policy_bounds layer_count max_runs high_water }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_runs == 0 || max_runs > MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    if high_water < 2 || high_water > max_runs {
+        return Err(Error::Limit);
+    }
+    if layer_count > high_water {
+        return Err(Error::Limit);
+    }
+    if layer_count < high_water {
+        return Ok(None);
+    }
+    Ok(Some(high_water - 1))
+}
+
+/// Exact total stored bytes (`pages_file_bytes + index_file_bytes`) for one layer.
+#[total]
+pub fn stored_layer_bytes(pages_file_bytes: u64, index_file_bytes: u64) -> u128
+    ensures exact { result ≡ specs.stored_layer_bytes pages_file_bytes index_file_bytes }
+{
+    let pages = pages_file_bytes as u128;
+    let index = index_file_bytes as u128;
+    pages + index
+}
+
+/// Deterministic 1:1 size-ratio merge trigger: merge or extend when accumulated
+/// newer stored bytes are at least the next older layer's stored bytes.
+#[total]
+pub fn should_ratio_merge(accumulated_bytes: u128, next_bytes: u128) -> bool
+    ensures exact { result ≡ specs.should_ratio_merge accumulated_bytes next_bytes }
+{
+    accumulated_bytes >= next_bytes
+}
+
+/// Require `next_run_id` to be strictly greater than every existing manifest run ID
+/// (failing closed as `Stale`) and nonzero when the stack is empty (`Malformed`).
+#[total]
+pub fn check_next_run_id(
+    next_run_id: u64,
+    has_existing: bool,
+    max_existing_run_id: u64,
+) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_next_run_id next_run_id has_existing max_existing_run_id }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if has_existing && next_run_id <= max_existing_run_id {
+        return Err(Error::Stale);
+    }
+    if next_run_id == 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// Return true only when compaction reaches the oldest run at base generation 0.
+#[total]
+pub fn should_drop_tombstones(
+    end_layer: usize,
+    input_runs: usize,
+    oldest_base_gen: u64,
+) -> bool
+    ensures exact { result ≡ specs.should_drop_tombstones end_layer input_runs oldest_base_gen }
+{
+    end_layer == input_runs && oldest_base_gen == 0
+}
+
+/// Verify whether starting a merge at `start_layer` with strictly newer `next_run_id`
+/// preserves `coinlayers::check_layer_order_pair` against the layer immediately above.
+#[total]
+pub fn window_start_order_ok(start_layer: usize, above_gen: u64, first_gen: u64) -> bool
+    ensures exact { result ≡ specs.window_start_order_ok start_layer above_gen first_gen }
+{
+    start_layer == 0 || above_gen > first_gen
+}
+
+/// Deterministic lowest-byte preference: strictly smaller byte total wins,
+/// ties keep the earlier (newer) start index.
+#[total]
+pub fn should_prefer_window(candidate_bytes: u128, best_bytes: u128) -> bool
+    ensures exact { result ≡ specs.should_prefer_window candidate_bytes best_bytes }
+{
+    candidate_bytes < best_bytes
+}
+
+/// Validate a selected contiguous merge window against `max_layers`, minimum merge
+/// width 2, and exact tombstone-drop eligibility, returning the resulting layer count.
+#[total]
+pub fn check_merge_window(
+    start_layer: usize,
+    end_layer: usize,
+    input_runs: usize,
+    max_layers: usize,
+    oldest_base_gen: u64,
+    drop_tombstones: bool,
+) -> Result<usize, Error>
+    ensures exact {
+        result ≡ specs.check_merge_window
+            start_layer end_layer input_runs max_layers oldest_base_gen drop_tombstones
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_layers == 0 || max_layers > MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    if input_runs > MAX_RUNS {
+        return Err(Error::Limit);
+    }
+    if input_runs <= max_layers {
+        return Err(Error::Malformed);
+    }
+    if start_layer >= end_layer || end_layer > input_runs {
+        return Err(Error::Malformed);
+    }
+    let merged = end_layer - start_layer;
+    if merged < 2 {
+        return Err(Error::Malformed);
+    }
+    let output_runs = (input_runs - merged) + 1;
+    if output_runs > max_layers {
+        return Err(Error::Malformed);
+    }
+    if drop_tombstones && (end_layer < input_runs || oldest_base_gen != 0) {
+        return Err(Error::Malformed);
+    }
+    if !drop_tombstones && end_layer == input_runs && oldest_base_gen == 0 {
+        return Err(Error::Malformed);
+    }
+    Ok(output_runs)
+}
+
+/// Clamp `DEFAULT_TARGET_PAGE_BYTES` to the caller's validated `max_page_bytes`.
+#[total]
+pub fn compute_target_page_bytes(max_page_bytes: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.compute_target_page_bytes max_page_bytes }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+        return Err(Error::Limit);
+    }
+    if DEFAULT_TARGET_PAGE_BYTES < max_page_bytes {
+        Ok(DEFAULT_TARGET_PAGE_BYTES)
+    } else {
+        Ok(max_page_bytes)
+    }
+}
+
+/// Compactions with at least 512 MiB of selected input pages can reduce
+/// sparse index growth by packing larger output pages. The original hard
+/// page limit still applies, including a tighter cursor budget.
+#[total]
+pub fn ratio_page_target(input_page_bytes: u64, max_page_bytes: usize) -> Result<usize, Error>
+    ensures exact { result ≡ specs.ratio_page_target input_page_bytes max_page_bytes }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_page_bytes < MIN_PAGE_BYTES || max_page_bytes > MAX_PAGE_BYTES {
+        return Err(Error::Limit);
+    }
+    let target = if input_page_bytes < 536_870_912 { DEFAULT_TARGET_PAGE_BYTES } else { 65_536usize };
+    if target < max_page_bytes { Ok(target) } else { Ok(max_page_bytes) }
+}
+
+/// Compute `(output_max_index_bytes, max_pages)` for the compacted output run within
+/// both per-run `max_index_bytes` and remaining `max_total_index_bytes - kept_index_bytes`.
+#[total]
+pub fn compute_output_index_cap(
+    max_index_bytes: usize,
+    max_total_index_bytes: usize,
+    kept_index_bytes: usize,
+) -> Result<(usize, usize), Error>
+    ensures exact {
+        result ≡ specs.compute_output_index_cap
+            max_index_bytes max_total_index_bytes kept_index_bytes
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if max_index_bytes < MIN_INDEX_BYTES || max_index_bytes > MAX_INDEX_BYTES {
+        return Err(Error::Limit);
+    }
+    if max_total_index_bytes < MIN_INDEX_BYTES || max_total_index_bytes > MAX_TOTAL_INDEX_BYTES {
+        return Err(Error::Limit);
+    }
+    if kept_index_bytes > max_total_index_bytes {
+        return Err(Error::Limit);
+    }
+    let rem = max_total_index_bytes - kept_index_bytes;
+    let out_max_index = if max_index_bytes < rem {
+        max_index_bytes
+    } else {
+        rem
+    };
+    if out_max_index < MIN_INDEX_BYTES {
+        return Err(Error::Limit);
+    }
+    let max_pages = (out_max_index - INDEX_FIXED_OVERHEAD) / INDEX_ENTRY_BYTES;
+    Ok((out_max_index, max_pages))
+}
+
+/// Verify exact generation coverage of a compacted layer against its selected span
+/// and adjacent uncompacted neighbors.
+#[total]
+pub fn check_generation_span(
+    new_gen: u64,
+    new_base_gen: u64,
+    expected_gen: u64,
+    expected_base_gen: u64,
+    has_above: bool,
+    above_base_gen: u64,
+    has_below: bool,
+    below_gen: u64,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_generation_span
+            new_gen new_base_gen expected_gen expected_base_gen
+            has_above above_base_gen has_below below_gen
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if new_base_gen > new_gen {
+        return Err(Error::Corrupt);
+    }
+    if new_gen != expected_gen || new_base_gen != expected_base_gen {
+        return Err(Error::Corrupt);
+    }
+    if has_above && above_base_gen != new_gen {
+        return Err(Error::Corrupt);
+    }
+    if has_below {
+        if new_base_gen != below_gen {
+            return Err(Error::Corrupt);
+        }
+    } else if new_base_gen != 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Verify exact entry conservation and tombstone retention/deletion compliance:
+/// `output_live + output_tombstones == output_entries` and
+/// `output_entries + shadowed_entries + dropped_tombstones == input_entries`.
+#[total]
+pub fn check_compaction_conservation(
+    input_entries: u64,
+    output_entries: u64,
+    output_live: u64,
+    output_tombstones: u64,
+    shadowed_entries: u64,
+    dropped_tombstones: u64,
+    drop_tombstones: bool,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_compaction_conservation
+            input_entries output_entries output_live output_tombstones
+            shadowed_entries dropped_tombstones drop_tombstones
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if drop_tombstones && output_tombstones != 0 {
+        return Err(Error::Corrupt);
+    }
+    if !drop_tombstones && dropped_tombstones != 0 {
+        return Err(Error::Corrupt);
+    }
+    if output_live > u64::MAX - output_tombstones {
+        return Err(Error::Corrupt);
+    }
+    let sum_out = output_live + output_tombstones;
+    if sum_out != output_entries {
+        return Err(Error::Corrupt);
+    }
+    if output_entries > u64::MAX - shadowed_entries {
+        return Err(Error::Corrupt);
+    }
+    let resolved = output_entries + shadowed_entries;
+    if resolved > u64::MAX - dropped_tombstones {
+        return Err(Error::Corrupt);
+    }
+    if resolved + dropped_tombstones != input_entries {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Verify exact count and monetary total parity within `MAX_MONEY_U64`.
+#[total]
+pub fn check_totals_exact(
+    actual_count: u64,
+    actual_value: u64,
+    expected_count: u64,
+    expected_value: u64,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_totals_exact actual_count actual_value expected_count expected_value
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if actual_value > MAX_MONEY_U64 || expected_value > MAX_MONEY_U64 {
+        return Err(Error::Corrupt);
+    }
+    if (actual_count == 0 && actual_value != 0) || (expected_count == 0 && expected_value != 0) {
+        return Err(Error::Corrupt);
+    }
+    if actual_count != expected_count || actual_value != expected_value {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Verify full-walk completion, page coverage, committed byte coverage,
+/// zero leaked cursor page bytes, and exact entry conservation.
+#[total]
+pub fn check_whole_walk_summary(
+    walk_finished: bool,
+    walk_failed: bool,
+    resident_page_bytes: usize,
+    verified_pages: u64,
+    expected_pages: u64,
+    verified_page_bytes: u64,
+    expected_page_bytes: u64,
+    consumed_entries: u64,
+    expected_input_entries: u64,
+    live_count: u64,
+    shadowed_entries: u64,
+    skipped_tombstones: u64,
+    scanned_keys: u64,
+) -> Result<(), Error>
+    ensures exact {
+        result ≡ specs.check_whole_walk_summary
+            walk_finished walk_failed resident_page_bytes
+            verified_pages expected_pages verified_page_bytes expected_page_bytes
+            consumed_entries expected_input_entries
+            live_count shadowed_entries skipped_tombstones scanned_keys
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !walk_finished || walk_failed || resident_page_bytes != 0 {
+        return Err(Error::Corrupt);
+    }
+    if verified_pages != expected_pages
+        || verified_page_bytes != expected_page_bytes
+        || consumed_entries != expected_input_entries
+    {
+        return Err(Error::Corrupt);
+    }
+    if live_count > u64::MAX - skipped_tombstones {
+        return Err(Error::Corrupt);
+    }
+    let keys = live_count + skipped_tombstones;
+    if keys != scanned_keys {
+        return Err(Error::Corrupt);
+    }
+    if keys > u64::MAX - shadowed_entries {
+        return Err(Error::Corrupt);
+    }
+    if keys + shadowed_entries != consumed_entries {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+// ---- Pure RunLimits derivation, path validation and deterministic policy planner
+
+/// Derive validated `coinpage::RunLimits` for one compacted output run within
+/// caller `limits` and remaining aggregate index budget after `kept_index_bytes`.
+#[total]
+pub fn derive_output_run_limits(
+    limits: LayerLimits,
+    kept_index_bytes: usize,
+) -> Result<RunLimits, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    let target_page_bytes = compute_target_page_bytes(limits.max_page_bytes)?;
+    let (out_max_index, max_pages) = compute_output_index_cap(
+        limits.max_index_bytes,
+        limits.max_total_index_bytes,
+        kept_index_bytes,
+    )?;
+    let max_run_bytes = match (max_pages as u64).checked_mul(limits.max_page_bytes as u64) {
+        Some(prod) => {
+            if prod <= MAX_RUN_BYTES {
+                prod
+            } else {
+                MAX_RUN_BYTES
+            }
+        }
+        None => MAX_RUN_BYTES,
+    };
+    let run_limits = RunLimits {
+        target_page_bytes,
+        max_page_bytes: limits.max_page_bytes,
+        max_entries_per_page: MAX_ENTRIES_PER_PAGE,
+        max_script_bytes: MAX_SCRIPT_SIZE,
+        max_pages,
+        max_index_bytes: out_max_index,
+        max_run_bytes,
+    };
+    run_limits.validate()?;
+    Ok(run_limits)
+}
+
+/// Validate that a compaction run directory path is absolute, non-root, below
+/// `LINUX_PATH_MAX`, free of NUL bytes, and free of `.` or `..` segments.
+#[total]
+pub fn check_compact_dir_path(dir: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_data_dir_path(dir)?;
+    let bytes = dir.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() >= LINUX_PATH_MAX {
+        return Err(Error::Malformed);
+    }
+    let Some(&first) = bytes.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if first != b'/' {
+        return Err(Error::Malformed);
+    }
+    let mut seg_start: usize = 0;
+    let mut has_name = false;
+    for i in 0..bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            return Err(Error::Malformed);
+        };
+        if b == 0 {
+            return Err(Error::Malformed);
+        }
+        if b == b'/' {
+            if let Some(seg) = bytes.get(seg_start..i) {
+                if seg == ".".as_bytes() || seg == "..".as_bytes() {
+                    return Err(Error::Malformed);
+                }
+                if !seg.is_empty() {
+                    has_name = true;
+                }
+            }
+            seg_start = checked_add_usize(i, 1, Error::Malformed)?;
+        }
+    }
+    if let Some(seg) = bytes.get(seg_start..bytes.len()) {
+        if seg == ".".as_bytes() || seg == "..".as_bytes() {
+            return Err(Error::Malformed);
+        }
+        if !seg.is_empty() {
+            has_name = true;
+        }
+    }
+    if !has_name {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+// ---- Shared manifest validation, selection and checked plan finalization helpers
+
+#[total]
+fn validate_manifest_layers(manifest: &LayerManifest, limits: LayerLimits) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_manifest_binding(
+        manifest.identity.is_mainnet(),
+        true,
+        manifest.identity.is_branch_nonzero(),
+        true,
+        true,
+        manifest.identity.generation,
+        manifest.identity.generation,
+    )?;
+
+    let layers = manifest.layers.as_slice();
+    if layers.len() > limits.max_runs {
+        return Err(Error::Limit);
+    }
+
+    let totals_val_u64 = u64_from_i64_committed(manifest.totals.total_value)?;
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+    let mut planned_index_bytes: usize = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+
+    for i in 0..layers.len() {
+        let Some(cur) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let cur_id = cur.identity();
+        check_layer_membership(
+            cur_id.is_mainnet(),
+            manifest.identity.is_mainnet(),
+            cur.branch != [0u8; 32],
+            cur.branch == manifest.identity.branch,
+            cur.base_generation,
+            cur_id.generation,
+            manifest.identity.generation,
+        )?;
+        if i == 0 {
+            newest_gen = cur_id.generation;
+        } else {
+            let prev_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(prev) = layers.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            check_layer_continuity(prev.base_generation, cur_id.generation)?;
+        }
+        oldest_base_gen = cur.base_generation;
+
+        for prev_idx in 0..i {
+            let Some(prev) = layers.get(prev_idx) else {
+                return Err(Error::Corrupt);
+            };
+            let prev_id = prev.identity();
+            check_layer_order_pair(
+                prev_id.generation,
+                prev_id.run_id,
+                cur_id.generation,
+                cur_id.run_id,
+            )?;
+        }
+
+        check_receipt_consistency(&cur.receipt, limits.max_index_bytes)?;
+        planned_index_bytes = check_aggregate_index_bytes(
+            planned_index_bytes,
+            cur.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+
+        let s = cur.receipt.summary;
+        let live_val_u64 = u64_from_i64_committed(s.total_live_value)?;
+        if i == 0 {
+            min_live = s.total_live;
+            min_live_value = live_val_u64;
+        }
+        max_live = checked_add_u64(max_live, s.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+    }
+
+    check_stack_coverage(
+        layers.len(),
+        manifest.identity.generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+    check_totals_bounds(
+        layers.len(),
+        manifest.totals.count,
+        totals_val_u64,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    )
+}
+
+#[total]
+fn layer_stored_bytes_at(layers: &[LayerDescriptor], index: usize) -> Result<u128, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(desc) = layers.get(index) else {
+        return Err(Error::Corrupt);
+    };
+    Ok(stored_layer_bytes(
+        desc.receipt.pages_file_bytes,
+        desc.receipt.index_file_bytes,
+    ))
+}
+
+#[total]
+fn layer_start_order_ok(layers: &[LayerDescriptor], start: usize) -> Result<bool, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(first) = layers.get(start) else {
+        return Err(Error::Corrupt);
+    };
+    let above_gen = if start == 0 {
+        0u64
+    } else {
+        let prev_idx = checked_sub_usize(start, 1, Error::Corrupt)?;
+        let Some(prev) = layers.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        prev.generation()
+    };
+    Ok(window_start_order_ok(start, above_gen, first.generation()))
+}
+
+#[total]
+fn sum_window_stored_bytes(
+    layers: &[LayerDescriptor],
+    start: usize,
+    width: usize,
+) -> Result<u128, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut window_bytes: u128 = 0;
+    for offset in 0..width {
+        let idx = checked_add_usize(start, offset, Error::Corrupt)?;
+        let layer_bytes = layer_stored_bytes_at(layers, idx)?;
+        window_bytes = checked_add_u128(window_bytes, layer_bytes, Error::Corrupt)?;
+    }
+    Ok(window_bytes)
+}
+
+#[total]
+fn pick_min_window(layers: &[LayerDescriptor], width: usize) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = layers.len();
+    if width < 2 || n < width {
+        return Err(Error::Corrupt);
+    }
+    let max_start = checked_sub_usize(n, width, Error::Corrupt)?;
+    let candidate_count = checked_add_usize(max_start, 1, Error::Corrupt)?;
+    let mut best: Option<(usize, u128)> = None;
+
+    for start in 0..candidate_count {
+        if !layer_start_order_ok(layers, start)? {
+            continue;
+        }
+        let window_bytes = sum_window_stored_bytes(layers, start, width)?;
+        match best {
+            None => {
+                best = Some((start, window_bytes));
+            }
+            Some((_, cur_best)) => {
+                if should_prefer_window(window_bytes, cur_best) {
+                    best = Some((start, window_bytes));
+                }
+            }
+        }
+    }
+
+    let Some((start_layer, _)) = best else {
+        return Err(Error::Corrupt);
+    };
+    let end_layer = checked_add_usize(start_layer, width, Error::Corrupt)?;
+    Ok((start_layer, end_layer))
+}
+
+#[total]
+fn select_ratio_window(layers: &[LayerDescriptor]) -> Result<(usize, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = layers.len();
+    if n < 2 {
+        return Err(Error::Corrupt);
+    }
+    let pair_candidates = checked_sub_usize(n, 1, Error::Corrupt)?;
+    for start in 0..pair_candidates {
+        if !layer_start_order_ok(layers, start)? {
+            continue;
+        }
+        let next_idx = checked_add_usize(start, 1, Error::Corrupt)?;
+        let first_bytes = layer_stored_bytes_at(layers, start)?;
+        let second_bytes = layer_stored_bytes_at(layers, next_idx)?;
+        if !should_ratio_merge(first_bytes, second_bytes) {
+            continue;
+        }
+        let mut acc = checked_add_u128(first_bytes, second_bytes, Error::Corrupt)?;
+        let mut end = checked_add_usize(start, 2, Error::Corrupt)?;
+        for _ in 0..n {
+            if end >= n {
+                break;
+            }
+            let next_bytes = layer_stored_bytes_at(layers, end)?;
+            if !should_ratio_merge(acc, next_bytes) {
+                break;
+            }
+            acc = checked_add_u128(acc, next_bytes, Error::Corrupt)?;
+            end = checked_add_usize(end, 1, Error::Corrupt)?;
+        }
+        return Ok((start, end));
+    }
+    pick_min_window(layers, 2)
+}
+
+#[total]
+fn finalize_compaction_plan(
+    layers: &[LayerDescriptor],
+    start_layer: usize,
+    end_layer: usize,
+    max_output_layers: usize,
+) -> Result<CompactionPlan, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let n = layers.len();
+    if !layer_start_order_ok(layers, start_layer)? {
+        return Err(Error::Corrupt);
+    }
+    let merged_runs = checked_sub_usize(end_layer, start_layer, Error::Corrupt)?;
+    let last_idx = checked_sub_usize(end_layer, 1, Error::Corrupt)?;
+    let Some(newest) = layers.get(start_layer) else {
+        return Err(Error::Corrupt);
+    };
+    let Some(oldest) = layers.get(last_idx) else {
+        return Err(Error::Corrupt);
+    };
+    let drop_tombstones = should_drop_tombstones(end_layer, n, oldest.base_generation);
+    let output_runs = check_merge_window(
+        start_layer,
+        end_layer,
+        n,
+        max_output_layers,
+        oldest.base_generation,
+        drop_tombstones,
+    )?;
+    check_compaction_scope(
+        start_layer,
+        end_layer,
+        n,
+        oldest.base_generation,
+        drop_tombstones,
+    )?;
+
+    let has_above = start_layer > 0;
+    let above_base_gen = if has_above {
+        let above_idx = checked_sub_usize(start_layer, 1, Error::Corrupt)?;
+        let Some(above) = layers.get(above_idx) else {
+            return Err(Error::Corrupt);
+        };
+        above.base_generation
+    } else {
+        0u64
+    };
+    let has_below = end_layer < n;
+    let below_gen = if has_below {
+        let Some(below) = layers.get(end_layer) else {
+            return Err(Error::Corrupt);
+        };
+        below.generation()
+    } else {
+        0u64
+    };
+    check_generation_span(
+        newest.generation(),
+        oldest.base_generation,
+        newest.generation(),
+        oldest.base_generation,
+        has_above,
+        above_base_gen,
+        has_below,
+        below_gen,
+    )?;
+
+    let scope = if drop_tombstones {
+        CompactionScope::FullDropTombstones
+    } else {
+        CompactionScope::PartialRetainTombstones
+    };
+    let full_stack = start_layer == 0 && end_layer == n;
+    Ok(CompactionPlan {
+        start_layer,
+        end_layer,
+        input_runs: n,
+        merged_runs,
+        output_runs,
+        base_generation: oldest.base_generation,
+        generation: newest.generation(),
+        scope,
+        full_stack,
+    })
+}
+
+/// Pure deterministic compaction planner for an in-memory `LayerManifest`.
+///
+/// Validates `limits`, `max_layers` (`1..=limits.max_runs`), mainnet identity,
+/// nonzero branch, newest-first ordering, gap-free generation continuity,
+/// receipt consistency, aggregate index budget, stack coverage, and O(K) totals
+/// bounds. Returns `Ok(None)` when `manifest.layers.len() <= max_layers`, or
+/// `Ok(Some(plan))` selecting the order-compatible contiguous window of width
+/// `(manifest.layers.len() - max_layers) + 1` with minimum stored bytes
+/// (`pages_file_bytes + index_file_bytes`, breaking ties toward the newest window).
+#[total]
+pub fn plan_compaction(
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+    max_layers: usize,
+) -> Result<Option<CompactionPlan>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    let _ = check_policy_bounds(0, limits.max_runs, max_layers)?;
+    validate_manifest_layers(manifest, limits)?;
+
+    let layers = manifest.layers.as_slice();
+    let Some(merge_width) = check_policy_bounds(layers.len(), limits.max_runs, max_layers)? else {
+        return Ok(None);
+    };
+
+    let (start_layer, end_layer) = pick_min_window(layers, merge_width)?;
+    let plan = finalize_compaction_plan(layers, start_layer, end_layer, max_layers)?;
+    Ok(Some(plan))
+}
+
+/// Pure deterministic 1:1 size-ratio compaction planner for an in-memory
+/// `LayerManifest`.
+///
+/// Validates `limits`, `high_water` (`2..=limits.max_runs`), mainnet identity,
+/// nonzero branch, newest-first ordering, gap-free generation continuity,
+/// receipt consistency, aggregate index budget, stack coverage, and O(K) totals
+/// bounds. Returns `Ok(None)` when `manifest.layers.len() < high_water`,
+/// rejects `manifest.layers.len() > high_water` as `Error::Limit`, and at
+/// `manifest.layers.len() == high_water` selects the first order-compatible
+/// adjacent pair where newer stored bytes (`pages_file_bytes + index_file_bytes`)
+/// are at least the older layer's stored bytes and extends while accumulated
+/// stored bytes are at least the next older layer's stored bytes; otherwise
+/// selects the smallest order-compatible adjacent pair (minimum start on tie).
+#[total]
+pub fn plan_ratio_compaction(
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+    high_water: usize,
+) -> Result<Option<CompactionPlan>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    let _ = check_ratio_policy_bounds(0, limits.max_runs, high_water)?;
+    validate_manifest_layers(manifest, limits)?;
+
+    let layers = manifest.layers.as_slice();
+    let Some(max_output_layers) =
+        check_ratio_policy_bounds(layers.len(), limits.max_runs, high_water)?
+    else {
+        return Ok(None);
+    };
+
+    let (start_layer, end_layer) = select_ratio_window(layers)?;
+    let plan = finalize_compaction_plan(layers, start_layer, end_layer, max_output_layers)?;
+    Ok(Some(plan))
+}
+
+// ---- Internal path, checked arithmetic and allocation helpers
+
+/// Strip trailing `/` bytes before `O_NOFOLLOW | O_DIRECTORY` opens so Linux
+/// cannot silently dereference a symlink directory via a trailing slash.
+#[total]
+pub(crate) fn trim_dir_trailing_slashes<'a>(dir: RefPath<'a>) -> RefPath<'a> {
+    let bytes = dir.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    for _ in 0..bytes.len() {
+        if end <= 1 {
+            break;
+        }
+        let Some(prev) = end.checked_sub(1) else {
+            break;
+        };
+        let Some(&b) = bytes.get(prev) else {
+            break;
+        };
+        if b != b'/' {
+            break;
+        }
+        end = prev;
+    }
+    match bytes.get(0..end) {
+        Some(trimmed) => RefPath::new(RefOsStr::from_bytes(trimmed)),
+        None => dir,
+    }
+}
+
+#[total]
+pub(crate) fn u64_from_i64_committed(value: i64) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !utxo::money_range(value) {
+        return Err(Error::Corrupt);
+    }
+    match u64::try_from(value) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+pub(crate) fn min_usize(left: usize, right: usize) -> usize {
+    if left < right { left } else { right }
+}
+
+#[total]
+pub(crate) fn checked_add_usize(left: usize, right: usize, on_err: Error) -> Result<usize, Error>
+    requires { on_err ≢ Invalid }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(on_err),
+    }
+}
+
+#[total]
+pub(crate) fn checked_sub_usize(left: usize, right: usize, on_err: Error) -> Result<usize, Error>
+    requires { on_err ≢ Invalid }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_sub(right) {
+        Some(diff) => Ok(diff),
+        None => Err(on_err),
+    }
+}
+
+#[total]
+pub(crate) fn checked_add_u64(left: u64, right: u64, on_err: Error) -> Result<u64, Error>
+    requires { on_err ≢ Invalid }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(on_err),
+    }
+}
+
+#[total]
+pub(crate) fn checked_add_u128(left: u128, right: u128, on_err: Error) -> Result<u128, Error>
+    requires { on_err ≢ Invalid }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(on_err),
+    }
+}
+
+#[total]
+pub(crate) fn checked_add_money_committed(left: i64, right: i64) -> Result<i64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match utxo::checked_add_money(left, right) {
+        Ok(sum) => Ok(sum),
+        Err(_) => Err(Error::Corrupt),
+    }
+}
+
+#[total]
+pub(crate) fn reserve_layers(
+    out: &mut Vec<LayerDescriptor>,
+    additional: usize,
+) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve_exact(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+pub(crate) fn push_layer(
+    out: &mut Vec<LayerDescriptor>,
+    desc: LayerDescriptor,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(desc) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}

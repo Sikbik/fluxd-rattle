@@ -1,0 +1,2349 @@
+//! Ordered, bounded, reversible mainnet shielded state machine.
+//!
+//! Integrates `sprout` (depth-29 SHA-256 commitment frontier),
+//! `saplingtree` (depth-32 Pedersen commitment frontier), `shielded`
+//! (zero-copy JoinSplit/Spend/Output/auth views), and `transaction` views.
+//!
+//! Architecture invariants:
+//! - No full-history cloning on block transitions: `ShieldedState` intentionally
+//!   does not implement `Clone`, and `BlockStage` holds only O(block-delta)
+//!   staged nullifiers, per-transaction ephemeral Sprout intermediate roots, and
+//!   `Copy` tip frontiers.
+//! - Sprout intra-transaction intermediate roots follow Flux C++ `coins.cpp`
+//!   (`coins_tests.cpp:610-685`) and `fluxd-rust` `state.rs:4492-4558`: per-tx
+//!   only, preserving the first entry on duplicate intermediate roots, isolated
+//!   across transactions in the same block, and never persisted into committed
+//!   anchors. Only the final changed block root enters committed anchors.
+//! - Sapling spends resolve strictly against pre-block committed anchors (or the
+//!   implicit empty tree root) with no intra-tx or same-block intermediate roots.
+//! - Unchanged block roots (no commitments added, or commitments leaving the
+//!   root unchanged) do not overwrite the tip frontier or anchor sets, matching
+//!   C++ `AbstractPushAnchor` (`coins.cpp:209-227`) and `fluxd-rust`
+//!   `state.rs:5215-5265`.
+//! - Explicit preimage capture (`replaced_sprout_anchor`, `sapling_anchor_existed`)
+//!   guarantees exact atomic `disconnect` even under duplicate committed roots.
+//! - `disconnect` has one path, split in two. `prepare_disconnect` runs every
+//!   fallible check through `&self` and returns a move-only `PreparedDisconnect`
+//!   holding the exclusive borrow. `PreparedDisconnect::commit` is infallible and
+//!   requests no allocation. The pinned std B-tree may still allocate while it
+//!   rebalances after a removal and aborts if that fails.
+//! - `BlockStage::stage_tx` automatically rolls back to a `StageSavepoint` on
+//!   any error, and `ShieldedState::apply` uses two-phase validation plus OOM
+//!   rollback so no partial state is ever exposed.
+//!
+//! Scope boundary: this module checks shielded commitment, anchor, nullifier,
+//! height-sensitive `header.final_root`, and value-pool rules only. It NEVER
+//! verifies zk-SNARK proofs, Ed25519 or RedJubjub signatures, Jubjub points,
+//! UTXOs, scripts, or headers, and NEVER grants publication authority.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use outcome::Error;
+use transaction::Transaction;
+
+use crate::FinalRootRule;
+use crate::rules::{
+    INTERMEDIATE_ENTRY_BYTES, NULLIFIER_ENTRY_BYTES, PoolDeltas, SAPLING_ANCHOR_ENTRY_BYTES,
+    SPROUT_ANCHOR_ENTRY_BYTES, StageLimits, StateLimits, ValuePools, apply_pool_delta,
+    check_tx_shielded_rules, checked_add_money, disconnect_state_bytes, final_root_rule,
+    joinsplit_pool_delta, money_range, next_disconnect_generation, released_anchor_bytes,
+    revert_pool_delta, sapling_pool_delta, value_balance_in_range, within_stage_limits,
+    within_state_limits,
+};
+
+// ---- Internal total comparison and conversion helpers
+
+#[total]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn hash_lt(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    for i in 0usize..32 {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+/// Budget of fallible frontier encodings a comparison may still request.
+///
+/// Comparing two frontiers allocates one bounded canonical encoding per side (at
+/// most `sprout::MAX_ENCODED_BYTES` or `saplingtree::MAX_ENCODED_BYTES`), and
+/// each one passes this gate first. Production paths use `unlimited`, which
+/// admits everything. Tests give a finite budget so every allocation failure
+/// point is reached without exhausting real memory.
+#[derive(Clone, Copy)]
+struct AllocGate {
+    remaining: Option<usize>,
+}
+
+impl AllocGate {
+    #[total]
+    const fn unlimited() -> AllocGate {
+        AllocGate { remaining: None }
+    }
+
+    #[cfg(test)]
+    #[total]
+    const fn with_limit(limit: usize) -> AllocGate {
+        AllocGate {
+            remaining: Some(limit),
+        }
+    }
+
+    /// Admits one allocation, or reports `Error::Temporary` once the budget is spent.
+    #[total]
+    fn admit(&mut self) -> Result<(), Error> {
+        match self.remaining {
+            None => Ok(()),
+            Some(n) => {
+                let Some(next) = n.checked_sub(1) else {
+                    return Err(Error::Temporary);
+                };
+                self.remaining = Some(next);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[total]
+fn sprout_frontier_eq_gated(
+    a: &sprout::Frontier,
+    b: &sprout::Frontier,
+    gate: &mut AllocGate,
+) -> Result<bool, Error> {
+    if a.len() != b.len() || a.parents_len() != b.parents_len() {
+        return Ok(false);
+    }
+    gate.admit()?;
+    let enc_a = a.encode()?;
+    gate.admit()?;
+    let enc_b = b.encode()?;
+    Ok(bytes_eq(enc_a.as_slice(), enc_b.as_slice()))
+}
+
+#[total]
+fn sprout_frontier_eq(a: &sprout::Frontier, b: &sprout::Frontier) -> Result<bool, Error> {
+    let mut gate = AllocGate::unlimited();
+    sprout_frontier_eq_gated(a, b, &mut gate)
+}
+
+#[total]
+fn sapling_frontier_eq_gated(
+    a: &saplingtree::Frontier,
+    b: &saplingtree::Frontier,
+    gate: &mut AllocGate,
+) -> Result<bool, Error> {
+    if a.len() != b.len() || a.parents_len() != b.parents_len() {
+        return Ok(false);
+    }
+    gate.admit()?;
+    let enc_a = a.encode()?;
+    gate.admit()?;
+    let enc_b = b.encode()?;
+    Ok(bytes_eq(enc_a.as_slice(), enc_b.as_slice()))
+}
+
+#[total]
+fn sapling_frontier_eq(
+    a: &saplingtree::Frontier,
+    b: &saplingtree::Frontier,
+) -> Result<bool, Error> {
+    let mut gate = AllocGate::unlimited();
+    sapling_frontier_eq_gated(a, b, &mut gate)
+}
+
+#[total]
+fn opt_sprout_frontier_eq(
+    a: Option<&sprout::Frontier>,
+    b: Option<&sprout::Frontier>,
+) -> Result<bool, Error> {
+    match (a, b) {
+        (None, None) => Ok(true),
+        (Some(fa), Some(fb)) => sprout_frontier_eq(fa, fb),
+        _ => Ok(false),
+    }
+}
+
+#[total]
+fn is_strictly_ascending_hashes(items: &[[u8; 32]]) -> bool {
+    if items.len() < 2 {
+        return true;
+    }
+    for i in 1..items.len() {
+        if !hash_lt(&items[i - 1], &items[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+fn collect_sorted_set(set: &BTreeSet<[u8; 32]>) -> Result<Vec<[u8; 32]>, Error> {
+    let mut out = Vec::new();
+    if out.try_reserve_exact(set.len()).is_err() {
+        return Err(Error::Temporary);
+    }
+    for &item in set.iter() {
+        if out.try_push(item).is_err() {
+            return Err(Error::Temporary);
+        }
+    }
+    Ok(out)
+}
+
+#[total]
+fn append_sprout_leaf(frontier: &mut sprout::Frontier, cm: &[u8; 32]) -> Result<(), Error> {
+    match frontier.append(cm) {
+        Ok(()) => Ok(()),
+        Err(Error::Limit) => Err(Error::Invalid),
+        Err(err) => Err(err),
+    }
+}
+
+#[total]
+fn append_sapling_leaf(
+    frontier: &mut saplingtree::Frontier,
+    cm: &[u8; 32],
+    table: Option<&saplingtree::MerkleTable>,
+) -> Result<(), Error> {
+    let res = match table {
+        Some(t) => frontier.append_with_table(cm, t),
+        None => frontier.append(cm),
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(Error::NonCanonical) | Err(Error::Limit) => Err(Error::Invalid),
+        Err(err) => Err(err),
+    }
+}
+
+// ---- Read-only backing view trait
+
+/// Read-only view of a pinned committed shielded state generation.
+///
+/// Implementations must propagate storage or integrity failures (`Error::Temporary`,
+/// `Error::Corrupt`) without collapsing them into `Error::Invalid`.
+pub trait ShieldedView {
+    /// Monotonic generation identifier of this committed state snapshot.
+    fn generation(&self) -> u64;
+
+    /// Committed Sprout and Sapling shielded value-pool balances.
+    fn pools(&self) -> ValuePools;
+
+    /// Committed tip Sprout depth-29 commitment frontier (`Copy`, O(1)).
+    fn sprout_frontier(&self) -> sprout::Frontier;
+
+    /// Committed tip Sprout anchor root in raw wire byte order.
+    fn sprout_root(&self) -> [u8; 32];
+
+    /// Committed tip Sapling depth-32 commitment frontier (`Copy`, O(1)).
+    fn sapling_frontier(&self) -> saplingtree::Frontier;
+
+    /// Committed tip Sapling anchor root in raw wire byte order.
+    fn sapling_root(&self) -> [u8; 32];
+
+    /// Resolves a committed Sprout anchor for JoinSplit input checks.
+    ///
+    /// Returns `Ok(Some(sprout::Frontier::new()))` for `sprout::empty_tree_root()`
+    /// even when not explicitly stored in the anchor map, matching C++
+    /// `txdb.cpp:58-80` and `fluxd-rust` `state.rs:7497`.
+    fn sprout_anchor_frontier(
+        &self,
+        anchor: &[u8; 32],
+    ) -> Result<Option<sprout::Frontier>, Error>;
+
+    /// Looks up an explicit committed Sprout anchor entry without the implicit
+    /// empty-root fallback, for exact undo preimage capture on `finalize`.
+    fn committed_sprout_anchor_entry(
+        &self,
+        anchor: &[u8; 32],
+    ) -> Result<Option<sprout::Frontier>, Error>;
+
+    /// Reports whether `anchor` is a valid committed Sapling anchor (including
+    /// the implicit `saplingtree::empty_tree_root()`).
+    fn has_sapling_anchor(&self, anchor: &[u8; 32]) -> Result<bool, Error>;
+
+    /// Reports whether `anchor` is explicitly stored in the committed Sapling
+    /// anchor set (excluding the implicit empty-root fallback), for undo preimages.
+    fn has_committed_sapling_anchor_entry(&self, anchor: &[u8; 32]) -> Result<bool, Error>;
+
+    /// Reports whether a Sprout nullifier is already spent in committed state.
+    fn has_sprout_nullifier(&self, nf: &[u8; 32]) -> Result<bool, Error>;
+
+    /// Reports whether a Sapling nullifier is already spent in committed state.
+    fn has_sapling_nullifier(&self, nf: &[u8; 32]) -> Result<bool, Error>;
+}
+
+// ---- Report, savepoint, undo, and transition records
+
+/// Deterministic summary of shielded state checks for one staged transaction.
+///
+/// Producing this report checks shielded state rules only and never verifies
+/// zk-SNARK proofs, signatures, UTXOs, or transparent scripts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxShieldedReport {
+    pub joinsplits: usize,
+    pub sprout_commitments: usize,
+    pub sprout_nullifiers: usize,
+    pub sapling_spends: usize,
+    pub sapling_outputs: usize,
+    pub pool_deltas: PoolDeltas,
+}
+
+/// Deterministic summary of shielded state transitions for one finalized block.
+///
+/// Producing this summary never authorizes chain-tip publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSummary {
+    pub height: u32,
+    pub tx_count: usize,
+    pub sprout_commitments: usize,
+    pub sapling_commitments: usize,
+    pub sprout_nullifiers: usize,
+    pub sapling_nullifiers: usize,
+    pub final_root_rule: FinalRootRule,
+    pub sprout_root_changed: bool,
+    pub sapling_root_changed: bool,
+    pub sprout_root: [u8; 32],
+    pub sapling_root: [u8; 32],
+    pub pool_deltas: PoolDeltas,
+    pub pools: ValuePools,
+}
+
+/// O(1) value-copied savepoint for rolling back staged transactions in `BlockStage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageSavepoint {
+    rollback_epoch: u64,
+    base_generation: u64,
+    height: u32,
+    sprout_frontier: sprout::Frontier,
+    sapling_frontier: saplingtree::Frontier,
+    sprout_commitments: usize,
+    sapling_commitments: usize,
+    sprout_nullifier_len: usize,
+    sapling_nullifier_len: usize,
+    pool_deltas: PoolDeltas,
+    tx_count: usize,
+    used_bytes: usize,
+}
+
+/// Complete preimage-checked reversal record for disconnecting one block.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockUndo {
+    pub height: u32,
+    pub prev_pools: ValuePools,
+    pub next_pools: ValuePools,
+    pub pool_deltas: PoolDeltas,
+    pub prev_sprout_frontier: sprout::Frontier,
+    pub prev_sprout_root: [u8; 32],
+    pub next_sprout_frontier: sprout::Frontier,
+    pub next_sprout_root: [u8; 32],
+    pub sprout_root_changed: bool,
+    /// Exact prior entry in `sprout_anchors` at `next_sprout_root` before apply.
+    pub replaced_sprout_anchor: Option<sprout::Frontier>,
+    pub prev_sapling_frontier: saplingtree::Frontier,
+    pub prev_sapling_root: [u8; 32],
+    pub next_sapling_frontier: saplingtree::Frontier,
+    pub next_sapling_root: [u8; 32],
+    pub sapling_root_changed: bool,
+    /// True when `next_sapling_root` was already explicitly stored in `sapling_anchors`.
+    pub sapling_anchor_existed: bool,
+    /// Strictly ascending Sprout nullifiers committed by this block.
+    pub sprout_nullifiers: Vec<[u8; 32]>,
+    /// Strictly ascending Sapling nullifiers committed by this block.
+    pub sapling_nullifiers: Vec<[u8; 32]>,
+}
+
+/// Generation-pinned block shielded state transition ready for atomic `apply`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockTransition {
+    pub base_generation: u64,
+    pub summary: BlockSummary,
+    pub undo: BlockUndo,
+    verified_prev_sapling: Option<(saplingtree::Frontier, [u8; 32])>,
+    verified_sapling: Option<(saplingtree::Frontier, [u8; 32])>,
+}
+
+impl BlockTransition {
+    /// Consumes this transition and returns its preimage-checked `BlockUndo`.
+    #[total]
+    pub fn into_undo(self) -> BlockUndo {
+        self.undo
+    }
+
+    /// True iff `undo.prev_sapling_frontier` and `undo.prev_sapling_root` still match
+    /// the verified committed `ShieldedState` snapshot that produced this transition.
+    #[total]
+    pub fn has_verified_prev_sapling(&self) -> bool {
+        match self.verified_prev_sapling {
+            Some((f, r)) => f == self.undo.prev_sapling_frontier && r == self.undo.prev_sapling_root,
+            None => false,
+        }
+    }
+
+    /// True iff `undo.next_sapling_frontier` and `undo.next_sapling_root` still match
+    /// the Sapling commitment root computed by `finalize_with_table` for this transition.
+    #[total]
+    pub fn has_verified_next_sapling(&self) -> bool {
+        match self.verified_sapling {
+            Some((f, r)) => f == self.undo.next_sapling_frontier && r == self.undo.next_sapling_root,
+            None => false,
+        }
+    }
+}
+
+/// The tree root that a header claims for one block, not yet computed.
+#[derive(Clone, Copy, Drop)]
+pub struct RootDebt {
+    frontier: saplingtree::Frontier,
+    root: [u8; 32],
+}
+
+impl RootDebt {
+    /// Hash the tree up to its root and compare.
+    #[total]
+    pub fn settle(&self, table: &saplingtree::MerkleTable) -> Result<(), Error> {
+        if self.frontier.root_with_table(table) == self.root { Ok(()) } else { Err(Error::Invalid) }
+    }
+}
+
+// ---- Bounded O(block-delta) block staging
+
+/// Bounded, reversible per-block shielded staging buffer pinned to a base generation.
+///
+/// Holds only O(block-delta) staged nullifiers and `Copy` tip frontiers without
+/// cloning committed historical anchor or nullifier sets. Intentionally does not
+/// implement `Clone`.
+#[derive(Drop)]
+pub struct BlockStage {
+    rollback_epoch: u64,
+    base_generation: u64,
+    height: u32,
+    limits: StageLimits,
+    base_pools: ValuePools,
+    base_sprout_frontier: sprout::Frontier,
+    base_sprout_root: [u8; 32],
+    base_sapling_frontier: saplingtree::Frontier,
+    base_sapling_root: [u8; 32],
+    sprout_frontier: sprout::Frontier,
+    sapling_frontier: saplingtree::Frontier,
+    sprout_commitments: usize,
+    sapling_commitments: usize,
+    staged_sprout_nullifiers: BTreeSet<[u8; 32]>,
+    staged_sapling_nullifiers: BTreeSet<[u8; 32]>,
+    sprout_nullifier_log: Vec<[u8; 32]>,
+    sapling_nullifier_log: Vec<[u8; 32]>,
+    pool_deltas: PoolDeltas,
+    tx_count: usize,
+    used_bytes: usize,
+}
+
+impl BlockStage {
+    /// Opens a bounded shielded block stage pinned to `base.generation()` at `height`.
+    ///
+    /// Copies only fixed-size tip frontiers and scalar pools (zero full-history cloning).
+    #[total]
+    pub fn new<V: ShieldedView>(
+        base: &V,
+        height: u32,
+        limits: StageLimits,
+    ) -> Result<BlockStage, Error> {
+        let base_pools = base.pools();
+        if !base_pools.in_range() {
+            return Err(Error::Corrupt);
+        }
+        let base_sprout_frontier = base.sprout_frontier();
+        let base_sprout_root = base.sprout_root();
+        let base_sapling_frontier = base.sapling_frontier();
+        let base_sapling_root = base.sapling_root();
+
+        Ok(BlockStage {
+            rollback_epoch: 0,
+            base_generation: base.generation(),
+            height,
+            limits,
+            base_pools,
+            base_sprout_frontier,
+            base_sprout_root,
+            base_sapling_frontier,
+            base_sapling_root,
+            sprout_frontier: base_sprout_frontier,
+            sapling_frontier: base_sapling_frontier,
+            sprout_commitments: 0,
+            sapling_commitments: 0,
+            staged_sprout_nullifiers: BTreeSet::new(),
+            staged_sapling_nullifiers: BTreeSet::new(),
+            sprout_nullifier_log: Vec::new(),
+            sapling_nullifier_log: Vec::new(),
+            pool_deltas: PoolDeltas::zero(),
+            tx_count: 0,
+            used_bytes: 0,
+        })
+    }
+
+    #[total]
+    pub fn base_generation(&self) -> u64 {
+        self.base_generation
+    }
+
+    #[total]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[total]
+    pub fn limits(&self) -> StageLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn tx_count(&self) -> usize {
+        self.tx_count
+    }
+
+    #[total]
+    pub fn sprout_commitments(&self) -> usize {
+        self.sprout_commitments
+    }
+
+    #[total]
+    pub fn sapling_commitments(&self) -> usize {
+        self.sapling_commitments
+    }
+
+    #[total]
+    pub fn staged_sprout_nullifier_count(&self) -> usize {
+        self.staged_sprout_nullifiers.len()
+    }
+
+    #[total]
+    pub fn staged_sapling_nullifier_count(&self) -> usize {
+        self.staged_sapling_nullifiers.len()
+    }
+
+    #[total]
+    pub fn pool_deltas(&self) -> PoolDeltas {
+        self.pool_deltas
+    }
+
+    #[total]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    /// Captures an O(1), allocation-free savepoint of the current staged block state.
+    #[total]
+    pub(crate) fn checkpoint(&self) -> StageSavepoint {
+        StageSavepoint {
+            rollback_epoch: self.rollback_epoch,
+            base_generation: self.base_generation,
+            height: self.height,
+            sprout_frontier: self.sprout_frontier,
+            sapling_frontier: self.sapling_frontier,
+            sprout_commitments: self.sprout_commitments,
+            sapling_commitments: self.sapling_commitments,
+            sprout_nullifier_len: self.sprout_nullifier_log.len(),
+            sapling_nullifier_len: self.sapling_nullifier_log.len(),
+            pool_deltas: self.pool_deltas,
+            tx_count: self.tx_count,
+            used_bytes: self.used_bytes,
+        }
+    }
+
+    /// Atomically rolls back all staged mutations recorded after `save` without
+    /// heap allocations.
+    #[total]
+    pub(crate) fn rollback(&mut self, save: StageSavepoint) -> Result<(), Error> {
+        // Explicit rollback forks the staged history. A discarded checkpoint
+        // cannot become valid again when a replacement has the same counts.
+        let next = self.rollback_epoch.checked_add(1).ok_or(Error::Limit)?;
+        self.restore(save)?;
+        self.rollback_epoch = next;
+        Ok(())
+    }
+
+    // Only the stage that captured the transaction boundary uses this path.
+    // An unsuccessful transaction leaves prior checkpoints usable.
+    #[total]
+    fn restore(&mut self, save: StageSavepoint) -> Result<(), Error> {
+        if save.rollback_epoch != self.rollback_epoch
+            || save.base_generation != self.base_generation
+            || save.height != self.height
+            || save.sprout_nullifier_len > self.sprout_nullifier_log.len()
+            || save.sapling_nullifier_len > self.sapling_nullifier_log.len()
+            || save.sprout_commitments > self.sprout_commitments
+            || save.sapling_commitments > self.sapling_commitments
+            || save.tx_count > self.tx_count
+            || save.used_bytes > self.used_bytes
+        {
+            return Err(Error::Stale);
+        }
+        if self.sprout_nullifier_log.len() != self.staged_sprout_nullifiers.len()
+            || self.sapling_nullifier_log.len() != self.staged_sapling_nullifiers.len()
+        {
+            return Err(Error::Corrupt);
+        }
+
+        let pop_sprout = self.sprout_nullifier_log.len() - save.sprout_nullifier_len;
+        for _ in 0..pop_sprout {
+            if let Some(nf) = self.sprout_nullifier_log.pop() {
+                let _ = self.staged_sprout_nullifiers.remove(&nf);
+            }
+        }
+
+        let pop_sapling = self.sapling_nullifier_log.len() - save.sapling_nullifier_len;
+        for _ in 0..pop_sapling {
+            if let Some(nf) = self.sapling_nullifier_log.pop() {
+                let _ = self.staged_sapling_nullifiers.remove(&nf);
+            }
+        }
+
+        self.sprout_frontier = save.sprout_frontier;
+        self.sapling_frontier = save.sapling_frontier;
+        self.sprout_commitments = save.sprout_commitments;
+        self.sapling_commitments = save.sapling_commitments;
+        self.pool_deltas = save.pool_deltas;
+        self.tx_count = save.tx_count;
+        self.used_bytes = save.used_bytes;
+        Ok(())
+    }
+
+    #[total]
+    fn stage_sprout_nullifier<V: ShieldedView>(
+        &mut self,
+        base: &V,
+        nf: &[u8; 32],
+        inter_len: usize,
+        inter_bytes: usize,
+    ) -> Result<(), Error> {
+        if self.staged_sprout_nullifiers.contains(nf) {
+            return Err(Error::Invalid);
+        }
+        if base.has_sprout_nullifier(nf)? {
+            return Err(Error::Invalid);
+        }
+        let Some(next_snf_len) = self.staged_sprout_nullifiers.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_stage_bytes) = self.used_bytes.checked_add(NULLIFIER_ENTRY_BYTES) else {
+            return Err(Error::Limit);
+        };
+        let Some(total_bytes) = next_stage_bytes.checked_add(inter_bytes) else {
+            return Err(Error::Limit);
+        };
+        if !within_stage_limits(
+            next_snf_len,
+            self.staged_sapling_nullifiers.len(),
+            inter_len,
+            total_bytes,
+            self.limits,
+        ) {
+            return Err(Error::Limit);
+        }
+        if self.sprout_nullifier_log.try_push(*nf).is_err() {
+            return Err(Error::Temporary);
+        }
+        if self.staged_sprout_nullifiers.try_put(*nf).is_err() {
+            let _ = self.sprout_nullifier_log.pop();
+            return Err(Error::Temporary);
+        }
+        self.used_bytes = next_stage_bytes;
+        Ok(())
+    }
+
+    #[total]
+    fn stage_sapling_nullifier<V: ShieldedView>(
+        &mut self,
+        base: &V,
+        nf: &[u8; 32],
+    ) -> Result<(), Error> {
+        if self.staged_sapling_nullifiers.contains(nf) {
+            return Err(Error::Invalid);
+        }
+        if base.has_sapling_nullifier(nf)? {
+            return Err(Error::Invalid);
+        }
+        let Some(next_znf_len) = self.staged_sapling_nullifiers.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_stage_bytes) = self.used_bytes.checked_add(NULLIFIER_ENTRY_BYTES) else {
+            return Err(Error::Limit);
+        };
+        if !within_stage_limits(
+            self.staged_sprout_nullifiers.len(),
+            next_znf_len,
+            0,
+            next_stage_bytes,
+            self.limits,
+        ) {
+            return Err(Error::Limit);
+        }
+        if self.sapling_nullifier_log.try_push(*nf).is_err() {
+            return Err(Error::Temporary);
+        }
+        if self.staged_sapling_nullifiers.try_put(*nf).is_err() {
+            let _ = self.sapling_nullifier_log.pop();
+            return Err(Error::Temporary);
+        }
+        self.used_bytes = next_stage_bytes;
+        Ok(())
+    }
+
+    #[total]
+    fn stage_tx_body<V: ShieldedView>(
+        &mut self,
+        base: &V,
+        raw: &[u8],
+        tx: &Transaction,
+        sapling_table: Option<&saplingtree::MerkleTable>,
+    ) -> Result<TxShieldedReport, Error> {
+        if tx.start >= tx.end {
+            return Err(Error::Malformed);
+        }
+        if tx.end > raw.len() {
+            return Err(Error::Incomplete);
+        }
+
+        check_tx_shielded_rules(self.height, tx)?;
+
+        // Verify structural auth span framing against raw bytes (never verifies signatures).
+        let _ = shielded::joinsplit_auth(raw, tx)?;
+        let _ = shielded::binding_sig(raw, tx)?;
+
+        // Check transparent output values and shielded value totals (main.cpp:1848-1985).
+        let mut value_out_total: i64 = 0;
+        for out in tx.outputs.as_slice() {
+            value_out_total = checked_add_money(value_out_total, out.value)?;
+        }
+
+        let tx_sapling_delta = sapling_pool_delta(
+            tx.shielded.value_balance,
+            tx.shielded.spends.count,
+            tx.shielded.outputs.count,
+        )?;
+        if tx.shielded.value_balance < 0 {
+            value_out_total = checked_add_money(value_out_total, tx_sapling_delta)?;
+        }
+        let mut shielded_value_in: i64 = if tx.shielded.value_balance > 0 {
+            tx.shielded.value_balance
+        } else {
+            0
+        };
+
+        let js_count = tx.shielded.joinsplits.count;
+        let spend_count = tx.shielded.spends.count;
+        let output_count = tx.shielded.outputs.count;
+
+        let mut tx_sprout_delta: i64 = 0;
+        let mut tx_sprout_commitments: usize = 0;
+        let mut tx_sprout_nullifiers: usize = 0;
+
+        // Ordered Sprout JoinSplits with strictly per-transaction ephemeral intermediate roots.
+        // Dropped before Sapling processing and never leaked to later txs or committed anchors.
+        {
+            let mut tx_intermediates: BTreeMap<[u8; 32], sprout::Frontier> = BTreeMap::new();
+            let mut inter_bytes: usize = 0;
+
+            for i in 0..js_count {
+                let js = shielded::joinsplit(raw, tx, i)?;
+                let js_delta = joinsplit_pool_delta(js.vpub_old, js.vpub_new)?;
+                value_out_total = checked_add_money(value_out_total, js.vpub_old)?;
+                shielded_value_in = checked_add_money(shielded_value_in, js.vpub_new)?;
+
+                let Some(next_tx_sprout) = tx_sprout_delta.checked_add(js_delta) else {
+                    return Err(Error::Invalid);
+                };
+                if !value_balance_in_range(next_tx_sprout) {
+                    return Err(Error::Invalid);
+                }
+                tx_sprout_delta = next_tx_sprout;
+
+                // Resolve anchor in intra-tx intermediates first, then pre-block committed state.
+                let anchor_tree = match tx_intermediates.get(js.anchor) {
+                    Some(tree) => *tree,
+                    None => match base.sprout_anchor_frontier(js.anchor)? {
+                        Some(tree) => tree,
+                        None => return Err(Error::Invalid),
+                    },
+                };
+
+                // Check and stage both Sprout nullifiers (also rejects nf0 == nf1).
+                self.stage_sprout_nullifier(base, js.nullifiers[0], tx_intermediates.len(), inter_bytes)?;
+                self.stage_sprout_nullifier(base, js.nullifiers[1], tx_intermediates.len(), inter_bytes)?;
+                let Some(next_tx_snf) = tx_sprout_nullifiers.checked_add(2) else {
+                    return Err(Error::Limit);
+                };
+                tx_sprout_nullifiers = next_tx_snf;
+
+                // Update per-tx intermediate tree anchored at this JoinSplit's anchor (coins.cpp:604-614).
+                // Duplicate intermediate roots preserve the first entry (coins_tests.cpp:623-685).
+                // Skip computing the intermediate root on the transaction's last JoinSplit,
+                // because `tx_intermediates` is dropped at the end of this loop and never queried again.
+                if anchor_tree.remaining_capacity() < 2 {
+                    return Err(Error::Limit);
+                }
+                if i + 1 < js_count {
+                    let mut next_anchor_tree = anchor_tree;
+                    append_sprout_leaf(&mut next_anchor_tree, js.commitments[0])?;
+                    append_sprout_leaf(&mut next_anchor_tree, js.commitments[1])?;
+                    let inter_root = next_anchor_tree.root();
+                    if !tx_intermediates.contains_key(&inter_root) {
+                        let Some(next_inter_len) = tx_intermediates.len().checked_add(1) else {
+                            return Err(Error::Limit);
+                        };
+                        let Some(next_inter_bytes) = inter_bytes.checked_add(INTERMEDIATE_ENTRY_BYTES) else {
+                            return Err(Error::Limit);
+                        };
+                        let Some(total_bytes) = self.used_bytes.checked_add(next_inter_bytes) else {
+                            return Err(Error::Limit);
+                        };
+                        if !within_stage_limits(
+                            self.staged_sprout_nullifiers.len(),
+                            self.staged_sapling_nullifiers.len(),
+                            next_inter_len,
+                            total_bytes,
+                            self.limits,
+                        ) {
+                            return Err(Error::Limit);
+                        }
+                        if tx_intermediates.try_put(inter_root, next_anchor_tree).is_err() {
+                            return Err(Error::Temporary);
+                        }
+                        inter_bytes = next_inter_bytes;
+                    }
+                }
+
+                // Append commitments in exact order to the block's running Sprout tip frontier.
+                append_sprout_leaf(&mut self.sprout_frontier, js.commitments[0])?;
+                append_sprout_leaf(&mut self.sprout_frontier, js.commitments[1])?;
+                let Some(next_stage_cms) = self.sprout_commitments.checked_add(2) else {
+                    return Err(Error::Limit);
+                };
+                self.sprout_commitments = next_stage_cms;
+                let Some(next_tx_cms) = tx_sprout_commitments.checked_add(2) else {
+                    return Err(Error::Limit);
+                };
+                tx_sprout_commitments = next_tx_cms;
+            }
+        }
+
+        if !money_range(value_out_total) || !money_range(shielded_value_in) {
+            return Err(Error::Invalid);
+        }
+
+        // Ordered Sapling Spends: strictly pre-block committed anchors only (no intra-tx
+        // or same-block intermediate Sapling anchors).
+        for i in 0..spend_count {
+            let sp = shielded::spend(raw, tx, i)?;
+            if !base.has_sapling_anchor(sp.anchor)? {
+                return Err(Error::Invalid);
+            }
+            self.stage_sapling_nullifier(base, sp.nullifier)?;
+        }
+
+        // Ordered Sapling Outputs: canonical Fr note commitments appended to running tip frontier.
+        for i in 0..output_count {
+            let out = shielded::output(raw, tx, i)?;
+            append_sapling_leaf(&mut self.sapling_frontier, out.cm, sapling_table)?;
+            let Some(next_stage_cms) = self.sapling_commitments.checked_add(1) else {
+                return Err(Error::Limit);
+            };
+            self.sapling_commitments = next_stage_cms;
+        }
+
+        let Some(next_block_sprout_delta) = self.pool_deltas.sprout.checked_add(tx_sprout_delta) else {
+            return Err(Error::Invalid);
+        };
+        let Some(next_block_sapling_delta) = self.pool_deltas.sapling.checked_add(tx_sapling_delta) else {
+            return Err(Error::Invalid);
+        };
+        let Some(next_tx_count) = self.tx_count.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+
+        self.pool_deltas = PoolDeltas {
+            sprout: next_block_sprout_delta,
+            sapling: next_block_sapling_delta,
+        };
+        self.tx_count = next_tx_count;
+
+        Ok(TxShieldedReport {
+            joinsplits: js_count,
+            sprout_commitments: tx_sprout_commitments,
+            sprout_nullifiers: tx_sprout_nullifiers,
+            sapling_spends: spend_count,
+            sapling_outputs: output_count,
+            pool_deltas: PoolDeltas {
+                sprout: tx_sprout_delta,
+                sapling: tx_sapling_delta,
+            },
+        })
+    }
+
+    /// Validates and stages one transaction in block order.
+    ///
+    /// On any error (consensus rejection, malformed input, stale base, limit,
+    /// or transient allocation failure), automatically rolls back all mutations
+    /// from this transaction so the stage remains unchanged.
+    #[total]
+    pub fn stage_tx<V: ShieldedView>(
+        &mut self,
+        base: &V,
+        raw: &[u8],
+        tx: &Transaction,
+    ) -> Result<TxShieldedReport, Error> {
+        self.stage_tx_with_table(base, raw, tx, None)
+    }
+
+    #[total]
+    pub fn stage_tx_with_table<V: ShieldedView>(
+        &mut self,
+        base: &V,
+        raw: &[u8],
+        tx: &Transaction,
+        sapling_table: Option<&saplingtree::MerkleTable>,
+    ) -> Result<TxShieldedReport, Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        let save = self.checkpoint();
+        match self.stage_tx_body(base, raw, tx, sapling_table) {
+            Ok(report) => Ok(report),
+            Err(err) => {
+                self.restore(save)?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Finalizes the staged block against `base` and `header_final_root`, enforcing
+    /// the height-sensitive `FinalRootRule`, unchanged-root semantics, and ZIP-209
+    /// value-pool bounds, and capturing exact undo preimages.
+    #[total]
+    pub fn finalize<V: ShieldedView>(
+        self,
+        base: &V,
+        header_final_root: &[u8; 32],
+    ) -> Result<BlockTransition, Error> {
+        self.finalize_with_table(base, header_final_root, None)
+    }
+
+    #[total]
+    pub fn finalize_with_table<V: ShieldedView>(
+        self,
+        base: &V,
+        header_final_root: &[u8; 32],
+        sapling_table: Option<&saplingtree::MerkleTable>,
+    ) -> Result<BlockTransition, Error> {
+        self.finalize_inner(base, header_final_root, sapling_table, None)
+    }
+
+    // With a slot for the debt, a mandatory header root stands in for the root
+    // that its rule requires, and the slot keeps the frontier that must match.
+    #[total]
+    fn finalize_inner<V: ShieldedView>(
+        self,
+        base: &V,
+        header_final_root: &[u8; 32],
+        sapling_table: Option<&saplingtree::MerkleTable>,
+        debt: Option<&mut Option<RootDebt>>,
+    ) -> Result<BlockTransition, Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+
+        // Unchanged roots keep the exact prior frontier and do not touch anchor maps,
+        // matching C++ AbstractPushAnchor (coins.cpp:209-227) and fluxd-rust state.rs:5215-5265.
+        let mut sprout_root_changed = false;
+        let mut next_sprout_frontier = self.base_sprout_frontier;
+        let mut next_sprout_root = self.base_sprout_root;
+        let mut replaced_sprout_anchor = None;
+        if self.sprout_commitments > 0 {
+            let computed = self.sprout_frontier.root();
+            if computed != self.base_sprout_root {
+                sprout_root_changed = true;
+                next_sprout_frontier = self.sprout_frontier;
+                next_sprout_root = computed;
+                replaced_sprout_anchor = base.committed_sprout_anchor_entry(&computed)?;
+            }
+        }
+
+        let mut sapling_root_changed = false;
+        let mut next_sapling_frontier = self.base_sapling_frontier;
+        let mut next_sapling_root = self.base_sapling_root;
+        let mut sapling_anchor_existed = false;
+        if self.sapling_commitments > 0 {
+            let computed = match (debt, final_root_rule(self.height)) {
+                (Some(slot), FinalRootRule::MustMatchSaplingTree) => {
+                    *slot = Some(RootDebt { frontier: self.sapling_frontier, root: *header_final_root });
+                    *header_final_root
+                }
+                _ => match sapling_table {
+                    Some(t) => self.sapling_frontier.root_with_table(t),
+                    None => self.sapling_frontier.root()?,
+                },
+            };
+            if computed != self.base_sapling_root {
+                sapling_root_changed = true;
+                next_sapling_frontier = self.sapling_frontier;
+                next_sapling_root = computed;
+                sapling_anchor_existed = base.has_committed_sapling_anchor_entry(&computed)?;
+            }
+        }
+
+        let rule = final_root_rule(self.height);
+        match rule {
+            FinalRootRule::IgnoredBeforeAcadia => {}
+            FinalRootRule::MustMatchSaplingTree => {
+                if *header_final_root != next_sapling_root {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+
+        let next_sprout_pool = apply_pool_delta(self.base_pools.sprout, self.pool_deltas.sprout)?;
+        let next_sapling_pool =
+            apply_pool_delta(self.base_pools.sapling, self.pool_deltas.sapling)?;
+        let next_pools = ValuePools {
+            sprout: next_sprout_pool,
+            sapling: next_sapling_pool,
+        };
+
+        let sprout_nullifiers = collect_sorted_set(&self.staged_sprout_nullifiers)?;
+        let sapling_nullifiers = collect_sorted_set(&self.staged_sapling_nullifiers)?;
+
+        let summary = BlockSummary {
+            height: self.height,
+            tx_count: self.tx_count,
+            sprout_commitments: self.sprout_commitments,
+            sapling_commitments: self.sapling_commitments,
+            sprout_nullifiers: sprout_nullifiers.len(),
+            sapling_nullifiers: sapling_nullifiers.len(),
+            final_root_rule: rule,
+            sprout_root_changed,
+            sapling_root_changed,
+            sprout_root: next_sprout_root,
+            sapling_root: next_sapling_root,
+            pool_deltas: self.pool_deltas,
+            pools: next_pools,
+        };
+
+        let undo = BlockUndo {
+            height: self.height,
+            prev_pools: self.base_pools,
+            next_pools,
+            pool_deltas: self.pool_deltas,
+            prev_sprout_frontier: self.base_sprout_frontier,
+            prev_sprout_root: self.base_sprout_root,
+            next_sprout_frontier,
+            next_sprout_root,
+            sprout_root_changed,
+            replaced_sprout_anchor,
+            prev_sapling_frontier: self.base_sapling_frontier,
+            prev_sapling_root: self.base_sapling_root,
+            next_sapling_frontier,
+            next_sapling_root,
+            sapling_root_changed,
+            sapling_anchor_existed,
+            sprout_nullifiers,
+            sapling_nullifiers,
+        };
+
+        let verified_sapling = if sapling_root_changed {
+            Some((next_sapling_frontier, next_sapling_root))
+        } else {
+            None
+        };
+
+        Ok(BlockTransition {
+            base_generation: self.base_generation,
+            summary,
+            undo,
+            verified_prev_sapling: None,
+            verified_sapling,
+        })
+    }
+}
+
+/// Validates and stages a complete ordered block slice `txs` at `height`.
+///
+/// Enforces coinbase placement (non-empty block, `txs[0].coinbase`, no later
+/// coinbase), ordered shielded state transitions, height-sensitive
+/// `header_final_root`, and ZIP-209 pool bounds. Never verifies zk-SNARK proofs,
+/// signatures, UTXOs, scripts, or block headers.
+#[total]
+pub fn stage_block<V: ShieldedView>(
+    base: &V,
+    height: u32,
+    header_final_root: &[u8; 32],
+    raw: &[u8],
+    txs: &[Transaction],
+    limits: StageLimits,
+) -> Result<BlockTransition, Error> {
+    stage_block_with_table(base, height, header_final_root, raw, txs, limits, None)
+}
+
+/// Identical to `stage_block`, accelerating Sapling Pedersen tree updates with
+/// a caller-owned precomputed `saplingtree::MerkleTable`.
+#[total]
+pub fn stage_block_with_table<V: ShieldedView>(
+    base: &V,
+    height: u32,
+    header_final_root: &[u8; 32],
+    raw: &[u8],
+    txs: &[Transaction],
+    limits: StageLimits,
+    sapling_table: Option<&saplingtree::MerkleTable>,
+) -> Result<BlockTransition, Error> {
+    stage_block_inner(base, height, header_final_root, raw, txs, limits, sapling_table, None)
+}
+
+#[total]
+fn stage_block_inner<V: ShieldedView>(
+    base: &V,
+    height: u32,
+    header_final_root: &[u8; 32],
+    raw: &[u8],
+    txs: &[Transaction],
+    limits: StageLimits,
+    sapling_table: Option<&saplingtree::MerkleTable>,
+    debt: Option<&mut Option<RootDebt>>,
+) -> Result<BlockTransition, Error> {
+    if txs.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if !txs[0].coinbase {
+        return Err(Error::Invalid);
+    }
+    let mut stage = BlockStage::new(base, height, limits)?;
+    for i in 0..txs.len() {
+        if i > 0 && txs[i].coinbase {
+            return Err(Error::Invalid);
+        }
+        let _ = stage.stage_tx_with_table(base, raw, &txs[i], sapling_table)?;
+    }
+    stage.finalize_inner(base, header_final_root, sapling_table, debt)
+}
+
+// ---- Committed reversible shielded state
+
+/// Committed, bounded, reversible mainnet shielded state.
+///
+/// Stores tip commitment frontiers, committed Sprout and Sapling anchor sets,
+/// independent Sprout and Sapling nullifier sets, and shielded value pools.
+/// Intentionally does not implement `Clone` to prevent accidental whole-history
+/// cloning on block transitions.
+#[derive(Drop)]
+pub struct ShieldedState {
+    generation: u64,
+    limits: StateLimits,
+    pools: ValuePools,
+    sprout_frontier: sprout::Frontier,
+    sprout_root: [u8; 32],
+    sapling_frontier: saplingtree::Frontier,
+    sapling_root: [u8; 32],
+    sprout_anchors: BTreeMap<[u8; 32], sprout::Frontier>,
+    sapling_anchors: BTreeSet<[u8; 32]>,
+    sprout_nullifiers: BTreeSet<[u8; 32]>,
+    sapling_nullifiers: BTreeSet<[u8; 32]>,
+    used_bytes: usize,
+}
+
+/// An exclusive `ShieldedState` borrow held from disconnect preflight until commit
+/// or abandonment, modeled on `utxo::PreparedCoins` and `fluxnode::PreparedNodes`.
+///
+/// Holding it proves that `ShieldedState::prepare_disconnect` accepted the borrowed
+/// `BlockUndo` against this exact state and that nothing has touched the state
+/// since. Dropping it without `commit` leaves the state unchanged, so another
+/// ledger can still reject its part of the same block. Move-only: it is neither
+/// `Clone` nor `Copy`, and `commit` consumes it.
+///
+/// Never authorizes block publication on its own.
+#[derive(Drop)]
+pub struct PreparedDisconnect<'a> {
+    state: &'a mut ShieldedState,
+    undo: &'a BlockUndo,
+    next_bytes: usize,
+    next_gen: u64,
+}
+
+impl<'a> PreparedDisconnect<'a> {
+    /// Applies the checked reversal and advances `generation`.
+    ///
+    /// Infallible: no check remains, nothing returns an error, and no other
+    /// subsystem is called. This crate requests no allocation here. A replaced
+    /// Sprout anchor is overwritten in place, every other step removes a key that
+    /// the preflight saw, and the tip fields are fixed-size copies.
+    ///
+    /// One limit comes from the pinned std library, not from this crate:
+    /// `BTreeMap::remove` and `BTreeSet::remove` may allocate while rebalancing
+    /// nodes and abort the process if that fails. No fallible or reserving removal
+    /// exists there. An abort is a crash before any partial state is observable.
+    #[total]
+    pub fn commit(self) {
+        let PreparedDisconnect {
+            state,
+            undo,
+            next_bytes,
+            next_gen,
+        } = self;
+        state.reverse_block(undo, next_bytes, next_gen);
+    }
+}
+
+impl ShieldedState {
+    /// Creates an empty genesis-prior shielded state with default mainnet limits.
+    #[total]
+    pub fn new() -> ShieldedState {
+        Self::with_limits(StateLimits::default_mainnet())
+    }
+
+    /// Creates an empty genesis-prior shielded state with explicit resource limits.
+    #[total]
+    pub fn with_limits(limits: StateLimits) -> ShieldedState {
+        ShieldedState {
+            generation: 0,
+            limits,
+            pools: ValuePools::zero(),
+            sprout_frontier: sprout::Frontier::new(),
+            sprout_root: sprout::empty_tree_root(),
+            sapling_frontier: saplingtree::Frontier::new(),
+            sapling_root: saplingtree::empty_tree_root(),
+            sprout_anchors: BTreeMap::new(),
+            sapling_anchors: BTreeSet::new(),
+            sprout_nullifiers: BTreeSet::new(),
+            sapling_nullifiers: BTreeSet::new(),
+            used_bytes: 0,
+        }
+    }
+
+    #[total]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[total]
+    pub fn limits(&self) -> StateLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn pools(&self) -> ValuePools {
+        self.pools
+    }
+
+    #[total]
+    pub fn sprout_frontier(&self) -> sprout::Frontier {
+        self.sprout_frontier
+    }
+
+    #[total]
+    pub fn sprout_root(&self) -> [u8; 32] {
+        self.sprout_root
+    }
+
+    #[total]
+    pub fn sapling_frontier(&self) -> saplingtree::Frontier {
+        self.sapling_frontier
+    }
+
+    #[total]
+    pub fn sapling_root(&self) -> [u8; 32] {
+        self.sapling_root
+    }
+
+    /// Stages a complete ordered block against this committed `ShieldedState`,
+    /// binding both the verified pre-block and post-block Sapling frontier roots
+    /// on the returned `BlockTransition` so undo encoding and apply avoid redundant
+    /// Pedersen root recomputation unless public fields are mutated.
+    #[total]
+    pub fn stage_block_with_table(
+        &self,
+        height: u32,
+        header_final_root: &[u8; 32],
+        raw: &[u8],
+        txs: &[Transaction],
+        limits: StageLimits,
+        sapling_table: Option<&saplingtree::MerkleTable>,
+    ) -> Result<BlockTransition, Error> {
+        let mut tr = stage_block_with_table(
+            self,
+            height,
+            header_final_root,
+            raw,
+            txs,
+            limits,
+            sapling_table,
+        )?;
+        tr.verified_prev_sapling = Some((self.sapling_frontier, self.sapling_root));
+        Ok(tr)
+    }
+
+    /// Like `stage_block_with_table`, but a block that adds Sapling outputs
+    /// takes the root from its header and owes the hashing that proves it.
+    /// Later blocks may build on the claimed root. No block that does may be
+    /// published before the debt is settled with success.
+    #[total]
+    pub fn stage_block_owing(
+        &self,
+        height: u32,
+        header_final_root: &[u8; 32],
+        raw: &[u8],
+        txs: &[Transaction],
+        limits: StageLimits,
+        sapling_table: Option<&saplingtree::MerkleTable>,
+    ) -> Result<(BlockTransition, Option<RootDebt>), Error> {
+        let mut debt = None;
+        let mut tr = stage_block_inner(
+            self, height, header_final_root, raw, txs, limits, sapling_table, Some(&mut debt),
+        )?;
+        tr.verified_prev_sapling = Some((self.sapling_frontier, self.sapling_root));
+        Ok((tr, debt))
+    }
+
+    #[total]
+    pub fn sprout_anchor_count(&self) -> usize {
+        self.sprout_anchors.len()
+    }
+
+    #[total]
+    pub fn sapling_anchor_count(&self) -> usize {
+        self.sapling_anchors.len()
+    }
+
+    #[total]
+    pub fn sprout_nullifier_count(&self) -> usize {
+        self.sprout_nullifiers.len()
+    }
+
+    #[total]
+    pub fn sapling_nullifier_count(&self) -> usize {
+        self.sapling_nullifiers.len()
+    }
+
+    #[total]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    /// Reports whether `anchor` is a valid committed Sprout anchor (including
+    /// the implicit empty tree root).
+    #[total]
+    pub fn has_sprout_anchor(&self, anchor: &[u8; 32]) -> bool {
+        self.sprout_anchors.contains_key(anchor) || *anchor == sprout::empty_tree_root()
+    }
+
+    /// Returns the committed Sprout frontier for `anchor`, falling back to the
+    /// empty tree frontier for `sprout::empty_tree_root()`.
+    #[total]
+    pub fn sprout_anchor_frontier(&self, anchor: &[u8; 32]) -> Option<sprout::Frontier> {
+        if let Some(frontier) = self.sprout_anchors.get(anchor) {
+            return Some(*frontier);
+        }
+        if *anchor == sprout::empty_tree_root() {
+            return Some(sprout::Frontier::new());
+        }
+        None
+    }
+
+    /// Reports whether `anchor` is a valid committed Sapling anchor (including
+    /// the implicit empty tree root).
+    #[total]
+    pub fn has_sapling_anchor(&self, anchor: &[u8; 32]) -> bool {
+        self.sapling_anchors.contains(anchor) || *anchor == saplingtree::empty_tree_root()
+    }
+
+    /// Reports whether `nf` is already spent in the committed Sprout nullifier set.
+    #[total]
+    pub fn has_sprout_nullifier(&self, nf: &[u8; 32]) -> bool {
+        self.sprout_nullifiers.contains(nf)
+    }
+
+    /// Reports whether `nf` is already spent in the committed Sapling nullifier set.
+    #[total]
+    pub fn has_sapling_nullifier(&self, nf: &[u8; 32]) -> bool {
+        self.sapling_nullifiers.contains(nf)
+    }
+
+    /// Compares exact logical shielded state contents, ignoring monotonic
+    /// `generation` counters and `limits`, for disconnect and reorg replay checks.
+    #[total]
+    pub fn state_eq(&self, other: &ShieldedState) -> Result<bool, Error> {
+        if self.pools != other.pools
+            || self.sprout_root != other.sprout_root
+            || self.sapling_root != other.sapling_root
+            || self.used_bytes != other.used_bytes
+            || self.sprout_anchors.len() != other.sprout_anchors.len()
+            || self.sapling_anchors.len() != other.sapling_anchors.len()
+            || self.sprout_nullifiers.len() != other.sprout_nullifiers.len()
+            || self.sapling_nullifiers.len() != other.sapling_nullifiers.len()
+        {
+            return Ok(false);
+        }
+        if !sprout_frontier_eq(&self.sprout_frontier, &other.sprout_frontier)? {
+            return Ok(false);
+        }
+        if !sapling_frontier_eq(&self.sapling_frontier, &other.sapling_frontier)? {
+            return Ok(false);
+        }
+        for (root, frontier) in self.sprout_anchors.iter() {
+            let Some(other_frontier) = other.sprout_anchors.get(root) else {
+                return Ok(false);
+            };
+            if !sprout_frontier_eq(frontier, other_frontier)? {
+                return Ok(false);
+            }
+        }
+        for root in self.sapling_anchors.iter() {
+            if !other.sapling_anchors.contains(root) {
+                return Ok(false);
+            }
+        }
+        for nf in self.sprout_nullifiers.iter() {
+            if !other.sprout_nullifiers.contains(nf) {
+                return Ok(false);
+            }
+        }
+        for nf in self.sapling_nullifiers.iter() {
+            if !other.sapling_nullifiers.contains(nf) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[total]
+    fn rollback_partial_apply(
+        &mut self,
+        undo: &BlockUndo,
+        wrote_sprout_anchor: bool,
+        wrote_sapling_anchor: bool,
+        inserted_sprout_nfs: usize,
+        inserted_sapling_nfs: usize,
+    ) {
+        for i in 0..inserted_sapling_nfs {
+            if let Some(nf) = undo.sapling_nullifiers.get(i) {
+                let _ = self.sapling_nullifiers.remove(nf);
+            }
+        }
+        for i in 0..inserted_sprout_nfs {
+            if let Some(nf) = undo.sprout_nullifiers.get(i) {
+                let _ = self.sprout_nullifiers.remove(nf);
+            }
+        }
+        if wrote_sapling_anchor {
+            let _ = self.sapling_anchors.remove(&undo.next_sapling_root);
+        }
+        if wrote_sprout_anchor {
+            match undo.replaced_sprout_anchor {
+                Some(prev) => {
+                    let _ = self.sprout_anchors.insert(undo.next_sprout_root, prev);
+                }
+                None => {
+                    let _ = self.sprout_anchors.remove(&undo.next_sprout_root);
+                }
+            }
+        }
+    }
+
+    /// Atomically applies a generation-pinned `BlockTransition` to this state.
+    ///
+    /// Phase 1 validates generation pinning, summary/undo consistency, exact
+    /// base frontiers/roots/pools, anchor preimages, strictly ascending
+    /// non-duplicate nullifiers, and `StateLimits` without mutating state.
+    /// Phase 2 commits fallible `BTreeMap`/`BTreeSet` updates with complete OOM
+    /// rollback before updating scalar tip fields and advancing `generation`.
+    #[total]
+    pub fn apply(&mut self, transition: &BlockTransition) -> Result<(), Error> {
+        if transition.base_generation != self.generation {
+            return Err(Error::Stale);
+        }
+        let Some(next_gen) = self.generation.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+
+        let summary = &transition.summary;
+        let undo = &transition.undo;
+
+        // Verify summary and undo record agree on every committed field.
+        if summary.height != undo.height
+            || summary.final_root_rule != final_root_rule(undo.height)
+            || summary.sprout_root_changed != undo.sprout_root_changed
+            || summary.sapling_root_changed != undo.sapling_root_changed
+            || summary.sprout_root != undo.next_sprout_root
+            || summary.sapling_root != undo.next_sapling_root
+            || summary.pool_deltas != undo.pool_deltas
+            || summary.pools != undo.next_pools
+            || summary.sprout_nullifiers != undo.sprout_nullifiers.len()
+            || summary.sapling_nullifiers != undo.sapling_nullifiers.len()
+        {
+            return Err(Error::Malformed);
+        }
+
+        // Verify transition preimages match this exact committed tip.
+        if undo.prev_pools != self.pools
+            || undo.prev_sprout_root != self.sprout_root
+            || undo.prev_sapling_root != self.sapling_root
+        {
+            return Err(Error::Stale);
+        }
+        if !sprout_frontier_eq(&undo.prev_sprout_frontier, &self.sprout_frontier)? {
+            return Err(Error::Stale);
+        }
+        if !sapling_frontier_eq(&undo.prev_sapling_frontier, &self.sapling_frontier)? {
+            return Err(Error::Stale);
+        }
+
+        // Re-verify ZIP-209 pool transition arithmetic.
+        let checked_sprout_pool = apply_pool_delta(self.pools.sprout, undo.pool_deltas.sprout)?;
+        let checked_sapling_pool =
+            apply_pool_delta(self.pools.sapling, undo.pool_deltas.sapling)?;
+        if checked_sprout_pool != undo.next_pools.sprout
+            || checked_sapling_pool != undo.next_pools.sapling
+        {
+            return Err(Error::Malformed);
+        }
+
+        // Verify Sprout post-image and anchor map preimage.
+        if undo.sprout_root_changed {
+            if undo.next_sprout_root == self.sprout_root {
+                return Err(Error::Malformed);
+            }
+            if undo.next_sprout_frontier.root() != undo.next_sprout_root {
+                return Err(Error::Malformed);
+            }
+            let current_entry = self.sprout_anchors.get(&undo.next_sprout_root);
+            if !opt_sprout_frontier_eq(current_entry, undo.replaced_sprout_anchor.as_ref())? {
+                return Err(Error::Stale);
+            }
+        } else {
+            if undo.next_sprout_root != self.sprout_root
+                || undo.replaced_sprout_anchor.is_some()
+                || !sprout_frontier_eq(&undo.next_sprout_frontier, &self.sprout_frontier)?
+            {
+                return Err(Error::Malformed);
+            }
+        }
+
+        // Verify Sapling post-image and anchor set preimage.
+        if undo.sapling_root_changed {
+            if undo.next_sapling_root == self.sapling_root {
+                return Err(Error::Malformed);
+            }
+            let preverified = match transition.verified_sapling {
+                Some((f, r)) => f == undo.next_sapling_frontier && r == undo.next_sapling_root,
+                None => false,
+            };
+            if !preverified {
+                let computed = undo.next_sapling_frontier.root()?;
+                if computed != undo.next_sapling_root {
+                    return Err(Error::Malformed);
+                }
+            }
+            if self.sapling_anchors.contains(&undo.next_sapling_root) != undo.sapling_anchor_existed
+            {
+                return Err(Error::Stale);
+            }
+        } else {
+            if undo.next_sapling_root != self.sapling_root
+                || undo.sapling_anchor_existed
+                || !sapling_frontier_eq(&undo.next_sapling_frontier, &self.sapling_frontier)?
+            {
+                return Err(Error::Malformed);
+            }
+        }
+
+        // Verify nullifier lists are strictly sorted and absent from committed sets.
+        if !is_strictly_ascending_hashes(undo.sprout_nullifiers.as_slice())
+            || !is_strictly_ascending_hashes(undo.sapling_nullifiers.as_slice())
+        {
+            return Err(Error::Malformed);
+        }
+        for nf in undo.sprout_nullifiers.as_slice() {
+            if self.sprout_nullifiers.contains(nf) {
+                return Err(Error::Invalid);
+            }
+        }
+        for nf in undo.sapling_nullifiers.as_slice() {
+            if self.sapling_nullifiers.contains(nf) {
+                return Err(Error::Invalid);
+            }
+        }
+
+        // Compute exact post-apply counts and byte accounting against StateLimits.
+        let add_sprout_anchor: usize =
+            if undo.sprout_root_changed && undo.replaced_sprout_anchor.is_none() {
+                1
+            } else {
+                0
+            };
+        let add_sapling_anchor: usize =
+            if undo.sapling_root_changed && !undo.sapling_anchor_existed {
+                1
+            } else {
+                0
+            };
+
+        let Some(next_sa) = self.sprout_anchors.len().checked_add(add_sprout_anchor) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_za) = self.sapling_anchors.len().checked_add(add_sapling_anchor) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_snf) = self
+            .sprout_nullifiers
+            .len()
+            .checked_add(undo.sprout_nullifiers.len())
+        else {
+            return Err(Error::Limit);
+        };
+        let Some(next_znf) = self
+            .sapling_nullifiers
+            .len()
+            .checked_add(undo.sapling_nullifiers.len())
+        else {
+            return Err(Error::Limit);
+        };
+
+        let add_sa_bytes: usize =
+            if undo.sprout_root_changed && undo.replaced_sprout_anchor.is_none() {
+                SPROUT_ANCHOR_ENTRY_BYTES
+            } else {
+                0
+            };
+        let add_za_bytes: usize = if undo.sapling_root_changed && !undo.sapling_anchor_existed {
+            SAPLING_ANCHOR_ENTRY_BYTES
+        } else {
+            0
+        };
+        let Some(add_snf_bytes) = undo
+            .sprout_nullifiers
+            .len()
+            .checked_mul(NULLIFIER_ENTRY_BYTES)
+        else {
+            return Err(Error::Limit);
+        };
+        let Some(add_znf_bytes) = undo
+            .sapling_nullifiers
+            .len()
+            .checked_mul(NULLIFIER_ENTRY_BYTES)
+        else {
+            return Err(Error::Limit);
+        };
+        let Some(b1) = self.used_bytes.checked_add(add_sa_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(b2) = b1.checked_add(add_za_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(b3) = b2.checked_add(add_snf_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_bytes) = b3.checked_add(add_znf_bytes) else {
+            return Err(Error::Limit);
+        };
+
+        if !within_state_limits(next_sa, next_za, next_snf, next_znf, next_bytes, self.limits) {
+            return Err(Error::Limit);
+        }
+
+        // Phase 2: atomic fallible writes with full OOM rollback.
+        let mut wrote_sprout_anchor = false;
+        let mut wrote_sapling_anchor = false;
+
+        if undo.sprout_root_changed {
+            if self
+                .sprout_anchors
+                .try_put(undo.next_sprout_root, undo.next_sprout_frontier)
+                .is_err()
+            {
+                return Err(Error::Temporary);
+            }
+            wrote_sprout_anchor = true;
+        }
+
+        if undo.sapling_root_changed && !undo.sapling_anchor_existed {
+            if self.sapling_anchors.try_put(undo.next_sapling_root).is_err() {
+                self.rollback_partial_apply(undo, wrote_sprout_anchor, false, 0, 0);
+                return Err(Error::Temporary);
+            }
+            wrote_sapling_anchor = true;
+        }
+
+        let snf_slice = undo.sprout_nullifiers.as_slice();
+        for i in 0..snf_slice.len() {
+            if self.sprout_nullifiers.try_put(snf_slice[i]).is_err() {
+                self.rollback_partial_apply(
+                    undo,
+                    wrote_sprout_anchor,
+                    wrote_sapling_anchor,
+                    i,
+                    0,
+                );
+                return Err(Error::Temporary);
+            }
+        }
+
+        let znf_slice = undo.sapling_nullifiers.as_slice();
+        for i in 0..znf_slice.len() {
+            if self.sapling_nullifiers.try_put(znf_slice[i]).is_err() {
+                self.rollback_partial_apply(
+                    undo,
+                    wrote_sprout_anchor,
+                    wrote_sapling_anchor,
+                    snf_slice.len(),
+                    i,
+                );
+                return Err(Error::Temporary);
+            }
+        }
+
+        self.pools = undo.next_pools;
+        self.sprout_frontier = undo.next_sprout_frontier;
+        self.sprout_root = undo.next_sprout_root;
+        self.sapling_frontier = undo.next_sapling_frontier;
+        self.sapling_root = undo.next_sapling_root;
+        self.used_bytes = next_bytes;
+        self.generation = next_gen;
+        Ok(())
+    }
+
+    /// Read-only preflight for reversing one committed block.
+    ///
+    /// Runs every disconnect check in its established order: generation headroom
+    /// (`Error::Limit`), then exact tip post-image, pool reversal arithmetic, Sprout
+    /// and Sapling preimages with their anchor post-images, strictly ascending
+    /// committed nullifiers, and exact byte release (`Error::Corrupt` on any
+    /// mismatch). Taking `&self` makes "no mutation" a borrow-checked fact rather
+    /// than a convention. The only allocations this module requests are the gated
+    /// frontier encodings: at most eight, each bounded and freed before this
+    /// returns. Returns the post-disconnect `(used_bytes, generation)`.
+    #[total]
+    fn check_disconnect(
+        &self,
+        undo: &BlockUndo,
+        gate: &mut AllocGate,
+    ) -> Result<(usize, u64), Error> {
+        let next_gen = next_disconnect_generation(self.generation)?;
+
+        // Verify exact post-image against committed tip.
+        if self.pools != undo.next_pools
+            || self.sprout_root != undo.next_sprout_root
+            || self.sapling_root != undo.next_sapling_root
+        {
+            return Err(Error::Corrupt);
+        }
+        if !sprout_frontier_eq_gated(&self.sprout_frontier, &undo.next_sprout_frontier, gate)? {
+            return Err(Error::Corrupt);
+        }
+        if !sapling_frontier_eq_gated(&self.sapling_frontier, &undo.next_sapling_frontier, gate)? {
+            return Err(Error::Corrupt);
+        }
+
+        // Verify exact pool reversal arithmetic.
+        let prev_sprout_pool = revert_pool_delta(self.pools.sprout, undo.pool_deltas.sprout)?;
+        let prev_sapling_pool = revert_pool_delta(self.pools.sapling, undo.pool_deltas.sapling)?;
+        if prev_sprout_pool != undo.prev_pools.sprout
+            || prev_sapling_pool != undo.prev_pools.sapling
+        {
+            return Err(Error::Corrupt);
+        }
+
+        // Verify Sprout preimage and anchor map post-image.
+        if undo.prev_sprout_frontier.root() != undo.prev_sprout_root {
+            return Err(Error::Corrupt);
+        }
+        if undo.sprout_root_changed {
+            if undo.next_sprout_root == undo.prev_sprout_root {
+                return Err(Error::Corrupt);
+            }
+            let Some(cur_entry) = self.sprout_anchors.get(&undo.next_sprout_root) else {
+                return Err(Error::Corrupt);
+            };
+            if !sprout_frontier_eq_gated(cur_entry, &undo.next_sprout_frontier, gate)? {
+                return Err(Error::Corrupt);
+            }
+            if let Some(prev_entry) = undo.replaced_sprout_anchor.as_ref() {
+                if prev_entry.root() != undo.next_sprout_root {
+                    return Err(Error::Corrupt);
+                }
+            }
+        } else {
+            if undo.prev_sprout_root != undo.next_sprout_root
+                || undo.replaced_sprout_anchor.is_some()
+                || !sprout_frontier_eq_gated(
+                    &undo.prev_sprout_frontier,
+                    &undo.next_sprout_frontier,
+                    gate,
+                )?
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        // Verify Sapling preimage and anchor set post-image.
+        let prev_sapling_computed = undo.prev_sapling_frontier.root()?;
+        if prev_sapling_computed != undo.prev_sapling_root {
+            return Err(Error::Corrupt);
+        }
+        if undo.sapling_root_changed {
+            if undo.next_sapling_root == undo.prev_sapling_root {
+                return Err(Error::Corrupt);
+            }
+            if !self.sapling_anchors.contains(&undo.next_sapling_root) {
+                return Err(Error::Corrupt);
+            }
+        } else {
+            if undo.prev_sapling_root != undo.next_sapling_root
+                || undo.sapling_anchor_existed
+                || !sapling_frontier_eq_gated(
+                    &undo.prev_sapling_frontier,
+                    &undo.next_sapling_frontier,
+                    gate,
+                )?
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        // Verify every nullifier in undo is strictly ordered and currently committed.
+        if !is_strictly_ascending_hashes(undo.sprout_nullifiers.as_slice())
+            || !is_strictly_ascending_hashes(undo.sapling_nullifiers.as_slice())
+        {
+            return Err(Error::Corrupt);
+        }
+        for nf in undo.sprout_nullifiers.as_slice() {
+            if !self.sprout_nullifiers.contains(nf) {
+                return Err(Error::Corrupt);
+            }
+        }
+        for nf in undo.sapling_nullifiers.as_slice() {
+            if !self.sapling_nullifiers.contains(nf) {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        // Verify exact byte release without underflow.
+        let sprout_anchor_bytes = released_anchor_bytes(
+            undo.sprout_root_changed,
+            undo.replaced_sprout_anchor.is_some(),
+            SPROUT_ANCHOR_ENTRY_BYTES,
+        );
+        let sapling_anchor_bytes = released_anchor_bytes(
+            undo.sapling_root_changed,
+            undo.sapling_anchor_existed,
+            SAPLING_ANCHOR_ENTRY_BYTES,
+        );
+        let next_bytes = disconnect_state_bytes(
+            self.used_bytes,
+            sprout_anchor_bytes,
+            sapling_anchor_bytes,
+            undo.sprout_nullifiers.len(),
+            undo.sapling_nullifiers.len(),
+        )?;
+
+        Ok((next_bytes, next_gen))
+    }
+
+    /// Applies a reversal that `check_disconnect` accepted under the same
+    /// exclusive borrow. No check, no `Result`, no call into another subsystem.
+    ///
+    /// A replaced Sprout anchor is overwritten in place through `get_mut`, so no
+    /// path here can create a key. Every other step removes a key the preflight
+    /// saw, or copies a fixed-size tip field.
+    #[total]
+    fn reverse_block(&mut self, undo: &BlockUndo, next_bytes: usize, next_gen: u64) {
+        if undo.sprout_root_changed {
+            match undo.replaced_sprout_anchor {
+                Some(prev) => {
+                    if let Some(entry) = self.sprout_anchors.get_mut(&undo.next_sprout_root) {
+                        *entry = prev;
+                    }
+                }
+                None => {
+                    let _ = self.sprout_anchors.remove(&undo.next_sprout_root);
+                }
+            }
+        }
+        if undo.sapling_root_changed && !undo.sapling_anchor_existed {
+            let _ = self.sapling_anchors.remove(&undo.next_sapling_root);
+        }
+        for nf in undo.sprout_nullifiers.as_slice() {
+            let _ = self.sprout_nullifiers.remove(nf);
+        }
+        for nf in undo.sapling_nullifiers.as_slice() {
+            let _ = self.sapling_nullifiers.remove(nf);
+        }
+
+        self.pools = undo.prev_pools;
+        self.sprout_frontier = undo.prev_sprout_frontier;
+        self.sprout_root = undo.prev_sprout_root;
+        self.sapling_frontier = undo.prev_sapling_frontier;
+        self.sapling_root = undo.prev_sapling_root;
+        self.used_bytes = next_bytes;
+        self.generation = next_gen;
+    }
+
+    #[total]
+    fn prepare_disconnect_gated<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+        mut gate: AllocGate,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        let (next_bytes, next_gen) = self.check_disconnect(undo, &mut gate)?;
+        Ok(PreparedDisconnect {
+            state: self,
+            undo,
+            next_bytes,
+            next_gen,
+        })
+    }
+
+    /// Checks one block reversal and locks this state for it.
+    ///
+    /// Every fallible step of `disconnect` happens here, in the same order and
+    /// with the same errors: `Error::Limit` when `generation` cannot advance,
+    /// `Error::Corrupt` when `undo` does not describe this exact committed tip, and
+    /// `Error::Temporary` when a bounded frontier encoding cannot be allocated.
+    /// A disconnect is never a consensus verdict: the scalar rules are proved not
+    /// to return `Error::Invalid`.
+    ///
+    /// The state is not changed by a failure, by a success, or by dropping the
+    /// returned token. Only `PreparedDisconnect::commit` applies the reversal.
+    /// The token borrows `undo` instead of cloning its nullifier lists.
+    #[total]
+    pub fn prepare_disconnect<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        self.prepare_disconnect_gated(undo, AllocGate::unlimited())
+    }
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn prepare_disconnect_with_alloc_limit<'a>(
+        &'a mut self,
+        undo: &'a BlockUndo,
+        alloc_limit: usize,
+    ) -> Result<PreparedDisconnect<'a>, Error> {
+        self.prepare_disconnect_gated(undo, AllocGate::with_limit(alloc_limit))
+    }
+
+    /// Atomically reverses a committed block using its preimage-checked `BlockUndo`.
+    ///
+    /// Exactly `prepare_disconnect(undo)?.commit()`, so there is one disconnect
+    /// path. Any error leaves the state unchanged.
+    #[total]
+    pub fn disconnect(&mut self, undo: &BlockUndo) -> Result<(), Error> {
+        self.prepare_disconnect(undo)?.commit();
+        Ok(())
+    }
+
+    // ---- Test-only seeding helpers for isolated historical mainnet vectors
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn seed_historical_sprout_anchor(
+        &mut self,
+        anchor: [u8; 32],
+        frontier: sprout::Frontier,
+    ) -> Result<(), Error> {
+        let existed = self.sprout_anchors.contains_key(&anchor);
+        let add_bytes: usize = if existed { 0 } else { SPROUT_ANCHOR_ENTRY_BYTES };
+        let Some(next_bytes) = self.used_bytes.checked_add(add_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_gen) = self.generation.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        if self.sprout_anchors.try_put(anchor, frontier).is_err() {
+            return Err(Error::Temporary);
+        }
+        self.used_bytes = next_bytes;
+        self.generation = next_gen;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[total]
+    pub(crate) fn seed_historical_sapling_anchor(&mut self, anchor: [u8; 32]) -> Result<(), Error> {
+        let existed = self.sapling_anchors.contains(&anchor);
+        let add_bytes: usize = if existed { 0 } else { SAPLING_ANCHOR_ENTRY_BYTES };
+        let Some(next_bytes) = self.used_bytes.checked_add(add_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(next_gen) = self.generation.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        if self.sapling_anchors.try_put(anchor).is_err() {
+            return Err(Error::Temporary);
+        }
+        self.used_bytes = next_bytes;
+        self.generation = next_gen;
+        Ok(())
+    }
+}
+
+impl ShieldedView for ShieldedState {
+    #[total]
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[total]
+    fn pools(&self) -> ValuePools {
+        self.pools
+    }
+
+    #[total]
+    fn sprout_frontier(&self) -> sprout::Frontier {
+        self.sprout_frontier
+    }
+
+    #[total]
+    fn sprout_root(&self) -> [u8; 32] {
+        self.sprout_root
+    }
+
+    #[total]
+    fn sapling_frontier(&self) -> saplingtree::Frontier {
+        self.sapling_frontier
+    }
+
+    #[total]
+    fn sapling_root(&self) -> [u8; 32] {
+        self.sapling_root
+    }
+
+    #[total]
+    fn sprout_anchor_frontier(
+        &self,
+        anchor: &[u8; 32],
+    ) -> Result<Option<sprout::Frontier>, Error> {
+        Ok(ShieldedState::sprout_anchor_frontier(self, anchor))
+    }
+
+    #[total]
+    fn committed_sprout_anchor_entry(
+        &self,
+        anchor: &[u8; 32],
+    ) -> Result<Option<sprout::Frontier>, Error> {
+        Ok(self.sprout_anchors.get(anchor).copied())
+    }
+
+    #[total]
+    fn has_sapling_anchor(&self, anchor: &[u8; 32]) -> Result<bool, Error> {
+        Ok(ShieldedState::has_sapling_anchor(self, anchor))
+    }
+
+    #[total]
+    fn has_committed_sapling_anchor_entry(&self, anchor: &[u8; 32]) -> Result<bool, Error> {
+        Ok(self.sapling_anchors.contains(anchor))
+    }
+
+    #[total]
+    fn has_sprout_nullifier(&self, nf: &[u8; 32]) -> Result<bool, Error> {
+        Ok(ShieldedState::has_sprout_nullifier(self, nf))
+    }
+
+    #[total]
+    fn has_sapling_nullifier(&self, nf: &[u8; 32]) -> Result<bool, Error> {
+        Ok(ShieldedState::has_sapling_nullifier(self, nf))
+    }
+}
+
+/// Snapshot parts per set of keys: one for each value of their first four bits.
+const KEY_RANGES: usize = 16;
+/// The parts that `ShieldedState::encode_snapshot_part` knows, sixteen for each
+/// of the four sets.
+pub const SNAPSHOT_PARTS: usize = 64;
+
+/// The lowest key of a range.
+#[total]
+fn range_start(keys: u8) -> [u8; 32] {
+    let mut start = [0u8; 32];
+    start[0] = keys.wrapping_mul(16);
+    start
+}
+
+/// The keys of one range, after the size of the whole set if it is the first.
+#[total]
+fn snap_put_keys(out: &mut Vec<u8>, set: &BTreeSet<[u8; 32]>, keys: u8) -> Result<(), Error> {
+    if keys == 0 {
+        snap_put_compact(out, set.len() as u64)?;
+    }
+    for key in set.range(range_start(keys)..) {
+        if key[0] / 16 != keys {
+            break;
+        }
+        snap_put_bytes(out, key)?;
+    }
+    Ok(())
+}
+
+#[total]
+fn snap_put_bytes(out: &mut Vec<u8>, src: &[u8]) -> Result<(), Error> {
+    if out.try_extend_from_copies(src).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+#[total]
+fn snap_put_compact(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    if out.try_reserve(9).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, value);
+    Ok(())
+}
+
+#[total]
+fn snap_decode_err(err: Error) -> Error {
+    match err {
+        Error::Temporary => Error::Temporary,
+        Error::Limit => Error::Limit,
+        _ => Error::Corrupt,
+    }
+}
+
+#[total]
+fn snap_read_hash_set(
+    bytes: &[u8],
+    cursor: &mut usize,
+    max_count: usize,
+    entry_bytes: usize,
+    used_bytes: &mut usize,
+    max_bytes: usize,
+) -> Result<BTreeSet<[u8; 32]>, Error> {
+    let count = wire::count(bytes, cursor, max_count).map_err(snap_decode_err)?;
+    let mut set: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut prev: Option<[u8; 32]> = None;
+    for _ in 0usize..count {
+        let item = wire::read_hash(bytes, cursor).map_err(snap_decode_err)?;
+        if let Some(p) = prev {
+            if !hash_lt(&p, &item) {
+                return Err(Error::Corrupt);
+            }
+        }
+        let Some(next_used) = used_bytes.checked_add(entry_bytes) else {
+            return Err(Error::Limit);
+        };
+        if next_used > max_bytes {
+            return Err(Error::Limit);
+        }
+        if set.try_put(item).is_err() {
+            return Err(Error::Temporary);
+        }
+        *used_bytes = next_used;
+        prev = Some(item);
+    }
+    Ok(set)
+}
+
+impl ShieldedState {
+    /// Appends a canonical, deterministic snapshot encoding of this committed
+    /// shielded state (generation, value pools, Sprout and Sapling tip frontiers,
+    /// strictly sorted committed anchors, and strictly sorted nullifier sets).
+    #[total]
+    pub fn encode_snapshot(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        for part in 0usize..SNAPSHOT_PARTS {
+            self.encode_snapshot_part(part, out)?;
+        }
+        Ok(())
+    }
+
+    /// Appends one part of `encode_snapshot`. All parts in turn are the whole
+    /// snapshot, so several threads can encode them side by side.
+    #[total]
+    pub fn encode_snapshot_part(&self, part: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        let keys = (part % KEY_RANGES) as u8;
+        let first = keys == 0;
+        match part / KEY_RANGES {
+            0 => {
+                if first {
+                    snap_put_bytes(out, &self.generation.to_le_bytes())?;
+                    snap_put_bytes(out, &self.pools.sprout.to_le_bytes())?;
+                    snap_put_bytes(out, &self.pools.sapling.to_le_bytes())?;
+                    self.sprout_frontier.encode_into(out)?;
+                    self.sapling_frontier.encode_into(out)?;
+                    snap_put_compact(out, self.sprout_anchors.len() as u64)?;
+                }
+                for (root, frontier) in self.sprout_anchors.range(range_start(keys)..) {
+                    if root[0] / 16 != keys {
+                        break;
+                    }
+                    snap_put_bytes(out, root)?;
+                    frontier.encode_into(out)?;
+                }
+                Ok(())
+            }
+            1 => snap_put_keys(out, &self.sapling_anchors, keys),
+            2 => snap_put_keys(out, &self.sprout_nullifiers, keys),
+            3 => snap_put_keys(out, &self.sapling_nullifiers, keys),
+            _ => Err(Error::Limit),
+        }
+    }
+
+    /// Reconstructs and strictly validates a committed `ShieldedState` from its
+    /// canonical snapshot encoding under explicit `limits`.
+    ///
+    /// Recomputes `sprout_root`, `sapling_root`, every Sprout anchor frontier root,
+    /// strict ascending key ordering, value-pool bounds, and `used_bytes`. Never
+    /// emits consensus `outcome::Error::Invalid`.
+    #[total]
+    pub fn decode_snapshot(bytes: &[u8], limits: StateLimits) -> Result<ShieldedState, Error> {
+        let mut cursor = 0usize;
+        let generation = wire::read_u64(bytes, &mut cursor).map_err(snap_decode_err)?;
+        let sprout_pool =
+            i64::from_le_bytes(wire::read_u64(bytes, &mut cursor).map_err(snap_decode_err)?.to_le_bytes());
+        let sapling_pool =
+            i64::from_le_bytes(wire::read_u64(bytes, &mut cursor).map_err(snap_decode_err)?.to_le_bytes());
+        let pools = ValuePools {
+            sprout: sprout_pool,
+            sapling: sapling_pool,
+        };
+        if !pools.in_range() {
+            return Err(Error::Corrupt);
+        }
+
+        let sprout_frontier = sprout::Frontier::decode(bytes, &mut cursor).map_err(snap_decode_err)?;
+        let sprout_root = sprout_frontier.root();
+        let sapling_frontier =
+            saplingtree::Frontier::decode(bytes, &mut cursor).map_err(snap_decode_err)?;
+        let sapling_root = sapling_frontier.root().map_err(snap_decode_err)?;
+
+        let mut used_bytes = 0usize;
+
+        let sp_anchor_count =
+            wire::count(bytes, &mut cursor, limits.max_sprout_anchors).map_err(snap_decode_err)?;
+        let mut sprout_anchors: BTreeMap<[u8; 32], sprout::Frontier> = BTreeMap::new();
+        let mut prev_sp_anchor: Option<[u8; 32]> = None;
+        for _ in 0usize..sp_anchor_count {
+            let root = wire::read_hash(bytes, &mut cursor).map_err(snap_decode_err)?;
+            if let Some(p) = prev_sp_anchor {
+                if !hash_lt(&p, &root) {
+                    return Err(Error::Corrupt);
+                }
+            }
+            let frontier = sprout::Frontier::decode(bytes, &mut cursor).map_err(snap_decode_err)?;
+            if frontier.root() != root {
+                return Err(Error::Corrupt);
+            }
+            let Some(next_used) = used_bytes.checked_add(SPROUT_ANCHOR_ENTRY_BYTES) else {
+                return Err(Error::Limit);
+            };
+            if next_used > limits.max_bytes {
+                return Err(Error::Limit);
+            }
+            if sprout_anchors.try_put(root, frontier).is_err() {
+                return Err(Error::Temporary);
+            }
+            used_bytes = next_used;
+            prev_sp_anchor = Some(root);
+        }
+
+        let sapling_anchors = snap_read_hash_set(
+            bytes,
+            &mut cursor,
+            limits.max_sapling_anchors,
+            SAPLING_ANCHOR_ENTRY_BYTES,
+            &mut used_bytes,
+            limits.max_bytes,
+        )?;
+        let sprout_nullifiers = snap_read_hash_set(
+            bytes,
+            &mut cursor,
+            limits.max_sprout_nullifiers,
+            NULLIFIER_ENTRY_BYTES,
+            &mut used_bytes,
+            limits.max_bytes,
+        )?;
+        let sapling_nullifiers = snap_read_hash_set(
+            bytes,
+            &mut cursor,
+            limits.max_sapling_nullifiers,
+            NULLIFIER_ENTRY_BYTES,
+            &mut used_bytes,
+            limits.max_bytes,
+        )?;
+
+        if cursor != bytes.len() {
+            return Err(Error::Corrupt);
+        }
+        if !within_state_limits(
+            sprout_anchors.len(),
+            sapling_anchors.len(),
+            sprout_nullifiers.len(),
+            sapling_nullifiers.len(),
+            used_bytes,
+            limits,
+        ) {
+            return Err(Error::Limit);
+        }
+
+        Ok(ShieldedState {
+            generation,
+            limits,
+            pools,
+            sprout_frontier,
+            sprout_root,
+            sapling_frontier,
+            sapling_root,
+            sprout_anchors,
+            sapling_anchors,
+            sprout_nullifiers,
+            sapling_nullifiers,
+            used_bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_parts_hold_every_key_once_and_in_order() {
+    let mut state = ShieldedState::new();
+    for i in 0u16..600u16 {
+        let bytes = i.wrapping_mul(40_503).to_be_bytes();
+        let mut key = [0u8; 32];
+        key[0] = bytes[0];
+        key[1] = bytes[1];
+        let _ = state.sapling_anchors.insert(key);
+        if i % 3 == 0 { let _ = state.sprout_nullifiers.insert(key); }
+        if i % 5 == 0 { let _ = state.sapling_nullifiers.insert(key); }
+    }
+    let mut whole = Vec::new();
+    state.encode_snapshot(&mut whole).unwrap();
+    let mut tail = Vec::new();
+    for set in [&state.sapling_anchors, &state.sprout_nullifiers, &state.sapling_nullifiers] {
+        snap_put_compact(&mut tail, set.len() as u64).unwrap();
+        for key in set.iter() { snap_put_bytes(&mut tail, key).unwrap(); }
+    }
+    assert!(whole.ends_with(tail.as_slice()));
+    let mut joined = Vec::new();
+    for part in 0usize..SNAPSHOT_PARTS {
+        let mut piece = Vec::new();
+        state.encode_snapshot_part(part, &mut piece).unwrap();
+        assert!(!piece.is_empty() || part < KEY_RANGES);
+        joined.extend_from_copies(piece.as_slice());
+    }
+    assert_eq!(joined, whole);
+    assert_eq!(state.encode_snapshot_part(SNAPSHOT_PARTS, &mut joined), Err(Error::Limit));
+    let read = ShieldedState::decode_snapshot(whole.as_slice(), StateLimits::default_mainnet()).unwrap();
+    assert_eq!(read.sapling_anchors, state.sapling_anchors);
+    assert_eq!(read.sprout_nullifiers, state.sprout_nullifiers);
+    assert_eq!(read.sapling_nullifiers, state.sapling_nullifiers);
+}

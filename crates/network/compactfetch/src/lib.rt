@@ -1,0 +1,654 @@
+//! Bounded non-mempool optional Flux compact block body reconstruction state.
+//!
+//! Layers over `compact`, `block`, and `header` for the pinned `fluxd-rust`
+//! (`d8c2e40`) and Flux C++ v9.1.0 BIP 152 wire messages (`sendcmpct`,
+//! `getdata(MSG_CMPCT_BLOCK=11)`, `cmpctblock`, `getblocktxn`, `blocktxn`, and
+//! full-block fallback `getdata(MSG_BLOCK=2)`).
+//!
+//! Security and scope boundaries:
+//! - No mempool, no relay service, no networking, no CLI integration, and no
+//!   changes to `framing`, `peer`, or `compact`.
+//! - Each pending context is bound to one specific requested block hash, one
+//!   `(peer, generation)` pair, expected `(height, prev)` ancestry, optional
+//!   pinned full header digest, exact retained `cmpctblock` bytes, and exact
+//!   ascending absolute `getblocktxn` indexes and short txids.
+//! - Reconstructed candidate bytes must pass `block::decode` (full Merkle root,
+//!   non-mutation, coinbase placement, per-transaction structural rules, and
+//!   block uniqueness) plus exact identity and slot binding before being
+//!   returned as explicitly untrusted bytes for regular complete verification.
+//! - Carries no publication authority, never advances chain state, never caches
+//!   permanent rejections by block hash, and never emits `Error::Invalid` or
+//!   `Error::Corrupt`.
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use outcome::Error;
+
+mod state;
+mod verify;
+
+pub use state::CompactFetch;
+
+pub type PeerId = u64;
+pub type Generation = u64;
+pub type BlockHash = [u8; 32];
+pub type Ticks = u64;
+
+/// Flux inventory type for full block fallback (`MSG_BLOCK = 2`).
+pub const INV_TYPE_BLOCK: u32 = 2;
+/// Flux inventory type for compact block fetch (`MSG_CMPCT_BLOCK = 11`).
+pub const INV_TYPE_CMPCT_BLOCK: u32 = 11;
+/// Exact wire payload length of a single-block `getdata` message (`1 + 4 + 32`).
+pub const GETDATA_SINGLE_BLOCK_BYTES: usize = 37;
+/// Fixed hash prefix length of a `blocktxn` payload before CompactSize tx count.
+pub const BLOCKTXN_HEADER_BASE_BYTES: usize = 32;
+
+/// Local copies of `compact` payload and tx-count bounds for AnTT contracts.
+/// Parity with `compact` constants is asserted in unit tests.
+pub const MAX_COMPACT_PAYLOAD_CAP: usize = 2_097_152;
+pub const MAX_BLOCKTXN_PAYLOAD_CAP: usize = 2_097_152;
+pub const MAX_MISSING_TXS_CAP: usize = 20_000;
+
+/// Hard upper bounds on concurrent compact fetch contexts and retained aggregate memory.
+/// Aggregate memory caps are independent of the 2 MiB single-message v1 ceiling.
+pub const MAX_PENDING_BLOCKS_CAP: usize = 64;
+pub const MAX_PENDING_BYTES_CAP: usize = 33_554_432;
+
+/// Conservative defaults for optional non-mempool compact fetch.
+pub const DEFAULT_MAX_PENDING_BLOCKS: usize = 8;
+pub const DEFAULT_MAX_PENDING_PER_PEER: usize = 4;
+pub const DEFAULT_MAX_PENDING_BYTES: usize = 8_388_608;
+pub const DEFAULT_MAX_COMPACT_BLOCK_BYTES: usize = MAX_COMPACT_PAYLOAD_CAP;
+pub const DEFAULT_MAX_MISSING_TXS: usize = 64;
+pub const DEFAULT_MIN_BANDWIDTH_WIN_BYTES: usize = 128;
+pub const DEFAULT_COMPACT_TIMEOUT_TICKS: u64 = 15;
+pub const DEFAULT_BLOCKTXN_TIMEOUT_TICKS: u64 = 15;
+
+/// Bounded configuration for `CompactFetch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Maximum concurrent pending compact block contexts across all peers (`1..=64`).
+    pub max_pending_blocks: usize,
+    /// Maximum concurrent pending compact block contexts for one peer (`1..=max_pending_blocks`).
+    pub max_pending_per_peer: usize,
+    /// Aggregate byte ceiling for retained `cmpctblock` payloads (`max_compact_block_bytes..=32 MiB`).
+    pub max_pending_bytes: usize,
+    /// Single-context byte ceiling for one retained `cmpctblock` payload (`1..=2 MiB`).
+    pub max_compact_block_bytes: usize,
+    /// Maximum missing transactions requested via `getblocktxn` (`0..=20_000`).
+    /// Set to `0` to accept only all-prefilled compact blocks and fall back otherwise.
+    pub max_missing_txs: usize,
+    /// Minimum strict remaining wire-byte savings over full-block fallback (`>= 1`).
+    pub min_bandwidth_win_bytes: usize,
+    /// Timeout ticks waiting for `cmpctblock` after `getdata(MSG_CMPCT_BLOCK)`.
+    pub compact_timeout_ticks: u64,
+    /// Timeout ticks waiting for `blocktxn` after `getblocktxn`.
+    pub blocktxn_timeout_ticks: u64,
+}
+
+impl Config {
+    #[total]
+    pub fn default_conservative() -> Config
+        ensures {
+            specs.config_valid
+                result.max_pending_blocks
+                result.max_pending_per_peer
+                result.max_pending_bytes
+                result.max_compact_block_bytes
+                result.max_missing_txs
+                result.min_bandwidth_win_bytes
+                result.compact_timeout_ticks
+                result.blocktxn_timeout_ticks
+            ≡ true
+        }
+    {
+        Config {
+            max_pending_blocks: DEFAULT_MAX_PENDING_BLOCKS,
+            max_pending_per_peer: DEFAULT_MAX_PENDING_PER_PEER,
+            max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
+            max_compact_block_bytes: DEFAULT_MAX_COMPACT_BLOCK_BYTES,
+            max_missing_txs: DEFAULT_MAX_MISSING_TXS,
+            min_bandwidth_win_bytes: DEFAULT_MIN_BANDWIDTH_WIN_BYTES,
+            compact_timeout_ticks: DEFAULT_COMPACT_TIMEOUT_TICKS,
+            blocktxn_timeout_ticks: DEFAULT_BLOCKTXN_TIMEOUT_TICKS,
+        }
+    }
+}
+
+/// Exact expected identity of one requested block assigned to one `(peer, generation)`.
+///
+/// Setting `expected_header_sha256` binds reconstruction to exact full header wire bytes,
+/// including PoN signature bytes that are excluded from PoN `header.id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedBlock {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub prev: [u8; 32],
+    pub expected_header_sha256: Option<[u8; 32]>,
+}
+
+impl ExpectedBlock {
+    #[total]
+    pub fn new(
+        generation: u64,
+        peer: u64,
+        height: u32,
+        hash: [u8; 32],
+        prev: [u8; 32],
+    ) -> ExpectedBlock {
+        ExpectedBlock {
+            generation,
+            peer,
+            height,
+            hash,
+            prev,
+            expected_header_sha256: None,
+        }
+    }
+
+    #[total]
+    pub fn with_header_sha256(
+        generation: u64,
+        peer: u64,
+        height: u32,
+        hash: [u8; 32],
+        prev: [u8; 32],
+        header_sha256: [u8; 32],
+    ) -> ExpectedBlock {
+        ExpectedBlock {
+            generation,
+            peer,
+            height,
+            hash,
+            prev,
+            expected_header_sha256: Some(header_sha256),
+        }
+    }
+
+    #[total]
+    pub fn with_header_bytes(
+        generation: u64,
+        peer: u64,
+        height: u32,
+        hash: [u8; 32],
+        prev: [u8; 32],
+        full_header_raw: &[u8],
+    ) -> ExpectedBlock {
+        ExpectedBlock {
+            generation,
+            peer,
+            height,
+            hash,
+            prev,
+            expected_header_sha256: Some(digest::sha256(full_header_raw)),
+        }
+    }
+}
+
+/// Remaining wire-byte comparison between `getblocktxn`+`blocktxn` and `getdata(MSG_BLOCK)`+`block`,
+/// excluding the missing transaction bytes that both paths must transfer without a mempool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandwidthEstimate {
+    pub full_fallback_bytes: usize,
+    pub compact_followup_bytes: usize,
+    pub net_savings_bytes: usize,
+}
+
+/// Reason a pending compact block fetch fell back to requesting a full block.
+/// Falling back never permanently blacklists the block hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackReason {
+    /// Duplicate or colliding 48-bit short txid inside `cmpctblock`.
+    ShortIdCollision,
+    /// Duplicate `cmpctblock` arrived while this block was already awaiting `blocktxn`.
+    DuplicateCompactBlock,
+    /// Missing transaction count exceeded `Config::max_missing_txs`.
+    TooManyMissing,
+    /// Compact follow-up failed to achieve the required remaining wire-byte win.
+    NoBandwidthWin,
+    /// Retaining `cmpctblock` would exceed per-block or aggregate pending byte caps.
+    ByteBudgetExceeded,
+    /// Wire header bytes (such as a PoN signature variant) differed from pinned header digest.
+    HeaderVariantMismatch,
+    /// `blocktxn` count, short-ID binding, or assembled slot bytes did not match request state.
+    ContentMismatch,
+    /// Assembled candidate block exceeded the 2,000,000-byte consensus block size limit.
+    BlockSizeLimit,
+    /// Assembled candidate block failed Merkle root or mutated-Merkle binding in `block::decode`.
+    MerkleMismatch,
+    /// Assembled candidate block failed coinbase, transaction structural, or uniqueness checks.
+    StructuralMismatch,
+    /// Pending compact request reached its deadline without completing.
+    TimedOut,
+    /// Assigned peer replied `notfound` for the requested compact block.
+    PeerNotFound,
+    /// Assigned peer disconnected while compact reconstruction was pending.
+    PeerDisconnected,
+}
+
+/// Action advising the caller to request the full block (`getdata(MSG_BLOCK=2)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackRequest {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub block_hash: [u8; 32],
+    pub prev: [u8; 32],
+    pub reason: FallbackReason,
+}
+
+impl FallbackRequest {
+    /// Encodes the exact 37-byte `getdata` payload requesting this full block (`MSG_BLOCK = 2`).
+    #[total]
+    pub fn getdata_full_block_bytes(&self) -> [u8; 37] {
+        encode_getdata_full_block_bytes(self.block_hash)
+    }
+}
+
+/// Outbound Flux `getblocktxn` request bound to the retained compact block context.
+///
+/// `indexes` and `getblocktxn_payload` carry strictly ascending absolute `u16`
+/// transaction indexes matching Flux C++ v9.1.0 and `fluxd-rust`.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct MissingTxnRequest {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub block_hash: [u8; 32],
+    pub prev: [u8; 32],
+    pub header_sha256: [u8; 32],
+    pub indexes: Vec<u16>,
+    pub getblocktxn_payload: Vec<u8>,
+    pub estimate: BandwidthEstimate,
+}
+
+impl MissingTxnRequest {
+    /// Builds a `compact::BlockTransactionsRequest` copy from this request.
+    pub fn to_compact_request(&self) -> Result<compact::BlockTransactionsRequest, Error>
+        ensures {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err err ↦ specs.is_compactfetch_error err ≡ true
+            ]
+        }
+    {
+        let mut indexes: Vec<u16> = Vec::new();
+        match indexes.try_reserve_exact(self.indexes.len()) {
+            Ok(()) => {}
+            Err(_) => return Err(Error::Temporary),
+        }
+        match indexes.try_extend_from_copies(self.indexes.as_slice()) {
+            Ok(()) => {}
+            Err(_) => return Err(Error::Temporary),
+        }
+        Ok(compact::BlockTransactionsRequest {
+            block_hash: self.block_hash,
+            indexes,
+        })
+    }
+}
+
+/// Untrusted reconstructed raw block bytes bound to expected identity, full Merkle
+/// commitment, and `block::decode` structural checks.
+///
+/// Carries NO publication authority. Callers must pass `raw()` through complete
+/// consensus verification (PoW or PoN header/signature checks, retarget, timestamps,
+/// scripts, shielded proofs, FluxNode/PoN rules, and ordered parent connection).
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct ReconstructedBlock {
+    pub generation: u64,
+    pub peer: u64,
+    pub height: u32,
+    pub hash: [u8; 32],
+    pub prev: [u8; 32],
+    pub merkle_root: [u8; 32],
+    pub header_sha256: [u8; 32],
+    pub body_sha256: [u8; 32],
+    pub tx_count: usize,
+    pub prefilled_count: usize,
+    pub requested_tx_count: usize,
+    pub raw: Vec<u8>,
+}
+
+impl ReconstructedBlock {
+    #[total]
+    pub fn raw(&self) -> &[u8] {
+        self.raw.as_slice()
+    }
+
+    #[total]
+    pub fn into_raw(self) -> Vec<u8> {
+        self.raw
+    }
+
+    /// Re-decodes this untrusted candidate body into a borrowed `block::Block` view
+    /// for downstream regular complete verification.
+    pub fn decode_untrusted(&self) -> Result<block::Block<'_>, Error> {
+        block::decode(self.raw.as_slice())
+    }
+}
+
+/// Outcome of processing one inbound `cmpctblock` or `blocktxn` message.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub enum CompactStep {
+    /// Missing transactions must be requested via `getblocktxn` from the assigned peer.
+    RequestMissingTxns(MissingTxnRequest),
+    /// Untrusted candidate raw block reconstructed and bound; pass to full verifier.
+    Reconstructed(ReconstructedBlock),
+    /// Compact path declined or failed; request full block via `getdata(MSG_BLOCK = 2)`.
+    FallbackToFullBlock(FallbackRequest),
+}
+
+/// Current phase of one pending compact block context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingPhase {
+    AwaitingCompactBlock,
+    AwaitingBlockTxn,
+}
+
+/// Read-only inspection view of one pending compact block context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSnapshot {
+    pub expected: ExpectedBlock,
+    pub phase: PendingPhase,
+    pub header_sha256: Option<[u8; 32]>,
+    pub total_tx_count: usize,
+    pub prefilled_count: usize,
+    pub missing_count: usize,
+    pub retained_bytes: usize,
+    pub requested_at: u64,
+    pub deadline: u64,
+}
+
+/// Aggregate counters and memory accounting snapshot for `CompactFetch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchStats {
+    pub generation: u64,
+    pub pending_blocks: usize,
+    pub awaiting_cmpct_blocks: usize,
+    pub awaiting_blocktxn_blocks: usize,
+    pub retained_bytes: usize,
+    pub completed_all_prefilled: u64,
+    pub completed_with_blocktxn: u64,
+    pub fallback_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlotExpectation {
+    pub(crate) abs_index: u16,
+    pub(crate) short_id: u64,
+}
+
+// ---- Core proved policy and wire rules
+
+#[total]
+pub(crate) fn compactfetch_error(err: Error) -> Error
+    ensures { specs.is_compactfetch_error result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt | Error::Invalid => Error::Malformed,
+    }
+}
+
+/// Overflow-free budget check `used + add <= limit`.
+#[total]
+pub fn fits_budget(used: usize, add: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits_budget used add limit }
+{
+    if used > limit {
+        return false;
+    }
+    add <= limit - used
+}
+
+/// Inclusive deadline check: expired when `now >= deadline`.
+#[total]
+pub fn deadline_expired(now: u64, deadline: u64) -> bool
+    ensures { result ≡ specs.is_expired now deadline }
+{
+    now >= deadline
+}
+
+/// Checks whether a header's PoW/PoN serialization matches the expected mainnet height era.
+#[total]
+pub fn era_matches_height(height: u32, is_pon: bool) -> bool
+    ensures { result ≡ specs.era_matches height is_pon }
+{
+    params::pon_active(height) == is_pon
+}
+
+/// Checks whether `missing_count` is within both configured policy and compact block tx cap.
+#[total]
+pub fn missing_count_allowed(missing_count: usize, max_missing_txs: usize) -> bool
+    ensures { result ≡ specs.missing_allowed missing_count max_missing_txs }
+{
+    missing_count <= max_missing_txs && missing_count <= MAX_MISSING_TXS_CAP
+}
+
+/// Returns true iff compact follow-up strictly saves at least `min_win_bytes`
+/// compared to falling back to a full block download.
+#[total]
+pub fn has_bandwidth_win(
+    full_fallback_bytes: usize,
+    compact_followup_bytes: usize,
+    min_win_bytes: usize,
+) -> bool
+    ensures {
+        result ≡ specs.bandwidth_win full_fallback_bytes compact_followup_bytes min_win_bytes
+    }
+{
+    if full_fallback_bytes <= compact_followup_bytes {
+        return false;
+    }
+    full_fallback_bytes - compact_followup_bytes >= min_win_bytes
+}
+
+/// Returns true when a peer negotiated protocol `>= 170_021` and advertised supported
+/// Flux BIP 152 `sendcmpct` version `1`.
+#[total]
+pub fn can_use_compact_with_peer(
+    peer_protocol_version: i32,
+    peer_sendcmpct_version: Option<u64>,
+) -> bool
+    ensures { result ≡ specs.peer_compact_ready peer_protocol_version peer_sendcmpct_version }
+{
+    if !compact::sendcmpct_negotiated(peer_protocol_version) {
+        return false;
+    }
+    match peer_sendcmpct_version {
+        Some(v) => compact::is_supported_sendcmpct_version(v),
+        None => false,
+    }
+}
+
+/// Low-bandwidth version 1 `sendcmpct` announcement for read-only archive nodes.
+#[total]
+pub fn local_sendcmpct() -> compact::SendCmpct {
+    compact::SendCmpct::low_bandwidth_v1()
+}
+
+#[total]
+pub fn slot_bounds_valid(max_pending_blocks: usize, max_pending_per_peer: usize) -> bool
+    ensures { result ≡ specs.slot_bounds_valid max_pending_blocks max_pending_per_peer }
+{
+    max_pending_blocks > 0
+        && max_pending_blocks <= MAX_PENDING_BLOCKS_CAP
+        && max_pending_per_peer > 0
+        && max_pending_per_peer <= max_pending_blocks
+}
+
+#[total]
+pub fn byte_bounds_valid(max_pending_bytes: usize, max_compact_block_bytes: usize) -> bool
+    ensures { result ≡ specs.byte_bounds_valid max_pending_bytes max_compact_block_bytes }
+{
+    max_compact_block_bytes > 0
+        && max_compact_block_bytes <= MAX_COMPACT_PAYLOAD_CAP
+        && max_pending_bytes >= max_compact_block_bytes
+        && max_pending_bytes <= MAX_PENDING_BYTES_CAP
+}
+
+#[total]
+pub fn policy_bounds_valid(
+    max_missing_txs: usize,
+    min_bandwidth_win_bytes: usize,
+    compact_timeout_ticks: u64,
+    blocktxn_timeout_ticks: u64,
+) -> bool
+    ensures {
+        result ≡ specs.policy_bounds_valid
+            max_missing_txs
+            min_bandwidth_win_bytes
+            compact_timeout_ticks
+            blocktxn_timeout_ticks
+    }
+{
+    max_missing_txs <= MAX_MISSING_TXS_CAP
+        && min_bandwidth_win_bytes > 0
+        && compact_timeout_ticks > 0
+        && blocktxn_timeout_ticks > 0
+}
+
+#[total]
+pub fn config_is_valid(config: &Config) -> bool
+    ensures {
+        result ≡ specs.config_valid
+            config.now.max_pending_blocks
+            config.now.max_pending_per_peer
+            config.now.max_pending_bytes
+            config.now.max_compact_block_bytes
+            config.now.max_missing_txs
+            config.now.min_bandwidth_win_bytes
+            config.now.compact_timeout_ticks
+            config.now.blocktxn_timeout_ticks
+    }
+{
+    slot_bounds_valid(config.max_pending_blocks, config.max_pending_per_peer)
+        && byte_bounds_valid(config.max_pending_bytes, config.max_compact_block_bytes)
+        && policy_bounds_valid(
+            config.max_missing_txs,
+            config.min_bandwidth_win_bytes,
+            config.compact_timeout_ticks,
+            config.blocktxn_timeout_ticks,
+        )
+}
+
+/// Remaining wire bytes for full-block fallback (`getdata(1) + header + tx_count + prefilled_tx_bytes`),
+/// excluding missing transactions common to both paths.
+#[total]
+pub fn full_fallback_wire_bytes(
+    header_bytes: usize,
+    total_tx_count: usize,
+    prefilled_tx_bytes: usize,
+) -> Option<usize> {
+    let count_len = header::compact_size_len(total_tx_count);
+    let step1 = GETDATA_SINGLE_BLOCK_BYTES.checked_add(header_bytes)?;
+    let step2 = step1.checked_add(count_len)?;
+    step2.checked_add(prefilled_tx_bytes)
+}
+
+/// Remaining wire bytes for compact follow-up (`getblocktxn_payload + 32-byte hash + count varint`),
+/// excluding missing transactions common to both paths.
+#[total]
+pub fn compact_followup_wire_bytes(
+    missing_count: usize,
+    getblocktxn_payload_bytes: usize,
+) -> Option<usize> {
+    let count_len = header::compact_size_len(missing_count);
+    let blocktxn_header = BLOCKTXN_HEADER_BASE_BYTES.checked_add(count_len)?;
+    getblocktxn_payload_bytes.checked_add(blocktxn_header)
+}
+
+/// Computes exact remaining wire-byte comparison for compact follow-up vs full-block fallback.
+#[total]
+pub fn estimate_bandwidth(
+    header_bytes: usize,
+    total_tx_count: usize,
+    prefilled_tx_bytes: usize,
+    missing_count: usize,
+    getblocktxn_payload_bytes: usize,
+) -> Result<BandwidthEstimate, Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ ⊤
+          | Err err ↦ specs.is_compactfetch_error err ≡ true
+        ]
+    }
+{
+    let Some(full_fallback_bytes) =
+        full_fallback_wire_bytes(header_bytes, total_tx_count, prefilled_tx_bytes)
+    else {
+        return Err(Error::Limit);
+    };
+    let Some(compact_followup_bytes) =
+        compact_followup_wire_bytes(missing_count, getblocktxn_payload_bytes)
+    else {
+        return Err(Error::Limit);
+    };
+    let net_savings_bytes = full_fallback_bytes.saturating_sub(compact_followup_bytes);
+    Ok(BandwidthEstimate {
+        full_fallback_bytes,
+        compact_followup_bytes,
+        net_savings_bytes,
+    })
+}
+
+/// Encodes one 37-byte `getdata` payload for `(inv_type, hash)` without allocation.
+#[total]
+pub fn encode_single_getdata_bytes(inv_type: u32, hash: [u8; 32]) -> [u8; 37] {
+    let kind = inv_type.to_le_bytes();
+    let mut out = [0u8; 37];
+    out[0] = 1;
+    out[1] = kind[0];
+    out[2] = kind[1];
+    out[3] = kind[2];
+    out[4] = kind[3];
+    for i in 0..32usize {
+        out[5 + i] = hash[i];
+    }
+    out
+}
+
+/// Encodes one 37-byte `getdata` payload requesting a compact block (`MSG_CMPCT_BLOCK = 11`).
+#[total]
+pub fn encode_getdata_cmpct_block_bytes(hash: [u8; 32]) -> [u8; 37] {
+    encode_single_getdata_bytes(INV_TYPE_CMPCT_BLOCK, hash)
+}
+
+/// Encodes one 37-byte `getdata` payload requesting a full block (`MSG_BLOCK = 2`).
+#[total]
+pub fn encode_getdata_full_block_bytes(hash: [u8; 32]) -> [u8; 37] {
+    encode_single_getdata_bytes(INV_TYPE_BLOCK, hash)
+}
+
+/// Appends one 37-byte single-block `getdata` payload to `out`. Leaves `out` unchanged on error.
+#[total]
+pub fn encode_single_getdata(
+    inv_type: u32,
+    hash: [u8; 32],
+    out: &mut Vec<u8>,
+) -> Result<(), Error>
+    ensures {
+        elim result [
+          | Ok _ ↦ length out.new ≡ length out.old + 37
+          | Err err ↦ (specs.is_compactfetch_error err ≡ true) × (out.new ≡ out.old)
+        ]
+    }
+{
+    let bytes = encode_single_getdata_bytes(inv_type, hash);
+    match out.try_extend_from_copies(bytes.as_slice()) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[cfg(test)]
+mod tests;
