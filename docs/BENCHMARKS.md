@@ -114,7 +114,7 @@ These trials compare Rattle revisions or settings under a fixed workload. The pi
 
 ## Repeat any range of a synced archive
 
-[The archival peer](../tools/peers/archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads committed receipts and block records. It never opens derived state, writes or dials.
+[The archival peer](../tools/peers/archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads the receipts that count and [their blocks](BLOCKS.md). It never opens derived state, writes or dials.
 
 ```sh
 bazel build //:fluxd_rattle //tools/peers/archivepeer:archivepeer_runner
@@ -130,7 +130,7 @@ bazel-bin/daemon/fluxd_rattle --workspace "$trial/ws" sync-peers "$trial/archive
 
 To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
 
-After each trial compare `records.flx` and `receipts.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
+After each trial compare `blocks.flx`, `chain.flx` and `nodes.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
 
 The same peer can play a network whose chain grows. With `tip=11000 block_ms=50` it has the blocks up to 11,000 at first and announces one more every 50 milliseconds, as a node does. The first links, as many as `liars` says, announce only blocks that do not exist. With `quit_ms=3000` the first link ends after three seconds, the second one after six and so on, again and again. `run` has to reach the end of the chain all the same, with the same bytes:
 
@@ -162,7 +162,7 @@ Run the same client in `full` mode with one fixture peer. First use `default`, t
 bazel-bin/tools/peers/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
 ```
 
-With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `receipts.flx` and `records.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
+With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `chain.flx`, `nodes.flx` and `blocks.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
 
 ## Separate workloads
 

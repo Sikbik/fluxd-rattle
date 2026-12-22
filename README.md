@@ -49,7 +49,7 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 You need x86-64 Linux with AVX2, and Bazel. Rattle itself has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain).
 
-Then build the daemon and start it. The files take about 40 GB.
+Then build the daemon and start it. The files take about 30 GB.
 
 ```sh
 bazel build //:fluxd_rattle
@@ -96,7 +96,7 @@ docs/            the pages below
 | [JSON-RPC](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
 | [Build, test and extend](docs/DEVELOPMENT.md) | How do I get the compiler, run the tests and add code? |
 | [Measurements](docs/BENCHMARKS.md) | How fast is it, and how is that measured? |
-| [Coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |
+| [Block storage](docs/BLOCKS.md), [coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |
 | [Plan](docs/PLAN.md), [feature map](docs/FEATURES.md) | What does a release need, and how does this compare to the Rust node? |
 
 ## How far to trust it

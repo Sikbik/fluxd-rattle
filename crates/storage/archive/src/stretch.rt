@@ -11,11 +11,13 @@ use crate::catalog::Catalog;
 use crate::replay::{adjacent, decoded_error};
 use crate::scribe::{Clerk, Desk, Draft};
 use crate::wayback::WayBack;
-use crate::{ActiveChain as Chain, stored_error};
+use crate::ActiveChain as Chain;
+use crate::disk::stored_error;
 use authbatch::{Checker, Lanes, Ticket};
 use block::OwnedBlock;
+use blockpack::BlockFile;
 use connect::Sealer;
-use manifest::{ROW_BYTES, Receipt};
+use manifest::{Link, ROW_BYTES, Receipt};
 use outcome::Error;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -69,7 +71,7 @@ impl Portions {
     }
 }
 
-/// A number of blocks and the size of their records.
+/// A number of blocks and their size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Load {
     pub(super) blocks: usize,
@@ -99,7 +101,7 @@ impl Load {
 }
 
 #[total]
-fn size_of(row: &Receipt) -> usize { row.end.saturating_sub(row.start) as usize }
+fn size_of(row: &Receipt) -> usize { row.size as usize }
 
 /// Goes through the receipts in their order.
 #[derive(Drop)]
@@ -110,14 +112,14 @@ struct Rows<'f> {
     head: &'f Receipt,
     last: Receipt,
     /// The one of the last receipt.
-    checksum: [u8; 32],
+    link: Link,
     page: Vec<u8>,
     at: usize,
 }
 
 impl<'f> Rows<'f> {
     fn after(index: &'f File, head: &'f Receipt, last: &Receipt) -> Result<Rows<'f>, Error> {
-        Ok(Rows { index, head, last: *last, checksum: last.checksum()?, page: Vec::new(), at: 0 })
+        Ok(Rows { index, head, last: *last, link: last.link()?, page: Vec::new(), at: 0 })
     }
 
     #[unconfined]
@@ -137,13 +139,14 @@ impl<'f> Rows<'f> {
         if self.last.sequence >= self.head.sequence { return Ok(None); }
         if self.at >= self.page.len() { self.turn()?; }
         let end = self.at.saturating_add(ROW_BYTES);
-        let (row, checksum) = manifest::decode_with_checksum(self.page.get(self.at..end).ok_or(Error::Corrupt)?)?;
+        let sequence = self.last.sequence.checked_add(1).ok_or(Error::Corrupt)?;
+        let (row, link) = manifest::decode_linked(self.page.get(self.at..end).ok_or(Error::Corrupt)?, sequence)?;
         if row.end > self.head.end { return Err(Error::Corrupt); }
-        row.follows_known(&self.last, &self.checksum)?;
+        row.follows_known(&self.last, &self.link)?;
         let extends = adjacent(row.parent, row.height, self.last.height, row.sequence, self.last.sequence);
-        if !extends || !row.is_block_only() { return Ok(None); }
+        if !extends { return Ok(None); }
         self.last = row;
-        self.checksum = checksum;
+        self.link = link;
         self.at = end;
         Ok(Some(row))
     }
@@ -166,16 +169,12 @@ impl<'f> Rows<'f> {
 #[partial]
 #[never_panics]
 pub(super) struct Source {
-    records: File,
+    blocks: Arc<BlockFile>,
     tables: AtomicUsize,
 }
 
 impl Source {
-    #[unconfined]
-    pub(super) fn new(records: &File) -> Result<Arc<Source>, Error> {
-        let records = records.try_clone().map_err(|_| Error::Temporary)?;
-        Ok(Arc::new(Source { records, tables: AtomicUsize::new(0) }))
-    }
+    pub(super) fn new(blocks: &Arc<BlockFile>) -> Arc<Source> { Arc::new(Source { blocks: blocks.clone(), tables: AtomicUsize::new(0) }) }
 }
 
 /// Neighboring blocks that one thread reads together.
@@ -201,24 +200,21 @@ impl Bundle {
     #[unconfined]
     fn read(&self, source: &Source, most: usize) -> Result<Vec<Arc<Ticket>>, Error> {
         let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else { return Ok(Vec::new()); };
-        let size = usize::try_from(last.end.saturating_sub(first.start)).map_err(|_| Error::Corrupt)?;
-        let mut records = Vec::new();
-        records.try_resize(size, 0u8).map_err(|_| Error::Temporary)?;
-        source.records.read_exact_at(records.as_mut_slice(), first.start).map_err(stored_error)?;
+        let records = source.blocks.read(first.start, last.end)?;
         let mut tickets = Vec::new();
         tickets.try_reserve_exact(self.rows.len()).map_err(|_| Error::Temporary)?;
         let mut rest = records.as_slice();
         for row in self.rows.iter() {
-            let (record, behind) = rest.split_at_checked(size_of(row)).ok_or(Error::Corrupt)?;
+            let (record, behind) = rest.split_at_checked(row.end.saturating_sub(row.start) as usize).ok_or(Error::Corrupt)?;
             rest = behind;
-            let mut raw = Vec::new();
-            raw.try_extend_from_copies(row.unframe_block(record)?).map_err(|_| Error::Temporary)?;
+            // The proofreader compares its checksum with the receipt.
+            let (raw, shape) = source.blocks.unpack(row, record)?;
             let room = most.saturating_sub(source.tables.load(Ordering::Relaxed));
             let body = OwnedBlock::decode(raw, room).map_err(decoded_error)?;
             if body.id() != row.tip { return Err(Error::Corrupt); }
             source.tables.fetch_add(body.retained_metadata_bytes(), Ordering::Relaxed);
             // The solution of an old header is checked like everything else.
-            tickets.push(Arc::new(Ticket::new(body, row.height, row.height < params::PON_HEIGHT)?));
+            tickets.push(Arc::new(Ticket::stored(body, row.height, row.height < params::PON_HEIGHT, shape)?));
         }
         Ok(tickets)
     }
@@ -441,8 +437,8 @@ pub(super) struct Hands<'h> {
 }
 
 impl Hands<'_> {
-    /// Go on from `row` as long as each block follows the last one and has no undo data beside
-    /// it. `row` ends as the last of them. `pause` runs after each sheaf.
+    /// Go on from `row` as long as each block follows the last one. `row` ends as the last of
+    /// them. `pause` runs after each sheaf.
     #[unconfined]
     pub(super) fn walk<F>(
         &self, index: &File, head: &Receipt, row: &mut Receipt, chain: &mut Chain, catalog: &mut Catalog,

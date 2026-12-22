@@ -1,6 +1,6 @@
 # Where the coins are
 
-A payment is valid only if nobody has spent its inputs before. So every node has to know all outputs that are still unspent, the **coins**. At height 3,232,789 there are 5,061,878 of them.
+A payment is valid only if nobody has spent its inputs before. So every node has to know all outputs that are still unspent, the **coins**. At height 3,232,789 there are 5,058,909 of them.
 
 Other nodes keep them in a database. fluxd-rattle has every coin already, because each one is an output of a transaction in the block file, and that file never changes. It only keeps a table in memory that tells where they are.
 
@@ -13,7 +13,7 @@ An [entry](../crates/storage/coinplaces/src/table.rt) has 16 bytes for up to 32 
 | 4 | A tag, made of the transaction ID and a secret number |
 | 4 | One bit for each output that is not spent |
 | 3 | The height of the block |
-| 5 | Where the transaction begins in `records.flx` |
+| 5 | Where the transaction begins in [`blocks.flx`](BLOCKS.md) |
 
 All coins of the chain take 34 MB this way. A table with the coins themselves took 660 MB.
 
@@ -47,4 +47,4 @@ The table is one file in the workspace, `coins-N.flx`, with its secret number an
 ## How it is checked
 
 * The [tests](../crates/storage/coinplaces/src/tests.rt) compare it with a table that has all coins, on a chain of random blocks. They go back and forth, use a bad secret number so that many tags are equal, and damage the files.
-* The receipt of every block holds a hash of its undo record, which has all coins that the block spent. A sync of the whole chain makes the same receipts as the earlier version that kept all coins in memory, byte for byte.
+* The receipt of every block has a checksum of the state after it. It also covers the undo record, which has all coins that the block spent. A sync of the whole chain gives the same checksums as an earlier version that kept all coins in memory.

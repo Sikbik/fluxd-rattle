@@ -1,13 +1,13 @@
-//! Writes the records of a publication on another thread than the one that
-//! validates its blocks.
+//! Writes the blocks of a publication on another thread than the one that validates them.
 //!
 //! The writer applies a block to the active state and leaves a `Draft` of it on
 //! the `Desk`. The scribe takes the drafts in the same order. It seals each
-//! transition, builds the receipt on top of the previous one, writes the block
-//! and receipt records, and makes them durable. All of this is an uncommitted
+//! transition, builds the receipt on top of the previous one, writes the packed block
+//! and the receipt, and makes them durable. All of this is an uncommitted
 //! tail. Only the writer can move CURRENT, after it has taken the receipts back
 //! and every check of every block has succeeded.
-use crate::{prepare_head, replay, sync, write_error};
+use crate::disk::{Disk, Tail};
+use crate::replay;
 use crate::wayback::WayBack;
 use authbatch::Ticket;
 use coinplaces::Tape;
@@ -15,75 +15,12 @@ use connect::{Sealer, Unsealed};
 use manifest::Receipt;
 use outcome::Error;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::path::RefPath;
 use std::sync::{Arc, Condvar, Mutex};
-
-const FLUSH_BYTES: usize = 4_194_304;
 
 /// The writer waits while this many blocks are ahead of the files.
 const DESK_ROOM: usize = 256;
 /// Waking a thread costs more than sealing a small block.
 const DESK_WAKE: usize = 8;
-
-/// The block and receipt records that no file holds yet.
-#[derive(Drop)]
-pub(super) struct Tail {
-    pub(super) records: Vec<u8>,
-    records_at: u64,
-    index: Vec<u8>,
-    index_at: u64,
-}
-
-impl Tail {
-    pub(super) fn after(last: &Receipt) -> Result<Tail, Error> {
-        Ok(Tail {
-            records: Vec::new(), records_at: last.end, index: Vec::new(), index_at: last.index_end()?,
-        })
-    }
-
-    pub(super) fn add_receipt(&mut self, row: &Receipt) -> Result<(), Error> {
-        let bytes = row.encode()?;
-        self.index.try_extend_from_copies(bytes.as_slice()).map_err(|_| Error::Temporary)
-    }
-
-    pub(super) fn is_large(&self) -> bool { self.records.len() >= FLUSH_BYTES }
-
-    #[unconfined]
-    pub(super) fn flush(&mut self, records: &File, index: &File, tape: &Tape) -> Result<(), Error> {
-        write_out(&mut self.records, &mut self.records_at, records)?;
-        tape.written(self.records_at);
-        write_out(&mut self.index, &mut self.index_at, index)
-    }
-
-    /// The same for a writer without a scribe, which needs none of the written blocks in
-    /// memory.
-    #[unconfined]
-    pub(super) fn settle(&mut self, records: &File, index: &File, tape: &Tape) -> Result<(), Error> {
-        self.flush(records, index, tape)?;
-        tape.release();
-        Ok(())
-    }
-}
-
-#[unconfined]
-fn write_out(bytes: &mut Vec<u8>, at: &mut u64, file: &File) -> Result<(), Error> {
-    if bytes.is_empty() { return Ok(()); }
-    file.write_all_at(bytes.as_slice(), *at).map_err(write_error)?;
-    *at = at.checked_add(bytes.len() as u64).ok_or(Error::Limit)?;
-    bytes.clear();
-    Ok(())
-}
-
-/// Where the bytes of the next block begin, and where its record ends, if the file ends at
-/// `end` before.
-pub(super) fn extent(end: u64, block: usize) -> Result<(u64, u64), Error> {
-    let record = segment::encoded_record_len(segment::RecordKind::Block, block)?;
-    let behind = end.checked_add(record as u64).ok_or(Error::Limit)?;
-    let trailer = segment::CHECKSUM_BYTES.saturating_add(block) as u64;
-    Ok((behind.checked_sub(trailer).ok_or(Error::Corrupt)?, behind))
-}
 
 /// One applied block that nobody has written down or compared yet.
 #[derive(Drop)]
@@ -167,9 +104,7 @@ pub(super) struct Written {
 #[partial]
 #[never_panics]
 pub(super) struct Scribe<'f> {
-    pub(super) path: RefPath<'f>,
-    pub(super) records: &'f File,
-    pub(super) index: &'f File,
+    pub(super) disk: &'f Disk,
     pub(super) back: &'f mut WayBack,
     pub(super) last: Receipt,
     pub(super) sealer: Sealer,
@@ -192,16 +127,9 @@ impl Clerk for Scribe<'_> {
                 rows.try_push(row).map_err(|_| Error::Temporary)?;
             }
         }
-        tail.flush(self.records, self.index, &self.tape)?;
-        let Scribe { path, records, index, last, sealer, .. } = self;
-        if rows.is_empty() { return Ok(Written { rows, sealer }); }
-        // The order among these barriers does not matter. All of them precede
-        // the one step that makes any of this data reachable.
-        let (data, (receipts, head)) = std::thread::join(
-            || sync(records), || std::thread::join(|| sync(index), || prepare_head(path, &last)),
-        );
-        data.and(receipts).and(head)?;
-        Ok(Written { rows, sealer })
+        tail.flush(self.disk, &self.tape)?;
+        if !rows.is_empty() { self.disk.sync_tail(&self.last, tail.has_pairs())?; }
+        Ok(Written { rows, sealer: self.sealer })
     }
 }
 
@@ -211,11 +139,11 @@ impl Scribe<'_> {
         let Draft { open, body } = draft;
         let step = replay::Step {
             at: open.ancestor(), work: open.work(), state: self.sealer.seal(&open)?, raw: body.body().raw(),
+            shape: body.shape().ok_or(Error::Corrupt)?,
         };
-        let row = replay::on_parent(&self.last, &self.last, &step, body.record_seal(), &mut tail.records)?;
+        let row = replay::on_parent(&self.last, &self.last, &step, body.record_seal(), self.disk.blocks.names(), tail)?;
         self.back.push(row.sequence, open.into_undo())?;
-        tail.add_receipt(&row)?;
-        if tail.is_large() { tail.flush(self.records, self.index, &self.tape)?; }
+        if tail.is_large() { tail.flush(self.disk, &self.tape)?; }
         self.last = row;
         Ok(row)
     }

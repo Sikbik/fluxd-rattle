@@ -1,11 +1,13 @@
-//! Locked, append-only block records and a fixed-width index. No file, even a
-//! checksummed head, is a substitute for replaying the corresponding state.
+//! The blocks of the chain in files that only grow, and the state that they lead to.
+//!
+//! Nothing in a file says that a block is valid, not even a checksum that fits. Only the
+//! replay of the blocks does, or a state that this program has saved after one.
 #![targets("x86_64-linux")]
 
 mod branch;
 mod catalog;
+mod disk;
 mod facts;
-mod oldundo;
 mod replay;
 mod saving;
 mod paths;
@@ -28,41 +30,29 @@ mod serving;
 mod reader;
 pub use reader::{MAX_PINNED_ROWS, MAX_READ_TARGETS, Reader, Pinned, Summary, Target};
 pub use serving::PublishedBlock;
-use coinplaces::Tape;
+use blockpack::{Names, Shape, pack};
 use connect::Transition;
+use disk::{Disk, Tail, directory, stored_error, sync, write_error};
 use manifest::Receipt;
 use outcome::Error;
 use paths::without_slash;
 use wayback::WayBack;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
-use std::path::{PathBuf, RefPath};
-use std::sync::Arc;
+use std::os::unix::fs::MetadataExt;
+use std::path::RefPath;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-const RECORDS: &str = "records.flx";
-const INDEX: &str = "receipts.flx";
-const CURRENT: &str = "CURRENT";
-const NEXT: &str = "CURRENT.next";
 /// No file of an archive that has only the first block is as large as this.
 const MAX_DRAFT_FILE: u64 = 1_048_576;
-
-// Linux x86-64 open flags. Refuse final symlinks and avoid waiting on FIFOs.
-const NOFOLLOW: i32 = 0o400000;
-const DIRECTORY: i32 = 0o200000;
-const NONBLOCK: i32 = 0o4000;
 
 #[derive(Drop)]
 #[partial]
 #[never_panics]
 pub struct Archive {
-    directory: File,
-    records: File,
-    index: File,
+    disk: Disk,
     head: Receipt,
-    path: PathBuf,
     chain: ActiveChain,
     catalog: Catalog,
     workspace: Option<workspace::Workspace>,
@@ -73,31 +63,6 @@ pub struct Archive {
     // without a shared catalog, even if the file is later restored in place.
     corrupt: AtomicBool,
     writable: bool,
-}
-
-#[total]
-fn intact(index: u64, records: u64, index_end: u64, records_end: u64) -> bool
-    ensures { result ≡ specs.intact index records index_end records_end }
-{
-    index >= index_end && records >= records_end
-}
-
-fn stored_error(error: io::Error) -> Error {
-    // ELOOP on Linux is also how O_NOFOLLOW reports a final symlink.
-    if error.raw_os_error() == Some(40) { return Error::Corrupt; }
-    match error.kind() {
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        | io::ErrorKind::IsADirectory => Error::Corrupt,
-        kind => segment::classify_io_error(kind, true),
-    }
-}
-
-fn write_error(error: io::Error) -> Error {
-    segment::classify_io_error(error.kind(), false)
-}
-
-fn create_error(err: io::Error) -> Error {
-    if err.kind() == io::ErrorKind::AlreadyExists { Error::Stale } else { write_error(err) }
 }
 
 #[unconfined]
@@ -111,127 +76,29 @@ fn archive_present(path: RefPath<'_>) -> Result<bool, Error> {
     }
 }
 
+/// The receipt of the first block, and what the files begin with.
 #[unconfined]
-fn directory(path: RefPath<'_>) -> Result<File, Error> {
-    let path = without_slash(path);
-    if !path.is_absolute() { return Err(Error::Malformed); }
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
-    options.open(path).map_err(stored_error)
-}
-
-#[unconfined]
-fn lock(path: RefPath<'_>) -> Result<File, Error> {
-    let handle = directory(path)?;
-    handle.try_lock().map_err(|_| Error::Temporary)?;
-    Ok(handle)
-}
-
-#[unconfined]
-fn new_file(path: RefPath<'_>, name: &str) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true).mode(0o600).custom_flags(NOFOLLOW);
-    options.open(path.join(name)).map_err(write_error)
-}
-
-#[unconfined]
-fn existing(path: RefPath<'_>, name: &str, writable: bool) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(writable).custom_flags(NOFOLLOW | NONBLOCK);
-    let file = options.open(path.join(name)).map_err(stored_error)?;
-    let meta = file.metadata().map_err(stored_error)?;
-    if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Corrupt); }
-    Ok(file)
-}
-
-#[unconfined]
-fn file_len(file: &File) -> Result<u64, Error> {
-    Ok(file.metadata().map_err(stored_error)?.len())
-}
-
-#[unconfined]
-fn read_row(file: &File, offset: u64) -> Result<Receipt, Error> {
-    let (row, _) = read_row_checked(file, offset)?;
-    Ok(row)
-}
-
-#[unconfined]
-fn read_row_checked(file: &File, offset: u64) -> Result<(Receipt, [u8; 32]), Error> {
-    let mut bytes = [0u8; manifest::ROW_BYTES];
-    file.read_exact_at(&mut bytes, offset).map_err(stored_error)?;
-    manifest::decode_with_checksum(&bytes)
-}
-
-#[unconfined]
-fn read_record_span(file: &File, receipt: &Receipt) -> Result<Vec<u8>, Error> {
-    if !manifest::receipt_extent_ok(receipt.start, receipt.split, receipt.end) {
-        return Err(Error::Corrupt);
-    }
-    let size = receipt.end.checked_sub(receipt.start).ok_or(Error::Corrupt)?;
-    let len = usize::try_from(size).map_err(|_| Error::Corrupt)?;
-    let mut bytes = Vec::new();
-    bytes.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
-    file.read_exact_at(&mut bytes, receipt.start).map_err(stored_error)?;
-    Ok(bytes)
-}
-
-/// A reader for the transactions in the block file, which is final below `end`.
-#[unconfined]
-fn tape_of(records: &File, end: u64) -> Result<Arc<Tape>, Error> {
-    Ok(Arc::new(Tape::new(records.try_clone().map_err(|_| Error::Temporary)?, end)?))
-}
-
-fn origin_record(ready: &Transition<'_>) -> Result<(Receipt, Vec<u8>), Error> {
+fn first_block(ready: &Transition<'_>) -> Result<(Receipt, Tail), Error> {
     let h = ready.ancestor();
     if h.height != 0 || h.prev != [0; 32] { return Err(Error::Stale); }
-    let mut record = Vec::new();
-    let block_checksum = segment::append_block_indexed(&mut record, 0, &h.id, ready.raw())?;
-    let end = record.len() as u64;
+    let (raw, names) = (ready.raw(), Names::new()?);
+    let mut tail = Tail::empty();
+    pack(&mut tail.blocks, raw, &Shape::of(&block::decode(raw)?)?, &names)?;
     let head = Receipt {
-        sequence: 1, parent: 0, height: 0,
-        start: 0, split: end, end,
+        height: 0, sequence: 1, parent: 0, start: 0, end: tail.blocks.len() as u64,
+        size: u32::try_from(raw.len()).map_err(|_| Error::Limit)?, names: names.len(),
         tip: h.id, work: ready.work(), state: ready.state(),
-        records: block_checksum, previous: [0u8; 32],
+        seal: blockseal::Seal::of(0, &h.id, raw)?.checksum(), previous: manifest::NO_LINK,
     };
     head.follows(None)?;
-    Ok((head, record))
+    tail.add_receipt(&head)?;
+    // No node could confirm anything in this block.
+    if head.names == 0 { Ok((head, tail)) } else { Err(Error::Corrupt) }
 }
 
 #[unconfined]
 fn now_secs() -> Result<u64, Error> {
     Ok(UNIX_EPOCH.try_elapsed().map_err(|_| Error::Temporary)?.as_secs())
-}
-
-#[unconfined]
-fn same_object(file: &File, current: &File) -> Result<(), Error> {
-    let first = file.metadata().map_err(stored_error)?;
-    let second = current.metadata().map_err(stored_error)?;
-    if first.dev() != second.dev() || first.ino() != second.ino() {
-        return Err(Error::Stale);
-    }
-    Ok(())
-}
-
-#[unconfined]
-fn sync(file: &File) -> Result<(), Error> {
-    file.sync_all().map_err(write_error)
-}
-
-/// An uninstalled head never takes precedence over CURRENT. Reject unexpected
-/// object types or additional links, even for this otherwise disposable file.
-#[unconfined]
-fn discard_prepared(path: RefPath<'_>) -> Result<(), Error> {
-    let pending = path.join(NEXT);
-    match fs::symlink_metadata(pending.as_path()) {
-        Ok(meta) => {
-            if !meta.is_file() || meta.nlink() != 1 || meta.len() > manifest::ROW_BYTES as u64 {
-                return Err(Error::Corrupt);
-            }
-            fs::remove_file(pending).map_err(write_error)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(stored_error(err)),
-    }
 }
 
 /// Remove what is left of an archive that was never finished. It has the first
@@ -246,71 +113,6 @@ fn discard_draft(draft: RefPath<'_>) -> Result<(), Error> {
     }
     fs::remove_dir_all(draft).map_err(write_error)
 }
-
-/// Atomically replace the durable head only after syncing both append files.
-/// The caller must drop the writer on any error, including an ambiguous rename.
-#[unconfined]
-fn install(
-    path: RefPath<'_>, dir: &File, records: &File, index: &File,
-    head: &Receipt, pair: &[u8],
-) -> Result<(), Error> {
-    write_tail(records, index, head, pair)?;
-    publish(path, dir, records, index, head, None)
-}
-
-#[unconfined]
-fn write_tail(records: &File, index: &File, head: &Receipt, pair: &[u8]) -> Result<(), Error> {
-    let row = head.encode()?;
-    let offset = manifest::row_offset(head.sequence)?;
-    if file_len(records)? != head.start || file_len(index)? != offset {
-        return Err(Error::Stale);
-    }
-    records.write_all_at(pair, head.start).map_err(write_error)?;
-    index.write_all_at(&row, offset).map_err(write_error)
-}
-
-#[unconfined]
-fn rename_pointer(path: RefPath<'_>) -> Result<(), Error> {
-    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)
-}
-
-#[unconfined]
-fn publish(
-    path: RefPath<'_>, dir: &File, records: &File, index: &File, head: &Receipt, reader: Option<&Reader>,
-) -> Result<(), Error> {
-    // The old head covers neither uncommitted tail. Its replacement must be
-    // ordered after the data barrier and then the receipt barrier.
-    sync(records)?;
-    sync(index)?;
-    // Persist newly created directory entries before the head can reference them.
-    sync(dir)?;
-    prepare_head(path, head)?;
-    replace_head(path, dir, reader)
-}
-
-/// Write the next head beside the current one. It names nothing yet, so its
-/// barrier may run together with those of the data that it will name.
-#[unconfined]
-fn prepare_head(path: RefPath<'_>, head: &Receipt) -> Result<(), Error> {
-    let row = head.encode()?;
-    let temporary = new_file(path, NEXT)?;
-    temporary.write_all_at(&row, 0).map_err(write_error)?;
-    sync(&temporary)?;
-    let _ = temporary.close().map_err(write_error)?;
-    Ok(())
-}
-
-/// Move CURRENT to the prepared head. Every byte that it names must already be
-/// durable, including the directory entries.
-#[unconfined]
-fn replace_head(path: RefPath<'_>, dir: &File, reader: Option<&Reader>) -> Result<(), Error> {
-    match reader {
-        Some(active) => active.install_pointer(path)?,
-        None => rename_pointer(path)?,
-    }
-    sync(dir)
-}
-
 
 impl Archive {
     /// Requires a new absolute directory name. Never initializes over a failed
@@ -347,10 +149,12 @@ impl Archive {
 
     /// Check directory names before discovery or dialing. This does no writes
     /// and reserves neither name. Creation and recovery recheck their inputs.
-    /// The answer is whether the archive exists.
+    /// The answer is whether the archive exists. One that another version wrote is
+    /// `Unsupported`.
     #[unconfined]
     pub fn preflight(path: RefPath<'_>, workspace: Option<RefPath<'_>>, rebuild: bool) -> Result<bool, Error> {
         let present = archive_present(path)?;
+        if present && matches!(disk::read_current(path), Err(Error::Unsupported)) { return Err(Error::Unsupported); }
         if let Some(dir) = workspace { workspace::check_preflight(path, dir, present, rebuild)?; }
         if !present { let _ = directory(path.parent().ok_or(Error::Malformed)?)?; }
         Ok(present)
@@ -360,29 +164,23 @@ impl Archive {
     fn initialize(path: RefPath<'_>, ready: &Transition<'_>, workspace: Option<RefPath<'_>>) -> Result<Archive, Error> {
         if archive_present(path)? { return Err(Error::Stale); }
         let parent = directory(path.parent().ok_or(Error::Malformed)?)?;
-        let (head, record) = origin_record(ready)?;
+        let (head, mut tail) = first_block(ready)?;
         let mut workspace = match workspace {
             Some(dir) => Some(workspace::create_fresh_workspace(path, dir)?),
             None => None,
         };
-        DirBuilder::new().mode(0o700).create(path).map_err(create_error)?;
-        let dir = lock(path)?;
-        let records = new_file(path, RECORDS)?;
-        let index = new_file(path, INDEX)?;
-        let tape = tape_of(&records, 0)?;
-        let mut chain = ActiveChain::new(ready, workspace::fresh_places()?, tape)?;
+        let disk = Disk::create(path)?;
+        let mut chain = ActiveChain::new(ready, workspace::fresh_places()?, disk.tape()?)?;
         let mut catalog = Catalog::new()?;
         catalog.add(&head, &chain)?;
         catalog.keep()?;
-        install(path, &dir, &records, &index, &head, &record)?;
-        chain.tape().written(head.end);
-        chain.tape().release();
+        tail.settle(&disk, chain.tape())?;
+        disk.publish(&head, None)?;
         sync(&parent)?;
         let back = WayBack::new(Some(path.to_path_buf()));
-        if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog, &back)?; }
+        if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&head, &mut chain, &mut catalog, &back)?; }
         Ok(Archive {
-            directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, back, failed: false, corrupt: AtomicBool::new(false), writable: true,
+            disk, head, chain, catalog, workspace, back, failed: false, corrupt: AtomicBool::new(false), writable: true,
         })
     }
 
@@ -402,8 +200,8 @@ impl Archive {
     }
 
     /// Go on from the state in this workspace. Only the blocks behind it are verified
-    /// again. If the directory does not exist, it is made from the whole archive. A state
-    /// that another version of this program wrote is `Unsupported`.
+    /// again. If the directory does not exist, it is made from the whole archive. An archive or
+    /// a state that another version of this program wrote is `Unsupported`.
     #[unconfined]
     pub fn recover_with(path: RefPath<'_>, workspace: RefPath<'_>) -> Result<Archive, Error> {
         Archive::open(path, true, Some(workspace), false, &())
@@ -471,7 +269,7 @@ impl Archive {
         self.writer()?;
         self.check_snapshot()?;
         if let Some(ws) = self.workspace.as_mut() {
-            ws.save_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog, &self.back)?;
+            ws.save_checkpoint(&self.head, &mut self.chain, &mut self.catalog, &self.back)?;
         }
         Ok(())
     }
@@ -485,7 +283,7 @@ impl Archive {
         self.writer()?;
         self.check_snapshot()?;
         match self.workspace.as_mut() {
-            Some(ws) => ws.begin_checkpoint(&self.index, &self.head, &mut self.chain, &mut self.catalog, &self.back),
+            Some(ws) => ws.begin_checkpoint(&self.head, &mut self.chain, &mut self.catalog, &self.back),
             None => Ok(true),
         }
     }
@@ -494,51 +292,26 @@ impl Archive {
     fn open<P: Progress + Drop>(
         path: RefPath<'_>, writable: bool, workspace: Option<RefPath<'_>>, rebuild: bool, progress: &P,
     ) -> Result<Archive, Error> {
-        let dir = if writable {
-            lock(path)?
-        } else {
-            let dir = directory(path)?;
-            dir.try_lock_shared().map_err(|_| Error::Temporary)?;
-            dir
-        };
-        let current = existing(path, CURRENT, false)?;
-        if file_len(&current)? != manifest::ROW_BYTES as u64 { return Err(Error::Corrupt); }
-        let head = read_row(&current, 0)?;
-        let index = existing(path, INDEX, writable)?;
-        let records = existing(path, RECORDS, writable)?;
-        let index_end = head.index_end()?;
-        let index_len = file_len(&index)?;
-        let records_len = file_len(&records)?;
-        if !intact(index_len, records_len, index_end, head.end) { return Err(Error::Corrupt); }
-        if read_row(&index, manifest::row_offset(head.sequence)?)? != head {
-            return Err(Error::Corrupt);
-        }
-
+        let (disk, head) = Disk::open(path, writable)?;
         // Whoever replays the blocks says how far the state is that needs their coins.
-        let tape = tape_of(&records, 0)?;
+        let tape = disk.tape()?;
         let prepared = match workspace {
             None if rebuild => return Err(Error::Malformed),
             None => None,
-            Some(ws) => Some(workspace::prepare_workspace_for_open(
-                path, ws, writable, rebuild, &index, &head, &tape,
-            )?),
+            Some(ws) => Some(workspace::prepare_workspace_for_open(path, ws, writable, rebuild, &disk.index, &head, &tape)?),
         };
-        let files = replay::Files { index: &index, records: &records, head: &head };
+        let files = replay::Files { disk: &disk, head: &head };
         let now = now_secs()?;
         // Only somebody who may write here can leave something in a file.
         let empty = || WayBack::new(if writable { Some(path.to_path_buf()) } else { None });
         let (mut chain, mut catalog, mut workspace, needs_save, back) = match prepared {
             Some(workspace::PreparedOpen::Reopened { mut workspace, mut chain, mut catalog, cp_receipt, undo_bytes }) => {
-                let mut back = match &undo_bytes {
-                    Some(bytes) => empty().with(bytes)?,
-                    None => oldundo::way_back(path, &index, &catalog, empty())?,
-                };
+                let mut back = empty().with(&undo_bytes)?;
                 back.check(&catalog)?;
                 let mut plan = replay::Plan::new(now, if writable { Some(&mut workspace) } else { None }, progress)?;
                 replay::replay_tail(files, cp_receipt, &mut chain, &mut catalog, &mut back, &mut plan)
                     .map_err(replay::replay_error)?;
-                let is_new = cp_receipt == head && undo_bytes.is_some();
-                (chain, catalog, Some(workspace), writable && !is_new, back)
+                (chain, catalog, Some(workspace), writable && cp_receipt != head, back)
             }
             other => {
                 let mut workspace = match other {
@@ -553,29 +326,17 @@ impl Archive {
         };
 
         if needs_save {
-            if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&index, &head, &mut chain, &mut catalog, &back)?; }
+            if let Some(ws) = workspace.as_mut() { ws.save_checkpoint(&head, &mut chain, &mut catalog, &back)?; }
         }
-        let mut opened = Archive {
-            directory: dir, records, index, head, path: path.to_path_buf(),
-            chain, catalog, workspace, back,
-            failed: false, corrupt: AtomicBool::new(false), writable,
+        let opened = Archive {
+            disk, head, chain, catalog, workspace, back, failed: false, corrupt: AtomicBool::new(false), writable,
         };
         opened.check_snapshot()?;
         if writable {
-            discard_prepared(path)?;
-            // All committed bytes passed replay. Both cuts are idempotent if
-            // interrupted between the operations or before either sync.
-            if index_len > index_end {
-                opened.index.set_len(index_end).map_err(write_error)?;
-                sync(&opened.index)?;
-            }
-            if records_len > head.end {
-                opened.records.set_len(head.end).map_err(write_error)?;
-                sync(&opened.records)?;
-            }
-            // The state has the way back by now, or the replay has just made it.
-            oldundo::remove(path)?;
-            sync(&opened.directory)?;
+            // Every block up to the head has passed. What is behind it never counted.
+            opened.disk.discard_prepared()?;
+            opened.disk.cut(&head)?;
+            sync(&opened.disk.directory)?;
         }
         Ok(opened)
     }
@@ -621,7 +382,7 @@ impl Archive {
     #[unconfined]
     pub fn height_of(&self, id: &[u8; 32]) -> Result<Option<u32>, Error> {
         self.healthy()?;
-        self.committed_read(self.catalog.height(&self.index, id))
+        self.committed_read(self.catalog.height(&self.disk.index, id))
     }
 
     /// Time of the verified active header, distinct from the rolling median.
@@ -641,7 +402,7 @@ impl Archive {
     #[unconfined]
     pub fn at_height(&self, height: u32) -> Result<Receipt, Error> {
         self.healthy()?;
-        self.committed_read(self.catalog.lookup(&self.index, height))
+        self.committed_read(self.catalog.lookup(&self.disk.index, height))
     }
 
     /// Resolve a historical pool change only on this archive's active branch.
@@ -651,13 +412,10 @@ impl Archive {
         Ok(self.committed_read(self.catalog.facts(height))?.pools)
     }
 
-    /// Published file extents, including physical branch history, receipts
-    /// and CURRENT. Exclude uncommitted tails and filesystem allocation slack.
+    /// How large the files are up to the last block, also with blocks that left the chain.
     pub fn committed_bytes(&self) -> Result<u64, Error> {
         self.healthy()?;
-        let index = self.head.index_end()?;
-        self.head.end.checked_add(index).and_then(|n| n.checked_add(manifest::ROW_BYTES as u64))
-            .ok_or(Error::Corrupt)
+        disk::published_bytes(&self.head)
     }
 
     /// Do not accept a caller-supplied receipt. A height must resolve through
@@ -665,17 +423,8 @@ impl Archive {
     #[unconfined]
     pub fn read_block(&self, height: u32) -> Result<Vec<u8>, Error> {
         let row = self.at_height(height)?;
-        let bytes = self.committed_read(read_record_span(&self.records, &row))?;
-        let raw = if row.is_block_only() {
-            let (raw, _) = self.committed_read(row.unpack_block_only(&bytes))?;
-            raw
-        } else {
-            let (raw, _) = self.committed_read(row.unpack(&bytes))?;
-            raw
-        };
-        let mut copy = Vec::new();
-        copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
-        Ok(copy)
+        let (raw, _) = self.committed_read(self.disk.blocks.block(&row))?;
+        Ok(raw)
     }
 
     #[unconfined]
@@ -691,26 +440,8 @@ impl Archive {
 
     #[unconfined]
     fn check_files(&self) -> Result<(), Error> {
-        self.check_paths()?;
-        if self.catalog.lookup(&self.index, self.head.height)? != self.head {
-            return Err(Error::Corrupt);
-        }
-        Ok(())
-    }
-
-    #[unconfined]
-    fn check_paths(&self) -> Result<(), Error> {
-        let path = self.path.as_path();
-        same_object(&self.directory, &directory(path)?)?;
-        same_object(&self.records, &existing(path, RECORDS, false)?)?;
-        same_object(&self.index, &existing(path, INDEX, false)?)?;
-        let current = existing(path, CURRENT, false)?;
-        if !intact(file_len(&self.index)?, file_len(&self.records)?, self.head.index_end()?, self.head.end)
-            || file_len(&current)? != manifest::ROW_BYTES as u64
-            || read_row(&current, 0)? != self.head
-            || read_row(&self.index, manifest::row_offset(self.head.sequence)?)? != self.head {
-            return Err(Error::Corrupt);
-        }
+        self.disk.check(&self.head)?;
+        if self.catalog.lookup(&self.disk.index, self.head.height)? != self.head { return Err(Error::Corrupt); }
         Ok(())
     }
 
@@ -728,20 +459,17 @@ impl Archive {
     fn append_inner(&mut self, view: &block::Block<'_>) -> Result<Receipt, Error> {
         self.writer()?;
         let ready = self.chain.stage(view, now_secs()?)?;
-        let (row, record) = replay::following(&self.head, &ready)?;
         self.check_snapshot()?;
-        self.require_end(&self.head)?;
+        self.disk.require_end(&self.head)?;
         self.failed = true;
+        let mut tail = Tail::after(&self.head)?;
+        let row = replay::on_parent(&self.head, &self.head, &replay::Step::of(&ready)?, None, self.disk.blocks.names(), &mut tail)?;
         self.back.push_copy(row.sequence, ready.undo())?;
-        let start = row.payload_start(ready.raw().len())?;
-        self.chain.apply(ready, start)?;
+        self.chain.apply(ready, row.start)?;
         self.catalog.add(&row, &self.chain)?;
         self.prepare_publication(&row)?;
-        write_tail(&self.records, &self.index, &row, &record)?;
-        self.chain.tape().written(row.end);
-        self.chain.tape().release();
-        publish(self.path.as_path(), &self.directory, &self.records, &self.index, &row,
-                self.catalog.reader.as_ref())?;
+        tail.settle(&self.disk, self.chain.tape())?;
+        self.disk.publish(&row, self.catalog.reader.as_ref())?;
         let published = self.finish_publication(row)?;
         self.back.shorten(published.height);
         self.checkpoint()?;

@@ -4,8 +4,7 @@
 //! Nearly every receipt extends the one before it, and these go through `stretch`, which
 //! checks many blocks at a time. A reorganization leaves receipts of blocks that lost their
 //! place. They are replayed one at a time, in the order of the file, because the blocks
-//! behind them need the state that they left. So are blocks whose undo data is beside them,
-//! which only the first version of the archive did.
+//! behind them need the state that they left.
 //!
 //! Pinned references:
 //! - Primary engineering baseline: `fluxd-rust` `d8c2e40`
@@ -20,18 +19,20 @@
 //! - Historical Sprout PHGR parity: Flux `d49ad6279f`
 //!   (`src/zelcash/JoinSplit.cpp:104-140`), strictly enforced by `authbatch`
 //!   and `connect` where modern references skip checkpointed PHGR proofs.
-use crate::{Catalog, read_record_span, read_row};
+use crate::Catalog;
 use crate::ActiveChain as Chain;
+use crate::disk::{Disk, Tail, read_row};
 use crate::stretch::{Hands, Portions, Source};
 use crate::wayback::WayBack;
 use crate::workspace::Workspace;
 use authbatch::Lanes;
+use blockpack::{Names, Shape, pack};
+use blockseal::Seal;
 use coinplaces::Tape;
 use connect::Extension;
 use std::sync::Arc;
 use manifest::Receipt;
 use outcome::Error;
-use std::fs::File;
 use std::thread::Builder;
 use std::time::Instant;
 
@@ -49,33 +50,27 @@ pub(crate) fn adjacent(
         && prior_seq.checked_add(1) == Some(seq)
 }
 
-/// The parts of a transition that its records name.
+/// The parts of a transition that its receipt names.
 #[derive(Clone, Copy)]
 pub(crate) struct Step<'a> {
     pub(crate) at: history::Ancestor,
     pub(crate) work: [u8; 32],
     pub(crate) state: [u8; 32],
     pub(crate) raw: &'a [u8],
+    pub(crate) shape: &'a Shape,
 }
 
 impl<'a> Step<'a> {
-    pub(crate) fn of(next: &Extension<'a>) -> Result<Step<'a>, Error> {
-        Ok(Step { at: next.ancestor(), work: next.work(), state: next.state()?, raw: next.raw() })
+    pub(crate) fn of(next: &'a Extension<'_>) -> Result<Step<'a>, Error> {
+        Ok(Step { at: next.ancestor(), work: next.work(), state: next.state()?, raw: next.raw(), shape: next.shape()? })
     }
 }
 
-pub(crate) fn following(prev: &Receipt, next: &Extension<'_>) -> Result<(Receipt, Vec<u8>), Error> {
-    let mut record = Vec::new();
-    let row = on_parent(prev, prev, &Step::of(next)?, None, &mut record)?;
-    Ok((row, record))
-}
-
-/// Keep the physical append chain and the logical parent chain distinct.
-/// Appends the v2 block-only record of `next` to `out` (`split == end`, and
-/// `records` is the checksum of the block record). On error, `out` is left unchanged.
+/// Add the block of `next` to `tail`, behind the block of `prev`, and its receipt. The parent
+/// may be an earlier block. Pairs of a node and its address that nobody has seen before are in
+/// `names` after this. After an error neither of them is of any use.
 pub(crate) fn on_parent(
-    prev: &Receipt, parent: &Receipt, next: &Step<'_>, seal: Option<&segment::RecordSeal>,
-    out: &mut Vec<u8>,
+    prev: &Receipt, parent: &Receipt, next: &Step<'_>, seal: Option<&Seal>, names: &Names, tail: &mut Tail,
 ) -> Result<Receipt, Error> {
     let h = next.at;
     if parent.sequence > prev.sequence || h.prev != parent.tip
@@ -83,31 +78,21 @@ pub(crate) fn on_parent(
         return Err(Error::Stale);
     }
     let sequence = prev.sequence.checked_add(1).ok_or(Error::Limit)?;
-    if !manifest::sequence_ok(sequence) { return Err(Error::Limit); }
-    let before = out.len();
-    let block_checksum = match seal {
-        Some(seal) => segment::append_sealed(out, h.height, &h.id, next.raw, seal)?,
-        None => segment::append_block_indexed(out, h.height, &h.id, next.raw)?,
+    let end = prev.end.checked_add(next.shape.size() as u64).ok_or(Error::Limit)?;
+    if !manifest::sequence_ok(sequence) || end > manifest::FILE_LIMIT { return Err(Error::Limit); }
+    let checksum = match seal {
+        Some(seal) if seal.is_of(h.height, &h.id, next.raw.len()) => seal.checksum(),
+        Some(_) => return Err(Error::Corrupt),
+        None => Seal::of(h.height, &h.id, next.raw)?.checksum(),
     };
-    let added = out.len().saturating_sub(before) as u64;
-    let row = block_row(prev, parent, next, sequence, added, block_checksum);
-    if row.is_err() { out.truncate(before); }
-    row
-}
-
-fn block_row(
-    prev: &Receipt, parent: &Receipt, next: &Step<'_>, sequence: u64, added: u64,
-    block_checksum: [u8; 32],
-) -> Result<Receipt, Error> {
-    let h = next.at;
-    let end = prev.end.checked_add(added).ok_or(Error::Limit)?;
-    if end > manifest::FILE_LIMIT { return Err(Error::Limit); }
+    pack(&mut tail.blocks, next.raw, next.shape, names)?;
     let row = Receipt {
-        sequence, parent: parent.sequence, height: h.height, start: prev.end, split: end, end,
-        tip: h.id, work: next.work, state: next.state,
-        records: block_checksum, previous: prev.checksum()?,
+        height: h.height, sequence, parent: parent.sequence, start: prev.end, end,
+        size: u32::try_from(next.raw.len()).map_err(|_| Error::Limit)?, names: names.len(),
+        tip: h.id, work: next.work, state: next.state, seal: checksum, previous: prev.link()?,
     };
     row.follows(Some(prev))?;
+    tail.add_receipt(&row)?;
     Ok(row)
 }
 
@@ -140,74 +125,38 @@ pub(super) fn replay_error(err: Error) -> Error
 }
 
 #[unconfined]
-fn replay_origin(row: &Receipt, bytes: &[u8], tape: Arc<Tape>) -> Result<Chain, Error> {
+fn replay_origin(row: &Receipt, disk: &Disk, tape: Arc<Tape>) -> Result<Chain, Error> {
     row.follows(None)?;
-    let (raw, inline_undo) = if row.is_block_only() {
-        (row.unpack_block_only(bytes)?.0, None)
-    } else {
-        let (raw, undo) = row.unpack(bytes)?;
-        (raw, Some(undo))
-    };
-    let ready = connect::origin(raw)?;
-    if ready.ancestor().id != row.tip || ready.work() != row.work || ready.state() != row.state
-        || inline_undo.is_some_and(|undo| ready.undo() != undo) {
+    let (raw, _) = disk.blocks.block(row)?;
+    let ready = connect::origin(&raw)?;
+    if ready.ancestor().id != row.tip || ready.work() != row.work || ready.state() != row.state {
         return Err(Error::Corrupt);
     }
     Chain::new(&ready, crate::workspace::fresh_places()?, tape)
 }
 
-#[unconfined]
-fn verify_and_apply(
-    chain: &mut Chain, row: &Receipt, ready: Extension<'_>, inline_undo: Option<&[u8]>, back: &mut WayBack,
-) -> Result<(), Error> {
-    if ready.ancestor().id != row.tip || ready.ancestor().height != row.height
-        || ready.work() != row.work || ready.state()? != row.state
-        || inline_undo.is_some_and(|undo| ready.undo() != undo) {
-        return Err(Error::Corrupt);
-    }
-    back.push_copy(row.sequence, ready.undo())?;
-    let start = row.payload_start(ready.raw().len())?;
-    chain.apply(ready, start)
-}
-
-#[unconfined]
-fn replay_unpacked_serial(
-    chain: &mut Chain,
-    row: &Receipt,
-    raw: &[u8],
-    inline_undo: Option<&[u8]>,
-    now: u64,
-    active: u32,
-    back: &mut WayBack,
-) -> Result<(), Error> {
-    let view = block::decode(raw).map_err(decoded_error)?;
-    let ready = chain.stage_on_branch(&view, now, active)?;
-    verify_and_apply(chain, row, ready, inline_undo, back)
-}
-
+/// Let the chain go on with the block of this receipt.
 #[unconfined]
 pub(crate) fn replay_next(
-    chain: &mut Chain,
-    row: &Receipt,
-    bytes: &[u8],
-    now: u64,
-    active: u32,
-    back: &mut WayBack,
+    chain: &mut Chain, row: &Receipt, disk: &Disk, now: u64, active: u32, back: &mut WayBack,
 ) -> Result<(), Error> {
-    if row.is_block_only() {
-        let (raw, _) = row.unpack_block_only(bytes)?;
-        replay_unpacked_serial(chain, row, raw, None, now, active, back)
-    } else {
-        let (raw, undo) = row.unpack(bytes)?;
-        replay_unpacked_serial(chain, row, raw, Some(undo), now, active, back)
+    let (raw, shape) = disk.blocks.block(row)?;
+    let view = block::decode(&raw).map_err(decoded_error)?;
+    let ready = chain.stage_on_branch(&view, now, active)?;
+    if ready.ancestor().id != row.tip || ready.ancestor().height != row.height
+        || ready.work() != row.work || ready.state()? != row.state {
+        return Err(Error::Corrupt);
     }
+    // The places of the coins follow from the shape, so it has to be the one in the file.
+    if **ready.shape()? != shape { return Err(Error::Corrupt); }
+    back.push_copy(row.sequence, ready.undo())?;
+    chain.apply(ready, row.start)
 }
 
 /// A reversal can resolve only the specific active prefix below the tip.
 #[derive(Clone, Copy)]
 struct Parents<'a> {
-    index: &'a File,
-    records: &'a File,
+    disk: &'a Disk,
     catalog: &'a Catalog,
     height: u32,
 }
@@ -219,18 +168,9 @@ impl<'a> undoref::CoinSource for Parents<'a> {
     #[unconfined]
     fn ancestor_block(&self, height: u32) -> Result<undoref::AncestorBlock, Error> {
         if height > self.height { return Err(Error::Incomplete); }
-        let row = self.catalog.lookup(self.index, height)?;
-        let span = read_record_span(self.records, &row)?;
-        let raw = if row.is_block_only() {
-            let (raw, _) = row.unpack_block_only(&span)?;
-            raw
-        } else {
-            let (raw, _) = row.unpack(&span)?;
-            raw
-        };
-        let mut bytes = Vec::new();
-        bytes.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
-        Ok(undoref::AncestorBlock { height, block_id: row.tip, start: row.payload_start(bytes.len())?, raw: bytes })
+        let row = self.catalog.lookup(&self.disk.index, height)?;
+        let (raw, shape) = self.disk.blocks.block(&row)?;
+        Ok(undoref::AncestorBlock { height, block_id: row.tip, start: row.start, shape, raw })
     }
 }
 
@@ -243,22 +183,21 @@ pub(super) fn bound(chain: &Chain, row: &Receipt) -> bool {
 /// after the first disconnect requires replay before further use.
 #[unconfined]
 pub(crate) fn rewind_to(
-    index: &File, records: &File, chain: &mut Chain, catalog: &mut Catalog, back: &mut WayBack,
-    current: &Receipt, height: u32,
+    disk: &Disk, chain: &mut Chain, catalog: &mut Catalog, back: &mut WayBack, current: &Receipt, height: u32,
 ) -> Result<Receipt, Error> {
     // The caller checks reorg depth before leaving a published branch.
     // An abandoned, unpublished batch may need to undo its entire suffix.
     if height > current.height { return Err(Error::Stale); }
     let mut row = *current;
-    if !bound(chain, &row) || catalog.lookup(index, row.height)? != row {
+    if !bound(chain, &row) || catalog.lookup(&disk.index, row.height)? != row {
         return Err(Error::Corrupt);
     }
     for _ in height..current.height {
         let prior = row.height.checked_sub(1).ok_or(Error::Corrupt)?;
-        let parent = catalog.lookup(index, prior)?;
+        let parent = catalog.lookup(&disk.index, prior)?;
         if row.parent != parent.sequence { return Err(Error::Corrupt); }
         let undo = back.pop(row.sequence)?;
-        let source = Parents { index, records, catalog, height: prior };
+        let source = Parents { disk, catalog, height: prior };
         chain.rewind(&undo, &parent.state, &parent.work, &source).map_err(replay_error)?;
         if !bound(chain, &parent) { return Err(Error::Corrupt); }
         catalog.pop_tip(&row)?;
@@ -275,8 +214,8 @@ fn replay_one(
     files: Files<'_>, chain: &mut Chain, catalog: &mut Catalog, row: &mut Receipt,
     displaced: &mut Option<Receipt>, now: u64, back: &mut WayBack,
 ) -> Result<(), Error> {
-    let Files { index, records, head } = files;
-    let next = read_row(index, manifest::row_offset(row.sequence.checked_add(1).ok_or(Error::Corrupt)?)?)?;
+    let Files { disk, head } = files;
+    let next = read_row(&disk.index, row.sequence.checked_add(1).ok_or(Error::Corrupt)?)?;
     if next.end > head.end { return Err(Error::Corrupt); }
     next.follows(Some(row))?;
     if !adjacent(next.parent, next.height, row.height, next.sequence, row.sequence) {
@@ -285,14 +224,13 @@ fn replay_one(
         if height >= row.height || !params::parent_within_window(row.height, height) {
             return Err(Error::Corrupt);
         }
-        let parent = rewind_to(index, records, chain, catalog, back, row, height)?;
+        let parent = rewind_to(disk, chain, catalog, back, row, height)?;
         if parent.sequence != next.parent { return Err(Error::Corrupt); }
         *displaced = Some(*row);
     }
     let active = match *displaced { Some(old) => old.height, None => row.height };
-    let span = read_record_span(records, &next)?;
     chain.tape().written(next.end);
-    replay_next(chain, &next, &span, now, active, back)?;
+    replay_next(chain, &next, disk, now, active, back)?;
     back.shorten(next.height);
     if let Some(old) = *displaced {
         if chainwork::cmp_lt(&old.work, &chain.work()) { *displaced = None; }
@@ -317,8 +255,7 @@ impl Progress for () {
 /// The files of an archive that are read again.
 #[derive(Clone, Copy)]
 pub(crate) struct Files<'f> {
-    pub(crate) index: &'f File,
-    pub(crate) records: &'f File,
+    pub(crate) disk: &'f Disk,
     pub(crate) head: &'f Receipt,
 }
 
@@ -354,7 +291,7 @@ impl<'p, P: Progress> Plan<'p, P> {
         if workspace.collect(chain, catalog)? { return Ok(()); }
         let now = Instant::try_now().map_err(|_| Error::Temporary)?;
         if now.saturating_duration_since(self.saved).as_secs() < self.every { return Ok(()); }
-        if workspace.begin_checkpoint(files.index, row, chain, catalog, back)? { self.saved = now; }
+        if workspace.begin_checkpoint(row, chain, catalog, back)? { self.saved = now; }
         Ok(())
     }
 }
@@ -373,7 +310,7 @@ pub(crate) fn replay_tail<P: Progress>(
     let helpers = authbatch::helper_count(machine::processors()).min(usize::try_from(left).unwrap_or(usize::MAX));
     let lanes = Lanes::new(helpers);
     let checker = chain.checker()?;
-    let source = Source::new(files.records)?;
+    let source = Source::new(&files.disk.blocks);
     let hands = Hands { lanes: &lanes, checker: &checker, source: &source, portions: plan.portions, now: plan.now };
     let result = std::thread::scope(|scope| {
         for _ in 0..helpers {
@@ -400,7 +337,7 @@ fn replay_all<P: Progress>(
     let mut displaced: Option<Receipt> = None;
     while row.sequence < files.head.sequence {
         if displaced.is_none() {
-            hands.walk(files.index, files.head, &mut row, chain, catalog, back, |row, chain, catalog, back| {
+            hands.walk(&files.disk.index, files.head, &mut row, chain, catalog, back, |row, chain, catalog, back| {
                 plan.reached(files, row, chain, catalog, back)
             })?;
             if row.sequence >= files.head.sequence { break; }
@@ -416,8 +353,8 @@ fn replay_all<P: Progress>(
 pub(crate) fn rebuild<P: Progress>(
     files: Files<'_>, tape: Arc<Tape>, back: &mut WayBack, plan: &mut Plan<'_, P>,
 ) -> Result<(Chain, Catalog), Error> {
-    let row = read_row(files.index, 0)?;
-    let mut chain = replay_origin(&row, &read_record_span(files.records, &row)?, tape)?;
+    let row = read_row(&files.disk.index, 1)?;
+    let mut chain = replay_origin(&row, files.disk, tape)?;
     let mut catalog = Catalog::new()?;
     catalog.add(&row, &chain)?;
     catalog.keep()?;
@@ -475,11 +412,11 @@ mod tests {
 
     #[unconfined]
     fn again(store: &Archive, head: &Receipt, portions: Portions) -> Result<(Chain, Catalog, WayBack), Error> {
-        let files = Files { index: &store.index, records: &store.records, head };
+        let files = Files { disk: &store.disk, head };
         let mut plan = Plan::new(now_secs()?, None, &())?;
         plan.portions = portions;
         let mut back = WayBack::new(None);
-        let (chain, catalog) = rebuild(files, crate::tape_of(&store.records, 0)?, &mut back, &mut plan)?;
+        let (chain, catalog) = rebuild(files, store.disk.tape()?, &mut back, &mut plan)?;
         Ok((chain, catalog, back))
     }
 
@@ -491,9 +428,9 @@ mod tests {
         for err in [Error::Corrupt, Error::Incomplete, Error::Invalid, Error::Limit,
                     Error::Malformed, Error::NonCanonical, Error::Stale,
                     Error::Temporary, Error::Unsupported] {
-            assert_eq!(replay_error(decoded_error(err)), segment::classify_committed_error(err));
+            assert_eq!(replay_error(decoded_error(err)), blockseal::classify_committed_error(err));
         }
-        assert_eq!(segment::classify_committed_error(Error::Limit), Error::Corrupt);
+        assert_eq!(blockseal::classify_committed_error(Error::Limit), Error::Corrupt);
         for err in [Error::Invalid, Error::Malformed, Error::Corrupt, Error::Incomplete,
                     Error::NonCanonical, Error::Stale] {
             assert_eq!(replay_error(err), Error::Corrupt);
@@ -513,10 +450,10 @@ mod tests {
                 let (chain, catalog, back) = again(&store, &head, portions).unwrap();
                 assert_eq!((chain.tip().id, chain.work(), chain.state()), (head.tip, head.work, Ok(head.state)));
                 assert_eq!(chain.commitments().unwrap(), expected.commitments().unwrap());
-                assert_eq!(catalog.height(&store.index, &head.tip), Ok(Some(2)));
+                assert_eq!(catalog.height(&store.disk.index, &head.tip), Ok(Some(2)));
                 for height in 0..=2u32 {
                     let row = store.at_height(height).unwrap();
-                    assert_eq!(catalog.lookup(&store.index, height).unwrap(), row);
+                    assert_eq!(catalog.lookup(&store.disk.index, height).unwrap(), row);
                 }
                 // The way back is the one of the archive that connected the blocks.
                 back.check(&catalog).unwrap();
@@ -526,7 +463,7 @@ mod tests {
         }
         // An archive never ends with a chain that has no more work than one that it left.
         let store = archive("replay-equal-work", true);
-        let left = read_row(&store.index, manifest::row_offset(3).unwrap()).unwrap();
+        let left = read_row(&store.disk.index, 3).unwrap();
         assert_eq!((left.height, left.parent), (1, 1));
         for portions in divisions() { assert!(matches!(again(&store, &left, portions), Err(Error::Corrupt))); }
     }
@@ -537,20 +474,21 @@ mod tests {
         let store = archive("replay-damaged", false);
         let head = store.head().unwrap();
         let last = head.end.checked_sub(1).unwrap();
-        let payload = head.payload_start(samples::second_block().unwrap().len()).unwrap();
-        // The frame, the header, its solution, a transaction and the checksum.
-        for at in [head.start, head.start.checked_add(12).unwrap(), payload.checked_sub(1).unwrap(), payload,
-                   payload.checked_add(700).unwrap(), last.checked_sub(40).unwrap(), last] {
+        // Nothing in this block is packed, so it stands at the end.
+        let block = head.end.checked_sub(u64::from(head.size)).unwrap();
+        // The shape, the header, its solution and a transaction.
+        for at in [head.start, head.start.checked_add(1).unwrap(), block.checked_sub(1).unwrap(), block,
+                   block.checked_add(700).unwrap(), last.checked_sub(40).unwrap(), last] {
             let mut byte = [0u8; 1];
-            store.records.read_exact_at(&mut byte, at).unwrap();
+            store.disk.blocks.file().read_exact_at(&mut byte, at).unwrap();
             let good = byte;
             byte[0] ^= 1;
-            store.records.write_all_at(&byte, at).unwrap();
+            store.disk.blocks.file().write_all_at(&byte, at).unwrap();
             for portions in divisions() {
                 let result = again(&store, &head, portions).map(|_| ()).map_err(replay_error);
                 assert_eq!(result, Err(Error::Corrupt));
             }
-            store.records.write_all_at(&good, at).unwrap();
+            store.disk.blocks.file().write_all_at(&good, at).unwrap();
         }
         assert!(again(&store, &head, Portions::usual(2)).is_ok());
     }
@@ -561,27 +499,27 @@ mod tests {
         let store = archive("replay-interrupted", false);
         let head = store.head().unwrap();
         let ws = scratch("replay-interrupted-ws");
-        let dir = store.path.clone();
+        let dir = store.disk.path().to_path_buf();
         // The last block cannot be read for now.
         let mut byte = [0u8; 1];
-        store.records.read_exact_at(&mut byte, head.start).unwrap();
-        store.records.write_all_at(&[byte[0] ^ 1], head.start).unwrap();
+        store.disk.blocks.file().read_exact_at(&mut byte, head.start).unwrap();
+        store.disk.blocks.file().write_all_at(&[byte[0] ^ 1], head.start).unwrap();
         let state = || {
             let genesis = crate::workspace::genesis_id().unwrap();
             statecheckpoint::read_state_verified(ws.as_path(), &genesis).map(|state| state.receipt.height)
         };
         {
             let mut workspace = crate::workspace::create_fresh_workspace(dir.as_path(), ws.as_path()).unwrap();
-            let files = Files { index: &store.index, records: &store.records, head: &head };
+            let files = Files { disk: &store.disk, head: &head };
             let mut plan = Plan::new(now_secs().unwrap(), Some(&mut workspace), &()).unwrap();
             plan.every = 0;
             plan.portions.bundle.blocks = 1;
             plan.portions.sheaf.blocks = 1;
-            let result = rebuild(files, crate::tape_of(&store.records, 0).unwrap(), &mut WayBack::new(None), &mut plan);
+            let result = rebuild(files, store.disk.tape().unwrap(), &mut WayBack::new(None), &mut plan);
             assert!(matches!(result, Err(Error::Corrupt)));
         }
         assert_eq!(state(), Ok(1));
-        store.records.write_all_at(&byte, head.start).unwrap();
+        store.disk.blocks.file().write_all_at(&byte, head.start).unwrap();
         drop(store);
         let store = Archive::recover_with(dir.as_path(), ws.as_path()).unwrap();
         assert!(store.fast_reopened());
