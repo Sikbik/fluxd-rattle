@@ -1,12 +1,15 @@
 //! Bounded reversible mainnet deterministic FluxNode state machine.
 //!
-//! Uses sorted `BTreeMap` storage plus O(log N) secondary `BTreeSet` indexes for
-//! expiration sweeps and deterministic tier payment queues, avoiding whole-set
-//! cloning on block connection and rollback.
+//! Keeps the records in the sorted buckets of `Registry`. `Cohorts` and
+//! O(log N) `BTreeSet` indexes serve the expiration sweeps and the deterministic
+//! tier payment queues, avoiding whole-set cloning on block connection and rollback.
 //!
 //! State transitions here implement deterministic lifecycle mechanics only and
 //! never certify signatures, collateral scripts, coinbase payouts, or full block
 //! validity. A summary cannot be used as a publication token.
+
+mod renewal;
+pub use renewal::{Change, Draft, Renewal, Renewed};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,16 +21,20 @@ use transaction::{
     OutPoint, Transaction,
 };
 
+use crate::cohorts::Cohorts;
+use crate::registry::Registry;
 use crate::rules::{
     CONFIRM_MAX_IP_V2, MAX_DELEGATE_PUBKEYS, MAX_REDEEM_SCRIPT_BYTES, OUTPOINT_BYTES, OutPointKey,
     PayeeKey, RECORD_FIXED_BYTES, StateLimits, benchmark_tier_satisfies, canonical_pubkey_slice,
     check_fluxnode_version_for_height, collateral_matches_tier, collateral_mature,
-    confirm_expiration_blocks, dos_remove_blocks, is_canonical_cpubkey, is_compressed_cpubkey,
-    is_null_outpoint, max_confirm_ip_len, payments_active, pon_active, record_status_heights_valid,
-    should_enforce_new_collateral, span_slice_in, start_expiration_blocks,
-    tier_collateral_enforced, tier_from_collateral, update_confirm_allowed, within_state_limits,
+    collateral_superseded, confirm_expiration_blocks, dos_remove_blocks, is_canonical_cpubkey,
+    is_compressed_cpubkey, is_null_outpoint, max_confirm_ip_len, payments_active, pon_active,
+    record_status_heights_valid, should_enforce_new_collateral, span_slice_in,
+    start_expiration_blocks, tier_collateral_enforced, tier_from_collateral,
+    update_confirm_allowed, within_state_limits,
 };
 use crate::{NodeIp, NodeKey, NodeStatus, SharedBytes, Tier, UpdateType};
+use renewal::{Kept, ascending, position};
 
 /// Secondary index key ordering nodes by height then canonical outpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -249,24 +256,28 @@ pub struct BlockSummary {
     pub paid: [Option<PayeeEntry>; 3],
 }
 
-/// Bounded in-memory deterministic FluxNode state with O(log N) secondary indexes.
+/// Bounded in-memory deterministic FluxNode state with secondary indexes.
 ///
 /// Intentionally does not implement `Clone` to prevent accidental whole-set cloning.
-#[derive(Drop, PartialEq, Eq)]
+#[derive(Drop)]
 pub struct FluxnodeState {
     /// Tells this value apart from every other one. With `generation` it names
     /// one exact content, because every change advances the generation.
     identity: Arc<()>,
     generation: u64,
     limits: StateLimits,
-    records: BTreeMap<OutPointKey, FluxnodeRecord>,
+    records: Registry,
     delegates: BTreeMap<OutPointKey, StoredDelegates>,
     started_by_height: BTreeSet<HeightKey>,
     dos_by_height: BTreeSet<HeightKey>,
-    confirmed_by_last_confirm: BTreeSet<HeightKey>,
+    /// Confirmed nodes by the height of their last confirmation.
+    confirmed: Cohorts,
     payee_cumulus: BTreeSet<PayeeKey>,
     payee_nimbus: BTreeSet<PayeeKey>,
     payee_stratus: BTreeSet<PayeeKey>,
+    /// Confirmed nodes of each tier with a collateral that no longer counts
+    /// once the transition of the tier is over.
+    superseded: [usize; 3],
     used_bytes: usize,
 }
 
@@ -292,6 +303,8 @@ struct Touched<'a> {
 #[derive(Drop)]
 struct StagedBlock<'a> {
     nodes: BTreeMap<OutPointKey, Touched<'a>>,
+    /// UPDATE_CONFIRMs that `renew` has checked, in the order of the nodes.
+    renewals: Vec<Renewed<'a>>,
     spent_in_block: BTreeSet<OutPointKey>,
     delegate_updates: BTreeMap<OutPointKey, Option<StoredDelegates>>,
     starts_added: usize,
@@ -342,6 +355,47 @@ impl<'a> StagedBlock<'a> {
     fn caused(&self, key: &OutPointKey, cause: Cause) -> bool {
         match self.nodes.get(key) { Some(touched) => touched.cause == cause, None => false }
     }
+
+    #[total]
+    fn renewed(&self, key: &OutPointKey) -> Option<Renewed<'a>> {
+        let at = position(self.renewals.as_slice(), key)?;
+        Some(self.renewals[at])
+    }
+
+    /// Every renewal must name a node of its own that no transaction in `ops`
+    /// touches.
+    #[total]
+    fn check_renewals(&self) -> Result<(), Error> {
+        if !ascending(self.renewals.as_slice()) { return Err(Error::Invalid); }
+        for key in self.nodes.keys() {
+            if self.renewed(key).is_some() { return Err(Error::Invalid); }
+        }
+        for key in self.spent_in_block.iter() {
+            if self.renewed(key).is_some() { return Err(Error::Corrupt); }
+        }
+        Ok(())
+    }
+
+    /// A payout or an enforced collateral says more about a node than its
+    /// renewal, so `nodes` alone describes it.
+    #[total]
+    fn absorb_renewals(&mut self) {
+        if self.renewals.is_empty() { return; }
+        for key in self.nodes.keys() {
+            if let Some(at) = position(self.renewals.as_slice(), key) { let _ = self.renewals.remove(at); }
+        }
+    }
+}
+
+/// What `check_invariants` has counted so far.
+#[derive(Clone, Copy)]
+struct Tally {
+    last_key: Option<OutPointKey>,
+    bytes: usize,
+    started: usize,
+    dos: usize,
+    confirmed: usize,
+    superseded: [usize; 3],
 }
 
 /// Where the secondary indexes hold one record.
@@ -350,6 +404,7 @@ struct Places {
     status: NodeStatus,
     by_height: HeightKey,
     payee: Option<(Tier, PayeeKey)>,
+    superseded: bool,
 }
 
 impl Places {
@@ -360,7 +415,10 @@ impl Places {
             NodeStatus::Confirmed => rec.last_confirmed_height,
         };
         let payee = match rec.payee_key() { Some(at) => Some((rec.tier, at)), None => None };
-        Places { status: rec.status, by_height: HeightKey::new(height, key), payee }
+        Places {
+            status: rec.status, by_height: HeightKey::new(height, key), payee,
+            superseded: collateral_superseded(rec.collateral_value, rec.tier),
+        }
     }
 }
 
@@ -374,27 +432,33 @@ struct FinalPlan {
 
 #[derive(Drop)]
 enum NodeChange {
-    Connect(BlockUndo),
+    Connect(BlockUndo, Kept),
     Disconnect(BlockUndo),
 }
 
 /// Opaque, non-forgeable staged FluxNode block plan bound to the exact parent
 /// state fingerprint. Consumed directly by `FluxnodeState::prepare_staged`
-/// without recomputing `plan_with_payees` or cloning `BlockUndo`.
+/// without recomputing `draft` or cloning `BlockUndo`.
 #[derive(Drop)]
 pub struct StagedPlan {
     base: Arc<()>,
     base_generation: u64,
     height: u32,
+    renewals: Kept,
+    /// Every other change.
     undo: BlockUndo,
     next_bytes: usize,
     next_gen: u64,
 }
 
 impl StagedPlan {
+    /// `Stale` unless `state` is still exactly the state of the plan.
     #[total]
-    pub fn undo(&self) -> &BlockUndo {
-        &self.undo
+    pub fn check_parent(&self, state: &FluxnodeState) -> Result<(), Error> {
+        if !Arc::ptr_eq(&state.identity, &self.base) || state.generation != self.base_generation {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
 }
 
@@ -425,7 +489,8 @@ impl<'a> PreparedNodes<'a> {
             next_gen,
         } = self;
         match change {
-            NodeChange::Connect(mut undo) => {
+            NodeChange::Connect(mut undo, renewals) => {
+                state.apply_renewals(undo.height, renewals);
                 for entry in undo.records.iter_mut() {
                     let key = OutPointKey::from_outpoint(entry.collateral);
                     state.replace_record(key, entry.expected_after.take());
@@ -806,14 +871,15 @@ impl FluxnodeState {
             identity: Arc::new(()),
             generation: 0,
             limits,
-            records: BTreeMap::new(),
+            records: Registry::new(),
             delegates: BTreeMap::new(),
             started_by_height: BTreeSet::new(),
             dos_by_height: BTreeSet::new(),
-            confirmed_by_last_confirm: BTreeSet::new(),
+            confirmed: Cohorts::new(),
             payee_cumulus: BTreeSet::new(),
             payee_nimbus: BTreeSet::new(),
             payee_stratus: BTreeSet::new(),
+            superseded: [0; 3],
             used_bytes: 0,
         }
     }
@@ -860,7 +926,7 @@ impl FluxnodeState {
 
     #[total]
     pub fn confirmed_count(&self) -> usize {
-        self.confirmed_by_last_confirm.len()
+        self.confirmed.len()
     }
 
     #[total]
@@ -872,14 +938,15 @@ impl FluxnodeState {
     /// independent of the monotonic generation counter.
     #[total]
     pub fn state_eq(&self, other: &FluxnodeState) -> bool {
-        self.records == other.records
+        self.records.same(&other.records)
             && self.delegates == other.delegates
             && self.started_by_height == other.started_by_height
             && self.dos_by_height == other.dos_by_height
-            && self.confirmed_by_last_confirm == other.confirmed_by_last_confirm
+            && self.confirmed.same(&other.confirmed)
             && self.payee_cumulus == other.payee_cumulus
             && self.payee_nimbus == other.payee_nimbus
             && self.payee_stratus == other.payee_stratus
+            && self.superseded == other.superseded
             && self.used_bytes == other.used_bytes
     }
 
@@ -1033,60 +1100,73 @@ impl FluxnodeState {
         Ok(out)
     }
 
+    /// Check one record against the indexes, and count it.
+    #[total]
+    fn tally_record(&self, rec: &FluxnodeRecord, tally: &mut Tally) -> Result<(), Error> {
+        let key = rec.collateral_key;
+        if let Some(last) = tally.last_key {
+            if key <= last {
+                return Err(Error::Corrupt);
+            }
+        }
+        tally.last_key = Some(key);
+        // The record is where a lookup finds it.
+        if self.records.get(&key) != Some(rec) {
+            return Err(Error::Corrupt);
+        }
+        tally.bytes = tally.bytes.checked_add(rec.accounted_bytes()?).ok_or(Error::Corrupt)?;
+        match rec.status {
+            NodeStatus::Started => {
+                tally.started = tally.started.checked_add(1).ok_or(Error::Corrupt)?;
+                if !self.started_by_height.contains(&HeightKey::new(rec.start_height, key)) {
+                    return Err(Error::Corrupt);
+                }
+            }
+            NodeStatus::DosProtection => {
+                tally.dos = tally.dos.checked_add(1).ok_or(Error::Corrupt)?;
+                if !self.dos_by_height.contains(&HeightKey::new(rec.start_height, key)) {
+                    return Err(Error::Corrupt);
+                }
+            }
+            NodeStatus::Confirmed => {
+                tally.confirmed = tally.confirmed.checked_add(1).ok_or(Error::Corrupt)?;
+                if collateral_superseded(rec.collateral_value, rec.tier) {
+                    let Some(count) = tally.superseded.get_mut(rec.tier.as_index()) else {
+                        return Err(Error::Corrupt);
+                    };
+                    *count = count.checked_add(1).ok_or(Error::Corrupt)?;
+                }
+                let Some(pk) = rec.payee_key() else {
+                    return Err(Error::Corrupt);
+                };
+                if !self.payee_set(rec.tier).contains(&pk) {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify internal consistency across records, delegates, secondary indexes, and `used_bytes`.
     #[total]
     pub fn check_invariants(&self) -> Result<(), Error> {
-        let mut expected_bytes: usize = 0;
-        let mut started: usize = 0;
-        let mut dos: usize = 0;
-        let mut confirmed: usize = 0;
-
-        for (key, rec) in self.records.iter() {
-            if rec.collateral_key != *key {
-                return Err(Error::Corrupt);
-            }
-            let rec_bytes = rec.accounted_bytes()?;
-            let Some(next_b) = expected_bytes.checked_add(rec_bytes) else {
-                return Err(Error::Corrupt);
-            };
-            expected_bytes = next_b;
-            match rec.status {
-                NodeStatus::Started => {
-                    started = started.checked_add(1).ok_or(Error::Corrupt)?;
-                    if !self.started_by_height.contains(&HeightKey::new(rec.start_height, *key)) {
-                        return Err(Error::Corrupt);
-                    }
-                }
-                NodeStatus::DosProtection => {
-                    dos = dos.checked_add(1).ok_or(Error::Corrupt)?;
-                    if !self.dos_by_height.contains(&HeightKey::new(rec.start_height, *key)) {
-                        return Err(Error::Corrupt);
-                    }
-                }
-                NodeStatus::Confirmed => {
-                    confirmed = confirmed.checked_add(1).ok_or(Error::Corrupt)?;
-                    if !self
-                        .confirmed_by_last_confirm
-                        .contains(&HeightKey::new(rec.last_confirmed_height, *key))
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    let Some(pk) = rec.payee_key() else {
-                        return Err(Error::Corrupt);
-                    };
-                    if !self.payee_set(rec.tier).contains(&pk) {
-                        return Err(Error::Corrupt);
-                    }
-                }
+        let mut tally = Tally {
+            last_key: None, bytes: 0, started: 0, dos: 0, confirmed: 0, superseded: [0; 3],
+        };
+        for bucket in self.records.buckets() {
+            for rec in bucket.as_slice() {
+                self.tally_record(rec, &mut tally)?;
             }
         }
-
-        if started != self.started_by_height.len()
-            || dos != self.dos_by_height.len()
-            || confirmed != self.confirmed_by_last_confirm.len()
+        let confirmed = tally.confirmed;
+        if tally.started != self.started_by_height.len()
+            || tally.dos != self.dos_by_height.len()
+            || confirmed != self.confirmed.len()
+            || tally.superseded != self.superseded
         {
             return Err(Error::Corrupt);
         }
+        self.check_cohorts()?;
         let Some(c_plus_n) = self.payee_cumulus.len().checked_add(self.payee_nimbus.len()) else {
             return Err(Error::Corrupt);
         };
@@ -1097,6 +1177,7 @@ impl FluxnodeState {
             return Err(Error::Corrupt);
         }
 
+        let mut expected_bytes = tally.bytes;
         for (_key, del) in self.delegates.iter() {
             let del_bytes = del.accounted_bytes()?;
             let Some(next_b) = expected_bytes.checked_add(del_bytes) else {
@@ -1116,6 +1197,38 @@ impl FluxnodeState {
             return Err(Error::Corrupt);
         }
         Ok(())
+    }
+
+    /// Every cohort names each of its members, and has as many as it counts.
+    /// All cohorts together count each confirmed node once.
+    #[total]
+    fn check_cohorts(&self) -> Result<(), Error> {
+        let mut total: usize = 0;
+        for (height, cohort) in self.confirmed.by_height.iter() {
+            let mut found: BTreeSet<OutPointKey> = BTreeSet::new();
+            for name in cohort.names() {
+                if self.last_confirmed_at(name, *height) && found.try_put(*name).is_err() {
+                    return Err(Error::Temporary);
+                }
+            }
+            if found.is_empty() || found.len() != cohort.members() {
+                return Err(Error::Corrupt);
+            }
+            total = total.checked_add(found.len()).ok_or(Error::Corrupt)?;
+        }
+        if total != self.confirmed.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Whether `key` is a confirmed node that last confirmed at `height`.
+    #[total]
+    fn last_confirmed_at(&self, key: &OutPointKey, height: u32) -> bool {
+        match self.records.get(key) {
+            Some(rec) => rec.status == NodeStatus::Confirmed && rec.last_confirmed_height == height,
+            None => false,
+        }
     }
 
     /// Read-only dry-run validation of `connect_block(height, ops)` sharing the exact
@@ -1181,7 +1294,7 @@ impl FluxnodeState {
         }
         Ok(PreparedNodes {
             state: self,
-            change: NodeChange::Connect(undo),
+            change: NodeChange::Connect(undo, Kept::none()),
             next_bytes,
             next_gen,
         })
@@ -1243,27 +1356,18 @@ impl FluxnodeState {
         self.plan_with_payees(height, ops, self.expected_payees(height))
     }
 
-    /// Compute and seal an opaque `StagedPlan` bound to this exact parent
-    /// state without mutating `self`. Consumed once by `prepare_staged` without
-    /// recomputing `plan_with_payees` or cloning `BlockUndo`.
+    /// Work out every change of one block without mutating `self`. `renewals`
+    /// hold the UPDATE_CONFIRMs that `renew` accepted for this height, in the
+    /// order of the nodes. Every other FluxNode transaction is in `ops`, and so
+    /// is each spend of a collateral. A block that spends the collateral of one
+    /// of its own FluxNode transactions needs all of them in `ops`.
     #[total]
-    pub fn stage_resolved(
-        &self, height: u32, ops: &[BlockOp], paid: [Option<PayeeEntry>; 3],
-    ) -> Result<StagedPlan, Error> {
-        let FinalPlan {
-            undo,
-            next_bytes,
-            next_gen,
-            summary: _,
-        } = self.plan_with_payees(height, ops, paid)?;
-        Ok(StagedPlan {
-            base: self.identity.clone(),
-            base_generation: self.generation,
-            height,
-            undo,
-            next_bytes,
-            next_gen,
-        })
+    pub fn draft<'a>(
+        &'a self, height: u32, ops: &[BlockOp], paid: [Option<PayeeEntry>; 3],
+        renewals: Vec<Renewed<'a>>,
+    ) -> Result<Draft<'a>, Error> {
+        let (draft, _summary) = self.draft_with_summary(height, ops, paid, renewals)?;
+        Ok(draft)
     }
 
     /// Lock a preflighted `StagedPlan` against its exact parent state. The same
@@ -1271,16 +1375,15 @@ impl FluxnodeState {
     /// made, so every preimage in the plan still holds.
     #[total]
     pub fn prepare_staged(&mut self, plan: StagedPlan) -> Result<PreparedNodes<'_>, Error> {
-        if !Arc::ptr_eq(&self.identity, &plan.base)
-            || self.generation != plan.base_generation
-            || self.generation.checked_add(1) != Some(plan.next_gen)
+        plan.check_parent(self)?;
+        if self.generation.checked_add(1) != Some(plan.next_gen)
             || plan.undo.height != plan.height
         {
             return Err(Error::Stale);
         }
         Ok(PreparedNodes {
             state: self,
-            change: NodeChange::Connect(plan.undo),
+            change: NodeChange::Connect(plan.undo, plan.renewals),
             next_bytes: plan.next_bytes,
             next_gen: plan.next_gen,
         })
@@ -1316,22 +1419,38 @@ impl FluxnodeState {
     fn plan_with_payees(
         &self, height: u32, ops: &[BlockOp], pre_paid: [Option<PayeeEntry>; 3],
     ) -> Result<FinalPlan, Error> {
+        let (draft, summary) = self.draft_with_summary(height, ops, pre_paid, Vec::new())?;
+        let Draft { state: _, height: _, renewals: _, rest: undo, next_bytes, next_gen } = draft;
+        Ok(FinalPlan { undo, next_bytes, next_gen, summary })
+    }
+
+    #[total]
+    fn draft_with_summary<'a>(
+        &'a self, height: u32, ops: &[BlockOp], pre_paid: [Option<PayeeEntry>; 3],
+        renewals: Vec<Renewed<'a>>,
+    ) -> Result<(Draft<'a>, BlockSummary), Error> {
         let Some(next_gen) = self.generation.checked_add(1) else {
             return Err(Error::Limit);
         };
-        self.check_block_op_counts(ops)?;
+        self.check_block_op_counts(ops, renewals.len())?;
 
         let heads = self.expected_payees(height);
         self.check_paid_head(heads[0], pre_paid[0])?;
         self.check_paid_head(heads[1], pre_paid[1])?;
         self.check_paid_head(heads[2], pre_paid[2])?;
         let mut staged = self.stage_block_ops(height, ops)?;
+        staged.update_confirms = staged.update_confirms.saturating_add(renewals.len());
+        staged.renewals = renewals;
+        staged.check_renewals()?;
         let (moved_to_dos, dos_removed, confirmed_removed) =
             self.stage_block_end(height, &mut staged, &pre_paid)?;
+        staged.absorb_renewals();
         let StagedBlock {
-            nodes, spent_in_block: _, delegate_updates, starts_added, initial_confirms, update_confirms,
+            nodes, renewals, spent_in_block: _, delegate_updates, starts_added, initial_confirms,
+            update_confirms,
         } = staged;
-        let (undo, next_bytes) = self.build_undo_and_check_limits(height, nodes, delegate_updates)?;
+        let (undo, next_bytes) =
+            self.build_undo_and_check_limits(height, nodes, renewals.as_slice(), delegate_updates)?;
 
         let summary = BlockSummary {
             height,
@@ -1343,17 +1462,15 @@ impl FluxnodeState {
             confirmed_removed,
             paid: pre_paid,
         };
-        Ok(FinalPlan {
-            undo,
-            next_bytes,
-            next_gen,
-            summary,
-        })
+        Ok((Draft { state: self, height, renewals, rest: undo, next_bytes, next_gen }, summary))
     }
 
     #[total]
-    fn check_block_op_counts(&self, ops: &[BlockOp]) -> Result<(), Error> {
-        let mut fn_ops: usize = 0;
+    fn check_block_op_counts(&self, ops: &[BlockOp], renewals: usize) -> Result<(), Error> {
+        if renewals > self.limits.max_block_ops {
+            return Err(Error::Limit);
+        }
+        let mut fn_ops: usize = renewals;
         let mut spend_ops: usize = 0;
         for op in ops {
             match op {
@@ -1384,6 +1501,7 @@ impl FluxnodeState {
     fn stage_block_ops<'a>(&'a self, height: u32, ops: &[BlockOp]) -> Result<StagedBlock<'a>, Error> {
         let mut staged = StagedBlock {
             nodes: BTreeMap::new(),
+            renewals: Vec::new(),
             spent_in_block: BTreeSet::new(),
             delegate_updates: BTreeMap::new(),
             starts_added: 0,
@@ -1742,7 +1860,9 @@ impl FluxnodeState {
         if should_enforce_new_collateral(height) {
             let tiers = [Tier::Cumulus, Tier::Nimbus, Tier::Stratus];
             for tier in tiers {
-                if !tier_collateral_enforced(height, tier) {
+                // The first enforcing block removes every such node, and no
+                // later one can confirm. So most blocks have none to look for.
+                if !tier_collateral_enforced(height, tier) || self.superseded_nodes(tier) == 0 {
                     continue;
                 }
                 for pk in self.payee_set(tier).iter() {
@@ -1764,13 +1884,17 @@ impl FluxnodeState {
         let exp_count = confirm_expiration_blocks(height);
         if height > exp_count {
             let expire_below = height - exp_count;
-            let end_bound = HeightKey::new(expire_below, OutPointKey::min_key());
-            for entry in self.confirmed_by_last_confirm.range(..end_bound) {
-                if staged.caused(&entry.outpoint, Cause::UpdateConfirm) {
-                    continue;
-                }
-                if expired.try_put(entry.outpoint).is_err() {
-                    return Err(Error::Temporary);
+            for (last, cohort) in self.confirmed.by_height.range(..expire_below) {
+                for name in cohort.names() {
+                    if !self.last_confirmed_at(name, *last)
+                        || staged.caused(name, Cause::UpdateConfirm)
+                        || staged.renewed(name).is_some()
+                    {
+                        continue;
+                    }
+                    if expired.try_put(*name).is_err() {
+                        return Err(Error::Temporary);
+                    }
                 }
             }
         }
@@ -1808,20 +1932,22 @@ impl FluxnodeState {
             };
             let key = OutPointKey::from_outpoint(entry.collateral);
             let (before, current) = match staged.nodes.get(&key) {
-                Some(touched) => (touched.before, touched.after.as_ref()),
-                None => {
-                    let rec = self.records.get(&key);
-                    (rec, rec)
-                }
+                Some(touched) => (touched.before, touched.after.clone()),
+                None => match staged.renewed(&key) {
+                    Some(next) => (Some(next.before()), Some(next.after(height))),
+                    None => match self.records.get(&key) {
+                        Some(rec) => (Some(rec), Some(rec.clone())),
+                        None => (None, None),
+                    },
+                },
             };
             // A node that this block removed gets no payment record.
-            let Some(rec) = current else {
+            let Some(mut updated) = current else {
                 continue;
             };
-            if rec.status != NodeStatus::Confirmed {
+            if updated.status != NodeStatus::Confirmed {
                 continue;
             }
-            let mut updated = rec.clone();
             updated.last_paid_height = height;
             staged.finish(key, before, Some(updated))?;
         }
@@ -1833,6 +1959,7 @@ impl FluxnodeState {
         &self,
         height: u32,
         nodes: BTreeMap<OutPointKey, Touched<'_>>,
+        renewals: &[Renewed<'_>],
         delegate_updates: BTreeMap<OutPointKey, Option<StoredDelegates>>,
     ) -> Result<(BlockUndo, usize), Error> {
         let mut removed_nodes: usize = 0;
@@ -1841,6 +1968,13 @@ impl FluxnodeState {
         let mut added_delegates: usize = 0;
         let mut removed_bytes: usize = 0;
         let mut added_bytes: usize = 0;
+
+        // A renewed node keeps its size unless its address changes.
+        for next in renewals {
+            let (old, new) = next.moved_bytes();
+            removed_bytes = removed_bytes.checked_add(old).ok_or(Error::Limit)?;
+            added_bytes = added_bytes.checked_add(new).ok_or(Error::Limit)?;
+        }
 
         let mut record_undos: Vec<RecordUndo> = Vec::new();
         if record_undos.try_reserve_exact(nodes.len()).is_err() {
@@ -2236,6 +2370,10 @@ impl FluxnodeState {
         let last_confirmed = rec.last_confirmed_height;
         let tier = rec.tier;
         let payee_key = rec.payee_key();
+        let superseded = collateral_superseded(rec.collateral_value, tier);
+        if rec.collateral_key != key {
+            return Err(Error::Corrupt);
+        }
 
         match status {
             NodeStatus::Started => {
@@ -2260,23 +2398,16 @@ impl FluxnodeState {
                 let Some(pk) = payee_key else {
                     return Err(Error::Corrupt);
                 };
-                if self
-                    .confirmed_by_last_confirm
-                    .try_put(HeightKey::new(last_confirmed, key))
-                    .is_err()
-                {
-                    return Err(Error::Temporary);
-                }
+                self.confirmed.try_join(last_confirmed, key)?;
                 if self.payee_set_mut(tier).try_put(pk).is_err() {
-                    let _ = self
-                        .confirmed_by_last_confirm
-                        .remove(&HeightKey::new(last_confirmed, key));
+                    self.confirmed.leave(last_confirmed);
                     return Err(Error::Temporary);
                 }
+                self.count_superseded(tier, superseded, true);
             }
         }
 
-        if self.records.try_put(key, rec).is_err() {
+        if self.records.try_put(rec).is_err() {
             match status {
                 NodeStatus::Started => {
                     let _ = self
@@ -2289,12 +2420,11 @@ impl FluxnodeState {
                         .remove(&HeightKey::new(start_height, key));
                 }
                 NodeStatus::Confirmed => {
-                    let _ = self
-                        .confirmed_by_last_confirm
-                        .remove(&HeightKey::new(last_confirmed, key));
+                    self.confirmed.leave(last_confirmed);
                     if let Some(pk) = payee_key {
                         let _ = self.payee_set_mut(tier).remove(&pk);
                     }
+                    self.count_superseded(tier, superseded, false);
                 }
             }
             return Err(Error::Temporary);
@@ -2310,32 +2440,52 @@ impl FluxnodeState {
     }
 
     #[total]
-    fn height_index_mut(&mut self, status: NodeStatus) -> &mut BTreeSet<HeightKey> {
-        match status {
-            NodeStatus::Started => &mut self.started_by_height,
-            NodeStatus::DosProtection => &mut self.dos_by_height,
-            NodeStatus::Confirmed => &mut self.confirmed_by_last_confirm,
+    fn leave_height(&mut self, places: &Places) {
+        match places.status {
+            NodeStatus::Started => { let _ = self.started_by_height.remove(&places.by_height); }
+            NodeStatus::DosProtection => { let _ = self.dos_by_height.remove(&places.by_height); }
+            NodeStatus::Confirmed => self.confirmed.leave(places.by_height.height),
         }
     }
 
     #[total]
-    fn leave_height(&mut self, places: &Places) {
-        let _ = self.height_index_mut(places.status).remove(&places.by_height);
-    }
-
-    #[total]
     fn leave_queue(&mut self, places: &Places) {
-        if let Some((tier, at)) = places.payee { let _ = self.payee_set_mut(tier).remove(&at); }
+        if let Some((tier, at)) = places.payee {
+            let _ = self.payee_set_mut(tier).remove(&at);
+            self.count_superseded(tier, places.superseded, false);
+        }
     }
 
     #[total]
     fn enter_height(&mut self, places: &Places) {
-        let _ = self.height_index_mut(places.status).insert(places.by_height);
+        let HeightKey { height, outpoint } = places.by_height;
+        match places.status {
+            NodeStatus::Started => { let _ = self.started_by_height.insert(places.by_height); }
+            NodeStatus::DosProtection => { let _ = self.dos_by_height.insert(places.by_height); }
+            NodeStatus::Confirmed => self.confirmed.join(height, outpoint),
+        }
     }
 
     #[total]
     fn enter_queue(&mut self, places: &Places) {
-        if let Some((tier, at)) = places.payee { let _ = self.payee_set_mut(tier).insert(at); }
+        if let Some((tier, at)) = places.payee {
+            let _ = self.payee_set_mut(tier).insert(at);
+            self.count_superseded(tier, places.superseded, true);
+        }
+    }
+
+    /// Confirmed nodes of `tier` that its enforced transition removes.
+    #[total]
+    fn superseded_nodes(&self, tier: Tier) -> usize {
+        match self.superseded.get(tier.as_index()) { Some(count) => *count, None => 0 }
+    }
+
+    #[total]
+    fn count_superseded(&mut self, tier: Tier, superseded: bool, more: bool) {
+        if !superseded { return; }
+        if let Some(count) = self.superseded.get_mut(tier.as_index()) {
+            *count = if more { count.saturating_add(1) } else { count.saturating_sub(1) };
+        }
     }
 
     #[total]
@@ -2343,7 +2493,7 @@ impl FluxnodeState {
         let places = Places::of(key, &rec);
         self.enter_height(&places);
         self.enter_queue(&places);
-        let _ = self.records.insert(key, rec);
+        self.records.put(rec);
     }
 
     /// Most blocks only move the confirmation height of a node, so its place
@@ -2534,6 +2684,25 @@ fn fn_read_opt_vec(
 }
 
 #[total]
+fn fn_put_record(out: &mut Vec<u8>, rec: &FluxnodeRecord) -> Result<(), Error> {
+    let cp = rec.collateral();
+    fn_put_bytes(out, &cp.hash)?;
+    fn_put_bytes(out, &cp.index.to_le_bytes())?;
+    fn_put_bytes(out, &[status_to_code(rec.status), rec.tier.code()])?;
+    fn_put_bytes(out, &rec.start_height.to_le_bytes())?;
+    fn_put_bytes(out, &rec.confirmed_height.to_le_bytes())?;
+    fn_put_bytes(out, &rec.last_confirmed_height.to_le_bytes())?;
+    fn_put_bytes(out, &rec.last_paid_height.to_le_bytes())?;
+    fn_put_bytes(out, &rec.collateral_value.to_le_bytes())?;
+    fn_put_bytes(out, &rec.tx_version.to_le_bytes())?;
+    fn_put_bytes(out, &rec.flux_tx_version.to_le_bytes())?;
+    fn_put_vec(out, rec.operator_pubkey.as_slice())?;
+    fn_put_opt_vec(out, rec.collateral_pubkey.as_ref().map(|key| key.as_slice()))?;
+    fn_put_opt_vec(out, rec.p2sh_redeem_script.as_ref().map(|script| script.as_slice()))?;
+    fn_put_vec(out, rec.ip.as_slice())
+}
+
+#[total]
 fn status_to_code(status: NodeStatus) -> u8 {
     match status {
         NodeStatus::Started => 0,
@@ -2563,22 +2732,8 @@ impl FluxnodeState {
         fn_put_bytes(out, &self.generation.to_le_bytes())?;
 
         fn_put_compact(out, self.records.len() as u64)?;
-        for (key, rec) in self.records.iter() {
-            let cp = key.to_outpoint();
-            fn_put_bytes(out, &cp.hash)?;
-            fn_put_bytes(out, &cp.index.to_le_bytes())?;
-            fn_put_bytes(out, &[status_to_code(rec.status), rec.tier.code()])?;
-            fn_put_bytes(out, &rec.start_height.to_le_bytes())?;
-            fn_put_bytes(out, &rec.confirmed_height.to_le_bytes())?;
-            fn_put_bytes(out, &rec.last_confirmed_height.to_le_bytes())?;
-            fn_put_bytes(out, &rec.last_paid_height.to_le_bytes())?;
-            fn_put_bytes(out, &rec.collateral_value.to_le_bytes())?;
-            fn_put_bytes(out, &rec.tx_version.to_le_bytes())?;
-            fn_put_bytes(out, &rec.flux_tx_version.to_le_bytes())?;
-            fn_put_vec(out, rec.operator_pubkey.as_slice())?;
-            fn_put_opt_vec(out, rec.collateral_pubkey.as_ref().map(|key| key.as_slice()))?;
-            fn_put_opt_vec(out, rec.p2sh_redeem_script.as_ref().map(|script| script.as_slice()))?;
-            fn_put_vec(out, rec.ip.as_slice())?;
+        for bucket in self.records.buckets() {
+            for rec in bucket.as_slice() { fn_put_record(out, rec)?; }
         }
 
         fn_put_compact(out, self.delegates.len() as u64)?;
@@ -2597,8 +2752,8 @@ impl FluxnodeState {
 
     /// Reconstructs and strictly validates a `FluxnodeState` from its canonical
     /// snapshot encoding under explicit `limits`, rebuilding all six secondary
-    /// indexes (`started_by_height`, `dos_by_height`, `confirmed_by_last_confirm`,
-    /// and the three tier payment queues) and exact `used_bytes`.
+    /// indexes (`started_by_height`, `dos_by_height`, `confirmed`, and the three
+    /// tier payment queues) and exact `used_bytes`.
     /// Never emits consensus `outcome::Error::Invalid`.
     #[total]
     pub fn decode_snapshot(bytes: &[u8], limits: StateLimits) -> Result<FluxnodeState, Error> {
@@ -2726,5 +2881,26 @@ impl FluxnodeState {
         state.used_bytes = used_bytes;
         state.generation = generation;
         Ok(state)
+    }
+}
+
+/// A confirmed node, for the tests of the containers.
+#[cfg(test)]
+pub(crate) fn sample_record(key: OutPointKey, last_confirmed_height: u32) -> FluxnodeRecord {
+    FluxnodeRecord {
+        collateral_key: key,
+        status: NodeStatus::Confirmed,
+        tier: Tier::Cumulus,
+        start_height: 1,
+        confirmed_height: 1,
+        last_confirmed_height,
+        last_paid_height: 0,
+        collateral_value: 0,
+        tx_version: FLUXNODE_TX_VERSION,
+        flux_tx_version: 0,
+        operator_pubkey: NodeKey::empty(),
+        collateral_pubkey: None,
+        p2sh_redeem_script: None,
+        ip: NodeIp::empty(),
     }
 }

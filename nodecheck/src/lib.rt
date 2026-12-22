@@ -28,24 +28,26 @@
 #![targets("x86_64-linux")]
 
 mod payouts;
+mod roll;
 mod rules;
 mod txcheck;
 
 use std::collections::BTreeSet;
 
 use block::Block;
-use fluxnode::{BlockOp, BlockUndo, FluxnodeState, OutPointKey};
+use fluxnode::{BlockOp, BlockUndo, CollateralInfo, Draft, FluxnodeState, OutPointKey, StagedPlan};
 #[cfg(test)]
 use nodeauth::TimedPubKey;
 use outcome::Error;
 use transaction::Transaction;
 use utxo::{
-    Coin, OutPoint as UtxoOutPoint, OverlayLimits, UtxoDelta, UtxoOverlay, UtxoView,
+    BulkView, Coin, OutPoint as UtxoOutPoint, OverlayLimits, UtxoDelta, UtxoOverlay, UtxoView,
     is_genesis_excluded, is_unspendable_script,
 };
 
 pub use nodeauth::PrecheckedFluxnode;
 pub use payouts::{payee_utxo_outpoints, resolve_block_payees};
+pub use roll::Roll;
 pub use rules::{
     BlockCheckReport, BlockTransition, FluxnodeTxVerdict, KAMATA_HEIGHT, MAX_CONSENSUS_HEIGHT,
     MIN_COLLATERAL_CONFIRMATIONS, ResolvedBlockPayees, ResolvedPayee, START_PAYMENTS_HEIGHT,
@@ -76,79 +78,113 @@ struct VerifiedPlan {
     spend_ops: usize,
 }
 
-/// Verified lifecycle operations and their exact undo, bound to the parent
-/// generation. Constructing this value never changes the queue or the UTXOs.
+/// Every node change of one verified block. Borrows the parent state, which
+/// this never changes.
 #[derive(Drop)]
-pub struct Staged {
-    height: u32,
-    generation: u64,
+pub struct Staged<'s> {
     fees: i64,
-    paid: [Option<fluxnode::PayeeEntry>; 3],
-    ops: Vec<BlockOp>,
-    plan: fluxnode::StagedPlan,
+    draft: Draft<'s>,
 }
 
-impl Staged {
+impl<'s> Staged<'s> {
     pub fn fees(&self) -> i64 { self.fees }
-    pub fn undo(&self) -> &BlockUndo { self.plan.undo() }
+    pub fn draft(&self) -> &Draft<'s> { &self.draft }
 
-    pub fn check_parent(&self, state: &FluxnodeState) -> Result<(), Error> {
-        check_generation_unchanged(self.generation, state.generation())
-    }
-
-    pub fn prepare<'a>(&self, state: &'a mut FluxnodeState)
-        -> Result<fluxnode::PreparedNodes<'a>, Error>
-    {
-        self.check_parent(state)?;
-        state.prepare_resolved(self.height, &self.ops, self.paid, self.plan.undo())
-    }
-
-    /// Consume this staged transition directly against its exact parent state
-    /// without recomputing `plan_with_payees` or cloning `BlockUndo`.
-    pub fn prepare_owned<'a>(self, state: &'a mut FluxnodeState)
-        -> Result<fluxnode::PreparedNodes<'a>, Error>
-    {
-        self.check_parent(state)?;
-        state.prepare_staged(self.plan)
-    }
+    /// The changes for `FluxnodeState::prepare_staged`, which accepts them
+    /// only for the exact parent state.
+    pub fn into_plan(self) -> Result<StagedPlan, Error> { self.draft.plan() }
 }
 
 /// Validate against the parent while the other ledger changes are still private.
-pub fn stage_block<V: UtxoView>(
-    view: &Block<'_>, height: u32, utxos: &V, state: &FluxnodeState,
-) -> Result<Staged, Error> {
-    let generation = state.generation();
+pub fn stage_block<'s, V: UtxoView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState,
+) -> Result<Staged<'s>, Error> {
     let plan = plan_block_with_policy(view, height, utxos, state, KeyPolicy::mainnet())?;
-    let paid = plan.payees.as_entries();
-    let staged_plan = state.stage_resolved(height, &plan.ops, paid)?;
+    let draft = state.draft(height, &plan.ops, plan.payees.as_entries(), Vec::new())?;
     check_generation_unchanged(plan.base_generation, utxos.generation())?;
-    Ok(Staged { height, generation, fees: plan.fees, paid, ops: plan.ops, plan: staged_plan })
+    Ok(Staged { fees: plan.fees, draft })
 }
 
 /// Validate FluxNode operations and coinbase payouts after `transparent` has already
 /// verified BIP30, transparent spends/creates, and exact `transparent_fees` against
 /// the same pinned `utxos` generation (`transparent_delta.base_generation`).
 ///
-/// Reuses optional body-local `PrecheckedFluxnode` witnesses from parallel pre-checking
-/// (falling back to full `secp::recover_compact` on any mismatch or absence) and avoids
-/// constructing a redundant second `UtxoOverlay`.
-pub fn stage_block_after_transparent<V: UtxoView>(
+/// `roll` holds what a helper has found out about this body. Whatever it does
+/// not cover is checked here in full, so it changes the cost and never the
+/// result.
+pub fn stage_block_after_transparent<'s, V: BulkView>(
     view: &Block<'_>,
     height: u32,
     utxos: &V,
-    state: &FluxnodeState,
+    state: &'s FluxnodeState,
     transparent_delta: &UtxoDelta,
     transparent_fees: i64,
-    prechecks: &[(usize, PrecheckedFluxnode)],
-) -> Result<Staged, Error> {
-    let generation = state.generation();
-    check_block_fluxnode_versions(view, height)?;
+    roll: Option<&Roll>,
+) -> Result<Staged<'s>, Error> {
     if !economics::money_range(transparent_fees) {
         return Err(Error::Corrupt);
     }
     let base_gen = utxos.generation();
     check_generation_unchanged(base_gen, transparent_delta.base_generation)?;
+    let staged = match roll.and_then(|roll| stage_sorted(view, height, utxos, state, transparent_fees, roll)) {
+        Some(staged) => staged,
+        None => stage_in_order(view, height, utxos, state, transparent_fees, roll)?,
+    };
+    check_generation_unchanged(base_gen, utxos.generation())?;
+    Ok(staged)
+}
 
+/// Take the nodes of a roll that confirm again all at once. Each check has the
+/// same outcome as in `stage_in_order`, or none: `None` is not a verdict.
+fn stage_sorted<'s, V: BulkView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState, fees: i64, roll: &Roll,
+) -> Option<Staged<'s>> {
+    let sorted = roll.sorted(view, height)?;
+    let coinbase = view.transactions().first()?;
+    let payees = resolve_block_payees(height, utxos, state).ok()?;
+
+    let coins = utxos.coin_terms(sorted.points.as_slice()).ok()?;
+    if coins.len() != sorted.entries.len() { return None; }
+    let mut renewals = Vec::new();
+    renewals.try_reserve_exact(coins.len()).ok()?;
+    for (entry, coin) in sorted.entries.iter().zip(coins.iter()) {
+        let coin = coin.as_ref()?;
+        if !utxo::money_range(coin.value) { return None; }
+        let info = CollateralInfo { value: coin.value, height: coin.height, available: true };
+        let renewed = state.renew(height, &entry.renewal, info)?;
+        if !entry.signer.is_operator(renewed.before().operator_pubkey.as_slice()) { return None; }
+        renewals.push(renewed);
+    }
+
+    let mut ops: Vec<BlockOp> = Vec::new();
+    for at in sorted.rest.iter() {
+        let tx = view.transactions().get(*at)?;
+        let collateral = to_utxo_outpoint(fluxnode_collateral_outpoint(tx).ok()?);
+        let coin = utxos.get_coin(&collateral).ok()?;
+        let verified = verify_fluxnode_tx_with_coin(
+            view.raw(), tx, height, coin, state, KeyPolicy::mainnet(), roll.key(*at),
+        ).ok()?;
+        let (_verdict, op) = verified.into_parts();
+        ops.try_push(op).ok()?;
+    }
+    for out in sorted.spends.iter() {
+        if state.get_record(out).is_some() {
+            ops.try_push(BlockOp::SpendCollateral(*out)).ok()?;
+        }
+    }
+
+    check_coinbase_payouts(view.raw(), coinbase, height, fees, &payees).ok()?;
+    let draft = state.draft(height, &ops, payees.as_entries(), renewals).ok()?;
+    Some(Staged { fees, draft })
+}
+
+/// Check every transaction in the order of the block, so that the first error
+/// is the one that every node reports.
+fn stage_in_order<'s, V: UtxoView>(
+    view: &Block<'_>, height: u32, utxos: &V, state: &'s FluxnodeState, fees: i64,
+    roll: Option<&Roll>,
+) -> Result<Staged<'s>, Error> {
+    check_block_fluxnode_versions(view, height)?;
     let mut fluxnode_collaterals: BTreeSet<OutPointKey> = BTreeSet::new();
     for tx in view.transactions() {
         if tx.fluxnode.is_some() {
@@ -163,7 +199,6 @@ pub fn stage_block_after_transparent<V: UtxoView>(
     }
 
     let payees = resolve_block_payees(height, utxos, state)?;
-    check_generation_unchanged(base_gen, utxos.generation())?;
 
     let raw = view.raw();
     let Some((coinbase, rest)) = view.transactions().split_first() else {
@@ -176,7 +211,6 @@ pub fn stage_block_after_transparent<V: UtxoView>(
     let mut spent_in_block: BTreeSet<OutPointKey> = BTreeSet::new();
     let mut fluxnode_ops: usize = 0;
     let mut spend_ops: usize = 0;
-    let mut pre_cursor: usize = 0;
     let has_fn_txs = !fluxnode_collaterals.is_empty();
 
     for (rest_idx, tx) in rest.iter().enumerate() {
@@ -193,14 +227,6 @@ pub fn stage_block_after_transparent<V: UtxoView>(
             } else {
                 utxos.get_coin(&to_utxo_outpoint(col))?
             };
-            while pre_cursor < prechecks.len() && prechecks[pre_cursor].0 < tx_index {
-                pre_cursor = pre_cursor.saturating_add(1);
-            }
-            let pre = if pre_cursor < prechecks.len() && prechecks[pre_cursor].0 == tx_index {
-                Some(&prechecks[pre_cursor].1)
-            } else {
-                None
-            };
             let verified = verify_fluxnode_tx_with_coin(
                 raw,
                 tx,
@@ -208,7 +234,7 @@ pub fn stage_block_after_transparent<V: UtxoView>(
                 coin_opt,
                 state,
                 KeyPolicy::mainnet(),
-                pre,
+                roll.and_then(|roll| roll.key(tx_index)),
             )?;
             let (_verdict, op) = verified.into_parts();
             if ops.try_push(op).is_err() {
@@ -245,21 +271,12 @@ pub fn stage_block_after_transparent<V: UtxoView>(
         }
     }
 
-    check_coinbase_payouts(raw, coinbase, height, transparent_fees, &payees)?;
-    check_generation_unchanged(base_gen, utxos.generation())?;
-    let paid = payees.as_entries();
-    let staged_plan = state.stage_resolved(height, &ops, paid)?;
-    check_generation_unchanged(base_gen, utxos.generation())?;
-    Ok(Staged {
-        height,
-        generation,
-        fees: transparent_fees,
-        paid,
-        ops,
-        plan: staged_plan,
-    })
+    check_coinbase_payouts(raw, coinbase, height, fees, &payees)?;
+    let draft = state.draft(height, &ops, payees.as_entries(), Vec::new())?;
+    Ok(Staged { fees, draft })
 }
 
+#[total]
 fn check_block_fluxnode_versions(view: &Block<'_>, height: u32) -> Result<(), Error> {
     check_consensus_height(height)?;
     let Some((coinbase, rest)) = view.transactions().split_first() else {
