@@ -20,7 +20,7 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 | [`GET /api/v1/events`](#get-apiv1events) | New blocks as they come | |
 | [`GET /api/v1/tx/{txid}`](#get-apiv1txtxid) | One transaction, and who spent its outputs | yes |
 | [`GET /api/v1/address/{address}`](#get-apiv1addressaddress) | Balance and activity of an address | yes |
-| [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxscursorlimit1100) | Its transactions | yes |
+| [`GET /api/v1/address/{address}/txs`](#get-apiv1addressaddresstxsrewardsonlynonecursorlimit1100) | Its transactions | yes |
 | [`GET /api/v1/address/{address}/utxos`](#get-apiv1addressaddressutxoscursorlimit1100) | Its unspent outputs | yes |
 | [`GET /api/v1/address/{address}/counterparties`](#get-apiv1addressaddresscounterpartiestxs11000limit1100) | With whom it dealt, and how much | yes |
 | [`GET /api/v1/richlist`](#get-apiv1richlistcursorlimit1100) | The richest addresses | yes |
@@ -236,9 +236,11 @@ A copy may be five minutes old if more than 100 blocks follow the transaction an
 
 `received` counts everything that ever arrived, change too. A valid address that nobody has used is not an error, and has zeros.
 
-## `GET /api/v1/address/{address}/txs?cursor=&limit={1..100}`
+## `GET /api/v1/address/{address}/txs?rewards={only|none}&cursor=&limit={1..100}`
 
 The transactions of an address, newest first, 25 if you name no limit. `next` is the value for `cursor` on the next page. It stays good while new blocks arrive.
+
+With `rewards=only` you get what new blocks paid to the address, for a node or for the block itself, and with `rewards=none` everything else. Such a page can be short, and in a long row of the others even empty. There is more as long as `next` is not `null`.
 
 ```ts
 { items: AddressTx[]; next: string | null }
@@ -276,7 +278,7 @@ With whom the address dealt in its newest transactions, those with the largest s
 }
 ```
 
-If a transaction has several payers, each counts for the part of the payments that its share of the inputs is. So these sums are a good estimate, not a statement of account. For an address with thousands of rewards between its transactions, the answer may stop early, and `complete` is `false`.
+If a transaction has several payers, each counts for the part of the payments that its share of the inputs is. So these sums are a good estimate, not a statement of account. A search ends after 4,000 inputs of others, even if you asked for more transactions.
 
 ## `GET /api/v1/richlist?cursor=&limit={1..100}`
 
