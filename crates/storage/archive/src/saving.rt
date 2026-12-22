@@ -1,29 +1,24 @@
 //! Saves the derived state while the writer goes on with the next blocks.
 //!
-//! A save begins with a draft: every coin, anchor, nullifier and node of one
-//! height, which several threads encode while the writer waits, and a copy of what the
-//! catalog has in memory. Another thread then stores the draft. The state file comes last,
-//! and nothing that the previous one names is removed before the new one is durable. A save
-//! that stops half way therefore leaves the previous state in force.
+//! A save begins with a draft, a copy of everything that belongs to one height and is not in
+//! files yet. The writer waits while two threads make it. Another thread then stores the
+//! draft. The state file comes last, and nothing that the previous one names is removed
+//! before the new one is durable. A save that stops half way therefore leaves the previous
+//! state in force.
 use crate::{ActiveChain, directory, stored_error, sync};
 use crate::settled::Settled;
 use crate::table::Table;
 use history::Ancestor;
 use manifest::Receipt;
+use notefile::{Batch, Notes};
 use outcome::Error;
-use shieldedstate::SNAPSHOT_PARTS;
 use statecheckpoint::{
-    StateCheckpoint, coins_digest, encode_state, reclaim_stale_files, write_coins_file, write_state_atomic,
+    Named, StateCheckpoint, coins_digest, encode_state, reclaim_stale_files, write_coins_file, write_state_atomic,
 };
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread::Builder;
-
-/// The first task is the coin table.
-const TASKS: usize = 1 + SNAPSHOT_PARTS;
-const MAX_THREADS: usize = 16;
+use std::sync::Arc;
 
 /// The workspace directory, held open and known by its identity. The lock
 /// belongs to every clone, so it lasts until the last one is closed.
@@ -69,6 +64,39 @@ impl Saved {
     pub(super) fn nothing() -> Saved { Saved { height: 0, sequence: 0, coins_gen: 0, certain: true } }
 }
 
+/// What a save stores of the chain besides its coins.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Copied {
+    previous: Vec<Ancestor>,
+    nodes: Vec<u8>,
+    shielded: Vec<u8>,
+    /// The files with old anchors and nullifiers.
+    notes: Option<Arc<Notes>>,
+    /// What moves to those files. None if nothing settles with this save.
+    batch: Option<Batch>,
+}
+
+impl Copied {
+    fn of(chain: &ActiveChain, settling: Option<u32>) -> Result<Copied, Error> {
+        let (mut previous, mut nodes, mut shielded) = (Vec::new(), Vec::new(), Vec::new());
+        previous.try_extend_from_copies(chain.history()).map_err(|_| Error::Temporary)?;
+        chain.nodes().encode_snapshot(&mut nodes)?;
+        let state = chain.shielded();
+        state.encode_snapshot(settling.unwrap_or(state.first()), &mut shielded)?;
+        let batch = match settling { Some(end) => Some(Batch::of(state, end)?), None => None };
+        Ok(Copied { previous, nodes, shielded, notes: chain.notes().cloned(), batch })
+    }
+}
+
+/// Copy the coin table and the rest out of the chain. If blocks settle with this save,
+/// `settling` is the height below which all of them do.
+pub(super) fn copy_out(chain: &ActiveChain, settling: Option<u32>) -> Result<(Vec<u8>, Copied), Error> {
+    let (coins, rest) = std::thread::join(|| chain.places().encode(), || Copied::of(chain, settling));
+    Ok((coins?, rest?))
+}
+
 /// Everything that one save stores, independent of the chain.
 #[derive(Drop)]
 #[partial]
@@ -80,29 +108,35 @@ pub(super) struct Draft {
     pub(super) head: Receipt,
     pub(super) receipt_checksum: [u8; 32],
     pub(super) coins: Vec<u8>,
-    pub(super) previous: Vec<Ancestor>,
-    pub(super) shielded: Vec<Vec<u8>>,
-    pub(super) nodes: Vec<u8>,
+    pub(super) rest: Copied,
     pub(super) table: Table,
 }
 
-/// What a save has stored, with the files that have the facts about old blocks now.
-pub(super) type Stored = (Saved, Option<Arc<Settled>>);
+/// What a save has stored, with the files that have what is known of old blocks now.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Stored {
+    pub(super) saved: Saved,
+    pub(super) settled: Option<Arc<Settled>>,
+    pub(super) notes: Option<Arc<Notes>>,
+}
 
 impl Draft {
     #[unconfined]
     pub(super) fn store(self) -> Result<Stored, Error> {
-        let Draft {
-            dir, before, genesis_hash, head, receipt_checksum, coins, previous, shielded, nodes, mut table,
-        } = self;
+        let Draft { dir, before, genesis_hash, head, receipt_checksum, coins, rest, mut table } = self;
+        let Copied { previous, nodes, shielded, mut notes, batch } = rest;
         dir.verify()?;
         let path = dir.path.as_path();
         let coins_gen = before.coins_gen.checked_add(1).ok_or(Error::Limit)?;
         let coins_digest = coins_digest(coins.as_slice())?;
         write_coins_file(path, coins_gen, coins.as_slice())?;
         drop(coins);
-        // Files that a state may name do not change until one is known that does not.
-        if before.certain { table.settle(path)?; }
+        if let Some(batch) = batch {
+            table.settle(path)?;
+            notes = Some(Arc::new(Notes::extended(notes.as_deref(), path, &batch)?));
+        }
         let settled = table.settled();
         let state = encode_state(&StateCheckpoint {
             genesis_hash,
@@ -111,7 +145,8 @@ impl Draft {
             coins_gen,
             coins_digest,
             previous,
-            shielded_bytes: joined(shielded)?,
+            shielded_bytes: shielded,
+            note_bytes: match &notes { Some(notes) => notes.encode()?, None => Vec::new() },
             fluxnode_bytes: nodes,
             block_bytes: table.encode()?,
         })?;
@@ -120,72 +155,17 @@ impl Draft {
         sync(&dir.file)?;
         write_state_atomic(path, &dir.file, state.as_slice())?;
 
-        // The new state is durable, so nothing names the older files any more.
-        reclaim_stale_files(path, coins_gen, settled.as_ref().map_or(0, |settled| settled.generation()))?;
-        sync(&dir.file)?;
-        Ok((Saved { height: head.height, sequence: head.sequence, coins_gen, certain: true }, settled))
+        // The new state is durable, so nothing names the older files any more. If one of them
+        // can't be removed now, the next save tries again.
+        let _ = reclaim_stale_files(path, named(coins_gen, settled.as_deref(), notes.as_deref()));
+        let _ = sync(&dir.file);
+        Ok(Stored { saved: Saved { height: head.height, sequence: head.sequence, coins_gen, certain: true }, settled, notes })
     }
 }
 
-fn joined<T: Copy>(parts: Vec<Vec<T>>) -> Result<Vec<T>, Error> {
-    let mut len = 0usize;
-    for part in parts.as_slice() { len = len.saturating_add(part.len()); }
-    let mut whole = Vec::new();
-    whole.try_reserve_exact(len).map_err(|_| Error::Temporary)?;
-    for part in parts { whole.try_extend_from_copies(part.as_slice()).map_err(|_| Error::Temporary)?; }
-    Ok(whole)
-}
-
-/// The encoded parts, each with its number.
-#[derive(Drop)]
-struct Pieces {
-    next: usize,
-    coins: Option<Vec<u8>>,
-    shielded: Vec<(usize, Vec<u8>)>,
-    error: Option<Error>,
-}
-
-fn next_task(pieces: &Mutex<Pieces>) -> Option<usize> {
-    let mut all = pieces.lock();
-    if all.error.is_some() || all.next >= TASKS { return None; }
-    let task = all.next;
-    all.next = task.saturating_add(1);
-    Some(task)
-}
-
-fn encode_task(chain: &ActiveChain, task: usize, pieces: &Mutex<Pieces>) -> Result<(), Error> {
-    let Some(part) = task.checked_sub(1) else {
-        let table = chain.places().encode()?;
-        pieces.lock().coins = Some(table);
-        return Ok(());
-    };
-    let mut bytes = Vec::new();
-    chain.shielded().encode_snapshot_part(part, &mut bytes)?;
-    pieces.lock().shielded.try_push((part, bytes)).map_err(|_| Error::Temporary)
-}
-
-fn encode_tasks(chain: &ActiveChain, pieces: &Mutex<Pieces>) {
-    while let Some(task) = next_task(pieces) {
-        if let Err(err) = encode_task(chain, task, pieces) { pieces.lock().error = Some(err); }
+/// The numbers of all files that such a state names.
+pub(super) fn named(coins: u64, settled: Option<&Settled>, notes: Option<&Notes>) -> Named {
+    Named {
+        coins, blocks: settled.map_or(0, |settled| settled.generation()), notes: notes.map_or(0, |notes| notes.generation()),
     }
-}
-
-/// The coin table and the parts of the shielded snapshot, which several threads encode. The
-/// caller does its share, so no other thread is needed.
-#[unconfined]
-pub(super) fn encode(chain: &ActiveChain) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
-    let pieces = Mutex::new(Pieces { next: 0, coins: None, shielded: Vec::new(), error: None });
-    let threads = machine::processors().min(MAX_THREADS);
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            let _ = Builder::new().spawn_scoped(scope, || encode_tasks(chain, &pieces));
-        }
-        encode_tasks(chain, &pieces);
-    });
-    let Pieces { coins, mut shielded, error, .. } = pieces.into_inner();
-    if let Some(err) = error { return Err(err); }
-    // A thread that died took its part with it.
-    if shielded.len() != SNAPSHOT_PARTS { return Err(Error::Temporary); }
-    shielded.sort_unstable_by_key(|part| part.0);
-    Ok((coins.ok_or(Error::Temporary)?, shielded.into_iter().map(|part| part.1).collect()))
 }
