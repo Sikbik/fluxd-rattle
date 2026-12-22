@@ -1,0 +1,726 @@
+//! Bounded, single-request loopback-only HTTP/1.1 JSON-RPC connection handler.
+//!
+//! Reads one strictly framed HTTP/1.1 `POST /` request over a verified loopback
+//! TCP connection with absolute read/write deadlines, authenticates with an
+//! explicit `http::ExpectedAuth` before reading or allocating the request body,
+//! dispatches one complete request body (single or batch) through `Responder`
+//! (with `archive::Archive` implemented via `explorer::respond`), writes a
+//! bounded `Connection: close` response without exposing or logging credentials,
+//! and closes the socket.
+//!
+//! Runs no background server, binds no external listener, and never emits
+//! consensus `outcome::Error::Invalid`.
+#![targets("x86_64-linux")]
+
+mod conn;
+
+use archive::Archive;
+use http::{ContentType, ExpectedAuth, Header, HttpError, Limits, ResponseLimits, Status};
+use outcome::Error;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+use conn::{
+    HeadRead, close_socket, read_body_deadline, read_head_deadline, remaining,
+    verify_loopback_socket, write_all_deadline,
+};
+
+/// Hard request head byte ceiling aligned with `http` (`16 KiB`).
+pub const MAX_REQUEST_HEADER_BYTES: usize = http::DEFAULT_MAX_HEADER_BYTES;
+/// Hard request header count ceiling aligned with `http` (`64`).
+pub const MAX_REQUEST_HEADERS: usize = http::DEFAULT_MAX_HEADERS;
+/// Hard request body byte ceiling aligned with `http` and `rpc` (`256 KiB`).
+pub const MAX_REQUEST_BODY_BYTES: usize = rpc::DEFAULT_MAX_REQUEST_BYTES;
+/// Hard response head byte ceiling aligned with `http` (`4 KiB`).
+pub const MAX_RESPONSE_HEADER_BYTES: usize = http::DEFAULT_MAX_RESPONSE_HEADER_BYTES;
+/// Hard response extra-header count ceiling aligned with `http` (`16`).
+pub const MAX_RESPONSE_HEADERS: usize = http::DEFAULT_MAX_RESPONSE_HEADERS;
+/// Hard response body byte ceiling aligned with `rpc` and `explorer` (`64 MiB`).
+pub const MAX_RESPONSE_BODY_BYTES: usize = rpc::DEFAULT_MAX_RESPONSE_BYTES;
+/// Default absolute read timeout for one loopback RPC request (`5 s`).
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 5_000;
+/// Default absolute write timeout for one loopback RPC response (`10 s`).
+pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 10_000;
+
+const RPC_ERROR_PREFIX: &[u8] = b"{\"result\":null,\"error\":{\"code\":";
+
+/// Bounded configuration for one single-request loopback RPC connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub request: Limits,
+    pub response: ResponseLimits,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+}
+
+impl Config {
+    /// Default finite-memory bounds and timeouts for local explorer RPC queries.
+    #[total]
+    pub fn default_explorer() -> Config {
+        Config {
+            request: Limits::default_explorer(),
+            response: ResponseLimits::default_explorer(),
+            read_timeout: Duration::from_millis(DEFAULT_READ_TIMEOUT_MS),
+            write_timeout: Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS),
+        }
+    }
+}
+
+/// Metadata for a single completed HTTP/1.1 `Connection: close` exchange.
+/// Contains only status, byte counts, and static error classification, never
+/// credentials or untrusted request bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Served {
+    pub status: Status,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+    pub rejected: Option<http::ErrorKind>,
+}
+
+/// Dispatches one complete, authenticated JSON-RPC request body (single or batch)
+/// against a consistent state snapshot and returns bounded JSON reply bytes.
+///
+/// Implementations may mark `respond` as `#[unconfined]` (for example to pin a
+/// live snapshot or read committed storage) because this trait method carries no
+/// `spec` or `io` clauses.
+pub trait Responder {
+    fn respond(&self, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error>;
+}
+
+impl Responder for explorer::Live {
+    #[unconfined]
+    fn respond(&self, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+        explorer::Live::respond(self, body, max_bytes)
+    }
+}
+
+impl Responder for Archive {
+    #[unconfined]
+    fn respond(&self, body: &[u8], max_bytes: usize) -> Result<Vec<u8>, Error> {
+        explorer::respond(self, body, max_bytes)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WriteDeadline {
+    Relative(Duration),
+    Absolute(Instant),
+}
+
+// ---- Proved core policy rules
+
+/// Transport, framing, authentication, and storage outcomes never emit
+/// consensus `Error::Invalid`.
+#[total]
+pub fn is_serve_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_serve_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+fn sanitize_serve_outcome(err: Error) -> Error
+    ensures { specs.is_serve_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+/// Canonical loopback IP check: accepts `127.0.0.0/8`, `::1`, and IPv4-mapped
+/// `::ffff:127.0.0.0/104`; rejects wildcard and external addresses.
+#[total]
+pub fn is_loopback_ip(ip: IpAddr) -> bool
+    ensures { result ≡ specs.loopback_ip ip }
+{
+    ip.to_canonical().is_loopback()
+}
+
+/// Canonical loopback socket address check.
+#[total]
+pub fn is_loopback_addr(addr: SocketAddr) -> bool
+    ensures { result ≡ specs.loopback_socket addr }
+{
+    is_loopback_ip(addr.ip())
+}
+
+/// Validates finite request bounds aligned with `http` and `rpc`.
+#[total]
+pub fn request_bounds_valid(limits: &Limits) -> bool
+    ensures {
+        result ≡ specs.request_bounds_ok
+            limits.now.max_header_bytes
+            limits.now.max_headers
+            limits.now.max_body_bytes
+    }
+{
+    limits.max_header_bytes >= http::MIN_HEADER_BYTES
+        && limits.max_header_bytes <= MAX_REQUEST_HEADER_BYTES
+        && limits.max_headers > 0
+        && limits.max_headers <= MAX_REQUEST_HEADERS
+        && limits.max_body_bytes <= MAX_REQUEST_BODY_BYTES
+}
+
+/// Validates finite response bounds aligned with `http`, `rpc`, and `explorer`.
+#[total]
+pub fn response_bounds_valid(limits: &ResponseLimits) -> bool
+    ensures {
+        result ≡ specs.response_bounds_ok
+            limits.now.max_header_bytes
+            limits.now.max_headers
+            limits.now.max_body_bytes
+    }
+{
+    limits.max_header_bytes > 0
+        && limits.max_header_bytes <= MAX_RESPONSE_HEADER_BYTES
+        && limits.max_headers > 0
+        && limits.max_headers <= MAX_RESPONSE_HEADERS
+        && limits.max_body_bytes > 0
+        && limits.max_body_bytes <= MAX_RESPONSE_BODY_BYTES
+}
+
+/// Validates combined request and response memory ceilings.
+#[total]
+pub fn bounds_valid(request: &Limits, response: &ResponseLimits) -> bool
+    ensures {
+        result ≡ specs.bounds_valid
+            request.now.max_header_bytes
+            request.now.max_headers
+            request.now.max_body_bytes
+            response.now.max_header_bytes
+            response.now.max_headers
+            response.now.max_body_bytes
+    }
+{
+    request_bounds_valid(request) && response_bounds_valid(response)
+}
+
+/// Validates finite memory ceilings and strictly positive read/write timeouts.
+#[total]
+pub fn config_valid(config: &Config) -> bool
+    ensures {
+        result ≡ specs.config_ok
+            config.now.request.max_header_bytes
+            config.now.request.max_headers
+            config.now.request.max_body_bytes
+            config.now.response.max_header_bytes
+            config.now.response.max_headers
+            config.now.response.max_body_bytes
+            config.now.read_timeout
+            config.now.write_timeout
+    }
+{
+    bounds_valid(&config.request, &config.response)
+        && !config.read_timeout.is_zero()
+        && !config.write_timeout.is_zero()
+}
+
+// ---- JSON-RPC single-error HTTP status extraction and bounded fallback
+
+/// Extracts the JSON-RPC error code from a single-object `rpc` error reply.
+/// Returns `None` for JSON-RPC batches (`[...]`) and single success replies.
+pub fn extract_single_rpc_error_code(json_body: &[u8]) -> Option<i32> {
+    if !json_body.starts_with(RPC_ERROR_PREFIX) {
+        return None;
+    }
+    let rest = json_body.get(RPC_ERROR_PREFIX.len()..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (negative, digits_start) = match rest.get(0) {
+        Some(&b'-') => (true, 1usize),
+        _ => (false, 0usize),
+    };
+    let tail = rest.get(digits_start..)?;
+    let mut mag: u32 = 0;
+    let mut count: usize = 0;
+    let mut first_zero = false;
+    let mut terminated = false;
+    for &b in tail {
+        if b == b',' || b == b'}' {
+            terminated = true;
+            break;
+        }
+        if !http::is_ascii_digit(b) {
+            return None;
+        }
+        if count == 0 && b == b'0' {
+            first_zero = true;
+        }
+        let digit = b.checked_sub(b'0')? as u32;
+        mag = mag.checked_mul(10)?.checked_add(digit)?;
+        count = count.checked_add(1)?;
+    }
+    if !terminated || count == 0 {
+        return None;
+    }
+    if count > 1 && first_zero {
+        return None;
+    }
+    if negative {
+        if mag == 0 || mag > 2_147_483_648 {
+            return None;
+        }
+        if mag == 2_147_483_648 {
+            return Some(i32::MIN);
+        }
+        let pos = i32::try_from(mag).ok()?;
+        pos.checked_neg()
+    } else {
+        i32::try_from(mag).ok()
+    }
+}
+
+/// Maps a serialized `rpc` reply payload to its Flux v9.1.0 HTTP status:
+/// `200 OK` for batches and single successes; `-32600` -> `400`, `-32601` -> `404`,
+/// and other single top-level JSON-RPC errors -> `500`.
+pub fn status_for_reply_body(json_body: &[u8]) -> Status {
+    match extract_single_rpc_error_code(json_body) {
+        Some(code) => http::status_for_rpc_error_code(code),
+        None => Status::HttpOk,
+    }
+}
+
+#[total]
+fn fallback_rpc_error(err: Error) -> rpc::RpcError {
+    match err {
+        Error::Limit => rpc::batch_budget_error(),
+        Error::Temporary => rpc::temporary_unavailable_error(),
+        Error::Stale => rpc::stale_chain_error(),
+        Error::Corrupt => rpc::storage_corrupt_error(),
+        other => rpc::outcome_to_rpc_error(sanitize_serve_outcome(other)),
+    }
+}
+
+fn encode_fallback_reply(
+    err: Error,
+    limits: ResponseLimits,
+) -> (Status, ContentType, Vec<u8>)
+    ensures { length result.2 ≤ limits.max_body_bytes }
+{
+    let rpc_err = fallback_rpc_error(err);
+    let status = http::status_for_rpc_error_code(rpc_err.code);
+    if let Ok(mut builder) = rpc::ReplyBuilder::single(limits.max_body_bytes) {
+        if builder.push_error(rpc::RawId::null(), rpc_err).is_ok() {
+            if let Ok(body) = builder.finish() {
+                if body.len() <= limits.max_body_bytes {
+                    return (status, ContentType::ApplicationJson, body);
+                }
+            }
+        }
+    }
+    (status, ContentType::TextPlain, Vec::new())
+}
+
+fn bound_responder_reply(
+    reply: Result<Vec<u8>, Error>,
+    limits: ResponseLimits,
+) -> (Status, ContentType, Vec<u8>)
+    ensures { length result.2 ≤ limits.max_body_bytes }
+{
+    let fallback_err = match reply {
+        Ok(json_body) => {
+            if json_body.len() <= limits.max_body_bytes {
+                let st = status_for_reply_body(json_body.as_slice());
+                return (st, ContentType::ApplicationJson, json_body);
+            }
+            std::mem::drop(json_body);
+            Error::Limit
+        }
+        Err(err) => err,
+    };
+    encode_fallback_reply(fallback_err, limits)
+}
+
+// ---- Loopback TCP listener & single-request connection handler
+
+/// Computes one absolute monotonic deadline for a read or write phase.
+#[unconfined]
+pub fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now()
+        .map_err(|_| Error::Temporary)?
+        .checked_add(timeout)
+        .ok_or(Error::Limit)
+}
+
+/// Binds a disposable loopback-only TCP listener (e.g. `127.0.0.1:0` or `[::1]:0`).
+/// Refuses non-loopback addresses before creating any OS socket.
+#[unconfined]
+pub fn bind_loopback(addr: SocketAddr) -> Result<TcpListener, Error> {
+    if !is_loopback_addr(addr) {
+        return Err(Error::Limit);
+    }
+    let listener = TcpListener::bind(addr).map_err(|_| Error::Temporary)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_loopback_addr(bound) {
+        return Err(Error::Limit);
+    }
+    Ok(listener)
+}
+
+#[unconfined]
+fn resolve_write_deadline(spec: WriteDeadline) -> Result<Instant, Error> {
+    match spec {
+        WriteDeadline::Relative(timeout) => deadline(timeout),
+        WriteDeadline::Absolute(end) => Ok(end),
+    }
+}
+
+#[unconfined]
+fn send_parts(
+    socket: &mut TcpStream,
+    status: Status,
+    content_type: ContentType,
+    body: &[u8],
+    limits: ResponseLimits,
+    write_end: Instant,
+) -> Result<usize, Error> {
+    let head = http::encode_response_head(status, content_type, &[], body.len(), limits)
+        .map_err(sanitize_serve_outcome)?;
+    let total = head.len().checked_add(body.len()).ok_or(Error::Limit)?;
+    write_all_deadline(socket, head.as_slice(), write_end)?;
+    write_all_deadline(socket, body, write_end)?;
+    Ok(total)
+}
+
+fn encode_empty_http_error(
+    kind: http::ErrorKind,
+    status: Status,
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes
+          | Err e ↦ specs.is_serve_outcome e ≡ true
+        ]
+    }
+{
+    if kind == http::ErrorKind::AuthRejected {
+        let extra = [Header {
+            name: b"WWW-Authenticate".as_slice(),
+            value: http::WWW_AUTHENTICATE_JSONRPC.as_bytes(),
+        }];
+        return match http::encode_response_head(
+            status,
+            ContentType::TextPlain,
+            extra.as_slice(),
+            0,
+            limits,
+        ) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(sanitize_serve_outcome(e)),
+        };
+    }
+    if kind == http::ErrorKind::UnsupportedMethod {
+        let extra = [Header {
+            name: b"Allow".as_slice(),
+            value: b"POST".as_slice(),
+        }];
+        return match http::encode_response_head(
+            status,
+            ContentType::TextPlain,
+            extra.as_slice(),
+            0,
+            limits,
+        ) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => Err(sanitize_serve_outcome(e)),
+        };
+    }
+    match http::encode_response_head(status, ContentType::TextPlain, &[], 0, limits) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(sanitize_serve_outcome(e)),
+    }
+}
+
+fn encode_bounded_http_error(
+    err: HttpError,
+    status: Status,
+    limits: ResponseLimits,
+) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+          | Ok bytes ↦ length bytes ≤ limits.max_header_bytes + limits.max_body_bytes
+          | Err e ↦ specs.is_serve_outcome e ≡ true
+        ]
+    }
+{
+    match http::encode_error_response(err, limits) {
+        Ok(wire) => Ok(wire),
+        Err(Error::Limit) => match encode_empty_http_error(err.kind, status, limits) {
+            Ok(wire) => Ok(wire),
+            Err(e) => Err(e),
+        },
+        Err(other) => Err(sanitize_serve_outcome(other)),
+    }
+}
+
+#[unconfined]
+fn send_http_rejection(
+    socket: &mut TcpStream,
+    err: HttpError,
+    bytes_read: usize,
+    limits: ResponseLimits,
+    write_spec: WriteDeadline,
+) -> Result<Served, Error> {
+    let status = err.status.ok_or(Error::Malformed)?;
+    let wire = encode_bounded_http_error(err, status, limits)?;
+    let write_end = resolve_write_deadline(write_spec)?;
+    write_all_deadline(socket, wire.as_slice(), write_end)?;
+    Ok(Served {
+        status,
+        request_bytes: bytes_read,
+        response_bytes: wire.len(),
+        rejected: Some(err.kind),
+    })
+}
+
+#[unconfined]
+fn best_effort_incomplete_reply(
+    socket: &mut TcpStream,
+    message: &'static str,
+    limits: ResponseLimits,
+    write_spec: WriteDeadline,
+) {
+    let err = HttpError::new(http::ErrorKind::MalformedSyntax, message);
+    if let Ok(wire) = encode_bounded_http_error(err, Status::BadRequest, limits) {
+        if let Ok(write_end) = resolve_write_deadline(write_spec) {
+            let _ = write_all_deadline(socket, wire.as_slice(), write_end);
+        }
+    }
+}
+
+#[unconfined]
+fn serve_core<R: Responder>(
+    provider: &R,
+    mut socket: TcpStream,
+    expected_auth: &ExpectedAuth<'_>,
+    request_limits: Limits,
+    response_limits: ResponseLimits,
+    read_end: Instant,
+    write_spec: WriteDeadline,
+) -> Result<Served, Error> {
+    if let Err(err) = verify_loopback_socket(&socket) {
+        close_socket(&socket);
+        return Err(err);
+    }
+    let _ = socket.set_nodelay(true);
+
+    let (head_buf, head_len, content_length) =
+        match read_head_deadline(&mut socket, expected_auth, request_limits, read_end) {
+            Ok(HeadRead::Ready {
+                head_buf,
+                head_len,
+                content_length,
+            }) => (head_buf, head_len, content_length),
+            Ok(HeadRead::Rejected { err, bytes_read }) => {
+                let res = send_http_rejection(
+                    &mut socket,
+                    err,
+                    bytes_read,
+                    response_limits,
+                    write_spec,
+                );
+                close_socket(&socket);
+                return res;
+            }
+            Ok(HeadRead::EmptyEof) => {
+                close_socket(&socket);
+                return Err(Error::Incomplete);
+            }
+            Ok(HeadRead::Truncated) => {
+                best_effort_incomplete_reply(
+                    &mut socket,
+                    "incomplete HTTP request headers",
+                    response_limits,
+                    write_spec,
+                );
+                close_socket(&socket);
+                return Err(Error::Incomplete);
+            }
+            Err(err) => {
+                close_socket(&socket);
+                return Err(sanitize_serve_outcome(err));
+            }
+        };
+
+    let body = match read_body_deadline(
+        &mut socket,
+        head_buf,
+        head_len,
+        content_length,
+        request_limits.max_body_bytes,
+        read_end,
+    ) {
+        Ok(bytes) => bytes,
+        Err(Error::Incomplete) => {
+            best_effort_incomplete_reply(
+                &mut socket,
+                "incomplete HTTP request body",
+                response_limits,
+                write_spec,
+            );
+            close_socket(&socket);
+            return Err(Error::Incomplete);
+        }
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_serve_outcome(err));
+        }
+    };
+
+    if let WriteDeadline::Absolute(end) = write_spec {
+        if let Err(err) = remaining(end) {
+            std::mem::drop(body);
+            close_socket(&socket);
+            return Err(sanitize_serve_outcome(err));
+        }
+    }
+
+    let request_bytes = head_len.saturating_add(content_length);
+    let reply = provider.respond(body.as_slice(), response_limits.max_body_bytes);
+    std::mem::drop(body);
+
+    let (status, content_type, reply_body) = bound_responder_reply(reply, response_limits);
+
+    let write_end = match resolve_write_deadline(write_spec) {
+        Ok(end) => end,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_serve_outcome(err));
+        }
+    };
+    let response_bytes = match send_parts(
+        &mut socket,
+        status,
+        content_type,
+        reply_body.as_slice(),
+        response_limits,
+        write_end,
+    ) {
+        Ok(total) => total,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_serve_outcome(err));
+        }
+    };
+
+    close_socket(&socket);
+    Ok(Served {
+        status,
+        request_bytes,
+        response_bytes,
+        rejected: None,
+    })
+}
+
+/// Serves exactly one authenticated loopback HTTP/1.1 JSON-RPC request on `socket`
+/// through `provider`, enforces finite memory and read/write timeouts from `config`,
+/// writes one `Connection: close` response, and closes `socket`.
+///
+/// Invokes `provider.respond` at most once per connection, only after loopback
+/// verification, HTTP framing, authentication, full body receipt, and deadlines
+/// succeed, and performs all response formatting and socket writes only after
+/// `provider.respond` returns.
+#[unconfined]
+pub fn serve_with<R: Responder>(
+    provider: &R,
+    socket: TcpStream,
+    auth: &ExpectedAuth<'_>,
+    config: Config,
+) -> Result<Served, Error> {
+    if !config_valid(&config) {
+        close_socket(&socket);
+        return Err(Error::Limit);
+    }
+    let read_end = match deadline(config.read_timeout) {
+        Ok(end) => end,
+        Err(err) => {
+            close_socket(&socket);
+            return Err(sanitize_serve_outcome(err));
+        }
+    };
+    serve_core(
+        provider,
+        socket,
+        auth,
+        config.request,
+        config.response,
+        read_end,
+        WriteDeadline::Relative(config.write_timeout),
+    )
+}
+
+/// Serves exactly one authenticated loopback HTTP/1.1 JSON-RPC request on `socket`,
+/// enforces finite memory and read/write timeouts from `config`, writes one
+/// `Connection: close` response, and closes `socket`.
+#[unconfined]
+pub fn serve_one(
+    store: &Archive,
+    socket: TcpStream,
+    expected_auth: &ExpectedAuth<'_>,
+    config: Config,
+) -> Result<Served, Error> {
+    serve_with(store, socket, expected_auth, config)
+}
+
+/// Serves exactly one authenticated loopback HTTP/1.1 JSON-RPC request using
+/// caller-supplied absolute read and write deadlines.
+#[unconfined]
+pub fn serve_one_with_deadlines(
+    store: &Archive,
+    socket: TcpStream,
+    expected_auth: &ExpectedAuth<'_>,
+    config: Config,
+    read_end: Instant,
+    write_end: Instant,
+) -> Result<Served, Error> {
+    serve_with_deadlines(store, socket, expected_auth, config, read_end, write_end)
+}
+
+/// A listener with a fixed shutdown time may cap both phases of a new
+/// request at that instant, including requests rejected before dispatch.
+#[unconfined]
+pub fn serve_with_deadlines<R: Responder>(
+    provider: &R,
+    socket: TcpStream,
+    expected_auth: &ExpectedAuth<'_>,
+    config: Config,
+    read_end: Instant,
+    write_end: Instant,
+) -> Result<Served, Error> {
+    if !bounds_valid(&config.request, &config.response) {
+        close_socket(&socket);
+        return Err(Error::Limit);
+    }
+    serve_core(
+        provider,
+        socket,
+        expected_auth,
+        config.request,
+        config.response,
+        read_end,
+        WriteDeadline::Absolute(write_end),
+    )
+}
+
+#[cfg(test)]
+mod tests;

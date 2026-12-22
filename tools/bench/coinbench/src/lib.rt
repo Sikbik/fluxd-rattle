@@ -1,0 +1,1220 @@
+//! Pure Rattle offline UTXO verification and measurement harness over
+//! `archive`, `utxo`, `coinfile`, and `coinpage`.
+//!
+//! Opens only an existing disposable Rattle archive strictly via
+//! `archive::Archive::read_only` (zero writes to input), pins and checks its
+//! identity, streams `utxo::UtxoTable::entries()` in sorted order to one
+//! `coinfile::DiskRunWriter` inside a fresh private absolute directory,
+//! reopens with `coinfile::DiskRun::open_checked`, validates every coin and
+//! key via `coinfile::DiskRunCursor` against the same borrowed table without
+//! copying the whole table, checks identities, totals, exact byte parity, and
+//! sampled point and txid prefix lookups and misses, then times write, reopen,
+//! scan, alternating bounded sampled RAM vs on-disk lookup rounds, and paired
+//! alternating single vs grouped on-disk point lookup rounds on the same open
+//! `DiskRun`.
+//!
+//! Primary engineering baseline: `fluxd-rust` d8c2e40 `storage/src/overlay.rs`
+//! and `chainstate/src/state/prefetch.rs`.
+//!
+//! Explicit scope limits:
+//! - Offline read-only archive export and lookup measurement only. No trusted
+//!   cache load, no writes to the input archive, no multi-run compaction, no
+//!   live peers or RPC, and no end-to-end sync speedup claim.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+mod batch;
+mod bench;
+
+pub use batch::{gate_batch_point_lookups, measure_batch_point_round};
+pub use bench::{
+    build_lookup_workload, capture_anchor, gate_lookups, measure_lookup_round,
+    open_readonly_archive, run_benchmark, run_benchmark_with_limits, verify_anchor,
+};
+
+use coinfile::RunFileReceipt;
+use coinpage::RunIdentity;
+use manifest::Receipt;
+use outcome::Error;
+use std::path::{Component, RefPath};
+use utxo::{Commitments, OutPoint, UtxoTotals};
+
+/// Minimum sampled lookup count per category.
+pub const MIN_SAMPLES: usize = 1;
+/// Maximum sampled lookup count per category (strictly bounded RAM).
+pub const MAX_SAMPLES: usize = 4_096;
+/// Default sampled lookup count per category.
+pub const DEFAULT_SAMPLES: usize = 256;
+
+/// Minimum alternating paired lookup rounds.
+pub const MIN_ROUNDS: u32 = 1;
+/// Maximum alternating paired lookup rounds.
+pub const MAX_ROUNDS: u32 = 50;
+/// Default alternating paired lookup rounds.
+pub const DEFAULT_ROUNDS: u32 = 6;
+
+/// Minimum miss floor for tiny or empty archives (capped by requested samples).
+pub const MIN_MISS_FLOOR: usize = 4;
+
+/// Maximum sampled point lookup keys (`2 * MAX_SAMPLES`, matching `coinfile::MAX_BATCH_KEYS`).
+pub const MAX_POINT_QUERIES: usize = 8_192;
+/// Default bounded script-byte budget for grouped on-disk point lookups (4 MiB).
+pub const DEFAULT_BATCH_SCRIPT_BYTES: usize = 4_194_304;
+/// Hard upper bound on caller-supplied grouped point-lookup script-byte budgets (4 MiB).
+pub const MAX_BATCH_SCRIPT_BYTES: usize = 4_194_304;
+
+// ---- Pure proved scalar predicates and helpers matching specs/Lib.antt
+
+#[total]
+pub fn is_valid_samples(samples: usize) -> bool
+    ensures { result ≡ specs.valid_samples samples }
+{
+    if samples < MIN_SAMPLES {
+        return false;
+    }
+    samples <= MAX_SAMPLES
+}
+
+#[total]
+pub fn is_valid_rounds(rounds: u32) -> bool
+    ensures { result ≡ specs.valid_rounds rounds }
+{
+    if rounds < MIN_ROUNDS {
+        return false;
+    }
+    rounds <= MAX_ROUNDS
+}
+
+#[total]
+pub fn first_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.first_mode round }
+{
+    if round % 2 == 0 { 0 } else { 1 }
+}
+
+#[total]
+pub fn second_mode_code(round: u32) -> u8
+    ensures { result ≡ specs.second_mode round }
+{
+    if round % 2 == 0 { 1 } else { 0 }
+}
+
+#[total]
+pub fn hit_sample_count(table_len: usize, requested: usize) -> usize
+    ensures {
+        (result ≡ specs.hit_sample_count table_len requested)
+            × (result ≤ table_len)
+            × (result ≤ requested)
+    }
+{
+    if table_len < requested {
+        table_len
+    } else {
+        requested
+    }
+}
+
+#[total]
+pub fn miss_sample_count(table_len: usize, requested: usize) -> usize
+    ensures {
+        (result ≡ specs.miss_sample_count table_len requested)
+            × (result ≤ requested)
+    }
+{
+    let cap = if table_len < MIN_MISS_FLOOR {
+        MIN_MISS_FLOOR
+    } else {
+        table_len
+    };
+    if requested < cap { requested } else { cap }
+}
+
+/// Deterministic front/back index visiting `0..len` once to spread queries across pages.
+#[total]
+pub fn fold_index(step: usize, len: usize) -> usize
+    requires { step < len }
+    ensures { (result ≡ specs.fold_index step len) × (result < len) }
+{
+    let half = step / 2;
+    if step % 2 == 0 {
+        half
+    } else {
+        (len - 1) - half
+    }
+}
+
+/// Exact checked writer staging RAM bytes (`active_page + projected_index`).
+#[total]
+pub fn checked_staging_bytes(active_page: usize, index_bytes: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok total ↦
+                (total ≡ specs.staging_bytes active_page index_bytes)
+                    × (active_page ≤ total)
+                    × (index_bytes ≤ total)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match active_page.checked_add(index_bytes) {
+        Some(total) => Ok(total),
+        None => Err(Error::Limit),
+    }
+}
+
+/// Exact checked durable stored file bytes (`pages_file + index_file`).
+#[total]
+pub fn checked_stored_bytes(pages_bytes: u64, index_bytes: u64) -> Result<u64, Error>
+    ensures {
+        elim result [
+            | Ok total ↦
+                (total ≡ specs.stored_bytes pages_bytes index_bytes)
+                    × (pages_bytes ≤ total)
+                    × (index_bytes ≤ total)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match pages_bytes.checked_add(index_bytes) {
+        Some(total) => Ok(total),
+        None => Err(Error::Limit),
+    }
+}
+
+/// Exact expected page count from live coin count and mid-stream page flushes.
+#[total]
+pub fn expected_page_count(live_count: u64, flushes: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok pages ↦ pages ≡ specs.expected_page_count live_count flushes
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if live_count == 0 {
+        Ok(0)
+    } else {
+        match flushes.checked_add(1) {
+            Some(pages) => Ok(pages),
+            None => Err(Error::Limit),
+        }
+    }
+}
+
+#[total]
+pub fn is_valid_batch_script_bytes(max_script_bytes: usize) -> bool
+    ensures { result ≡ specs.valid_batch_script_bytes max_script_bytes }
+{
+    max_script_bytes <= MAX_BATCH_SCRIPT_BYTES
+}
+
+#[total]
+pub fn is_batch_pages_valid(
+    distinct_pages: usize,
+    batch_pages: usize,
+    single_pages: usize,
+) -> bool
+    ensures { result ≡ specs.batch_pages_valid distinct_pages batch_pages single_pages }
+{
+    if distinct_pages > batch_pages {
+        return false;
+    }
+    batch_pages <= single_pages
+}
+
+#[total]
+pub fn is_batch_script_valid(script_bytes: usize, max_script_bytes: usize) -> bool
+    ensures { result ≡ specs.batch_script_valid script_bytes max_script_bytes }
+{
+    if script_bytes > max_script_bytes {
+        return false;
+    }
+    max_script_bytes <= MAX_BATCH_SCRIPT_BYTES
+}
+
+/// Exact checked page reads saved by grouped batch lookups (`single_pages - batch_pages`).
+#[total]
+pub fn checked_batch_pages_saved(single_pages: usize, batch_pages: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok saved ↦
+                (saved ≡ specs.batch_pages_saved single_pages batch_pages)
+                    × (batch_pages ≤ single_pages)
+                    × (batch_pages + saved ≡ single_pages)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match single_pages.checked_sub(batch_pages) {
+        Some(saved) => Ok(saved),
+        None => Err(Error::Corrupt),
+    }
+}
+
+// ---- Core types and proved invariants
+
+/// Lookup backend executed in one half of an alternating paired round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ram,
+    Disk,
+}
+
+impl Mode {
+    #[total]
+    pub fn code(self) -> u8 {
+        match self {
+            Mode::Ram => 0,
+            Mode::Disk => 1,
+        }
+    }
+
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Ram => "ram",
+            Mode::Disk => "disk",
+        }
+    }
+
+    #[total]
+    pub fn order_label(self) -> &'static str {
+        match self {
+            Mode::Ram => "ram_first",
+            Mode::Disk => "disk_first",
+        }
+    }
+}
+
+/// Bounded benchmark configuration with proved sample and round caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchConfig {
+    samples: usize,
+    rounds: u32,
+    ghost samples_in_range: { (1 ≤ samples) × (samples ≤ 4096) },
+    ghost rounds_in_range: { (1 ≤ rounds) × (rounds ≤ 50) },
+}
+
+impl BenchConfig {
+    #[total]
+    pub fn default_config() -> BenchConfig
+        ensures { (result.samples ≡ 256) × (result.rounds ≡ 6) }
+    {
+        BenchConfig {
+            samples: DEFAULT_SAMPLES,
+            rounds: DEFAULT_ROUNDS,
+        }
+    }
+
+    #[total]
+    pub fn new(samples: usize, rounds: u32) -> Result<BenchConfig, Error>
+        ensures {
+            elim result [
+                | Ok cfg ↦ (cfg.samples ≡ samples) × (cfg.rounds ≡ rounds)
+                | Err err ↦ err ≢ Invalid
+            ]
+        }
+    {
+        if samples < MIN_SAMPLES {
+            return Err(Error::Malformed);
+        }
+        if samples > MAX_SAMPLES {
+            return Err(Error::Limit);
+        }
+        if rounds < MIN_ROUNDS {
+            return Err(Error::Malformed);
+        }
+        if rounds > MAX_ROUNDS {
+            return Err(Error::Limit);
+        }
+        Ok(BenchConfig { samples, rounds })
+    }
+
+    #[total]
+    pub fn samples(self) -> usize
+        ensures { (result ≡ self.samples) × (1 ≤ result) × (result ≤ 4096) }
+    {
+        self.samples
+    }
+
+    #[total]
+    pub fn rounds(self) -> u32
+        ensures { (result ≡ self.rounds) × (1 ≤ result) × (result ≤ 50) }
+    {
+        self.rounds
+    }
+}
+
+/// Alternating execution schedule for one paired RAM vs Disk lookup round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundPlan {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost modes_complete: { first_code + second_code ≡ 1 },
+}
+
+impl RoundPlan {
+    #[total]
+    pub fn for_round(round: u32) -> RoundPlan
+        ensures {
+            (result.round ≡ round)
+                × (result.first_code ≡ specs.first_mode round)
+                × (result.second_code ≡ specs.second_mode round)
+        }
+    {
+        RoundPlan {
+            round,
+            first_code: first_mode_code(round),
+            second_code: second_mode_code(round),
+        }
+    }
+
+    #[total]
+    pub fn round(self) -> u32
+        ensures { result ≡ self.round }
+    {
+        self.round
+    }
+
+    #[total]
+    pub fn first_code(self) -> u8
+        ensures { result ≡ specs.first_mode self.round }
+    {
+        self.first_code
+    }
+
+    #[total]
+    pub fn second_code(self) -> u8
+        ensures { result ≡ specs.second_mode self.round }
+    {
+        self.second_code
+    }
+
+    #[total]
+    pub fn first_mode(self) -> Mode {
+        if self.first_code == 0 {
+            Mode::Ram
+        } else {
+            Mode::Disk
+        }
+    }
+
+    #[total]
+    pub fn second_mode(self) -> Mode {
+        if self.second_code == 0 {
+            Mode::Ram
+        } else {
+            Mode::Disk
+        }
+    }
+}
+
+/// Pinned identity and aggregate UTXO state of the opened read-only archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveAnchor {
+    pub head: Receipt,
+    pub generation: u64,
+    pub totals: UtxoTotals,
+    pub utxo_bytes: usize,
+    pub commitments: Commitments,
+}
+
+/// Read-only archive open summary with separate monotonic open duration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSummary {
+    pub anchor: ArchiveAnchor,
+    pub open_ns: u128,
+}
+
+/// Peak staging/index/page byte observations and actual on-disk stored byte counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageMetrics {
+    pub table_accounted_bytes: usize,
+    pub streamed_encoded_entry_bytes: u64,
+    pub peak_active_page_bytes: usize,
+    pub peak_index_bytes: usize,
+    pub peak_staging_bytes: usize,
+    pub peak_page_bytes: usize,
+    pub peak_cursor_ram_bytes: u64,
+    pub pages_file_bytes: u64,
+    pub index_file_bytes: u64,
+    pub total_stored_bytes: u64,
+    pub page_count: usize,
+    pub page_flushes: usize,
+}
+
+/// Complete write, checked reopen, and full cursor scan verification summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteReopenScanSummary {
+    pub identity: RunIdentity,
+    pub receipt: RunFileReceipt,
+    pub metrics: StorageMetrics,
+    pub write_ns: u128,
+    pub reopen_ns: u128,
+    pub scan_ns: u128,
+    pub scan_entries: u64,
+    pub scan_value: i64,
+    pub scan_script_bytes: u64,
+    pub write_digest: [u8; 32],
+    pub scan_digest: [u8; 32],
+}
+
+/// One sampled point lookup query with its checked expected hit/miss status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointQuery {
+    pub outpoint: OutPoint,
+    pub expect_hit: bool,
+}
+
+/// One sampled BIP30 txid prefix lookup query with its checked expected hit/miss status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxidQuery {
+    pub txid: [u8; 32],
+    pub start_index: u32,
+    pub expect_hit: bool,
+}
+
+/// Bounded lookup workload shared identically between RAM (`UtxoTable`) and Disk (`DiskRun`).
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct LookupWorkload {
+    pub point_queries: Vec<PointQuery>,
+    pub txid_queries: Vec<TxidQuery>,
+    pub point_hits: usize,
+    pub point_misses: usize,
+    pub txid_hits: usize,
+    pub txid_misses: usize,
+}
+
+/// Pre-timing parity gate summary for sampled point and txid prefix queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupGateSummary {
+    pub point_hits: usize,
+    pub point_misses: usize,
+    pub txid_hits: usize,
+    pub txid_misses: usize,
+    pub index_pruned_point_misses: usize,
+    pub in_page_point_misses: usize,
+    pub index_pruned_txid_misses: usize,
+    pub page_checked_txid_misses: usize,
+    pub point_digest: [u8; 32],
+    pub txid_digest: [u8; 32],
+    pub combined_digest: [u8; 32],
+}
+
+/// Verified alternating RAM vs Disk lookup timings for one paired round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundSample {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    point_queries: usize,
+    txid_queries: usize,
+    ram_point_ns: u128,
+    ram_txid_ns: u128,
+    ram_total_ns: u128,
+    disk_point_ns: u128,
+    disk_txid_ns: u128,
+    disk_total_ns: u128,
+    ram_digest: [u8; 32],
+    disk_digest: [u8; 32],
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost non_empty: { (1 ≤ point_queries) × (1 ≤ txid_queries) },
+    ghost ram_total_exact: { ram_total_ns ≡ ram_point_ns + ram_txid_ns },
+    ghost disk_total_exact: { disk_total_ns ≡ disk_point_ns + disk_txid_ns },
+    ghost digests_match: { ram_digest ≡ disk_digest },
+}
+
+impl RoundSample {
+    #[total]
+    pub fn build(
+        plan: RoundPlan,
+        point_queries: usize,
+        txid_queries: usize,
+        ram_point_ns: u128,
+        ram_txid_ns: u128,
+        disk_point_ns: u128,
+        disk_txid_ns: u128,
+        ram_digest: [u8; 32],
+        disk_digest: [u8; 32],
+    ) -> Result<RoundSample, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        if point_queries == 0 || txid_queries == 0 {
+            return Err(Error::Corrupt);
+        }
+        let Some(ram_total_ns) = ram_point_ns.checked_add(ram_txid_ns) else {
+            return Err(Error::Limit);
+        };
+        let Some(disk_total_ns) = disk_point_ns.checked_add(disk_txid_ns) else {
+            return Err(Error::Limit);
+        };
+        if ram_digest == disk_digest {
+            Ok(RoundSample {
+                round: plan.round,
+                first_code: plan.first_code,
+                second_code: plan.second_code,
+                point_queries,
+                txid_queries,
+                ram_point_ns,
+                ram_txid_ns,
+                ram_total_ns,
+                disk_point_ns,
+                disk_txid_ns,
+                disk_total_ns,
+                ram_digest,
+                disk_digest,
+            })
+        } else {
+            Err(Error::Corrupt)
+        }
+    }
+
+    #[total]
+    pub fn round(self) -> u32
+        ensures { result ≡ self.round }
+    {
+        self.round
+    }
+
+    #[total]
+    pub fn first_code(self) -> u8
+        ensures { result ≡ specs.first_mode self.round }
+    {
+        self.first_code
+    }
+
+    #[total]
+    pub fn first_mode(self) -> Mode {
+        if self.first_code == 0 {
+            Mode::Ram
+        } else {
+            Mode::Disk
+        }
+    }
+
+    #[total]
+    pub fn point_queries(self) -> usize {
+        self.point_queries
+    }
+
+    #[total]
+    pub fn txid_queries(self) -> usize {
+        self.txid_queries
+    }
+
+    #[total]
+    pub fn ram_point_ns(self) -> u128 {
+        self.ram_point_ns
+    }
+
+    #[total]
+    pub fn ram_txid_ns(self) -> u128 {
+        self.ram_txid_ns
+    }
+
+    #[total]
+    pub fn ram_total_ns(self) -> u128 {
+        self.ram_total_ns
+    }
+
+    #[total]
+    pub fn disk_point_ns(self) -> u128 {
+        self.disk_point_ns
+    }
+
+    #[total]
+    pub fn disk_txid_ns(self) -> u128 {
+        self.disk_txid_ns
+    }
+
+    #[total]
+    pub fn disk_total_ns(self) -> u128 {
+        self.disk_total_ns
+    }
+
+    #[total]
+    pub fn ram_digest(self) -> [u8; 32] {
+        self.ram_digest
+    }
+
+    #[total]
+    pub fn disk_digest(self) -> [u8; 32] {
+        self.disk_digest
+    }
+}
+
+/// On-disk point lookup mode executed in one half of an alternating single vs grouped round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchMode {
+    Single,
+    Batch,
+}
+
+impl BatchMode {
+    #[total]
+    pub fn code(self) -> u8 {
+        match self {
+            BatchMode::Single => 0,
+            BatchMode::Batch => 1,
+        }
+    }
+
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            BatchMode::Single => "single",
+            BatchMode::Batch => "batch",
+        }
+    }
+
+    #[total]
+    pub fn order_label(self) -> &'static str {
+        match self {
+            BatchMode::Single => "single_first",
+            BatchMode::Batch => "batch_first",
+        }
+    }
+}
+
+/// Alternating execution schedule for one paired single vs grouped on-disk point lookup round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchRoundPlan {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost modes_complete: { first_code + second_code ≡ 1 },
+}
+
+impl BatchRoundPlan {
+    #[total]
+    pub fn for_round(round: u32) -> BatchRoundPlan
+        ensures {
+            (result.round ≡ round)
+                × (result.first_code ≡ specs.first_mode round)
+                × (result.second_code ≡ specs.second_mode round)
+        }
+    {
+        BatchRoundPlan {
+            round,
+            first_code: first_mode_code(round),
+            second_code: second_mode_code(round),
+        }
+    }
+
+    #[total]
+    pub fn round(self) -> u32
+        ensures { result ≡ self.round }
+    {
+        self.round
+    }
+
+    #[total]
+    pub fn first_code(self) -> u8
+        ensures { result ≡ specs.first_mode self.round }
+    {
+        self.first_code
+    }
+
+    #[total]
+    pub fn second_code(self) -> u8
+        ensures { result ≡ specs.second_mode self.round }
+    {
+        self.second_code
+    }
+
+    #[total]
+    pub fn first_mode(self) -> BatchMode {
+        if self.first_code == 0 {
+            BatchMode::Single
+        } else {
+            BatchMode::Batch
+        }
+    }
+
+    #[total]
+    pub fn second_mode(self) -> BatchMode {
+        if self.second_code == 0 {
+            BatchMode::Single
+        } else {
+            BatchMode::Batch
+        }
+    }
+}
+
+/// Pre-timing parity gate summary comparing single `DiskRun::get` against
+/// grouped `DiskRun::get_batch` on the exact same `LookupWorkload::point_queries` keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchGateSummary {
+    pub point_queries: usize,
+    pub point_hits: usize,
+    pub point_misses: usize,
+    pub single_pages_read: usize,
+    pub single_page_bytes: usize,
+    pub distinct_pages: usize,
+    pub distinct_page_bytes: usize,
+    pub batch_pages_read: usize,
+    pub batch_page_bytes: usize,
+    pub script_bytes: usize,
+    pub max_script_bytes: usize,
+    pub point_digest: [u8; 32],
+    pub status_digest: [u8; 32],
+}
+
+/// Observed query, page, byte, and script counters for one paired single vs grouped round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchRoundCounts {
+    pub point_queries: usize,
+    pub single_pages_read: usize,
+    pub single_page_bytes: usize,
+    pub batch_pages_read: usize,
+    pub batch_page_bytes: usize,
+    pub script_bytes: usize,
+    pub max_script_bytes: usize,
+}
+
+/// Verified alternating single vs grouped on-disk point lookup timings and
+/// page/read counts for one paired round on the same read-only `DiskRun`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchRoundSample {
+    round: u32,
+    first_code: u8,
+    second_code: u8,
+    point_queries: usize,
+    single_point_ns: u128,
+    batch_point_ns: u128,
+    single_pages_read: usize,
+    single_page_bytes: usize,
+    batch_pages_read: usize,
+    batch_page_bytes: usize,
+    script_bytes: usize,
+    max_script_bytes: usize,
+    single_digest: [u8; 32],
+    batch_digest: [u8; 32],
+    ghost first_matches_round: { first_code ≡ specs.first_mode round },
+    ghost second_matches_round: { second_code ≡ specs.second_mode round },
+    ghost modes_distinct: { first_code ≢ second_code },
+    ghost non_empty: { (1 ≤ point_queries) × (point_queries ≤ 8192) },
+    ghost pages_bounded: { batch_pages_read ≤ single_pages_read },
+    ghost page_bytes_bounded: { batch_page_bytes ≤ single_page_bytes },
+    ghost script_bounded: {
+        (script_bytes ≤ max_script_bytes) × (max_script_bytes ≤ 4194304)
+    },
+    ghost digests_match: { single_digest ≡ batch_digest },
+}
+
+impl BatchRoundSample {
+    #[total]
+    pub fn build(
+        plan: BatchRoundPlan,
+        counts: BatchRoundCounts,
+        single_point_ns: u128,
+        batch_point_ns: u128,
+        single_digest: [u8; 32],
+        batch_digest: [u8; 32],
+    ) -> Result<BatchRoundSample, Error>
+        ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+    {
+        let point_queries = counts.point_queries;
+        let single_pages_read = counts.single_pages_read;
+        let single_page_bytes = counts.single_page_bytes;
+        let batch_pages_read = counts.batch_pages_read;
+        let batch_page_bytes = counts.batch_page_bytes;
+        let script_bytes = counts.script_bytes;
+        let max_script_bytes = counts.max_script_bytes;
+        if point_queries == 0 {
+            return Err(Error::Corrupt);
+        }
+        if point_queries > MAX_POINT_QUERIES {
+            return Err(Error::Limit);
+        }
+        if batch_pages_read > single_pages_read {
+            return Err(Error::Corrupt);
+        }
+        if batch_page_bytes > single_page_bytes {
+            return Err(Error::Corrupt);
+        }
+        if max_script_bytes > MAX_BATCH_SCRIPT_BYTES {
+            return Err(Error::Limit);
+        }
+        if script_bytes > max_script_bytes {
+            return Err(Error::Limit);
+        }
+        if single_digest == batch_digest {
+            Ok(BatchRoundSample {
+                round: plan.round,
+                first_code: plan.first_code,
+                second_code: plan.second_code,
+                point_queries,
+                single_point_ns,
+                batch_point_ns,
+                single_pages_read,
+                single_page_bytes,
+                batch_pages_read,
+                batch_page_bytes,
+                script_bytes,
+                max_script_bytes,
+                single_digest,
+                batch_digest,
+            })
+        } else {
+            Err(Error::Corrupt)
+        }
+    }
+
+    #[total]
+    pub fn round(self) -> u32
+        ensures { result ≡ self.round }
+    {
+        self.round
+    }
+
+    #[total]
+    pub fn first_code(self) -> u8
+        ensures { result ≡ specs.first_mode self.round }
+    {
+        self.first_code
+    }
+
+    #[total]
+    pub fn first_mode(self) -> BatchMode {
+        if self.first_code == 0 {
+            BatchMode::Single
+        } else {
+            BatchMode::Batch
+        }
+    }
+
+    #[total]
+    pub fn second_mode(self) -> BatchMode {
+        if self.second_code == 0 {
+            BatchMode::Single
+        } else {
+            BatchMode::Batch
+        }
+    }
+
+    #[total]
+    pub fn point_queries(self) -> usize {
+        self.point_queries
+    }
+
+    #[total]
+    pub fn single_point_ns(self) -> u128 {
+        self.single_point_ns
+    }
+
+    #[total]
+    pub fn batch_point_ns(self) -> u128 {
+        self.batch_point_ns
+    }
+
+    #[total]
+    pub fn single_pages_read(self) -> usize {
+        self.single_pages_read
+    }
+
+    #[total]
+    pub fn single_page_bytes(self) -> usize {
+        self.single_page_bytes
+    }
+
+    #[total]
+    pub fn batch_pages_read(self) -> usize {
+        self.batch_pages_read
+    }
+
+    #[total]
+    pub fn batch_page_bytes(self) -> usize {
+        self.batch_page_bytes
+    }
+
+    #[total]
+    pub fn script_bytes(self) -> usize {
+        self.script_bytes
+    }
+
+    #[total]
+    pub fn max_script_bytes(self) -> usize {
+        self.max_script_bytes
+    }
+
+    #[total]
+    pub fn single_digest(self) -> [u8; 32] {
+        self.single_digest
+    }
+
+    #[total]
+    pub fn batch_digest(self) -> [u8; 32] {
+        self.batch_digest
+    }
+}
+
+/// Complete offline verification and measurement report across all stages and rounds.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BenchReport {
+    pub config: BenchConfig,
+    pub open: OpenSummary,
+    pub storage: WriteReopenScanSummary,
+    pub gate: LookupGateSummary,
+    pub rounds: Vec<RoundSample>,
+    pub batch_gate: BatchGateSummary,
+    pub batch_rounds: Vec<BatchRoundSample>,
+}
+
+/// Parsed CLI command for `coinbench_runner`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Help,
+    Run {
+        archive_dir: &'a str,
+        fresh_dir: &'a str,
+        config: BenchConfig,
+    },
+}
+
+// ---- Hex formatting, strict integer/path validation, and CLI parsing
+
+#[total]
+fn hex_nibble(nibble: u8) -> char {
+    match nibble {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'a',
+        11 => 'b',
+        12 => 'c',
+        13 => 'd',
+        14 => 'e',
+        _ => 'f',
+    }
+}
+
+/// Encode a 32-byte digest in lowercase hex in raw byte order.
+pub fn hex_lower(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for &byte in digest.as_slice() {
+        out.push(hex_nibble((byte >> 4) & 0x0f));
+        out.push(hex_nibble(byte & 0x0f));
+    }
+    out
+}
+
+/// Encode a 32-byte wire hash or little-endian chainwork in conventional big-endian display hex.
+pub fn display_hash(hash: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for step in 0usize..32 {
+        let idx = 31 - step;
+        if let Some(&byte) = hash.as_slice().get(idx) {
+            out.push(hex_nibble((byte >> 4) & 0x0f));
+            out.push(hex_nibble(byte & 0x0f));
+        }
+    }
+    out
+}
+
+/// Strictly parse a canonical unsigned decimal `u32` within `[min, max]`.
+pub fn parse_bounded_u32(arg: &[u8], min: u32, max: u32) -> Result<u32, Error>
+    ensures {
+        elim result [
+            | Ok value ↦ (min ≤ value) × (value ≤ max)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if arg.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if arg.len() > 10 {
+        return Err(Error::Limit);
+    }
+    if arg.len() > 1 {
+        if let Some(&first) = arg.first() {
+            if first == b'0' {
+                return Err(Error::NonCanonical);
+            }
+        }
+    }
+    let mut acc: u32 = 0;
+    for &byte in arg {
+        if byte < b'0' || byte > b'9' {
+            return Err(Error::Malformed);
+        }
+        let digit = (byte - b'0') as u32;
+        let Some(mul) = acc.checked_mul(10) else {
+            return Err(Error::Limit);
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return Err(Error::Limit);
+        };
+        acc = sum;
+    }
+    if acc < min {
+        return Err(Error::Malformed);
+    }
+    if acc > max {
+        return Err(Error::Limit);
+    }
+    Ok(acc)
+}
+
+/// Strictly parse a canonical unsigned decimal `usize` within `[min, max]`.
+pub fn parse_bounded_usize(arg: &[u8], min: usize, max: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok value ↦ (min ≤ value) × (value ≤ max)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if arg.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if arg.len() > 20 {
+        return Err(Error::Limit);
+    }
+    if arg.len() > 1 {
+        if let Some(&first) = arg.first() {
+            if first == b'0' {
+                return Err(Error::NonCanonical);
+            }
+        }
+    }
+    let mut acc: usize = 0;
+    for &byte in arg {
+        if byte < b'0' || byte > b'9' {
+            return Err(Error::Malformed);
+        }
+        let digit = (byte - b'0') as usize;
+        let Some(mul) = acc.checked_mul(10) else {
+            return Err(Error::Limit);
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return Err(Error::Limit);
+        };
+        acc = sum;
+    }
+    if acc < min {
+        return Err(Error::Malformed);
+    }
+    if acc > max {
+        return Err(Error::Limit);
+    }
+    Ok(acc)
+}
+
+/// Validate an absolute non-root directory path with no NUL bytes or `..` traversal.
+pub fn check_abs_dir_path(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::Malformed);
+    }
+    for &byte in bytes {
+        if byte == 0 {
+            return Err(Error::Malformed);
+        }
+    }
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(Error::Malformed);
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(Error::Malformed);
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parse an absolute UTF-8 non-root directory path with no NUL bytes or `..`.
+pub fn parse_abs_dir_str(bytes: &[u8]) -> Result<&str, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if bytes.is_empty() {
+        return Err(Error::Malformed);
+    }
+    for &byte in bytes {
+        if byte == 0 {
+            return Err(Error::Malformed);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Malformed);
+    };
+    check_abs_dir_path(RefPath::new(text))?;
+    Ok(text)
+}
+
+/// Check whether two paths are equal or one is nested inside the other.
+pub fn paths_overlap(left: RefPath<'_>, right: RefPath<'_>) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+#[total]
+fn is_help_flag(arg: &[u8]) -> bool {
+    arg == b"--help".as_slice() || arg == b"-h".as_slice()
+}
+
+/// Parse bounded CLI arguments:
+/// `--help` | `-h` | `ARCHIVE_DIR FRESH_ABS_DIR [SAMPLES [ROUNDS]]`.
+pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if args.is_empty() || args.len() > 4 {
+        return Err(Error::Malformed);
+    }
+    let Some(&a0) = args.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if is_help_flag(a0) {
+        if args.len() == 1 {
+            return Ok(CliAction::Help);
+        }
+        return Err(Error::Malformed);
+    }
+    if args.len() < 2 {
+        return Err(Error::Malformed);
+    }
+    let Some(&a1) = args.get(1) else {
+        return Err(Error::Malformed);
+    };
+    let archive_dir = parse_abs_dir_str(a0)?;
+    let fresh_dir = parse_abs_dir_str(a1)?;
+    if paths_overlap(RefPath::new(archive_dir), RefPath::new(fresh_dir)) {
+        return Err(Error::Malformed);
+    }
+    let samples = match args.get(2) {
+        Some(&a2) => parse_bounded_usize(a2, MIN_SAMPLES, MAX_SAMPLES)?,
+        None => DEFAULT_SAMPLES,
+    };
+    let rounds = match args.get(3) {
+        Some(&a3) => parse_bounded_u32(a3, MIN_ROUNDS, MAX_ROUNDS)?,
+        None => DEFAULT_ROUNDS,
+    };
+    let config = BenchConfig::new(samples, rounds)?;
+    Ok(CliAction::Run {
+        archive_dir,
+        fresh_dir,
+        config,
+    })
+}
+
+#[cfg(test)]
+mod tests;

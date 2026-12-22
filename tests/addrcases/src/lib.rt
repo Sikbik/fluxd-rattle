@@ -1,0 +1,685 @@
+//! Loopback-only BIP 155 (`sendaddrv2`, `getaddr`, `addrv2`) and legacy v1 `addr`
+//! end-to-end harness and proved protocol invariants exercising real `ingest::Link`,
+//! `ingest::Download::receive_with_registry`, and `discovery::Registry` over
+//! `transport` and `peer`.
+//!
+//! Scope limits:
+//! - Strictly IPv4 `127.0.0.1:0` ephemeral loopback sockets with hard monotonic deadlines.
+//! - Uses synthetic test addresses only; never dials any advertised address, never
+//!   touches public networks, live node data, wallets, or secrets.
+//! - Never claims consensus validation from peer address announcements.
+#![targets("x86_64-linux")]
+
+use framing::Command;
+use ingest::Link;
+use outcome::Error;
+use peer::{HandshakeConfig, NetAddr, VersionPayload};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+use transport::Stream;
+
+pub const MAX_ADDR_ITEMS: usize = framing::MAX_ADDR_ITEMS;
+pub const MAX_ADDRV2_ITEMS: usize = addrv2::MAX_ADDRV2_ITEMS;
+pub const MAX_ADDR_PAYLOAD_BYTES: usize = framing::MAX_ADDR_PAYLOAD_BYTES;
+pub const MAX_ADDRV2_PAYLOAD_BYTES: usize = addrv2::MAX_ADDRV2_BYTES;
+pub const MAX_ADDRV2_ENTRY_LEN: usize = addrv2::MAX_ADDR_LEN;
+pub const HANDSHAKE_BUDGET_BYTES: usize = 65_536 + framing::FRAME_HEADER_BYTES;
+pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_CLIENT_NONCE: u64 = 41;
+pub const DEFAULT_SERVER_NONCE: u64 = 42;
+pub const DEFAULT_PEER_HEIGHT: i32 = 100;
+pub const DEFAULT_HANDSHAKE_TIME: i64 = 1_750_000_000;
+
+/// Synthetic loopback peer handshake mode for directional BIP 155 and v1 checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerHandshakeMode {
+    /// Peer sends version -> sendaddrv2 -> verack; client runs negotiate_addresses.
+    Bip155Both,
+    /// Legacy C++ v9.1.0 style peer sends version -> verack; client runs negotiate_addresses.
+    LegacyPeerNoSendAddrV2,
+    /// Client runs legacy negotiate (no sendaddrv2/getaddr); peer sends version -> sendaddrv2 -> verack.
+    ClientLegacyPeerBip155,
+    /// Neither side sends sendaddrv2 or getaddr (minimal v1 baseline).
+    LegacyBoth,
+    /// Turn-based peer sends version, waits for client sendaddrv2 + verack, then replies sendaddrv2 + verack.
+    WaitForClientVerack,
+    /// Peer sends version -> verack, completes handshake, then sends late sendaddrv2 after verack.
+    LateSendAddrV2AfterVerack,
+}
+
+/// Wire transcript observed by the synthetic loopback peer during handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandshakeTranscript {
+    pub client_services: u64,
+    pub client_relay: bool,
+    pub client_protocol: i32,
+    pub client_sent_sendaddrv2: bool,
+    pub client_sendaddrv2_before_verack: bool,
+    pub client_sent_verack: bool,
+    pub client_sent_getaddr: bool,
+    pub client_getaddr_after_verack: bool,
+    pub peer_sent_sendaddrv2_before_verack: bool,
+    pub bound_port: u16,
+}
+
+/// Connected loopback-only client Link and synthetic peer Stream after handshake.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct LoopbackPair {
+    pub link: Link,
+    pub peer: Stream,
+    pub transcript: HandshakeTranscript,
+}
+
+// ---- Core proved protocol and harness predicates
+
+/// Checks strict IPv4 localhost endpoint `127.0.0.1` with non-zero port.
+#[total]
+pub fn is_loopback_ipv4_octets(a: u8, b: u8, c: u8, d: u8, port: u16) -> bool
+    ensures { result ≡ specs.loopback_ipv4_endpoint a b c d port }
+{
+    a == 127 && b == 0 && c == 0 && d == 1 && port > 0
+}
+
+/// Checks that a test timeout is positive and bounded by `MAX_TIMEOUT_MS` (30 s).
+#[total]
+pub fn timeout_within_bounds(timeout_ms: u64) -> bool
+    ensures { result ≡ specs.timeout_within_bounds timeout_ms }
+{
+    timeout_ms > 0 && timeout_ms <= MAX_TIMEOUT_MS
+}
+
+/// Overflow-free frame budget check: `24 + payload_len <= budget`.
+#[total]
+pub fn frame_fits_budget(payload_len: usize, budget: usize) -> bool
+    ensures { result ≡ specs.frame_fits_budget payload_len budget }
+{
+    budget >= framing::FRAME_HEADER_BYTES
+        && payload_len <= budget - framing::FRAME_HEADER_BYTES
+}
+
+/// Verifies client BIP 155 wire ordering: `version` and `verack` completed,
+/// `sendaddrv2` preceded `verack` if sent, and `getaddr` followed `verack` if sent.
+#[total]
+pub fn bip155_client_order_valid(
+    sent_version: bool,
+    sent_sendaddrv2: bool,
+    sendaddrv2_before_verack: bool,
+    sent_verack: bool,
+    sent_getaddr: bool,
+    getaddr_after_verack: bool,
+) -> bool
+    ensures {
+        result ≡ specs.bip155_client_order_valid
+            sent_version sent_sendaddrv2 sendaddrv2_before_verack
+            sent_verack sent_getaddr getaddr_after_verack
+    }
+{
+    sent_version
+        && sent_verack
+        && (!sent_sendaddrv2 || sendaddrv2_before_verack)
+        && (!sent_getaddr || getaddr_after_verack)
+}
+
+/// Checks BIP 155 per-network address byte length bounds (`<= 512`, exact for IDs `1..=6`,
+/// arbitrary `0..=512` accepted for skipping on unknown network IDs).
+#[total]
+pub fn addrv2_entry_len_valid(network_id: u8, addr_len: usize) -> bool
+    ensures { result ≡ specs.addrv2_entry_len_valid network_id addr_len }
+{
+    if addr_len > MAX_ADDRV2_ENTRY_LEN {
+        return false;
+    }
+    if network_id == addrv2::NET_IPV4 {
+        addr_len == addrv2::IPV4_LEN
+    } else if network_id == addrv2::NET_IPV6 {
+        addr_len == addrv2::IPV6_LEN
+    } else if network_id == addrv2::NET_TORV2 {
+        addr_len == addrv2::TORV2_LEN
+    } else if network_id == addrv2::NET_TORV3 {
+        addr_len == addrv2::TORV3_LEN
+    } else if network_id == addrv2::NET_I2P {
+        addr_len == addrv2::I2P_LEN
+    } else if network_id == addrv2::NET_CJDNS {
+        addr_len == addrv2::CJDNS_LEN
+    } else {
+        true
+    }
+}
+
+/// Checks that decoded BIP 155 counts are bounded by `1_000` and partition `total`.
+#[total]
+pub fn addrv2_counts_consistent(
+    total: usize,
+    clearnet: usize,
+    tor_v3: usize,
+    skipped: usize,
+) -> bool
+    ensures { result ≡ specs.addrv2_counts_consistent total clearnet tor_v3 skipped }
+{
+    if total > MAX_ADDRV2_ITEMS {
+        return false;
+    }
+    if clearnet > total || tor_v3 > total || skipped > total {
+        return false;
+    }
+    clearnet + tor_v3 + skipped == total
+}
+
+/// Checks that `discovery::IngestReport` buckets are bounded by `1_000` and sum to `decoded`.
+#[total]
+pub fn report_balanced(
+    decoded: usize,
+    added: usize,
+    updated: usize,
+    rejected_policy: usize,
+    rejected_services: usize,
+    rejected_stale: usize,
+    rejected_cap: usize,
+) -> bool
+    ensures {
+        result ≡ specs.report_balanced
+            decoded added updated rejected_policy rejected_services rejected_stale rejected_cap
+    }
+{
+    if decoded > MAX_ADDRV2_ITEMS {
+        return false;
+    }
+    if added > decoded
+        || updated > decoded
+        || rejected_policy > decoded
+        || rejected_services > decoded
+        || rejected_stale > decoded
+        || rejected_cap > decoded
+    {
+        return false;
+    }
+    added + updated + rejected_policy + rejected_services + rejected_stale + rejected_cap
+        == decoded
+}
+
+/// True iff `wire_time` triggers C++ v9.1.0 / `discovery` 5-day timestamp clamping.
+#[total]
+pub fn addr_timestamp_clamped(wire_time: u32, now: u64) -> bool
+    ensures { result ≡ specs.addr_timestamp_clamped wire_time now }
+{
+    let raw = wire_time as u64;
+    raw <= discovery::MIN_VALID_TIMESTAMP
+        || (raw > now && raw - now > discovery::MAX_FUTURE_DRIFT_SECS)
+}
+
+/// Captures the exact failure-poisoning boundary of `ingest` + `peer` + `transport`:
+/// outer frame errors and pre-`verack` `addrv2` poison the link, whereas ready-state
+/// inner `addr`/`addrv2` payload validation errors fail closed without poisoning.
+#[total]
+pub fn addr_failure_poisons_link(outer_frame_error: bool, pre_verack_addrv2: bool) -> bool
+    ensures { result ≡ specs.addr_failure_poisons_link outer_frame_error pre_verack_addrv2 }
+{
+    outer_frame_error || pre_verack_addrv2
+}
+
+// ---- Pure wire and configuration builders
+
+/// Appends one raw BIP 155 entry (allowing unknown networks and negative-test widths).
+#[total]
+pub fn push_raw_addrv2_entry(
+    out: &mut Vec<u8>,
+    timestamp: u32,
+    services: u64,
+    network_id: u8,
+    addr: &[u8],
+    port: u16,
+) -> Result<(), Error> {
+    let ts = timestamp.to_le_bytes();
+    if out.try_extend_from_copies(ts.as_slice()).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, services);
+    if out.try_push(network_id).is_err() {
+        return Err(Error::Temporary);
+    }
+    wire::put_compact(out, addr.len() as u64);
+    if out.try_extend_from_copies(addr).is_err() {
+        return Err(Error::Temporary);
+    }
+    let port_be = port.to_be_bytes();
+    if out.try_extend_from_copies(port_be.as_slice()).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+/// Builds a single-entry raw BIP 155 `addrv2` payload.
+#[total]
+pub fn build_raw_addrv2_single(
+    timestamp: u32,
+    services: u64,
+    network_id: u8,
+    addr: &[u8],
+    port: u16,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    wire::put_compact(&mut out, 1);
+    push_raw_addrv2_entry(&mut out, timestamp, services, network_id, addr, port)?;
+    Ok(out)
+}
+
+/// Encodes a synthetic remote peer `version` payload over loopback.
+#[total]
+pub fn build_peer_version(
+    protocol_version: i32,
+    services: u64,
+    nonce: u64,
+    start_height: i32,
+    timestamp: i64,
+    port: u16,
+) -> Result<Vec<u8>, Error> {
+    let mut user_agent = Vec::new();
+    if user_agent
+        .try_extend_from_copies(b"/synthetic-bip155-peer:0.1/".as_slice())
+        .is_err()
+    {
+        return Err(Error::Temporary);
+    }
+    let msg = VersionPayload {
+        protocol_version,
+        services,
+        timestamp,
+        addr_recv: NetAddr::ipv4(peer::LOCAL_SERVICES, [127, 0, 0, 1], port),
+        addr_from: NetAddr::ipv4(services, [127, 0, 0, 1], port),
+        nonce,
+        user_agent,
+        start_height,
+        relay: false,
+    };
+    let mut bytes = Vec::new();
+    peer::encode_version_payload(&msg, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Small bounded `scheduler::Config` suitable for loopback `Download` tests.
+#[total]
+pub fn default_download_config() -> scheduler::Config {
+    scheduler::Config {
+        max_total_bytes: scheduler::FOUR_MIB,
+        gap_reserve_bytes: params::MAX_BLOCK_BYTES,
+        max_buffered_bytes: scheduler::FOUR_MIB,
+        max_buffered_blocks: 8,
+        max_global_in_flight_blocks: 8,
+        max_in_flight_per_peer_blocks: 4,
+        initial_peer_window_blocks: 2,
+        max_in_flight_per_peer_bytes: scheduler::FOUR_MIB,
+        max_window_span: 32,
+        max_writer_backlog_blocks: 8,
+        max_writer_backlog_bytes: 8_000_000,
+        request_timeout_ticks: 100,
+        slow_delivery_ticks: 50,
+        reassign_cooldown_ticks: 25,
+        max_tracked_blocks: 32,
+        max_peers: 8,
+    }
+}
+
+/// Checks strictly that `addr` is IPv4 `127.0.0.1` with a non-zero port.
+#[total]
+pub fn is_ipv4_localhost_socket(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().to_bits() == 0x7f00_0001 && v4.port() > 0,
+        SocketAddr::V6(_) => false,
+    }
+}
+
+/// Checks strictly that `addr` is IPv4 loopback `127.0.0.0/8` with a non-zero port.
+#[total]
+pub fn is_ipv4_loopback_socket(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().is_loopback() && v4.port() > 0,
+        SocketAddr::V6(_) => false,
+    }
+}
+
+// ---- Loopback-only socket and synthetic peer helpers
+
+#[unconfined]
+fn remaining(end: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let left = end.saturating_duration_since(now);
+    if left.is_zero() {
+        return Err(Error::Temporary);
+    }
+    Ok(left)
+}
+
+/// Binds an ephemeral IPv4 `127.0.0.1:0` listener, connects one local client and accepts
+/// one local server socket under a hard monotonic deadline, and verifies loopback endpoints.
+#[unconfined]
+pub fn bind_loopback_sockets(timeout_ms: u64) -> Result<(TcpStream, TcpStream, u16), Error> {
+    if !timeout_within_bounds(timeout_ms) {
+        return Err(Error::Limit);
+    }
+    let end = transport::deadline(Duration::from_millis(timeout_ms))?;
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(bind_addr).map_err(|_| Error::Temporary)?;
+    let bound = listener.local_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_localhost_socket(bound) {
+        return Err(Error::Limit);
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| Error::Temporary)?;
+    let client = TcpStream::connect_timeout(&bound, remaining(end)?)
+        .map_err(|_| Error::Temporary)?;
+    let server = loop {
+        let _ = remaining(end)?;
+        match listener.accept() {
+            Ok((sock, peer_addr)) => {
+                if !is_ipv4_loopback_socket(peer_addr) {
+                    let _ = sock.shutdown(Shutdown::Both);
+                    return Err(Error::Limit);
+                }
+                sock.set_nonblocking(false).map_err(|_| Error::Temporary)?;
+                break sock;
+            }
+            Err(err) => {
+                if err.kind() != ErrorKind::WouldBlock && err.kind() != ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+                let _ = std::thread::try_sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let c_local = client.local_addr().map_err(|_| Error::Temporary)?;
+    let c_peer = client.peer_addr().map_err(|_| Error::Temporary)?;
+    let s_local = server.local_addr().map_err(|_| Error::Temporary)?;
+    let s_peer = server.peer_addr().map_err(|_| Error::Temporary)?;
+    if !is_ipv4_loopback_socket(c_local)
+        || !is_ipv4_localhost_socket(c_peer)
+        || !is_ipv4_localhost_socket(s_local)
+        || !is_ipv4_loopback_socket(s_peer)
+    {
+        return Err(Error::Limit);
+    }
+    Ok((client, server, bound.port()))
+}
+
+/// Writes `bytes` completely to `socket` before `end`.
+#[unconfined]
+pub fn write_all_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        let left = remaining(end)?;
+        socket
+            .set_write_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Temporary),
+            Ok(n) => bytes = bytes.get(n..).ok_or(Error::Temporary)?,
+            Err(err) => {
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads exactly `dest.len()` bytes from `socket` before `end`.
+#[unconfined]
+pub fn read_exact_deadline(
+    socket: &mut TcpStream,
+    dest: &mut [u8],
+    end: Instant,
+) -> Result<(), Error> {
+    let mut filled: usize = 0;
+    while filled < dest.len() {
+        let left = remaining(end)?;
+        socket
+            .set_read_timeout(Some(left))
+            .map_err(|_| Error::Temporary)?;
+        let slice = dest.get_mut(filled..).ok_or(Error::Temporary)?;
+        match socket.read(slice) {
+            Ok(0) => return Err(Error::Incomplete),
+            Ok(n) => {
+                let next = filled.checked_add(n).ok_or(Error::Temporary)?;
+                if next > dest.len() {
+                    return Err(Error::Temporary);
+                }
+                filled = next;
+            }
+            Err(err) => {
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(Error::Temporary);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes a raw 24-byte Flux v1 header (with caller-controlled length and checksum) plus `body`
+/// directly onto a loopback `TcpStream` to exercise outer-framing rejection boundaries.
+#[unconfined]
+pub fn write_raw_frame(
+    socket: &mut TcpStream,
+    command: Command,
+    declared_len: u32,
+    checksum: [u8; 4],
+    body: &[u8],
+    end: Instant,
+) -> Result<(), Error> {
+    let mut header = Vec::new();
+    header
+        .try_extend_from_copies(params::MESSAGE_START.as_slice())
+        .map_err(|_| Error::Temporary)?;
+    let cmd = command.wire_field();
+    header
+        .try_extend_from_copies(cmd.as_slice())
+        .map_err(|_| Error::Temporary)?;
+    let len_le = declared_len.to_le_bytes();
+    header
+        .try_extend_from_copies(len_le.as_slice())
+        .map_err(|_| Error::Temporary)?;
+    header
+        .try_extend_from_copies(checksum.as_slice())
+        .map_err(|_| Error::Temporary)?;
+    write_all_deadline(socket, header.as_slice(), end)?;
+    if !body.is_empty() {
+        write_all_deadline(socket, body, end)?;
+    }
+    Ok(())
+}
+
+/// Reads and verifies one valid Flux v1 frame from a raw loopback `TcpStream`.
+#[unconfined]
+pub fn read_raw_frame(
+    socket: &mut TcpStream,
+    budget: usize,
+    end: Instant,
+) -> Result<(Command, Vec<u8>), Error> {
+    let mut head = [0u8; framing::FRAME_HEADER_BYTES];
+    read_exact_deadline(socket, head.as_mut_slice(), end)?;
+    let header = framing::peek_header(head.as_slice())?;
+    if !frame_fits_budget(header.payload_len, budget) {
+        return Err(Error::Limit);
+    }
+    let mut payload = Vec::new();
+    if header.payload_len > 0 {
+        payload
+            .try_resize(header.payload_len, 0u8)
+            .map_err(|_| Error::Temporary)?;
+        read_exact_deadline(socket, payload.as_mut_slice(), end)?;
+    }
+    if framing::checksum4(payload.as_slice()) != header.checksum {
+        return Err(Error::Malformed);
+    }
+    Ok((header.command, payload))
+}
+
+#[total]
+fn mode_client_wants_addresses(mode: PeerHandshakeMode) -> bool {
+    match mode {
+        PeerHandshakeMode::Bip155Both
+        | PeerHandshakeMode::LegacyPeerNoSendAddrV2
+        | PeerHandshakeMode::WaitForClientVerack
+        | PeerHandshakeMode::LateSendAddrV2AfterVerack => true,
+        PeerHandshakeMode::ClientLegacyPeerBip155 | PeerHandshakeMode::LegacyBoth => false,
+    }
+}
+
+#[total]
+fn mode_peer_sends_sendaddrv2_before_verack(mode: PeerHandshakeMode) -> bool {
+    match mode {
+        PeerHandshakeMode::Bip155Both
+        | PeerHandshakeMode::ClientLegacyPeerBip155
+        | PeerHandshakeMode::WaitForClientVerack => true,
+        PeerHandshakeMode::LegacyPeerNoSendAddrV2
+        | PeerHandshakeMode::LegacyBoth
+        | PeerHandshakeMode::LateSendAddrV2AfterVerack => false,
+    }
+}
+
+#[unconfined]
+fn run_synthetic_peer_handshake(
+    server_sock: TcpStream,
+    mode: PeerHandshakeMode,
+    protocol_version: i32,
+    port: u16,
+    end: Instant,
+) -> Result<(Stream, HandshakeTranscript), Error> {
+    let mut peer = Stream::new(server_sock);
+    let hello = peer.receive(HANDSHAKE_BUDGET_BYTES, end)?;
+    if hello.command() != Command::Version {
+        return Err(Error::Malformed);
+    }
+    let client_ver = peer::decode_version_payload(hello.payload())?;
+    let peer_ver = build_peer_version(
+        protocol_version,
+        peer::NODE_NETWORK,
+        DEFAULT_SERVER_NONCE,
+        DEFAULT_PEER_HEIGHT,
+        DEFAULT_HANDSHAKE_TIME,
+        port,
+    )?;
+    peer.send(Command::Version, peer_ver.as_slice(), end)?;
+
+    let client_wants = mode_client_wants_addresses(mode);
+    let peer_sends_sav2 = mode_peer_sends_sendaddrv2_before_verack(mode);
+    let wait_for_client = mode == PeerHandshakeMode::WaitForClientVerack;
+
+    if !wait_for_client {
+        if peer_sends_sav2 {
+            peer.send(Command::SendAddrV2, &[], end)?;
+        }
+        peer.send(Command::Verack, &[], end)?;
+    }
+
+    let mut client_sent_sendaddrv2 = false;
+    let mut client_sendaddrv2_before_verack = false;
+    if client_wants {
+        let first = peer.receive(framing::FRAME_HEADER_BYTES, end)?;
+        if first.command() != Command::SendAddrV2 || !first.payload().is_empty() {
+            return Err(Error::Malformed);
+        }
+        client_sent_sendaddrv2 = true;
+        client_sendaddrv2_before_verack = true;
+    }
+
+    let verack_pkt = peer.receive(framing::FRAME_HEADER_BYTES, end)?;
+    if verack_pkt.command() != Command::Verack || !verack_pkt.payload().is_empty() {
+        return Err(Error::Malformed);
+    }
+
+    if wait_for_client {
+        if peer_sends_sav2 {
+            peer.send(Command::SendAddrV2, &[], end)?;
+        }
+        peer.send(Command::Verack, &[], end)?;
+    }
+
+    let mut client_sent_getaddr = false;
+    let mut client_getaddr_after_verack = false;
+    if client_wants {
+        let ga_pkt = peer.receive(framing::FRAME_HEADER_BYTES, end)?;
+        if ga_pkt.command() != Command::GetAddr || !ga_pkt.payload().is_empty() {
+            return Err(Error::Malformed);
+        }
+        client_sent_getaddr = true;
+        client_getaddr_after_verack = true;
+    }
+
+    if mode == PeerHandshakeMode::LateSendAddrV2AfterVerack {
+        peer.send(Command::SendAddrV2, &[], end)?;
+    }
+
+    let transcript = HandshakeTranscript {
+        client_services: client_ver.services,
+        client_relay: client_ver.relay,
+        client_protocol: client_ver.protocol_version,
+        client_sent_sendaddrv2,
+        client_sendaddrv2_before_verack,
+        client_sent_verack: true,
+        client_sent_getaddr,
+        client_getaddr_after_verack,
+        peer_sent_sendaddrv2_before_verack: peer_sends_sav2,
+        bound_port: port,
+    };
+    Ok((peer, transcript))
+}
+
+#[unconfined]
+fn run_client_handshake(
+    peer_id: u64,
+    client_sock: TcpStream,
+    config: &HandshakeConfig,
+    client_wants: bool,
+    end: Instant,
+) -> Result<Link, Error> {
+    let mut link = Link::start(peer_id, client_sock, config, end)?;
+    if client_wants {
+        link.negotiate_addresses(end)?;
+    } else {
+        link.negotiate(end)?;
+    }
+    Ok(link)
+}
+
+/// Runs a complete concurrent loopback handshake between real `ingest::Link` and a
+/// synthetic `transport::Stream` peer under one hard monotonic deadline.
+#[unconfined]
+pub fn establish_loopback_pair(
+    peer_id: u64,
+    mode: PeerHandshakeMode,
+    protocol_version: i32,
+    timeout_ms: u64,
+) -> Result<LoopbackPair, Error> {
+    let (client_sock, server_sock, port) = bind_loopback_sockets(timeout_ms)?;
+    let end = transport::deadline(Duration::from_millis(timeout_ms))?;
+    let client_wants = mode_client_wants_addresses(mode);
+    let config = HandshakeConfig::new(
+        DEFAULT_CLIENT_NONCE,
+        0,
+        DEFAULT_HANDSHAKE_TIME,
+        NetAddr::ipv4(peer::NODE_NETWORK, [127, 0, 0, 1], port),
+    );
+    let (peer_res, client_res) = std::thread::join(
+        move || run_synthetic_peer_handshake(server_sock, mode, protocol_version, port, end),
+        || run_client_handshake(peer_id, client_sock, &config, client_wants, end),
+    );
+    let (peer, transcript) = peer_res?;
+    let link = client_res?;
+    Ok(LoopbackPair {
+        link,
+        peer,
+        transcript,
+    })
+}
+
+#[cfg(test)]
+mod tests;

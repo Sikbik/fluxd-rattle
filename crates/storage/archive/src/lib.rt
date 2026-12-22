@@ -1,0 +1,747 @@
+//! Locked, append-only block records and a fixed-width index. No file, even a
+//! checksummed head, is a substitute for replaying the corresponding state.
+#![targets("x86_64-linux")]
+
+mod branch;
+mod catalog;
+mod replay;
+mod saving;
+mod scratch;
+mod scribe;
+mod undostore;
+pub use connect::ActiveChain;
+pub use branch::{
+    AHEAD_BLOCKS, AHEAD_BYTES, BlockSource, DOWNLOAD_BLOCKS, DOWNLOAD_BYTES, MAX_BATCH_BLOCKS,
+};
+
+use catalog::Catalog;
+pub use catalog::Pools;
+mod serving;
+mod reader;
+pub use reader::{MAX_PINNED_ROWS, MAX_READ_TARGETS, Reader, Pinned, Summary, Target};
+pub use serving::PublishedBlock;
+use connect::{Chain, Transition};
+use manifest::Receipt;
+use outcome::Error;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{PathBuf, RefPath};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
+
+const RECORDS: &str = "records.flx";
+const INDEX: &str = "receipts.flx";
+const CURRENT: &str = "CURRENT";
+const NEXT: &str = "CURRENT.next";
+
+// Linux x86-64 open flags. Refuse final symlinks and avoid waiting on FIFOs.
+const NOFOLLOW: i32 = 0o400000;
+const DIRECTORY: i32 = 0o200000;
+const NONBLOCK: i32 = 0o4000;
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Archive {
+    directory: File,
+    records: File,
+    index: File,
+    head: Receipt,
+    path: PathBuf,
+    chain: ActiveChain,
+    catalog: Catalog,
+    workspace: Option<scratch::Workspace>,
+    undo: undostore::UndoWriter,
+    failed: bool,
+    // A confirmed failure of the committed data also invalidates readers
+    // without a shared catalog, even if the file is later restored in place.
+    corrupt: AtomicBool,
+    writable: bool,
+}
+
+#[total]
+fn intact(index: u64, records: u64, index_end: u64, records_end: u64) -> bool
+    ensures { result ≡ specs.intact index records index_end records_end }
+{
+    index >= index_end && records >= records_end
+}
+
+fn stored_error(error: io::Error) -> Error {
+    // ELOOP on Linux is also how O_NOFOLLOW reports a final symlink.
+    if error.raw_os_error() == Some(40) { return Error::Corrupt; }
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => Error::Corrupt,
+        kind => segment::classify_io_error(kind, true),
+    }
+}
+
+fn write_error(error: io::Error) -> Error {
+    segment::classify_io_error(error.kind(), false)
+}
+
+fn create_error(err: io::Error) -> Error {
+    if err.kind() == io::ErrorKind::AlreadyExists { Error::Stale } else { write_error(err) }
+}
+
+#[unconfined]
+fn archive_present(path: RefPath<'_>) -> Result<bool, Error> {
+    if !path.is_absolute() || path.file_name().is_none() { return Err(Error::Malformed); }
+    match fs::symlink_metadata(coinbuffer::rules::trim_dir_trailing_slashes(path)) {
+        Ok(meta) => if meta.is_dir() { Ok(true) } else { Err(Error::Stale) },
+        Err(err) => {
+            if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(write_error(err)) }
+        }
+    }
+}
+
+#[unconfined]
+fn directory(path: RefPath<'_>) -> Result<File, Error> {
+    let path = coinbuffer::rules::trim_dir_trailing_slashes(path);
+    if !path.is_absolute() { return Err(Error::Malformed); }
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
+    options.open(path).map_err(stored_error)
+}
+
+#[unconfined]
+fn lock(path: RefPath<'_>) -> Result<File, Error> {
+    let handle = directory(path)?;
+    handle.try_lock().map_err(|_| Error::Temporary)?;
+    Ok(handle)
+}
+
+#[unconfined]
+fn new_file(path: RefPath<'_>, name: &str) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600).custom_flags(NOFOLLOW);
+    options.open(path.join(name)).map_err(write_error)
+}
+
+#[unconfined]
+fn existing(path: RefPath<'_>, name: &str, writable: bool) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).custom_flags(NOFOLLOW | NONBLOCK);
+    let file = options.open(path.join(name)).map_err(stored_error)?;
+    let meta = file.metadata().map_err(stored_error)?;
+    if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Corrupt); }
+    Ok(file)
+}
+
+#[unconfined]
+fn file_len(file: &File) -> Result<u64, Error> {
+    Ok(file.metadata().map_err(stored_error)?.len())
+}
+
+#[unconfined]
+fn read_row(file: &File, offset: u64) -> Result<Receipt, Error> {
+    let (row, _) = read_row_checked(file, offset)?;
+    Ok(row)
+}
+
+#[unconfined]
+fn read_row_checked(file: &File, offset: u64) -> Result<(Receipt, [u8; 32]), Error> {
+    let mut bytes = [0u8; manifest::ROW_BYTES];
+    file.read_exact_at(&mut bytes, offset).map_err(stored_error)?;
+    manifest::decode_with_checksum(&bytes)
+}
+
+#[unconfined]
+fn read_record_span(file: &File, receipt: &Receipt) -> Result<Vec<u8>, Error> {
+    if !manifest::receipt_extent_ok(receipt.start, receipt.split, receipt.end) {
+        return Err(Error::Corrupt);
+    }
+    let size = receipt.end.checked_sub(receipt.start).ok_or(Error::Corrupt)?;
+    let len = usize::try_from(size).map_err(|_| Error::Corrupt)?;
+    let mut bytes = Vec::new();
+    bytes.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
+    file.read_exact_at(&mut bytes, receipt.start).map_err(stored_error)?;
+    Ok(bytes)
+}
+
+fn origin_pair(ready: &Transition<'_>) -> Result<(Receipt, Vec<u8>, [u8; 32]), Error> {
+    let h = ready.ancestor();
+    if h.height != 0 || h.prev != [0; 32] { return Err(Error::Stale); }
+    let mut record = Vec::new();
+    let block_checksum = segment::append_block_indexed(&mut record, 0, &h.id, ready.raw())?;
+    let end = record.len() as u64;
+    let head = Receipt {
+        sequence: 1, parent: 0, height: 0,
+        start: 0, split: end, end,
+        tip: h.id, work: ready.work(), state: ready.state(),
+        records: block_checksum, previous: [0u8; 32],
+    };
+    head.follows(None)?;
+    Ok((head, record, block_checksum))
+}
+
+#[unconfined]
+fn now_secs() -> Result<u64, Error> {
+    Ok(UNIX_EPOCH.try_elapsed().map_err(|_| Error::Temporary)?.as_secs())
+}
+
+#[unconfined]
+fn same_object(file: &File, current: &File) -> Result<(), Error> {
+    let first = file.metadata().map_err(stored_error)?;
+    let second = current.metadata().map_err(stored_error)?;
+    if first.dev() != second.dev() || first.ino() != second.ino() {
+        return Err(Error::Stale);
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn sync(file: &File) -> Result<(), Error> {
+    file.sync_all().map_err(write_error)
+}
+
+/// An uninstalled head never takes precedence over CURRENT. Reject unexpected
+/// object types or additional links, even for this otherwise disposable file.
+#[unconfined]
+fn discard_prepared(path: RefPath<'_>) -> Result<(), Error> {
+    let pending = path.join(NEXT);
+    match fs::symlink_metadata(pending.as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > manifest::ROW_BYTES as u64 {
+                return Err(Error::Corrupt);
+            }
+            fs::remove_file(pending).map_err(write_error)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(stored_error(err)),
+    }
+}
+
+/// Atomically replace the durable head only after syncing both append files.
+/// The caller must drop the writer on any error, including an ambiguous rename.
+#[unconfined]
+fn install(
+    path: RefPath<'_>, dir: &File, records: &File, index: &File,
+    head: &Receipt, pair: &[u8],
+) -> Result<(), Error> {
+    write_tail(records, index, head, pair)?;
+    publish(path, dir, records, index, head, None)
+}
+
+#[unconfined]
+fn write_tail(records: &File, index: &File, head: &Receipt, pair: &[u8]) -> Result<(), Error> {
+    let row = head.encode()?;
+    let offset = manifest::row_offset(head.sequence)?;
+    if file_len(records)? != head.start || file_len(index)? != offset {
+        return Err(Error::Stale);
+    }
+    records.write_all_at(pair, head.start).map_err(write_error)?;
+    index.write_all_at(&row, offset).map_err(write_error)
+}
+
+#[unconfined]
+fn rename_pointer(path: RefPath<'_>) -> Result<(), Error> {
+    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)
+}
+
+#[unconfined]
+fn publish(
+    path: RefPath<'_>, dir: &File, records: &File, index: &File, head: &Receipt, reader: Option<&Reader>,
+) -> Result<(), Error> {
+    // The old head covers neither uncommitted tail. Its replacement must be
+    // ordered after the data barrier and then the receipt barrier.
+    sync(records)?;
+    sync(index)?;
+    // Persist newly created directory entries before the head can reference them.
+    sync(dir)?;
+    prepare_head(path, head)?;
+    replace_head(path, dir, reader)
+}
+
+/// Write the next head beside the current one. It names nothing yet, so its
+/// barrier may run together with those of the data that it will name.
+#[unconfined]
+fn prepare_head(path: RefPath<'_>, head: &Receipt) -> Result<(), Error> {
+    let row = head.encode()?;
+    let temporary = new_file(path, NEXT)?;
+    temporary.write_all_at(&row, 0).map_err(write_error)?;
+    sync(&temporary)?;
+    let _ = temporary.close().map_err(write_error)?;
+    Ok(())
+}
+
+/// Move CURRENT to the prepared head. Every byte that it names must already be
+/// durable, including the directory entries.
+#[unconfined]
+fn replace_head(path: RefPath<'_>, dir: &File, reader: Option<&Reader>) -> Result<(), Error> {
+    match reader {
+        Some(active) => active.install_pointer(path)?,
+        None => rename_pointer(path)?,
+    }
+    sync(dir)
+}
+
+
+impl Archive {
+    /// Requires a new absolute directory name. Never initializes over a failed
+    /// prior attempt, another writer or a directory belonging to a different node.
+    #[unconfined]
+    pub fn create(path: RefPath<'_>, ready: &Transition<'_>) -> Result<Archive, Error> {
+        Archive::initialize(path, ready, None)
+    }
+
+    /// Create the same on-disk archive with a durable Disk UTXO workspace.
+    #[unconfined]
+    pub fn create_disk(path: RefPath<'_>, ready: &Transition<'_>, scratch: RefPath<'_>)
+        -> Result<Archive, Error>
+    {
+        Archive::initialize(path, ready, Some((scratch, scratch::WorkspaceKind::Disk)))
+    }
+
+    /// Create the same on-disk archive with a durable RAM-reloaded state workspace.
+    #[unconfined]
+    pub fn create_ram_state(path: RefPath<'_>, ready: &Transition<'_>, state_dir: RefPath<'_>)
+        -> Result<Archive, Error>
+    {
+        Archive::initialize(path, ready, Some((state_dir, scratch::WorkspaceKind::Ram)))
+    }
+
+    /// Check directory names before discovery or dialing. This does no writes
+    /// and reserves neither name. Creation and recovery recheck their inputs.
+    #[unconfined]
+    pub fn preflight_sync(path: RefPath<'_>, scratch: Option<RefPath<'_>>) -> Result<bool, Error> {
+        Archive::preflight_workspace(path, scratch, false)
+    }
+
+    /// Preflight check for durable Disk or RAM-state workspaces with optional `--rebuild`.
+    #[unconfined]
+    pub fn preflight_workspace(
+        path: RefPath<'_>,
+        workspace: Option<RefPath<'_>>,
+        rebuild: bool,
+    ) -> Result<bool, Error> {
+        let present = archive_present(path)?;
+        if let Some(dir) = workspace {
+            scratch::check_preflight(path, dir, present, rebuild)?;
+        }
+        if !present { let _ = directory(path.parent().ok_or(Error::Malformed)?)?; }
+        Ok(present)
+    }
+
+    #[unconfined]
+    fn initialize(
+        path: RefPath<'_>,
+        ready: &Transition<'_>,
+        ws_req: Option<(RefPath<'_>, scratch::WorkspaceKind)>,
+    ) -> Result<Archive, Error> {
+        if archive_present(path)? { return Err(Error::Stale); }
+        let parent = directory(path.parent().ok_or(Error::Malformed)?)?;
+        let (head, pair, block_checksum) = origin_pair(ready)?;
+        let (mut workspace, disk_dir) = match ws_req {
+            None => (None, None),
+            Some((dir, kind)) => {
+                let ws = scratch::create_fresh_workspace(path, dir, kind)?;
+                let d = match kind {
+                    scratch::WorkspaceKind::Disk => Some(coinbuffer::rules::trim_dir_trailing_slashes(dir)),
+                    scratch::WorkspaceKind::Ram => None,
+                };
+                (Some(ws), d)
+            }
+        };
+        let mut chain = scratch::start(ready, disk_dir)?;
+        chain.check_storage()?;
+        let mut catalog = Catalog::new();
+        catalog.add(&head, &chain, block_checksum)?;
+        DirBuilder::new().mode(0o700).create(path).map_err(create_error)?;
+        let dir = lock(path)?;
+        let records = new_file(path, RECORDS)?;
+        let index = new_file(path, INDEX)?;
+        let mut undo = undostore::UndoWriter::new();
+        undo.append_record(path, &head, ready.undo())?;
+        undo.sync_active()?;
+        install(path, &dir, &records, &index, &head, &pair)?;
+        sync(&parent)?;
+        if let Some(ws) = workspace.as_mut() {
+            ws.save_checkpoint(&index, &head, &mut chain, &catalog)?;
+        }
+        Ok(Archive {
+            directory: dir, records, index, head, path: path.to_path_buf(),
+            chain, catalog, workspace, undo, failed: false, corrupt: AtomicBool::new(false), writable: true,
+        })
+    }
+
+    /// The head is the only committed boundary. Never select an older row after
+    /// a checksum failure, or infer a commit from an intact unreferenced tail.
+    #[unconfined]
+    pub fn recover(path: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true, None, false)
+    }
+
+    /// Shares the directory lock with other offline readers. Replay the
+    /// generation selected by CURRENT but never delete or truncate a tail.
+    #[unconfined]
+    pub fn read_only(path: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, false, None, false)
+    }
+
+    /// Open or fast-reopen a durable Disk UTXO workspace for writable archive use.
+    #[unconfined]
+    pub fn recover_disk(path: RefPath<'_>, scratch: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true, Some((scratch, scratch::WorkspaceKind::Disk)), false)
+    }
+
+    /// Explicitly discard recognized workspace artifacts and rebuild a durable
+    /// Disk UTXO workspace cleanly from genesis.
+    #[unconfined]
+    pub fn recover_disk_rebuild(path: RefPath<'_>, scratch: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true, Some((scratch, scratch::WorkspaceKind::Disk)), true)
+    }
+
+    /// Open or fast-reopen a durable Disk UTXO workspace read-only.
+    /// If `scratch` does not exist yet, builds and checkpoints it without modifying the archive.
+    #[unconfined]
+    pub fn read_only_disk(path: RefPath<'_>, scratch: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, false, Some((scratch, scratch::WorkspaceKind::Disk)), false)
+    }
+
+    /// Open or fast-reopen a durable persisted-state workspace into RAM `UtxoTable`
+    /// for writable archive use.
+    #[unconfined]
+    pub fn recover_ram_state(path: RefPath<'_>, state_dir: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, true, Some((state_dir, scratch::WorkspaceKind::Ram)), false)
+    }
+
+    /// Explicitly discard recognized workspace artifacts and rebuild a durable
+    /// RAM-state workspace cleanly from genesis.
+    #[unconfined]
+    pub fn recover_ram_state_rebuild(
+        path: RefPath<'_>,
+        state_dir: RefPath<'_>,
+    ) -> Result<Archive, Error> {
+        Archive::open(path, true, Some((state_dir, scratch::WorkspaceKind::Ram)), true)
+    }
+
+    /// Open or fast-reopen a durable persisted-state workspace into RAM `UtxoTable`
+    /// read-only (verifying every UTXO page checksum and catching up any delta in RAM).
+    #[unconfined]
+    pub fn read_only_ram_state(path: RefPath<'_>, state_dir: RefPath<'_>) -> Result<Archive, Error> {
+        Archive::open(path, false, Some((state_dir, scratch::WorkspaceKind::Ram)), false)
+    }
+
+    /// Reports whether this `Archive` handle was fast-reopened from a verified
+    /// persisted state checkpoint (zero from-genesis replay).
+    pub fn fast_reopened(&self) -> bool {
+        match &self.workspace {
+            Some(ws) => ws.fast_reopened(),
+            None => false,
+        }
+    }
+
+    /// Save the derived state (`STATE` and `marks`) at committed `CURRENT` and
+    /// return once it is durable. Only then are superseded runs and marks
+    /// removed. No-op for ephemeral RAM archives.
+    #[unconfined]
+    pub fn checkpoint(&mut self) -> Result<(), Error> {
+        self.writer()?;
+        self.check_snapshot()?;
+        if let Some(ws) = self.workspace.as_mut() {
+            ws.save_checkpoint(&self.index, &self.head, &mut self.chain, &self.catalog)?;
+        }
+        Ok(())
+    }
+
+    /// Like `checkpoint`, but another thread makes the state durable while this
+    /// one goes on with the next blocks. The next call or `checkpoint` reports a
+    /// failure. False means that an earlier save is still under way, and that
+    /// nothing was done.
+    #[unconfined]
+    pub fn begin_checkpoint(&mut self) -> Result<bool, Error> {
+        self.writer()?;
+        self.check_snapshot()?;
+        match self.workspace.as_mut() {
+            Some(ws) => ws.begin_checkpoint(&self.index, &self.head, &mut self.chain, &self.catalog),
+            None => Ok(true),
+        }
+    }
+
+    #[unconfined]
+    fn open(
+        path: RefPath<'_>,
+        writable: bool,
+        ws_req: Option<(RefPath<'_>, scratch::WorkspaceKind)>,
+        rebuild: bool,
+    ) -> Result<Archive, Error> {
+        let dir = if writable {
+            lock(path)?
+        } else {
+            let dir = directory(path)?;
+            dir.try_lock_shared().map_err(|_| Error::Temporary)?;
+            dir
+        };
+        let current = existing(path, CURRENT, false)?;
+        if file_len(&current)? != manifest::ROW_BYTES as u64 { return Err(Error::Corrupt); }
+        let head = read_row(&current, 0)?;
+        let index = existing(path, INDEX, writable)?;
+        let records = existing(path, RECORDS, writable)?;
+        let index_end = head.index_end()?;
+        let index_len = file_len(&index)?;
+        let records_len = file_len(&records)?;
+        if !intact(index_len, records_len, index_end, head.end) { return Err(Error::Corrupt); }
+        if read_row(&index, manifest::row_offset(head.sequence)?)? != head {
+            return Err(Error::Corrupt);
+        }
+
+        let (mut chain, mut catalog, mut workspace, needs_save, undo_ring) = match ws_req {
+            None => {
+                if rebuild { return Err(Error::Malformed); }
+                let (c, cat, ring) = replay::rebuild(path, &index, &records, &head, now_secs()?, None)
+                    .map_err(replay::replay_error)?;
+                (c, cat, None, false, Some(ring))
+            }
+            Some((ws_dir, kind)) => {
+                match scratch::prepare_workspace_for_open(
+                    path, ws_dir, kind, writable, rebuild, &index, &head,
+                )? {
+                    scratch::PreparedOpen::Rebuild(ws) => {
+                        let disk_arg = match kind {
+                            scratch::WorkspaceKind::Disk => {
+                                Some(coinbuffer::rules::trim_dir_trailing_slashes(ws_dir))
+                            }
+                            scratch::WorkspaceKind::Ram => None,
+                        };
+                        let (c, cat, ring) = replay::rebuild(path, &index, &records, &head, now_secs()?, disk_arg)
+                            .map_err(replay::replay_error)?;
+                        (c, cat, Some(ws), true, Some(ring))
+                    }
+                    scratch::PreparedOpen::Reopened {
+                        mut workspace,
+                        mut chain,
+                        mut catalog,
+                        cp_receipt,
+                        relation,
+                    } => {
+                        let (need_save, ring) = match relation {
+                            statecheckpoint::CheckpointRelation::Exact => (false, None),
+                            statecheckpoint::CheckpointRelation::Behind => {
+                                let (saw_reorg, ring) = replay::replay_tail(
+                                    path, &index, &records, &head, cp_receipt,
+                                    &mut chain, &mut catalog, now_secs()?, true,
+                                ).map_err(replay::replay_error)?;
+                                if saw_reorg {
+                                    workspace.mark_diverged();
+                                }
+                                (writable, Some(ring))
+                            }
+                        };
+                        (chain, catalog, Some(workspace), need_save, ring)
+                    }
+                }
+            }
+        };
+
+        undostore::verify_retained_window(path, &index, &head, &catalog, undo_ring.as_ref())?;
+        chain.check_storage()?;
+        if needs_save {
+            if let Some(ws) = workspace.as_mut() {
+                ws.save_checkpoint(&index, &head, &mut chain, &catalog)?;
+            }
+        }
+        let mut opened = Archive {
+            directory: dir, records, index, head, path: path.to_path_buf(),
+            chain, catalog, workspace, undo: undostore::UndoWriter::new(),
+            failed: false, corrupt: AtomicBool::new(false), writable,
+        };
+        opened.check_snapshot()?;
+        if writable {
+            discard_prepared(path)?;
+            // All committed bytes passed replay. Both cuts are idempotent if
+            // interrupted between the operations or before either sync.
+            if index_len > index_end {
+                opened.index.set_len(index_end).map_err(write_error)?;
+                sync(&opened.index)?;
+            }
+            if records_len > head.end {
+                opened.records.set_len(head.end).map_err(write_error)?;
+                sync(&opened.records)?;
+            }
+            undostore::cleanup_uncommitted(path, &opened.directory, &head)?;
+            let keep_epoch = undostore::retention_keep_epoch(&head, &opened.catalog)?;
+            opened.undo.prune_before(path, keep_epoch)?;
+            sync(&opened.directory)?;
+        }
+        Ok(opened)
+    }
+
+    /// An ambiguous publication failure invalidates even metadata reads.
+    pub fn head(&self) -> Result<Receipt, Error> {
+        self.healthy()?;
+        Ok(self.head)
+    }
+
+    fn healthy(&self) -> Result<(), Error> {
+        if self.corrupt.load(Ordering::Acquire) { return Err(Error::Corrupt); }
+        if let Some(reader) = &self.catalog.reader { let _ = reader.summary()?; }
+        if self.failed { return Err(Error::Temporary); }
+        Ok(())
+    }
+
+    fn committed_read<T: Drop>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        match &self.catalog.reader {
+            Some(reader) => reader.checked(result),
+            None => {
+                if matches!(&result, Err(Error::Corrupt) | Err(Error::Stale)) {
+                    self.corrupt.store(true, Ordering::Release);
+                } else if self.corrupt.load(Ordering::Acquire) {
+                    return Err(Error::Corrupt);
+                }
+                result
+            }
+        }
+    }
+
+    fn writer(&self) -> Result<(), Error> {
+        self.healthy()?;
+        if !self.writable { return Err(Error::Unsupported); }
+        Ok(())
+    }
+
+    /// Access the full table only when the in-memory writer was selected.
+    pub fn chain(&self) -> Result<&Chain, Error> {
+        match self.active()? {
+            ActiveChain::Memory(chain) => Ok(chain),
+            ActiveChain::Disk(_) => Err(Error::Unsupported),
+        }
+    }
+
+    pub fn active(&self) -> Result<&ActiveChain, Error> {
+        self.healthy()?;
+        Ok(&self.chain)
+    }
+
+    pub fn height_of(&self, id: &[u8; 32]) -> Result<Option<u32>, Error> {
+        self.healthy()?;
+        Ok(self.catalog.height(id))
+    }
+
+    /// Time of the verified active header, distinct from the rolling median.
+    pub fn timestamp(&self, height: u32) -> Result<u32, Error> {
+        self.healthy()?;
+        self.catalog.timestamp(height)
+    }
+
+    pub fn median_time(&self, height: u32) -> Result<u32, Error> {
+        self.healthy()?;
+        self.catalog.median(height)
+    }
+
+    /// A shared borrow pins one recovered generation throughout a batch.
+    #[unconfined]
+    pub fn at_height(&self, height: u32) -> Result<Receipt, Error> {
+        self.healthy()?;
+        self.committed_read(self.catalog.lookup(&self.index, height))
+    }
+
+    /// Resolve a historical pool change only on this archive's active branch.
+    #[unconfined]
+    pub fn pools_at(&self, height: u32) -> Result<Pools, Error> {
+        let _ = self.at_height(height)?;
+        self.catalog.pools(height)
+    }
+
+    /// Published file extents, including physical branch history, receipts
+    /// and CURRENT. Exclude uncommitted tails and filesystem allocation slack.
+    pub fn committed_bytes(&self) -> Result<u64, Error> {
+        self.healthy()?;
+        let index = self.head.index_end()?;
+        self.head.end.checked_add(index).and_then(|n| n.checked_add(manifest::ROW_BYTES as u64))
+            .ok_or(Error::Corrupt)
+    }
+
+    /// Do not accept a caller-supplied receipt. A height must resolve through
+    /// the exact active index populated while verifying this generation.
+    #[unconfined]
+    pub fn read_block(&self, height: u32) -> Result<Vec<u8>, Error> {
+        let row = self.at_height(height)?;
+        let bytes = self.committed_read(read_record_span(&self.records, &row))?;
+        let raw = if row.is_block_only() {
+            let (raw, _) = self.committed_read(row.unpack_block_only(&bytes))?;
+            raw
+        } else {
+            let (raw, _) = self.committed_read(row.unpack(&bytes))?;
+            raw
+        };
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(raw).map_err(|_| Error::Temporary)?;
+        Ok(copy)
+    }
+
+    #[unconfined]
+    pub fn read_tip(&self) -> Result<Vec<u8>, Error> {
+        self.read_block(self.head.height)
+    }
+
+    #[unconfined]
+    pub fn check_snapshot(&self) -> Result<(), Error> {
+        self.healthy()?;
+        self.committed_read(self.check_files())
+    }
+
+    #[unconfined]
+    fn check_files(&self) -> Result<(), Error> {
+        self.check_paths()?;
+        if self.catalog.lookup(&self.index, self.head.height)? != self.head {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn check_paths(&self) -> Result<(), Error> {
+        let path = self.path.as_path();
+        same_object(&self.directory, &directory(path)?)?;
+        same_object(&self.records, &existing(path, RECORDS, false)?)?;
+        same_object(&self.index, &existing(path, INDEX, false)?)?;
+        let current = existing(path, CURRENT, false)?;
+        if !intact(file_len(&self.index)?, file_len(&self.records)?, self.head.index_end()?, self.head.end)
+            || file_len(&current)? != manifest::ROW_BYTES as u64
+            || read_row(&current, 0)? != self.head
+            || read_row(&self.index, manifest::row_offset(self.head.sequence)?)? != self.head {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Consensus failures leave the writer reusable. Once admission starts,
+    /// a failed I/O or state operation requires recovery, including when the
+    /// rename succeeded but directory sync did not. No reader can observe
+    /// the staged generation before the final sync and exclusive borrow end.
+    #[unconfined]
+    pub fn append(&mut self, view: &block::Block<'_>) -> Result<Receipt, Error> {
+        let result = self.append_inner(view);
+        self.finish_write(result)
+    }
+
+    #[unconfined]
+    fn append_inner(&mut self, view: &block::Block<'_>) -> Result<Receipt, Error> {
+        self.writer()?;
+        let ready = self.chain.stage(view, now_secs()?)?;
+        let (row, block_rec, block_checksum) = replay::following(&self.head, &ready)?;
+        self.check_snapshot()?;
+        self.require_end(&self.head)?;
+        self.failed = true;
+        self.undo.append_record(self.path.as_path(), &row, ready.undo())?;
+        self.undo.sync_active()?;
+        self.chain.apply(ready)?;
+        self.catalog.add(&row, &self.chain, block_checksum)?;
+        self.prepare_publication(&row, &[])?;
+        write_tail(&self.records, &self.index, &row, &block_rec)?;
+        publish(self.path.as_path(), &self.directory, &self.records, &self.index, &row,
+                self.catalog.reader.as_ref())?;
+        let published = self.finish_publication(row, &[])?;
+        let keep_epoch = undostore::retention_keep_epoch(&published, &self.catalog)?;
+        self.undo.prune_before(self.path.as_path(), keep_epoch)?;
+        self.checkpoint()?;
+        Ok(published)
+    }
+}
+
+#[cfg(test)]
+mod reader_tests;
+#[cfg(test)]
+mod tests;

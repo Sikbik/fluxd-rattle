@@ -1,207 +1,95 @@
 # fluxd-rattle
 
-A standalone, read-only Flux archive node for explorers and other infrastructure. The first release must discover peers, sync from genesis, validate the entire chain and serve the committed result without relying on another node for consensus. All daemon code, including cryptographic verification, networking and storage, belongs in Rattle.
+A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis and serves the result to explorers over JSON-RPC.
 
-**Development checkpoint.** The CLI can sync from loopback fixtures, configured public peers or discovered peers. It supports ephemeral in-memory replay (default), durable reopenable [disk-backed UTXO workspaces](docs/COINS.md) (`--disk ABS_DIR`), and durable persisted-state workspaces reloaded into RAM (`--ram-state ABS_DIR`), with explicit `--rebuild` for clean from-genesis workspace rebuilds. Durable workspaces bind derived state (`STATE` and chained `marks-*.flx`) cryptographically by SHA256d checksum, generation, height, tip hash and genesis hash to committed archive `CURRENT`, recovering in seconds and catching up only any uncommitted tail while failing closed on corruption. Manifest v2 stores reversible undo data in rotating segment files and prunes old undo segments beyond the configured retention window, keeping full-chain disk usage compact.
+> [!WARNING]
+> **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
 
-Full live public mainnet sync from genesis through height 3,232,789 (`bcb6e9f`) has been verified end to end with 100% strict consensus validation (every Equihash (200,9) and (125,4) header, every transparent script, every Sprout PHGR and Sapling Groth16 proof, deterministic FluxNode state and PoN blocks past activation height 2,020,000). Height 3,201,550 matched the Flux C++ v9.1.0 and `fluxd-rust` references exactly (`c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 UTXOs, 43,323,941,408,141,937 zatoshis transparent supply), and 15/15 sampled era hashes matched `explorer.runonflux.io` (6,969 confirmed FluxNodes at tip). That run completed in 59m 41s active sync time (902.8 blk/s average, 2,025.7 blk/s 5s peak), 4.26 core-hours total compute, 2,123.0 MiB peak RSS and 34.71 GiB total disk footprint (33.75 GiB archive including ~33 MiB retained undo segments + 980.5 MiB derived state workspace), with 4.15 s (`--disk`) and 5.40 s (`--ram-state`) full-chain fast reopen at height 3,232,789.
+![Full sync of the Flux chain: fluxd-rattle 9m 41s, fluxd-rust before 0.5.0 34m 46s, C++ fluxd v9.1.0 22h 20m](docs/images/full-sync.png)
 
-Direct replay and three-peer loopback sync through mainnet height 5,500 also produce byte-identical archive files, UTXO commitments, shielded roots and explorer RPC outputs across 5,501 blocks, 11,141 transactions and 2,903 historical Sprout PHGR proofs ([replay checks](docs/REPLAY.md)). The loopback server accepts up to three workers with `--rpc-workers 3` (one by default); in a three-peer disk-backed run with 32-block windows, three simultaneous clients checked 3,663 authenticated batches across 172 publications with byte-identical final output.
+## Why it exists
 
-The pinned Rust node is the primary engineering and performance baseline. Flux C++ v9.1.0 provides an independent check on consensus and historical wire behavior. See the [feature map](docs/FEATURES.md) for the implementation, fixtures and measurements.
+An explorer needs no wallet, miner or mempool. It needs the complete chain, checked and quick to read. This daemon does only that.
 
-[Implementation plan](docs/PLAN.md) · [Performance protocol](docs/BENCHMARKS.md) · [Fixture manifest](testdata/fluxd-rust.sha256)
+* **It checks everything.** Every script, signature, shielded proof, Equihash solution and FluxNode rule, from the first block to the last. No checkpoint, snapshot or remote node replaces a check.
+* **It borrows nothing.** No libraries beyond Rattle's own, no database, no C or C++. Hashing, elliptic curves, zero-knowledge proofs, networking and storage are all in this repository.
+* **It is proved where it can be.** The compiler proves that arithmetic doesn't overflow and that every index is in range, and the crates prove further promises of their own. This rules out whole classes of bugs. It doesn't prove that the consensus rules are the right ones. Tests and comparisons with C++ `fluxd` cover that.
+* **It survives a crash.** Blocks go to append-only files and become visible once they are verified and safely on disk. Reopening the full chain takes about five seconds.
 
-## Build from source
+## Speed
 
-Use x86-64 Linux with AVX2. Install Git, GCC, Bash, GNU coreutils, rustup and Bazelisk as `bazel` (or the Bazel version in [`.bazelversion`](.bazelversion)). Allow 32 GiB of RAM and several hours for the first compiler build. See the [upstream bootstrap instructions](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source).
+| | fluxd-rattle | fluxd-rust before 0.5.0\* | C++ fluxd v9.1.0 |
+| :--- | ---: | ---: | ---: |
+| Full sync | **9m 41s** | 34m 46s | 22h 20m |
+| Compute | 2.65 core-hours | 4.49 core-hours | 21.22 core-hours |
+| Peak memory | 3.54 GiB | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
+| Disk | 34.71 GiB | 35.60 GiB | 49.30 GiB |
 
-From a fresh checkout, fetch the exact revision in [TOOLCHAIN](TOOLCHAIN). Keep the whole upstream repository together. AnTT and the x86 model are siblings of the compiler.
+One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from December 22, 2026 and ends at height 3,232,789. Other peers and other hardware give other times.
+
+\*Not a matched test. That older Rust version skipped eligible old scripts, Sprout proofs and older undo writes.
+
+At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent outputs and the transparent supply. The [measurements page](docs/BENCHMARKS.md#full-public-syncs) has the details.
+
+## Status
+
+| Works | Missing | Not planned |
+| :--- | :--- | :--- |
+| Full sync from public peers, with resume | Following the tip: a sync stops at the height you give it | Wallet and signing |
+| All mainnet rules, including Proof of Node | Serving blocks to other peers | Mining and block production |
+| Reorganizations and crash recovery | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
+| [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | An independent audit | Address index |
+
+## Quick start
+
+You need x86-64 Linux with AVX2, and Bazel. Rattle itself has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain).
+
+Then build the daemon and sync the chain. The files take about 40 GB.
 
 ```sh
-set -eu
-git init -q .toolchain/rattle
-git -C .toolchain/rattle fetch --depth=1 https://github.com/anthropics/rattle.git "$(cat TOOLCHAIN)"
-git -C .toolchain/rattle checkout --detach FETCH_HEAD
-test "$(git -C .toolchain/rattle rev-parse HEAD)" = "$(cat TOOLCHAIN)"
-(cd .toolchain/rattle/antt && rustup target add x86_64-unknown-linux-musl)
-(cd .toolchain/rattle/rattle && ./bootstrap.sh)
-```
-
-The bootstrap uses Rust to build AnTT, a build-time proof checker. The daemon must have no foreign code or external database. Run the bootstrap only once per fresh checkout. Starting it again removes intermediate compiler stages.
-
-```sh
-bazel test //...
 bazel build //:fluxd_rattle
-bazel-bin/fluxd_rattle --version
-bazel-bin/fluxd_rattle rules 2020000
+mkdir -p "$HOME/flux"
+bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" \
+  sync-seeds "$HOME/flux/archive" 1.1.1.1:53 3232789
 ```
 
-The last command should print `mainnet height=2020000 consensus=PoN reorg_limit=5000`. The limit is a rejection threshold based on the active tip. An unsigned decimal height is required.
-
-Use an empty scratch location for the offline archive checks. The initialization command requires an absolute path that does not exist. Recovery validates committed records before removing any uncommitted tail.
+Ask it something:
 
 ```sh
-scratch="$(mktemp -d)"
-bazel-bin/fluxd_rattle genesis
-bazel-bin/fluxd_rattle init "$scratch/archive"
-bazel-bin/fluxd_rattle recover "$scratch/archive"
-printf '%s\n' '[{"id":1,"method":"getblockcount","params":[]},{"id":2,"method":"getblockhash","params":[0]}]' |
-  bazel-bin/fluxd_rattle query "$scratch/archive"
+echo '{"id":1,"method":"getblockcount"}' |
+  bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" query "$HOME/flux/archive"
 ```
 
-The `query` command takes a shared read lock, replays the committed chain and leaves uncommitted tails untouched. The `recover` command takes the writer lock and may clean up uncommitted tails after verified replay. To submit a complete, unframed mainnet block extending the verified tip, run `bazel-bin/fluxd_rattle append "$scratch/archive" < block.bin`. An isolated historical fixture with a missing parent cannot be appended.
+The [usage guide](docs/USAGE.md) covers resuming, the HTTP server and the other commands.
 
-The `serve DIR PORT CONNECTIONS` command reads a single `Basic <token>` authorization value from standard input up to EOF. Supply it from a protected file or a pipe. An optional final LF or CRLF is accepted. The server binds only to `127.0.0.1` and handles one HTTP POST per connection, with five seconds to read and ten seconds to write. The count (1 to 65,535) includes rejected connections. All requests see the same generation. This command holds a shared archive lock while waiting for clients, so close the server before resuming writes.
+## Find your way around
 
-To query the writer while it syncs, use `sync-serve DIR PEER_PORT[,PEER_PORT...] HEIGHT RPC_PORT CONNECTIONS` with the same authorization input. Each batch reads one committed generation. The server shuts down after the connection limit or five seconds after reaching the target. Hitting the connection limit leaves the sync running. See [concurrent operation](docs/EXPLORER.md#query-a-running-sync) for public-peer variants and the loopback test.
-
-While the compiler builds, `bazel build --nobuild //...` checks target analysis only. Passing analysis says nothing about compilation, proofs or runtime behavior.
-
-## Run a loopback sync
-
-Start one or more copies of the [fixture peer](fixturepeer/src/main.rt) in separate terminals with the pinned [replay corpus](docs/REPLAY.md). Each server accepts one client. Port zero selects a free IPv4 loopback port.
-
-```sh
-bazel build //:fluxd_rattle //fixturepeer:fixturepeer_runner //chainreplay:chainreplay_runner
-bazel-bin/fixturepeer/fixturepeer_runner 0 114 reversed-ping < "$corpus/blocks.dat"
+```text
+daemon/          the program: command line and HTTP listener
+crates/
+  base/          byte parsing, network parameters, errors
+  crypto/        hashes, curves, pairings, Equihash, proof systems
+  consensus/     blocks, transactions, scripts, difficulty, payouts
+  shielded/      Sprout and Sapling: state, signatures, proofs
+  fluxnode/      FluxNode registry and Proof of Node
+  storage/       archive, coins, undo data, checkpoints
+  network/       peer protocol, discovery, download, sync
+  rpc/           HTTP, JSON-RPC, explorer answers
+tools/           benchmarks, replay checks, test peers
+tests/           tests that span several crates
+docs/            the pages below
 ```
 
-Set `ports` to one printed port or to a comma-separated list of up to 16 distinct ports. For a retry exercise, start a peer in `bad-body:5` mode first and a second peer in `default` mode. Put the first port first.
+| Page | What it answers |
+| :--- | :--- |
+| [Usage](docs/USAGE.md) | How do I run it? |
+| [How a sync works](docs/ARCHITECTURE.md) | What happens to a block between the peer and the disk? |
+| [Explorer interface](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
+| [Build, test and extend](docs/DEVELOPMENT.md) | How do I get the compiler, run the tests and add code? |
+| [Measurements](docs/BENCHMARKS.md) | How fast is it, and how is that measured? |
+| [Coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |
+| [Plan](docs/PLAN.md), [feature map](docs/FEATURES.md) | What does a release need, and how does this compare to the Rust node? |
 
-```sh
-scratch="$(mktemp -d)"
-bazel-bin/fluxd_rattle sync-peers "$scratch/archive" "$ports" 114
-bazel-bin/fluxd_rattle recover "$scratch/archive"
-cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  bazel-bin/chainreplay/chainreplay_runner --check-readonly "$scratch/archive" 114
-```
+## How far to trust it
 
-The client downloads genesis for a new archive. To resume, start fresh peers serving a higher target and reuse the directory. A single-peer `sync DIR PORT HEIGHT` command publishes one block at a time. For straight PoW downloads and straight PoN extensions strictly past activation height 2,020,000, the peer pool can publish up to 512 bodies together under a 16 MiB and 250 ms cap while overlapping P2P receive, decode and refill with block activation. Up to 15 helpers check immutable bodies (Equihash, FluxNode ECDSA and shielded proofs) and block-wide transparent scripts concurrently while the writer consumes the results in order. Replacement branches, speculative non-tip forks and windows across the PoN activation seam keep the 32-body scheduling limit. The writer checks all blocks against the correct parent and exposes a new tip only after durable publication. For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.
-
-On a linear PoW download, the pool can request more bodies just before the writer starts checking the current group. When the entire remaining queue fits that group, the pool can instead request the next headers using the last checked header. The peer can prepare its response during verification and disk sync. Buffered blocks stay charged to the same memory budget and the pool processes replies only after the writer returns.
-
-Use `short-headers` to limit the fixture peer to seven headers per response or `overlap` to repeat up to eight ancestors before sending new headers. The downloader keeps a separate locator for each peer, so it can follow a competing full-header sequence before it overtakes the active chain. A full PoN suffix can guide downloads after timing, target, wire and emergency checks. The writer still verifies the operator against the actual parent state and requires strictly greater work before a branch switch. The early fixture tests locator behavior on PoW. It contains no positive PoN transition.
-
-The `stale-height` and `stale-cmpheaders` fixtures advertise height zero and serve a longer chain. Set the client target below the peer’s actual tip to exercise a partial final header batch. The scheduler uses the last accepted height for that peer. Pair `old-overlap` with a healthy peer to check that repeated older replies cannot move a locator backward or prevent another peer from supplying new headers.
-
-For Flux compact-body interoperability, start a fixture peer with mode `compact` or `compact-fallback` and run `sync-compact DIR PORT[,PORT...] HEIGHT` on loopback. This opts into low-bandwidth `sendcmpct` v1. A peer that does not negotiate it receives full-block requests. The client reconstructs candidates from prefilled and requested transactions, then applies the same block checks as `sync-peers`. A declined compact request, a collision or insufficient savings triggers a full-block request. This node has no mempool, so public sync uses full blocks by default.
-
-For a [timed loopback trial](docs/BENCHMARKS.md#measure-from-a-fresh-archive-on-loopback), use `syncbench_runner` with a fresh directory. It verifies raw and decoded reads at the target, times recovery separately and checks the result against the pinned corpus.
-
-## Outbound mainnet modes
-
-Two commands opt into public networking. Both take an absolute archive path and a target height, use the same validation and publication path as the loopback pool and stop at the requested height. A fresh directory is created only after genesis verifies. Recovery at the target height exits without contacting a resolver or peer.
-
-* `sync-mainnet DIR IP[:PORT][,...] HEIGHT` uses one to sixteen distinct numeric public endpoints. IPv6 with a port requires brackets. The default port is 16125. This mode never resolves names or adds peers from the network.
-* `sync-seeds DIR fallback HEIGHT` starts with the pinned fallback list and requests addresses from peers. Replace `fallback` with a numeric UDP resolver such as `127.0.0.1:53` to query the pinned seed hostnames first. The resolver is explicit. There is no system resolver lookup. The registry admits public addresses on the default port and limits active connections per network group.
-
-The seed pool admits up to 16 active peers (12 initial target) and orders block requests by lowest peer RTT. Both modes make at most 32 connection attempts per invocation, with at most two parallel handshakes. Protocol v1 is unencrypted. Neither mode runs an inbound peer server. Deterministic tests use isolated loopback sockets and offline address fixtures; live public sync from genesis through mainnet height 3,232,789 has been verified with `sync-seeds`.
-
-## Choose the UTXO backend and durable restart mode
-
-Without a workspace flag, archive commands run ephemeral RAM replay from genesis on every open. For durable fast restart across daemon restarts or machine reboots, prefix an archive command with one of:
-
-* `--disk ABS_DIR`: durable, reopenable Disk UTXO workspace (`STATE`, chained `marks-*.flx`, and immutable `utxo-run-*.{pages,index}.flx` files).
-* `--ram-state ABS_DIR`: durable persisted state reloaded and verified into the in-memory `UtxoTable` on reopen (interoperable with `--disk` workspaces).
-* `--rebuild`: optional flag on writable commands (`recover`, `append`, `sync*`) to discard recognized workspace artifacts and replay cleanly from genesis (refuses to delete foreign user files).
-
-Give the workspace an absolute path disjoint from the archive directory. On restart, the daemon verifies `STATE`, `marks-*.flx`, `coinmanifest`, shielded state, FluxNode state and run files against committed archive `CURRENT`, catches up only any uncommitted delta when `STATE` trails `CURRENT`, trims uncommitted archive tails on writable open, and fails closed on any corruption.
-
-```sh
-work="$(mktemp -d)"
-bazel-bin/fluxd_rattle --disk "$work/ws" init "$work/archive"
-bazel-bin/fluxd_rattle --disk "$work/ws" recover "$work/archive"
-printf '%s' '{"id":1,"method":"getblockcount"}' |
-  bazel-bin/fluxd_rattle --disk "$work/ws" query "$work/archive"
-printf '%s' '{"id":1,"method":"getblockcount"}' |
-  bazel-bin/fluxd_rattle --ram-state "$work/ws" query "$work/archive"
-```
-
-[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`.
-
-## Compare coin lookups and grouped writes
-
-The offline comparison replays an archive under a shared lock, streams its coins to a new directory and compares every exported coin before timing lookups.
-
-```sh
-bazel build //coinbench:coinbench_runner //diskreplay:diskreplay_runner
-scratch="$(mktemp -d)"
-bazel-bin/coinbench/coinbench_runner "$archive" "$scratch/run" 256 6
-# For an archive through height 5,500, compare the final 64 blocks.
-bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/check" 5437 5500
-# Compare the same blocks with 32 changesets per immutable run.
-bazel-bin/diskreplay/diskreplay_runner "$archive" "$scratch/grouped" 5437 5500 32
-```
-
-## Check the reference inputs
-
-The manifest identifies 25 upstream files, including raw headers and blocks, script cases, shielded verification vectors and verifying keys. From the project root, check a clean export of the pinned Rust source in an empty directory. Set `FLUXD_RUST` to a local clone containing the commit.
-
-```sh
-set -eu
-ref="$(mktemp -d)"
-git -C "$FLUXD_RUST" archive -o "$ref/source.tar" d8c2e40ca283ad463db83e248f93909326da63ba
-tar -xf "$ref/source.tar" -C "$ref"
-manifest="$PWD/testdata/fluxd-rust.sha256"
-(cd "$ref" && sha256sum --check --strict "$manifest")
-```
-
-After building the compiler, use the same export for the offline replay.
-
-```sh
-bazel build //replay
-cat "$ref/crates/pow/tests/vectors/mainnet_headers.txt" \
-    "$ref/crates/node/tests/vectors/historical_blocks.txt" | bazel-bin/replay/replay
-```
-
-The replay tool expects exactly these two files in order and verifies their lengths and SHA-256 digests. The sparse corpus supplies a full parent history only at height one. At later heights the tool can check isolated proofs and commitments, but it cannot establish chain validity, connect state or authorize publication.
-
-These inputs are for offline comparison. Runtime validation must work with no reference checkout, remote RPC, trusted snapshot or verification bypass.
-
-The script runner checks all five pinned JSON corpora with public signature verification. Each cached ZIP 143 or ZIP 243 digest is bound to one transaction and its original bytes. Use the same export for the reference cases.
-
-```sh
-bazel build //scriptcases:scriptcases_runner //zipbench:zipbench_runner
-vectors="$ref/crates/script/tests/vectors"
-cat "$vectors"/{sighash,tx_valid,tx_invalid,script_valid,script_invalid}.json |
-  bazel-bin/scriptcases/scriptcases_runner all
-bazel-bin/zipbench/zipbench_runner 500 6
-```
-
-Expect 500 digest cases, 86 transaction cases and 1,020 script cases. The benchmark alternates direct and shared transaction digests on four fixed inputs. Timings cover signature digest computation only.
-
-## Archive validation
-
-The writer verifies each block against its parent before publishing a receipt. Its recovery path replays committed blocks from genesis, checks the undo data and restores the active height and hash indexes. A read-only open never shortens the files. Unavailable verification or corrupt committed data stops progress.
-
-See [archive replay](docs/REPLAY.md) for the pinned corpus format, expected state, negative cases and remaining limits. The fixture data stays outside Git.
-
-## Shielded verification
-
-`shieldedverify::Verifier` checks JoinSplit Ed25519 signatures, Sapling spend and binding signatures, and the proof format for the block height. It prepares the three Groth16 keys and the fixed Sprout pairing inputs once. Each Sprout PHGR proof still has five independent pairing checks. Historical Flux transactions require a separate Sprout PHGR verifier. The public key is 1,449 bytes with SHA-256 `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`, pinned by the [historical Flux parameter manifest](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/zcutil/fetch-params.sh#L215).
-
-Run the public proof vectors and compare serial and parallel verification on four historical blocks from the same Rust export.
-
-```sh
-bazel test //phgr:phgr_test //shieldedverify:shieldedverify_test
-bazel build //proofbench:proofbench_runner
-bazel-bin/proofbench/proofbench_runner 1 4 < "$ref/crates/node/tests/vectors/historical_blocks.txt"
-```
-
-The unit tests include PHGR transactions from Flux heights 110, 111 and 117 and a Zcash interoperability case at height 396. The timed corpus covers seven Groth16 proofs across six transactions. Key preparation is timed separately. The benchmark excludes chain state, anchors, nullifiers and transparent inputs. The arithmetic contracts cover specific bounds and operations. Known-answer and rejection tests provide additional evidence for the pairing and signature implementations.
-
-## Peer protocol and scheduling
-
-The v1 transport and peer libraries handle bounded framing, handshake control messages, BIP 155 addresses and Flux compact header hints. A compact PoW header lacks the full solution. Its claimed ID cannot grant work. The fixture server binds only to IPv4 loopback and requires an exact public corpus through height 5,500. No live peer or data directory is needed for the scheduler simulations.
-
-```sh
-bazel build //schedbench:schedbench_runner
-bazel-bin/schedbench/schedbench_runner all 1 100000
-```
-
-The runner compares fixed and adaptive requests with and without speculative retries. It checks ordered output digests, buffer accounting and capacity limits on the same synthetic arrivals. Simulated ticks measure scheduling decisions only.
-
-## Trust and readiness
-
-[Rattle is experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs apply to specific contracts and carry upstream [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Consensus parity, crash recovery, resource bounds and performance each need independent evidence. Offline height-5,500 recovery and fast-reopen benchmarks have been measured against the pinned Rust daemon, and full live mainnet sync from genesis through height 3,232,789 (`bcb6e9f`) has been verified with strict validation across all eras, parity at height 3,201,550 and explorer hash cross-checks. Public-network sync times depend on peer mix and are reported separately from controlled offline comparisons; historical pre-0.5.0 `fluxd-rust` full-sync numbers also skipped eligible historical scripts and Sprout PHGR proofs.
+Rattle is [experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs hold for the stated contracts and rest on [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) about the compiler, the processor and Linux. When a check cannot run, or stored data is damaged, the daemon stops. It never publishes a block that it hasn't verified.

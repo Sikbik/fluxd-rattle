@@ -1,0 +1,1341 @@
+//! Derived ordered-writer flush from a coalesced `coindelta::Group` onto a
+//! checked `coinlayers::DiskSnapshot` and `LayerManifest`.
+//!
+//! Primary engineering baseline: `fluxd-rust` d8c2e40 `storage/src/overlay.rs`
+//! and `chainstate/src/state/publication.rs` (batched overlay write-back onto
+//! immutable sorted runs with explicit generation and preimage binding).
+//!
+//! Security boundary:
+//! - Derived helper for an ordered writer only; carries no consensus or
+//!   publication authority and never emits consensus `outcome::Error::Invalid`.
+//! - Never overwrites or deletes existing files on disk (`DiskRunWriter` uses
+//!   `create_new` and `renameat2(..., RENAME_NOREPLACE)`).
+//! - Never publishes any manifest file (`CURRENT`, `coinmanifest.flx`, etc.).
+//! - Never compacts layers or reuses run IDs; the caller handles
+//!   `coincompact::compact_if_needed` and stale artifact cleanup.
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::mem;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::RefPath;
+
+use coindelta::Group;
+use coinfile::{
+    DiskRun, DiskRunWriter, RunFileReceipt, RunPaths, check_file_identity_stable,
+    classify_read_io_error, classify_write_io_error,
+};
+use coinfilter::RunFilter;
+use coinlayers::{
+    DiskSnapshot, LayerDescriptor, LayerLimits, LayerManifest, SnapshotIdentity,
+    check_aggregate_index_bytes, check_aggregate_page_bytes, check_full_scan_bound,
+    check_layer_continuity, check_layer_membership, check_layer_order_pair,
+    check_receipt_consistency, check_stack_coverage, check_total_page_bytes_limit,
+    check_totals_bounds,
+};
+use coinpage::{
+    EntryKind, IndexLocate, MAX_SCRIPT_SIZE, PageExpectation, PageIndexEntry, PageLookup, PageView,
+    RunIdentity, RunLimits, coin_entry_encoded_len, compare_outpoint, page_encoded_len,
+};
+use outcome::Error;
+use utxo::{DeltaEntry, OutPoint, UtxoTotals};
+
+use crate::rules::{
+    O_DIRECTORY, O_NOFOLLOW, PREIMAGE_CHUNK_KEYS, before_matches_coin_view, check_flush_dir_path,
+    check_flush_receipt_counts, check_window_steps, check_next_layer_count, check_next_run_id,
+    check_parent_group_base, check_preimage_resolution, check_readback_summary,
+    checked_add_money_committed, checked_add_u64, checked_add_usize, checked_sub_usize,
+    coin_matches_view, derive_flush_run_limits, min_usize, paths_disjoint_all,
+    paths_disjoint_committed, push_layer, push_usize, reserve_layers, reserve_usize,
+    trim_dir_trailing_slashes, u64_from_i64_committed,
+};
+
+/// Verified output of flushing one coalesced `coindelta::Group` onto a checked
+/// `coinlayers::DiskSnapshot` and `LayerManifest`.
+///
+/// Old layer files remain untouched on disk, no manifest file is published, and
+/// no consensus or publication authority is granted.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Flushed {
+    pub manifest: LayerManifest,
+    pub snapshot: DiskSnapshot,
+    pub receipt: RunFileReceipt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParentSummary {
+    parent_gen: u64,
+    parent_totals: UtxoTotals,
+    parent_index_bytes: usize,
+    max_existing_run_id: u64,
+    next_layer_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupFlushPlan {
+    next_gen: u64,
+    next_totals: UtxoTotals,
+    expected_entries: u64,
+    expected_live: u64,
+    expected_tombstones: u64,
+    expected_live_value: i64,
+    expected_min_key: Option<OutPoint>,
+    expected_max_key: Option<OutPoint>,
+}
+
+// ---- Directory identity and non-overwrite existence checks
+
+#[unconfined]
+fn open_directory_pinned(path: RefPath<'_>) -> Result<(File, u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let trimmed = trim_dir_trailing_slashes(path);
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_DIRECTORY);
+    let file = match options.open(trimmed) {
+        Ok(f) => f,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Err(classify_write_io_error(&err)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::Corrupt);
+    }
+    Ok((file, meta.dev(), meta.ino()))
+}
+
+#[unconfined]
+fn verify_directory_identity(
+    path: RefPath<'_>,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let (file, cur_dev, cur_ino) = open_directory_pinned(path)?;
+    let _ = file.close();
+    check_file_identity_stable(expected_dev, expected_ino, cur_dev, cur_ino)
+}
+
+#[unconfined]
+fn ensure_absent_for_new_run(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Stale),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(classify_write_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn ensure_absent_committed(path: RefPath<'_>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Corrupt),
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(classify_read_io_error(&err))
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn check_target_run_unused(out_paths: &RunPaths) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    ensure_absent_for_new_run(out_paths.pages_path())?;
+    ensure_absent_for_new_run(out_paths.index_path())?;
+    ensure_absent_for_new_run(out_paths.pages_temp_path())?;
+    ensure_absent_for_new_run(out_paths.index_temp_path())
+}
+
+// ---- Exact pre-flush parent <-> manifest correspondence checks
+
+#[total]
+fn check_run_pages_within_limit(run: &DiskRun, max_page_bytes: usize) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if run.max_page_bytes() <= max_page_bytes {
+        return Ok(());
+    }
+    let page_count = run.page_count();
+    for p in 0..page_count {
+        let entry = run.entry_at(p)?;
+        if (entry.byte_len as usize) > max_page_bytes {
+            return Err(Error::Limit);
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn verify_parent_layer_binding(
+    parent: &DiskSnapshot,
+    manifest_identity: SnapshotIdentity,
+    layers: &[LayerDescriptor],
+    index: usize,
+    limits: LayerLimits,
+) -> Result<(u64, u64), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let Some(desc) = layers.get(index) else {
+        return Err(Error::Corrupt);
+    };
+    check_flush_dir_path(desc.paths.dir())?;
+
+    let cur_id = desc.identity();
+    check_layer_membership(
+        cur_id.is_mainnet(),
+        manifest_identity.is_mainnet(),
+        desc.branch != [0u8; 32],
+        desc.branch == manifest_identity.branch,
+        desc.base_generation,
+        cur_id.generation,
+        manifest_identity.generation,
+    )?;
+    if index > 0 {
+        let prev_idx = checked_sub_usize(index, 1, Error::Corrupt)?;
+        let Some(prev) = layers.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        check_layer_continuity(prev.base_generation, cur_id.generation)?;
+    }
+
+    for prev_idx in 0..index {
+        let Some(prev) = layers.get(prev_idx) else {
+            return Err(Error::Corrupt);
+        };
+        let prev_id = prev.identity();
+        check_layer_order_pair(
+            prev_id.generation,
+            prev_id.run_id,
+            cur_id.generation,
+            cur_id.run_id,
+        )?;
+        if !paths_disjoint_committed(&prev.paths, &desc.paths) {
+            return Err(Error::Corrupt);
+        }
+    }
+
+    check_receipt_consistency(&desc.receipt, limits.max_index_bytes)?;
+
+    let Some(run) = parent.run_at(index) else {
+        return Err(Error::Corrupt);
+    };
+    run.verify_expected(&cur_id)?;
+    if run.expected() != cur_id
+        || parent.run_id_at(index) != Some(cur_id.run_id)
+        || parent.base_generation_at(index) != Some(desc.base_generation)
+        || parent.receipt_at(index) != Some(desc.receipt)
+        || run.receipt() != desc.receipt
+    {
+        return Err(Error::Corrupt);
+    }
+    run.check_backing_file()?;
+    run.check_paths(&desc.paths)?;
+    check_run_pages_within_limit(run, limits.max_page_bytes)?;
+
+    let live_val_u64 = u64_from_i64_committed(desc.receipt.summary.total_live_value)?;
+    Ok((cur_id.run_id, live_val_u64))
+}
+
+#[unconfined]
+fn verify_parent_manifest_correspondence(
+    parent: &DiskSnapshot,
+    manifest: &LayerManifest,
+    limits: LayerLimits,
+) -> Result<ParentSummary, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_total_page_bytes_limit(limits.max_page_bytes, parent.max_total_page_bytes())?;
+
+    parent.verify_identity(&manifest.identity)?;
+    if parent.identity() != manifest.identity {
+        return Err(Error::Stale);
+    }
+
+    let parent_totals = parent.totals();
+    let parent_val_u64 = u64_from_i64_committed(parent_totals.total_value)?;
+    if parent_totals.count == 0 && parent_val_u64 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let manifest_val_u64 = u64_from_i64_committed(manifest.totals.total_value)?;
+    if manifest.totals.count == 0 && manifest_val_u64 != 0 {
+        return Err(Error::Corrupt);
+    }
+    if parent_totals != manifest.totals {
+        return Err(Error::Stale);
+    }
+
+    let layers = manifest.layers.as_slice();
+    if layers.len() != parent.run_count() {
+        return Err(Error::Stale);
+    }
+
+    // Check the named objects before their descriptors. A replaced path
+    // is stale even when replacing it removed the pinned file's last link.
+    // DiskRun::check_paths also checks the descriptor and exact extent.
+    parent.check_paths()?;
+
+    let mut newest_gen: u64 = 0;
+    let mut oldest_base_gen: u64 = 0;
+    let mut planned_index_bytes: usize = 0;
+    let mut min_live: u64 = 0;
+    let mut max_live: u64 = 0;
+    let mut min_live_value: u64 = 0;
+    let mut max_live_value: u64 = 0;
+    let mut sum_entries: u64 = 0;
+    let mut sum_pages: u64 = 0;
+    let mut sum_page_bytes: u64 = 0;
+    let mut max_existing_run_id: u64 = 0;
+
+    for i in 0..layers.len() {
+        let Some(desc) = layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let (run_id, live_val_u64) =
+            verify_parent_layer_binding(parent, manifest.identity, layers, i, limits)?;
+        planned_index_bytes = check_aggregate_index_bytes(
+            planned_index_bytes,
+            desc.receipt.index_file_bytes,
+            limits.max_index_bytes,
+            limits.max_total_index_bytes,
+        )?;
+
+        let s = desc.receipt.summary;
+        if i == 0 {
+            newest_gen = s.identity.generation;
+            min_live = s.total_live;
+            min_live_value = live_val_u64;
+        }
+        oldest_base_gen = desc.base_generation;
+        max_live = checked_add_u64(max_live, s.total_live, Error::Corrupt)?;
+        max_live_value = checked_add_u64(max_live_value, live_val_u64, Error::Corrupt)?;
+        sum_entries = checked_add_u64(sum_entries, s.total_entries, Error::Corrupt)?;
+        sum_pages = checked_add_u64(sum_pages, s.page_count as u64, Error::Corrupt)?;
+        sum_page_bytes = checked_add_u64(sum_page_bytes, desc.receipt.pages_file_bytes, Error::Corrupt)?;
+        if run_id > max_existing_run_id {
+            max_existing_run_id = run_id;
+        }
+    }
+
+    check_stack_coverage(
+        layers.len(),
+        manifest.identity.generation,
+        newest_gen,
+        oldest_base_gen,
+    )?;
+    check_totals_bounds(
+        layers.len(),
+        manifest.totals.count,
+        manifest_val_u64,
+        min_live,
+        max_live,
+        min_live_value,
+        max_live_value,
+    )?;
+
+    if parent.resident_index_bytes() != planned_index_bytes
+        || parent.total_input_entries() != sum_entries
+        || parent.total_pages() != sum_pages
+        || parent.total_page_bytes() != sum_page_bytes
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let next_layer_count = check_next_layer_count(layers.len(), limits.max_runs)?;
+    Ok(ParentSummary {
+        parent_gen: parent.generation(),
+        parent_totals,
+        parent_index_bytes: planned_index_bytes,
+        max_existing_run_id,
+        next_layer_count,
+    })
+}
+
+// ---- Pure group binding, step-count, entry-order, coin-policy and two-phase totals check
+
+#[total]
+fn check_group_entry_policy(
+    entry: &DeltaEntry,
+    prev_key: Option<OutPoint>,
+    effective_max_page: usize,
+) -> Result<Option<i64>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if entry.outpoint.is_null() {
+        return Err(Error::Malformed);
+    }
+    if let Some(prev) = prev_key {
+        if !compare_outpoint(&prev, &entry.outpoint).is_lt() {
+            return Err(Error::Malformed);
+        }
+    }
+    if entry.before == entry.after {
+        return Err(Error::Malformed);
+    }
+    if let Some(before_coin) = entry.before.as_ref() {
+        if !utxo::money_range(before_coin.value)
+            || before_coin.script_pubkey.len() > MAX_SCRIPT_SIZE
+        {
+            return Err(Error::Malformed);
+        }
+    }
+    match entry.after.as_ref() {
+        Some(after_coin) => {
+            if !utxo::money_range(after_coin.value) || after_coin.height == 0 {
+                return Err(Error::Malformed);
+            }
+            if after_coin.script_pubkey.len() > MAX_SCRIPT_SIZE {
+                return Err(Error::Limit);
+            }
+            if utxo::is_unspendable_script(after_coin.script_pubkey.as_slice()) {
+                return Err(Error::Malformed);
+            }
+            let raw_val = match u64::try_from(after_coin.value) {
+                Ok(v) => v,
+                Err(_) => return Err(Error::Malformed),
+            };
+            let encoded_len = coin_entry_encoded_len(
+                raw_val,
+                after_coin.height,
+                after_coin.script_pubkey.len(),
+            )?;
+            let _ = page_encoded_len(encoded_len, 1, effective_max_page)?;
+            Ok(Some(after_coin.value))
+        }
+        None => Ok(None),
+    }
+}
+
+#[total]
+fn summarize_and_check_group(
+    parent_gen: u64,
+    parent_totals: UtxoTotals,
+    group: &Group,
+    effective_max_page: usize,
+    scratch: bool,
+) -> Result<GroupFlushPlan, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    group.limits().validate()?;
+    let parent_val_u64 = u64_from_i64_committed(parent_totals.total_value)?;
+    let group_base_totals = group.base_totals();
+    let group_base_val_u64 = u64_from_i64_committed(group_base_totals.total_value)?;
+    check_parent_group_base(
+        parent_gen,
+        group.base_generation(),
+        parent_totals.count,
+        parent_val_u64,
+        group_base_totals.count,
+        group_base_val_u64,
+    )?;
+
+    let group_totals = group.totals();
+    let group_totals_val_u64 = u64_from_i64_committed(group_totals.total_value)?;
+    if group_totals.count == 0 && group_totals_val_u64 != 0 {
+        return Err(Error::Corrupt);
+    }
+
+    let steps = group.deltas_pushed();
+    if steps == 0 && !group.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    let next_gen = check_window_steps(group.base_generation(), steps, group.generation(), scratch)?;
+
+    let entries = group.entries();
+    let mut prev_key: Option<OutPoint> = None;
+    let mut expected_live: u64 = 0;
+    let mut expected_tombstones: u64 = 0;
+    let mut expected_live_value: i64 = 0;
+    let mut running = group_base_totals;
+
+    // Pass 1: validate strict OutPoint order, non-no-op entries, coin encoding
+    // bounds, and subtract all `before` coins before adding `after` coins.
+    for i in 0..entries.len() {
+        let Some(entry) = entries.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let after_val_opt = check_group_entry_policy(entry, prev_key, effective_max_page)?;
+        prev_key = Some(entry.outpoint);
+        if let Some(before_coin) = entry.before.as_ref() {
+            running = coindelta::checked_sub_totals(running, before_coin.value)?;
+        }
+        match after_val_opt {
+            Some(after_val) => {
+                expected_live = checked_add_u64(expected_live, 1, Error::Limit)?;
+                expected_live_value =
+                    checked_add_money_committed(expected_live_value, after_val)?;
+            }
+            None => {
+                expected_tombstones = checked_add_u64(expected_tombstones, 1, Error::Limit)?;
+            }
+        }
+    }
+    coindelta::check_totals_consistent(running)?;
+
+    // Pass 2: add all `after` coins and confirm exact post-group totals parity.
+    for i in 0..entries.len() {
+        let Some(entry) = entries.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if let Some(after_coin) = entry.after.as_ref() {
+            running = coindelta::checked_add_totals(running, after_coin.value)?;
+        }
+    }
+    coindelta::check_totals_consistent(running)?;
+    if running != group_totals {
+        return Err(Error::Corrupt);
+    }
+
+    let expected_entries = entries.len() as u64;
+    let sum_counts = checked_add_u64(expected_live, expected_tombstones, Error::Corrupt)?;
+    if sum_counts != expected_entries {
+        return Err(Error::Corrupt);
+    }
+    let stats = group.stats();
+    if stats.deltas_pushed != steps
+        || (stats.live_entries as u64) != expected_live
+        || (stats.tombstone_entries as u64) != expected_tombstones
+    {
+        return Err(Error::Corrupt);
+    }
+
+    let expected_min_key = match entries.first() {
+        Some(first) => Some(first.outpoint),
+        None => None,
+    };
+    let expected_max_key = match entries.last() {
+        Some(last) => Some(last.outpoint),
+        None => None,
+    };
+
+    Ok(GroupFlushPlan {
+        next_gen,
+        next_totals: group_totals,
+        expected_entries,
+        expected_live,
+        expected_tombstones,
+        expected_live_value,
+        expected_min_key,
+        expected_max_key,
+    })
+}
+
+/// Check the entire group against a pinned snapshot before allocating a
+/// compaction run ID. No spare layer or output file is needed for this step.
+#[unconfined]
+pub fn check_group_before_compaction(parent: &DiskSnapshot, group: &Group) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    check_group_for_window(parent, group, false)
+}
+
+/// Check the same group bounds and preimages before either kind of flush.
+#[unconfined]
+pub fn check_group_for_window(parent: &DiskSnapshot, group: &Group, scratch: bool)
+    -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let cap = min_usize(parent.limits().max_page_bytes, parent.max_total_page_bytes());
+    let checked = summarize_and_check_group(parent.generation(), parent.totals(), group, cap, scratch)?;
+    parent.check_paths()?;
+    verify_all_preimages(parent, group.entries())?;
+    parent.check_paths()?;
+    Ok(checked.next_gen)
+}
+
+// ---- Bounded ordered newest-to-oldest preimage verification (no full scans)
+
+#[total]
+fn find_page_group_end(
+    chunk: &[DeltaEntry],
+    unresolved: &[usize],
+    group_start: usize,
+    page_max_key: &OutPoint,
+) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let total = unresolved.len();
+    if group_start >= total {
+        return Err(Error::Corrupt);
+    }
+    let mut group_end = checked_add_usize(group_start, 1, Error::Corrupt)?;
+    let rem = checked_sub_usize(total, group_end, Error::Corrupt)?;
+    for _ in 0..rem {
+        let Some(&slot) = unresolved.get(group_end) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(entry) = chunk.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        if compare_outpoint(&entry.outpoint, page_max_key).is_gt() {
+            break;
+        }
+        group_end = checked_add_usize(group_end, 1, Error::Corrupt)?;
+    }
+    Ok(group_end)
+}
+
+#[total]
+fn verify_verified_page_group(
+    run_id: &RunIdentity,
+    page_entry: &PageIndexEntry,
+    page: &PageView<'_>,
+    chunk: &[DeltaEntry],
+    unresolved: &[usize],
+    group_start: usize,
+    group_end: usize,
+    resolved: &mut [bool; PREIMAGE_CHUNK_KEYS],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let expect = PageExpectation::from_index_entry(*run_id, page_entry);
+    for idx in group_start..group_end {
+        let Some(&cur_slot) = unresolved.get(idx) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(delta_entry) = chunk.get(cur_slot) else {
+            return Err(Error::Corrupt);
+        };
+        match page.lookup(&expect, &delta_entry.outpoint)? {
+            PageLookup::Coin(coin_view) => {
+                let matches = before_matches_coin_view(delta_entry.before.as_ref(), &coin_view);
+                check_preimage_resolution(true, true, matches)?;
+                if let Some(flag) = resolved.as_mut_slice().get_mut(idx) {
+                    *flag = true;
+                } else {
+                    return Err(Error::Corrupt);
+                }
+            }
+            PageLookup::Tombstone => {
+                let expect_absent = delta_entry.before.is_none();
+                check_preimage_resolution(true, false, expect_absent)?;
+                if let Some(flag) = resolved.as_mut_slice().get_mut(idx) {
+                    *flag = true;
+                } else {
+                    return Err(Error::Corrupt);
+                }
+            }
+            PageLookup::AbsentInRange => {}
+            PageLookup::OutOfRange => return Err(Error::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn flush_preimage_page_batch(
+    run: &DiskRun,
+    run_id: &RunIdentity,
+    batch_entries: &[PageIndexEntry],
+    batch_ranges: &[(usize, usize); 8],
+    chunk: &[DeltaEntry],
+    unresolved: &[usize],
+    resolved: &mut [bool; PREIMAGE_CHUNK_KEYS],
+    scratches: &mut [Vec<u8>; 8],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let count = batch_entries.len();
+    if count == 0 || count > 8 {
+        return Err(Error::Corrupt);
+    }
+    let views = run.read_pages_batch_into(run_id, batch_entries, scratches)?;
+    for l in 0usize..count {
+        let Some(entry) = batch_entries.get(l) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(page) = views[l].as_ref() else {
+            return Err(Error::Corrupt);
+        };
+        let (g_start, g_end) = batch_ranges[l];
+        verify_verified_page_group(
+            run_id,
+            entry,
+            page,
+            chunk,
+            unresolved,
+            g_start,
+            g_end,
+            resolved,
+        )?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn verify_chunk_against_layer(
+    parent: &DiskSnapshot,
+    layer: usize,
+    chunk: &[DeltaEntry],
+    unresolved: &[usize],
+    next_unresolved: &mut Vec<usize>,
+    scratches: &mut [Vec<u8>; 8],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let run = parent.run_at(layer).ok_or(Error::Corrupt)?;
+    let run_id = run.expected();
+    let mut missing = None;
+    next_unresolved.clear();
+    let unresolved_len = unresolved.len();
+    if unresolved_len > PREIMAGE_CHUNK_KEYS {
+        return Err(Error::Corrupt);
+    }
+    let mut resolved = [false; PREIMAGE_CHUNK_KEYS];
+    let mut batch_entries: Vec<PageIndexEntry> = Vec::new();
+    if batch_entries.try_reserve_exact(8).is_err() {
+        return Err(Error::Temporary);
+    }
+    let mut batch_ranges: [(usize, usize); 8] = [(0, 0); 8];
+    let mut u: usize = 0;
+    let mut prev_page_no: Option<u32> = None;
+
+    for _ in 0..unresolved_len {
+        if u >= unresolved_len {
+            break;
+        }
+        let Some(&slot) = unresolved.get(u) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(first_entry) = chunk.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        // A checked filter covers every output and spent marker in this
+        // one run. A miss only advances the key to the next older run.
+        // With no filter or a possible hit, resolve the full outpoint.
+        let txid = &first_entry.outpoint.txid;
+        if missing == Some(*txid) || !parent.may_contain_txid(layer, txid)? {
+            missing = Some(*txid);
+            u = checked_add_usize(u, 1, Error::Corrupt)?;
+            continue;
+        }
+        match run.locate_exact(&run_id, &first_entry.outpoint)? {
+            IndexLocate::Absent(_) => {
+                u = checked_add_usize(u, 1, Error::Corrupt)?;
+            }
+            IndexLocate::Page(page_entry) => {
+                if let Some(prev_p) = prev_page_no {
+                    if page_entry.page_no <= prev_p {
+                        return Err(Error::Corrupt);
+                    }
+                }
+                prev_page_no = Some(page_entry.page_no);
+                let _ = check_aggregate_page_bytes(
+                    0,
+                    page_entry.byte_len,
+                    parent.limits().max_page_bytes,
+                    parent.max_total_page_bytes(),
+                )?;
+                let group_end = find_page_group_end(chunk, unresolved, u, &page_entry.max_key)?;
+                let b_idx = batch_entries.len();
+                if b_idx >= 8 {
+                    return Err(Error::Corrupt);
+                }
+                if batch_entries.push_within_capacity(page_entry).is_err() {
+                    return Err(Error::Corrupt);
+                }
+                batch_ranges[b_idx] = (u, group_end);
+                if batch_entries.len() == 8 {
+                    flush_preimage_page_batch(
+                        run,
+                        &run_id,
+                        batch_entries.as_slice(),
+                        &batch_ranges,
+                        chunk,
+                        unresolved,
+                        &mut resolved,
+                        scratches,
+                    )?;
+                    batch_entries.clear();
+                }
+                u = group_end;
+            }
+        }
+    }
+
+    if u != unresolved_len {
+        return Err(Error::Corrupt);
+    }
+    if !batch_entries.is_empty() {
+        flush_preimage_page_batch(
+            run,
+            &run_id,
+            batch_entries.as_slice(),
+            &batch_ranges,
+            chunk,
+            unresolved,
+            &mut resolved,
+            scratches,
+        )?;
+        batch_entries.clear();
+    }
+    for idx in 0..unresolved_len {
+        if !resolved[idx] {
+            let Some(&slot) = unresolved.get(idx) else {
+                return Err(Error::Corrupt);
+            };
+            push_usize(next_unresolved, slot)?;
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn verify_chunk_preimages(
+    parent: &DiskSnapshot,
+    chunk: &[DeltaEntry],
+    unresolved: &mut Vec<usize>,
+    next_unresolved: &mut Vec<usize>,
+    scratches: &mut [Vec<u8>; 8],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    unresolved.clear();
+    for slot in 0..chunk.len() {
+        push_usize(unresolved, slot)?;
+    }
+
+    let run_count = parent.run_count();
+
+    for layer_idx in 0..run_count {
+        if unresolved.is_empty() {
+            break;
+        }
+        verify_chunk_against_layer(
+            parent,
+            layer_idx,
+            chunk,
+            unresolved.as_slice(),
+            next_unresolved,
+            scratches,
+        )?;
+        mem::swap(unresolved, next_unresolved);
+    }
+
+    // Keys unresolved after walking every layer are absent across the entire parent.
+    for i in 0..unresolved.len() {
+        let Some(&slot) = unresolved.as_slice().get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(delta_entry) = chunk.get(slot) else {
+            return Err(Error::Corrupt);
+        };
+        check_preimage_resolution(false, false, delta_entry.before.is_none())?;
+    }
+    Ok(())
+}
+
+/// Confirm every changed key's `before` preimage against `parent` using bounded
+/// ordered page-grouped reads newest-to-oldest over `<= PREIMAGE_CHUNK_KEYS`
+/// chunks with one reused 8-page verification scratch array and zero scans of
+/// untouched rows.
+#[unconfined]
+fn verify_all_preimages(parent: &DiskSnapshot, entries: &[DeltaEntry]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if parent.run_count() == 0 {
+        for i in 0..entries.len() {
+            let Some(entry) = entries.get(i) else {
+                return Err(Error::Corrupt);
+            };
+            check_preimage_resolution(false, false, entry.before.is_none())?;
+        }
+        return Ok(());
+    }
+
+    let max_chunk = min_usize(entries.len(), PREIMAGE_CHUNK_KEYS);
+    let mut unresolved: Vec<usize> = Vec::new();
+    let mut next_unresolved: Vec<usize> = Vec::new();
+    let mut scratches: [Vec<u8>; 8] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    reserve_usize(&mut unresolved, max_chunk)?;
+    reserve_usize(&mut next_unresolved, max_chunk)?;
+
+    let mut chunk_start: usize = 0;
+    for _ in 0..entries.len() {
+        if chunk_start >= entries.len() {
+            break;
+        }
+        let rem = checked_sub_usize(entries.len(), chunk_start, Error::Corrupt)?;
+        let chunk_len = min_usize(rem, PREIMAGE_CHUNK_KEYS);
+        let chunk_end = checked_add_usize(chunk_start, chunk_len, Error::Corrupt)?;
+        let Some(chunk) = entries.get(chunk_start..chunk_end) else {
+            return Err(Error::Corrupt);
+        };
+        verify_chunk_preimages(
+            parent,
+            chunk,
+            &mut unresolved,
+            &mut next_unresolved,
+            &mut scratches,
+        )?;
+        chunk_start = chunk_end;
+    }
+
+    if chunk_start != entries.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+// ---- Fresh DiskRunWriter emission and lockstep readback verification
+
+#[unconfined]
+fn write_and_verify_delta_run(
+    out_paths: &RunPaths,
+    out_identity: RunIdentity,
+    run_limits: RunLimits,
+    open_max_page_bytes: usize,
+    entries: &[DeltaEntry],
+    plan: &GroupFlushPlan,
+    build_filter: bool,
+) -> Result<(RunFileReceipt, Option<RunFilter>), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut writer = DiskRunWriter::create_batched(out_paths.clone(), out_identity, run_limits)?;
+    for i in 0..entries.len() {
+        let Some(entry) = entries.get(i) else {
+            let _ = writer.abort();
+            return Err(Error::Corrupt);
+        };
+        if let Err(err) = writer.push_delta_entry(entry) {
+            let _ = writer.abort();
+            return Err(err);
+        }
+    }
+    if writer.total_entries() != plan.expected_entries
+        || writer.total_live() != plan.expected_live
+        || writer.total_tombstones() != plan.expected_tombstones
+        || writer.total_live_value() != plan.expected_live_value
+    {
+        let _ = writer.abort();
+        return Err(Error::Corrupt);
+    }
+
+    let receipt = writer.finish()?;
+    ensure_absent_committed(out_paths.pages_temp_path())?;
+    ensure_absent_committed(out_paths.index_temp_path())?;
+
+    if receipt.summary.identity != out_identity
+        || receipt.summary.total_live_value != plan.expected_live_value
+        || receipt.summary.min_key != plan.expected_min_key
+        || receipt.summary.max_key != plan.expected_max_key
+        || receipt.index_file_bytes > (run_limits.max_index_bytes as u64)
+    {
+        return Err(Error::Corrupt);
+    }
+    check_flush_receipt_counts(
+        receipt.summary.total_entries,
+        receipt.summary.total_live,
+        receipt.summary.total_tombstones,
+        plan.expected_entries,
+        plan.expected_live,
+        plan.expected_tombstones,
+        receipt.summary.page_count,
+        receipt.pages_file_bytes,
+        receipt.summary.total_page_bytes,
+    )?;
+    check_receipt_consistency(&receipt, run_limits.max_index_bytes)?;
+
+    let reopened = DiskRun::open_checked(
+        out_paths,
+        receipt.expectation(),
+        open_max_page_bytes,
+        run_limits.max_index_bytes,
+    )?;
+    reopened.verify_expected(&out_identity)?;
+    if reopened.receipt() != receipt
+        || reopened.min_key() != plan.expected_min_key
+        || reopened.max_key() != plan.expected_max_key
+    {
+        return Err(Error::Corrupt);
+    }
+    reopened.check_backing_file()?;
+    reopened.check_paths(out_paths)?;
+    let filter_budget = if build_filter { coinfilter::MAX_FILTER_BYTES } else { 0 };
+    let filter = RunFilter::try_build_verifying_delta(&reopened, filter_budget, entries)?;
+    let seen_val_u64 = u64_from_i64_committed(plan.expected_live_value)?;
+    check_readback_summary(
+        receipt.summary.total_entries,
+        receipt.summary.total_live,
+        receipt.summary.total_tombstones,
+        seen_val_u64,
+        receipt.summary.total_entries,
+        receipt.summary.total_live,
+        receipt.summary.total_tombstones,
+        seen_val_u64,
+        reopened.page_count(),
+        reopened.page_count(),
+        false,
+    )?;
+    reopened.check_backing_file()?;
+    reopened.check_paths(out_paths)?;
+
+    Ok((receipt, filter))
+}
+
+// ---- Manifest rebinding and post-flush correspondence verification
+
+fn rebind_and_prepend_layers(
+    parent_layers: &[LayerDescriptor],
+    newest: LayerDescriptor,
+    next_tip: [u8; 32],
+    expected_count: usize,
+) -> Result<Vec<LayerDescriptor>, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let mut updated: Vec<LayerDescriptor> = Vec::new();
+    reserve_layers(&mut updated, expected_count)?;
+    push_layer(&mut updated, newest)?;
+    for i in 0..parent_layers.len() {
+        let Some(ancestor) = parent_layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let rebound = LayerDescriptor::new(
+            ancestor.paths.clone(),
+            ancestor.receipt,
+            next_tip,
+            ancestor.base_generation,
+        );
+        push_layer(&mut updated, rebound)?;
+    }
+    if updated.len() != expected_count {
+        return Err(Error::Corrupt);
+    }
+    Ok(updated)
+}
+
+#[unconfined]
+fn verify_post_flush_correspondence(
+    dir: RefPath<'_>,
+    dir_dev: u64,
+    dir_ino: u64,
+    parent: &DiskSnapshot,
+    parent_manifest: &LayerManifest,
+    parent_summary: &ParentSummary,
+    next_snapshot: &DiskSnapshot,
+    next_manifest: &LayerManifest,
+    next_id: SnapshotIdentity,
+    out_identity: RunIdentity,
+    out_paths: &RunPaths,
+    receipt: RunFileReceipt,
+    plan: &GroupFlushPlan,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    // Confirm parent snapshot and backing files stayed intact across the flush.
+    parent.verify_identity(&parent_manifest.identity)?;
+    if parent.totals() != parent_manifest.totals
+        || parent.run_count() != parent_manifest.layers.len()
+    {
+        return Err(Error::Corrupt);
+    }
+    // Check the named objects before their descriptors. A replaced path
+    // is stale even when replacing it removed the pinned file's last link.
+    // DiskRun::check_paths also checks the descriptor and exact extent.
+    parent.check_paths()?;
+
+    // Confirm exact post-flush snapshot <-> manifest correspondence across all layers.
+    next_snapshot.verify_identity(&next_id)?;
+    if next_snapshot.identity() != next_manifest.identity
+        || next_snapshot.branch() != next_id.branch
+        || next_snapshot.generation() != plan.next_gen
+        || next_snapshot.totals() != plan.next_totals
+        || next_snapshot.totals() != next_manifest.totals
+        || next_snapshot.run_count() != parent_summary.next_layer_count
+        || next_snapshot.run_count() != next_manifest.layers.len()
+    {
+        return Err(Error::Corrupt);
+    }
+    next_snapshot.check_paths()?;
+
+    if next_snapshot.run_id_at(0) != Some(out_identity.run_id)
+        || next_snapshot.base_generation_at(0) != Some(parent_summary.parent_gen)
+        || next_snapshot.receipt_at(0) != Some(receipt)
+    {
+        return Err(Error::Corrupt);
+    }
+    let Some(newest_run) = next_snapshot.run_at(0) else {
+        return Err(Error::Corrupt);
+    };
+    newest_run.verify_expected(&out_identity)?;
+    if newest_run.receipt() != receipt {
+        return Err(Error::Corrupt);
+    }
+    newest_run.check_paths(out_paths)?;
+
+    let next_layers = next_manifest.layers.as_slice();
+    for i in 0..next_layers.len() {
+        let Some(desc) = next_layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        let desc_id = desc.identity();
+        if desc.branch != next_id.branch {
+            return Err(Error::Corrupt);
+        }
+        let Some(run) = next_snapshot.run_at(i) else {
+            return Err(Error::Corrupt);
+        };
+        run.verify_expected(&desc_id)?;
+        if run.expected() != desc_id
+            || next_snapshot.run_id_at(i) != Some(desc_id.run_id)
+            || next_snapshot.base_generation_at(i) != Some(desc.base_generation)
+            || next_snapshot.receipt_at(i) != Some(desc.receipt)
+            || run.receipt() != desc.receipt
+        {
+            return Err(Error::Corrupt);
+        }
+        run.check_paths(&desc.paths)?;
+
+        if i > 0 {
+            let parent_idx = checked_sub_usize(i, 1, Error::Corrupt)?;
+            let Some(parent_run) = parent.run_at(parent_idx) else {
+                return Err(Error::Corrupt);
+            };
+            if parent.run_id_at(parent_idx) != Some(desc_id.run_id)
+                || parent.base_generation_at(parent_idx) != Some(desc.base_generation)
+                || parent.receipt_at(parent_idx) != Some(desc.receipt)
+            {
+                return Err(Error::Corrupt);
+            }
+            parent_run.check_paths(&desc.paths)?;
+        }
+    }
+
+    let receipt_idx_usize = match usize::try_from(receipt.index_file_bytes) {
+        Ok(n) => n,
+        Err(_) => return Err(Error::Corrupt),
+    };
+    let expected_index_bytes =
+        checked_add_usize(parent.resident_index_bytes(), receipt_idx_usize, Error::Corrupt)?;
+    let expected_entries = checked_add_u64(
+        parent.total_input_entries(),
+        receipt.summary.total_entries,
+        Error::Corrupt,
+    )?;
+    let expected_pages = checked_add_u64(
+        parent.total_pages(),
+        receipt.summary.page_count as u64,
+        Error::Corrupt,
+    )?;
+    let expected_page_bytes = checked_add_u64(
+        parent.total_page_bytes(),
+        receipt.pages_file_bytes,
+        Error::Corrupt,
+    )?;
+    if next_snapshot.resident_index_bytes() != expected_index_bytes
+        || next_snapshot.total_input_entries() != expected_entries
+        || next_snapshot.total_pages() != expected_pages
+        || next_snapshot.total_page_bytes() != expected_page_bytes
+    {
+        return Err(Error::Corrupt);
+    }
+
+    ensure_absent_committed(out_paths.pages_temp_path())?;
+    ensure_absent_committed(out_paths.index_temp_path())?;
+    verify_directory_identity(dir, dir_dev, dir_ino)
+}
+
+// ---- Public ordered-writer flush entry point
+
+/// Flush one coalesced `coindelta::Group` (`1..=32` steps, including empty net
+/// delta transitions) into a fresh immutable `coinfile` run under `dir`,
+/// prepend it onto rebound descriptors from `manifest`, and return the reopened
+/// checked `Flushed { manifest, snapshot, receipt }`.
+///
+/// Requires exact pre- and post-flush correspondence between `manifest` and
+/// `parent`, confirms every changed key's `before` preimage against `parent`
+/// via bounded ordered page-grouped reads (avoiding full scans of untouched
+/// rows), verifies written metadata and full lockstep readback (including
+/// tombstones), and preserves `Incomplete`, `Stale`, `Limit`, `Temporary`, and
+/// `Corrupt` distinctions without ever returning `Error::Invalid`.
+///
+/// Never overwrites or deletes existing files, never publishes a manifest file,
+/// never compacts layers, and grants no consensus or publication authority.
+#[unconfined]
+pub fn flush(
+    dir: RefPath<'_>,
+    parent: &DiskSnapshot,
+    manifest: &LayerManifest,
+    group: &Group,
+    next_tip: [u8; 32],
+    run_id: u64,
+    limits: LayerLimits,
+) -> Result<Flushed, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    flush_window(dir, parent, manifest, group, next_tip, run_id, limits, false)
+}
+
+/// Like `flush`, with an explicit larger step ceiling for a private scratch
+/// workspace. Both paths bind the whole transition span to the same parent.
+#[unconfined]
+pub fn flush_window(
+    dir: RefPath<'_>,
+    parent: &DiskSnapshot,
+    manifest: &LayerManifest,
+    group: &Group,
+    next_tip: [u8; 32],
+    run_id: u64,
+    limits: LayerLimits,
+    scratch: bool,
+) -> Result<Flushed, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    flush_window_filtered(dir, parent, manifest, group, next_tip, run_id, limits, scratch, false)
+}
+
+/// Like `flush_window`, optionally building and attaching a verified txid
+/// membership filter for the newly written run during the single checked
+/// readback pass so the caller avoids re-reading and re-hashing the run.
+#[unconfined]
+pub fn flush_window_filtered(
+    dir: RefPath<'_>,
+    parent: &DiskSnapshot,
+    manifest: &LayerManifest,
+    group: &Group,
+    next_tip: [u8; 32],
+    run_id: u64,
+    limits: LayerLimits,
+    scratch: bool,
+    build_filter: bool,
+) -> Result<Flushed, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    limits.validate()?;
+    check_flush_dir_path(dir)?;
+    if next_tip == [0u8; 32] {
+        return Err(Error::Malformed);
+    }
+
+    let parent_summary = verify_parent_manifest_correspondence(parent, manifest, limits)?;
+    let mut run_limits = derive_flush_run_limits(
+        limits,
+        parent_summary.parent_index_bytes,
+        parent.max_total_page_bytes(),
+    )?;
+    run_limits.target_page_bytes = crate::rules::window_page_target(
+        scratch, run_limits.target_page_bytes, group.len(), run_limits.max_pages,
+    );
+    let plan = summarize_and_check_group(
+        parent_summary.parent_gen, parent_summary.parent_totals, group, run_limits.max_page_bytes, scratch,
+    )?;
+
+    let parent_layers = manifest.layers.as_slice();
+    check_next_run_id(
+        run_id,
+        !parent_layers.is_empty(),
+        parent_summary.max_existing_run_id,
+    )?;
+    let out_paths = RunPaths::for_run(dir, run_id)?;
+    for i in 0..parent_layers.len() {
+        let Some(desc) = parent_layers.get(i) else {
+            return Err(Error::Corrupt);
+        };
+        if !paths_disjoint_all(&out_paths, &desc.paths) {
+            return Err(Error::Stale);
+        }
+    }
+
+    let next_total_entries =
+        checked_add_u64(parent.total_input_entries(), plan.expected_entries, Error::Limit)?;
+    let _ = check_full_scan_bound(next_total_entries)?;
+
+    let (dir_file, dir_dev, dir_ino) = open_directory_pinned(dir)?;
+    let _ = dir_file.close();
+    check_target_run_unused(&out_paths)?;
+
+    // Confirm every changed key's before-preimage against parent before writing.
+    verify_all_preimages(parent, group.entries())?;
+    parent.check_paths()?;
+    verify_directory_identity(dir, dir_dev, dir_ino)?;
+
+    let out_identity = RunIdentity::mainnet(run_id, plan.next_gen);
+    let (receipt, filter_opt) = write_and_verify_delta_run(
+        &out_paths,
+        out_identity,
+        run_limits,
+        limits.max_page_bytes,
+        group.entries(),
+        &plan,
+        build_filter,
+    )?;
+
+    let newest_desc = LayerDescriptor::new(
+        out_paths.clone(),
+        receipt,
+        next_tip,
+        parent_summary.parent_gen,
+    );
+    let updated_layers = rebind_and_prepend_layers(
+        parent_layers,
+        newest_desc,
+        next_tip,
+        parent_summary.next_layer_count,
+    )?;
+    let next_id = SnapshotIdentity::mainnet(next_tip, plan.next_gen);
+    let next_manifest = LayerManifest::new(next_id, plan.next_totals, updated_layers);
+
+    let mut next_snapshot = DiskSnapshot::open_checked_with_page_budget(
+        next_id,
+        &next_manifest,
+        limits,
+        parent.max_total_page_bytes(),
+    )?;
+
+    verify_post_flush_correspondence(
+        dir,
+        dir_dev,
+        dir_ino,
+        parent,
+        manifest,
+        &parent_summary,
+        &next_snapshot,
+        &next_manifest,
+        next_id,
+        out_identity,
+        &out_paths,
+        receipt,
+        &plan,
+    )?;
+
+    if let Some(filter) = filter_opt {
+        let _ = next_snapshot.try_attach_verified_filter(0, filter)?;
+    }
+
+    Ok(Flushed {
+        manifest: next_manifest,
+        snapshot: next_snapshot,
+        receipt,
+    })
+}

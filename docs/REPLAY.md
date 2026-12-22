@@ -6,7 +6,7 @@ This check compares a fresh Rattle archive with output from [fluxd-rust at d8c2e
 
 The public fixture is kept outside the repository. `blocks.dat` contains heights 0 through 5,500 in order. Each record is a four-byte little-endian length and exactly that many bytes of block data. No transport header is included.
 
-`strict-state.tsv` contains the header and 147 tab-separated rows from a serial Rust replay with script verification enabled and checkpoint shortcuts disabled. It records every height through 120, multiples of 250 through 5,250 and heights 5,496 through 5,500. The [parser](../chainreplay/src/corpus.rt) checks column order, widths and canonical numbers. The block hash is in display order, work is big-endian hexadecimal and commitments and roots use raw API bytes. Amounts use integer zatoshis.
+`strict-state.tsv` contains the header and 147 tab-separated rows from a serial Rust replay with script verification enabled and checkpoint shortcuts disabled. It records every height through 120, multiples of 250 through 5,250 and heights 5,496 through 5,500. The [parser](../tools/replay/chainreplay/src/corpus.rt) checks column order, widths and canonical numbers. The block hash is in display order, work is big-endian hexadecimal and commitments and roots use raw API bytes. Amounts use integer zatoshis.
 
 | File | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -21,10 +21,10 @@ Set `corpus` to the directory containing the two exact files. Use a new disposab
 
 ```sh
 set -eu
-bazel test //archive:archive_test //connect:connect_test //chainreplay:chainreplay_test \
-  //crashcases:crashcases_test
-bazel build //chainreplay:chainreplay_runner
-runner=bazel-bin/chainreplay/chainreplay_runner
+bazel test //crates/storage/archive:archive_test //crates/consensus/connect:connect_test //tools/replay/chainreplay:chainreplay_test \
+  //tests/crashcases:crashcases_test
+bazel build //tools/replay/chainreplay:chainreplay_runner
+runner=bazel-bin/tools/replay/chainreplay/chainreplay_runner
 scratch="$(mktemp -d)"
 cat "$corpus/blocks.dat" "$corpus/strict-state.tsv" |
   "$runner" "$scratch/full" 5500
@@ -46,41 +46,41 @@ The separate replacement exercise requires a target of at least five. At target 
 
 The disk exercise repeats the same checks and opens a fresh private workspace for each of creation, recovery and read-only verification. Through height 5,500, it checked 5,501 raw blocks and 147 state rows. The resulting `records.flx`, `receipts.flx` and `CURRENT` matched the memory-backed replacement exercise byte for byte. The workspaces are disposable after exit.
 
-The [recovery tests](../crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
+The [recovery tests](../tests/crashcases/src/tests.rt) materialize interrupted writes in private test directories using bytes recorded from genesis and block one. They check that a reader leaves partial writes alone, a writer cleans up only an uncommitted suffix after validating the published prefix, and a damaged committed record prevents repair. They also check a second recovery and a subsequent append. These tests simulate disk contents at publication boundaries. They do not simulate device or kernel failure.
 
-The [branch spool](../branchspool/src/spool.rt) stores candidate bodies in a bounded temporary file in a private scratch directory. Each slot is tied to a generation, an expected block hash and a checksum of the full bytes. The writer still verifies the entire candidate suffix and requires strictly greater work before publication. The [activation tests](../branchspool/src/activation_tests.rt) include incomplete and retired spools, rollback after an earlier candidate write, equal and lower work, and a replacement followed by recovery. The [download pool](../ingest/src/replacement.rt) stages a competing branch in prefixes of at most 32 blocks or 16 MiB. It can release body memory before the writer starts on the replacement. The scratch file can grow to 8,192 blocks of 2,000,000 bytes each. It is unlinked and discarded on interruption. It is never a source of committed state at restart.
+The [branch spool](../crates/network/branchspool/src/spool.rt) stores candidate bodies in a bounded temporary file in a private scratch directory. Each slot is tied to a generation, an expected block hash and a checksum of the full bytes. The writer still verifies the entire candidate suffix and requires strictly greater work before publication. The [activation tests](../crates/network/branchspool/src/activation_tests.rt) include incomplete and retired spools, rollback after an earlier candidate write, equal and lower work, and a replacement followed by recovery. The [download pool](../crates/network/ingest/src/replacement.rt) stages a competing branch in prefixes of at most 32 blocks or 16 MiB. It can release body memory before the writer starts on the replacement. The scratch file can grow to 8,192 blocks of 2,000,000 bytes each. It is unlinked and discarded on interruption. It is never a source of committed state at restart.
 
 The pool tests stage block one again while it is still the published tip, release its RAM, then append block two to the scratch file. They check a single durable switch, read through a pin from the original generation, reopen the archive and reject a stale download generation. This exercises the actual temporary file and writer on a shared prefix. It does not simulate a distinct valid sibling or a 5,000-block mainnet reorganization. The scheduler separately tests rolling 8,192 assignments through a small buffer.
 
 ## Independent proof checks
 
-The [historical proof runner](../phgrbench/src/lib.rt) accepts the pinned block file alone. The first pass checks each JoinSplit twice, once as recorded and once with the low bit of its first anchor byte flipped. The timed pass repeats the original proofs. This isolates public proof verification from signature checks and ledger connection.
+The [historical proof runner](../tools/bench/phgrbench/src/lib.rt) accepts the pinned block file alone. The first pass checks each JoinSplit twice, once as recorded and once with the low bit of its first anchor byte flipped. The timed pass repeats the original proofs. This isolates public proof verification from signature checks and ledger connection.
 
 ```sh
-bazel build //phgrbench:phgrbench_runner
-bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
+bazel build //tools/bench/phgrbench:phgrbench_runner
+bazel-bin/tools/bench/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
 ```
 
-A [checked point](../bnpoint/src/checked.rt) retains the result of checking the curve equation and prime-order subgroup on its immutable coordinates. The [PHGR verifier](../phgr/src/lib.rt) prepares the fixed pairing inputs once. It also prepares the proof's second-group point once per proof. Each of the five equations still has its own final exponentiation and must independently equal one. The pairing tests compare prepared inputs with the ordinary arithmetic path.
+A [checked point](../crates/crypto/bnpoint/src/checked.rt) retains the result of checking the curve equation and prime-order subgroup on its immutable coordinates. The [PHGR verifier](../crates/crypto/phgr/src/lib.rt) prepares the fixed pairing inputs once. It also prepares the proof's second-group point once per proof. Each of the five equations still has its own final exponentiation and must independently equal one. The pairing tests compare prepared inputs with the ordinary arithmetic path.
 
 The run through 5,500 found 2,760 transactions with historical proofs in 1,811 blocks. All 2,903 original proofs passed and all 2,903 altered anchors failed. See the [feature map](FEATURES.md) for the stricter historical verification rule.
 
 ## Authorization windows
 
 ```sh
-bazel test //authbench:authbench_test
-bazel build //authbench:authbench_runner
-bazel-bin/authbench/authbench_runner 1 5500 2 < "$corpus/blocks.dat"
-bazel-bin/authbench/authbench_runner --balanced 1 5500 6 < "$corpus/blocks.dat"
+bazel test //tools/bench/authbench:authbench_test
+bazel build //tools/bench/authbench:authbench_runner
+bazel-bin/tools/bench/authbench/authbench_runner 1 5500 2 < "$corpus/blocks.dat"
+bazel-bin/tools/bench/authbench/authbench_runner --balanced 1 5500 6 < "$corpus/blocks.dat"
 ```
 
-The [window comparison](../authbench/src/lib.rt) groups consecutive bodies under 32-block and 32 MiB limits, reuses the same prepared verifying keys and alternates serial and parallel order. Both paths matched on 172 groups covering 11,140 non-genesis transactions and 2,903 JoinSplits. The check includes decoding, transaction context and shielded authorization. It excludes header work, transparent input checks, state transitions and storage. Use the [benchmark protocol](BENCHMARKS.md) for controlled timing comparisons.
+The [window comparison](../tools/bench/authbench/src/lib.rt) groups consecutive bodies under 32-block and 32 MiB limits, reuses the same prepared verifying keys and alternates serial and parallel order. Both paths matched on 172 groups covering 11,140 non-genesis transactions and 2,903 JoinSplits. The check includes decoding, transaction context and shielded authorization. It excludes header work, transparent input checks, state transitions and storage. Use the [benchmark protocol](BENCHMARKS.md) for controlled timing comparisons.
 
 The second command compares the original four-worker block split with the weighted scheduler for short groups. The scheduler first checks the blocks and their transaction contexts. It then splits the shielded transactions into at most four contiguous jobs, using one unit per transaction plus one per spend, output and JoinSplit. The weight only determines where to split. Every transaction still receives its full checks. The workers return results in block and transaction order, so a failure in an earlier block takes precedence. The writer checks the header against the parent and applies state transitions and undo in order.
 
-For 33 to 160 small contiguous bodies, [the pipeline](../authbatch/src/pipeline.rt) lets three helpers verify immutable bodies while the ordered writer consumes finished checks or helps with an outstanding slot. Each slot is bound to one input and height. Errors propagate in block order and all workers join before the inputs are released. The network path retains at most 16 MiB of raw bodies per publication. In transactions with at least 32 transparent inputs, the writer can also split script checks across up to four threads, resolving inputs in order and retaining at most 128 spent scripts at once. Each script runs with its own index, amount, script and hash type. Every input must pass. For ordinary legacy `SIGHASH_ALL`, the writer can start from the matching SHA-256 state after a multiple of 16 preceding inputs with empty scripts. A repeated compressed public key can reuse its parsed point only after a byte-for-byte comparison. Every signature still requires its own digest and verification.
+For 33 to 512 small contiguous bodies, [the pipeline](../crates/consensus/authbatch/src/pipeline.rt) lets up to seven helpers verify immutable bodies while the ordered writer consumes finished checks or helps with an outstanding slot. Each slot is bound to one input and height. Errors propagate in block order and all workers join before the inputs are released. The peer pool uses [tickets](../crates/consensus/authbatch/src/ahead.rt) instead: helpers that outlive a publication check each body when it arrives. Both run the same checks. In transactions with at least 32 transparent inputs, the writer can also split script checks across up to four threads, resolving inputs in order and retaining at most 128 spent scripts at once. Each script runs with its own index, amount, script and hash type. Every input must pass. For ordinary legacy `SIGHASH_ALL`, the writer can start from the matching SHA-256 state after a multiple of 16 preceding inputs with empty scripts. A repeated compressed public key can reuse its parsed point only after a byte-for-byte comparison. Every signature still requires its own digest and verification.
 
-For 8 to 1,024 inputs with a repeated key, the [script verifier](../script/src/sigcheck.rt) can prepare inverses for the public signature scalars together. Each executed signature check verifies the proposed inverse against its own normalized scalar before using it. A mismatch uses the ordinary inversion. Unrecognized pushes or insufficient space disable preparation for the transaction. When the first eight input scripts end in direct pushes of the same compressed key, the verifier can also prepare [odd multiples of the two public points](../secp/src/group.rt) at eight offsets spaced 32 bits apart. The table is read-only and lasts for one transaction. Each lookup requires an exact match on the parsed key. The calculation includes the carry above bit 255. Each input still has its own script execution, signature policy, message digest and curve check.
+For 8 to 1,024 inputs with a repeated key, the [script verifier](../crates/consensus/script/src/sigcheck.rt) can prepare inverses for the public signature scalars together. Each executed signature check verifies the proposed inverse against its own normalized scalar before using it. A mismatch uses the ordinary inversion. Unrecognized pushes or insufficient space disable preparation for the transaction. When the first eight input scripts end in direct pushes of the same compressed key, the verifier can also prepare [odd multiples of the two public points](../crates/crypto/secp/src/group.rt) at eight offsets spaced 32 bits apart. The table is read-only and lasts for one transaction. Each lookup requires an exact match on the parsed key. The calculation includes the carry above bit 255. Each input still has its own script execution, signature policy, message digest and curve check.
 
 The window benchmark checks exact heights, block IDs, transaction views and raw byte spans before timing, alternates which scheduler runs first and checks the result digest each round. The fixture covers historical Sprout proofs. It cannot establish the relative cost of Sapling actions or the effect of a different network or storage workload.
 
@@ -88,7 +88,7 @@ During full-block download from one responsive peer, the client can wait until a
 
 ## Observed result at height 5,500
 
-The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts. The history check includes the Sprout root and each shielded balance at the sampled height. A separate [loopback sync](../README.md#run-a-loopback-sync) using three peers in `reversed-ping`, `default` and `ping` modes reached the same state. The client grouped the 5,500 blocks after genesis into 172 durable publications, with at most 32 blocks per group.
+The straight replay and a separate `--exercise-reorg` run at 5,500 produced the same final state. A read-only reopen after the replacement matched every active body and the 147 sampled receipts. The history check includes the Sprout root and each shielded balance at the sampled height. A separate [loopback sync](DEVELOPMENT.md#run-a-loopback-sync) using three peers in `reversed-ping`, `default` and `ping` modes reached the same state. The client grouped the 5,500 blocks after genesis into 172 durable publications, with at most 32 blocks per group.
 
 A second three-peer run used `sync-compact` with `compact`, `compact-fallback` and `minimal`. Of 3,160 compact requests, 856 completed from prefilled transactions, 857 needed a missing-transaction response and 1,447 fell back to a full block. The complete records, receipts and `CURRENT` files matched the ordinary three-peer run byte for byte. Request counts can vary with scheduling.
 

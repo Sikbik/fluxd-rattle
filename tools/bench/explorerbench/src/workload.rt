@@ -1,0 +1,770 @@
+//! Deterministic JSON-RPC workload builders, bounded byte-slice helpers,
+//! and bounded smaller-batch retry execution for `explorerbench`.
+
+use crate::{
+    CaseKind, HeightRange, MAX_BATCH_SIZE, MAX_RETRY_SPLITS, SnapshotAnchor,
+    effective_batch_cap, is_valid_batch_size, is_valid_response_budget, next_retry_chunk,
+    verify_anchor,
+};
+use archive::Archive;
+use digest::Sha256;
+use outcome::Error;
+
+const BUDGET_ERROR_PREFIX: &[u8] =
+    b"{\"result\":null,\"error\":{\"code\":-1,\"message\":\"batch response exceeds byte budget; retry with a smaller batch\"},\"id\":";
+
+/// One chunk of single JSON-RPC requests and its exact matching batch array payload.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct CaseChunk {
+    pub singles: Vec<Vec<u8>>,
+    pub ids: Vec<Vec<u8>>,
+    pub batch_req: Vec<u8>,
+    pub single_req_bytes: usize,
+}
+
+/// Complete deterministic request set for one explorer benchmark case.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct WorkloadCase {
+    pub kind: CaseKind,
+    pub batch_cap: usize,
+    pub total_items: usize,
+    pub single_req_bytes: usize,
+    pub batch_req_bytes: usize,
+    pub chunks: Vec<CaseChunk>,
+}
+
+/// Full offline explorer workload plan pinned to one archive snapshot and height range.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct WorkloadPlan {
+    pub cases: Vec<WorkloadCase>,
+    pub missing_hash: [u8; 32],
+    pub total_disk_body_bytes: usize,
+}
+
+/// Result of executing a multi-item workload via bounded smaller-batch retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryOutcome {
+    pub split_retries: usize,
+    pub final_chunk_size: usize,
+    pub completed_chunks: usize,
+    pub total_reply_bytes: usize,
+    pub stitched_digest: [u8; 32],
+}
+
+// ---- Bounded byte and formatting helpers
+
+pub(crate) fn push_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
+    if out.try_push(byte).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+pub(crate) fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if out.try_extend_from_copies(bytes).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+pub(crate) fn push_bool(out: &mut Vec<u8>, value: bool) -> Result<(), Error> {
+    if value {
+        push_bytes(out, b"true".as_slice())
+    } else {
+        push_bytes(out, b"false".as_slice())
+    }
+}
+
+pub(crate) fn push_hex_u64(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    let bytes = value.to_be_bytes();
+    let alphabet = b"0123456789abcdef";
+    for &b in bytes.as_slice() {
+        let hi = (b / 16) as usize;
+        let lo = (b % 16) as usize;
+        let Some(&ch_hi) = alphabet.as_slice().get(hi) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(&ch_lo) = alphabet.as_slice().get(lo) else {
+            return Err(Error::Corrupt);
+        };
+        push_byte(out, ch_hi)?;
+        push_byte(out, ch_lo)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn push_u64_decimal(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    if value == 0 {
+        return push_byte(out, b'0');
+    }
+    let mut rev = [b'0'; 20];
+    let mut len: usize = 0;
+    let mut v = value;
+    for i in 0usize..20 {
+        if v == 0 {
+            break;
+        }
+        let digit = (v % 10) as u8;
+        if let Some(slot) = rev.as_mut_slice().get_mut(i) {
+            *slot = b'0' + digit;
+        }
+        v = v / 10;
+        len = i + 1;
+    }
+    let mut rem = len;
+    for _ in 0usize..20 {
+        if rem == 0 {
+            break;
+        }
+        rem = rem - 1;
+        if let Some(&digit) = rev.as_slice().get(rem) {
+            push_byte(out, digit)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn push_i32_decimal(out: &mut Vec<u8>, value: i32) -> Result<(), Error> {
+    if value.is_negative() {
+        push_byte(out, b'-')?;
+    }
+    push_u64_decimal(out, value.unsigned_abs() as u64)
+}
+
+pub(crate) fn push_i64_decimal(out: &mut Vec<u8>, value: i64) -> Result<(), Error> {
+    if value.is_negative() {
+        push_byte(out, b'-')?;
+    }
+    push_u64_decimal(out, value.unsigned_abs())
+}
+
+pub(crate) fn push_hex_u32(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+    let bytes = value.to_be_bytes();
+    let alphabet = b"0123456789abcdef";
+    for &b in bytes.as_slice() {
+        let hi = (b / 16) as usize;
+        let lo = (b % 16) as usize;
+        let Some(&ch_hi) = alphabet.as_slice().get(hi) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(&ch_lo) = alphabet.as_slice().get(lo) else {
+            return Err(Error::Corrupt);
+        };
+        push_byte(out, ch_hi)?;
+        push_byte(out, ch_lo)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn push_display_hash(out: &mut Vec<u8>, wire_hash: &[u8; 32]) -> Result<(), Error> {
+    let text = hexcodec::to_display(wire_hash);
+    push_bytes(out, text.as_bytes())
+}
+
+/// Find the first byte offset >= `start` where `needle` appears in `haystack`.
+pub fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start > haystack.len() {
+        return None;
+    }
+    let rem = haystack.len().checked_sub(start)?;
+    if needle.len() > rem {
+        return None;
+    }
+    let last = haystack.len().checked_sub(needle.len())?;
+    let mut pos = start;
+    loop {
+        if let Some(tail) = haystack.get(pos..) {
+            if tail.starts_with(needle) {
+                return Some(pos);
+            }
+        }
+        if pos >= last {
+            break;
+        }
+        pos = pos.checked_add(1)?;
+    }
+    None
+}
+
+/// Count occurrences of `needle` in `haystack` (including overlapping positions).
+pub fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+    let mut count: usize = 0;
+    let mut pos: usize = 0;
+    loop {
+        let Some(found) = find_subslice(haystack, needle, pos) else {
+            break;
+        };
+        count = count.saturating_add(1);
+        match found.checked_add(1) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    count
+}
+
+// ---- JSON-RPC request and atomic budget error builders
+
+pub(crate) fn make_mixed_id(tag: &[u8], offset: usize, height: u32) -> Result<Vec<u8>, Error> {
+    let mut id = Vec::new();
+    if offset % 2 == 0 {
+        push_byte(&mut id, b'"')?;
+        push_bytes(&mut id, tag)?;
+        push_byte(&mut id, b'-')?;
+        push_u64_decimal(&mut id, height as u64)?;
+        push_byte(&mut id, b'"')?;
+    } else {
+        let num = 1_000u64.checked_add(offset as u64).ok_or(Error::Limit)?;
+        push_u64_decimal(&mut id, num)?;
+    }
+    Ok(id)
+}
+
+pub(crate) fn build_single_request(
+    id_raw: &[u8],
+    method: &[u8],
+    params_json: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut req = Vec::new();
+    push_bytes(&mut req, b"{\"jsonrpc\":\"2.0\",\"id\":".as_slice())?;
+    push_bytes(&mut req, id_raw)?;
+    push_bytes(&mut req, b",\"method\":\"".as_slice())?;
+    push_bytes(&mut req, method)?;
+    push_bytes(&mut req, b"\",\"params\":".as_slice())?;
+    push_bytes(&mut req, params_json)?;
+    push_byte(&mut req, b'}')?;
+    if req.len() > rpc::DEFAULT_MAX_REQUEST_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(req)
+}
+
+pub(crate) fn build_height_param(height: u32) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    push_u64_decimal(&mut p, height as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+pub(crate) fn build_height_verbosity_param(height: u32, verbosity: u8) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    push_u64_decimal(&mut p, height as u64)?;
+    push_byte(&mut p, b',')?;
+    push_u64_decimal(&mut p, verbosity as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+pub(crate) fn build_hash_bool_param(wire_hash: &[u8; 32], verbose: bool) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_display_hash(&mut p, wire_hash)?;
+    if verbose {
+        push_bytes(&mut p, b"\",true]".as_slice())?;
+    } else {
+        push_bytes(&mut p, b"\",false]".as_slice())?;
+    }
+    Ok(p)
+}
+
+pub(crate) fn build_hash_verbosity_param(
+    wire_hash: &[u8; 32],
+    verbosity: u8,
+) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_bytes(&mut p, b"[\"".as_slice())?;
+    push_display_hash(&mut p, wire_hash)?;
+    push_bytes(&mut p, b"\",".as_slice())?;
+    push_u64_decimal(&mut p, verbosity as u64)?;
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+/// Assemble a non-empty JSON-RPC batch array `[req_0,req_1,...]` within `rpc` bounds.
+pub fn build_batch_request(singles: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if singles.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if singles.len() > MAX_BATCH_SIZE {
+        return Err(Error::Limit);
+    }
+    let mut out = Vec::new();
+    push_byte(&mut out, b'[')?;
+    for idx in 0usize..singles.len() {
+        if idx > 0 {
+            push_byte(&mut out, b',')?;
+        }
+        let item = singles.get(idx).ok_or(Error::Corrupt)?;
+        push_bytes(&mut out, item.as_slice())?;
+        if out.len() >= rpc::DEFAULT_MAX_REQUEST_BYTES {
+            return Err(Error::Limit);
+        }
+    }
+    push_byte(&mut out, b']')?;
+    if out.len() > rpc::DEFAULT_MAX_REQUEST_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+/// Build the exact atomic `-1` batch-budget retry response expected from `explorer`
+/// when a valid batch exceeds `max_bytes`.
+pub fn build_budget_error_batch(ids: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if ids.is_empty() {
+        return Err(Error::Malformed);
+    }
+    let mut out = Vec::new();
+    push_byte(&mut out, b'[')?;
+    for idx in 0usize..ids.len() {
+        if idx > 0 {
+            push_byte(&mut out, b',')?;
+        }
+        let id = ids.get(idx).ok_or(Error::Corrupt)?;
+        push_bytes(&mut out, BUDGET_ERROR_PREFIX)?;
+        push_bytes(&mut out, id.as_slice())?;
+        push_byte(&mut out, b'}')?;
+    }
+    push_byte(&mut out, b']')?;
+    Ok(out)
+}
+
+fn build_oob_height_param(tip_height: u32) -> Result<Vec<u8>, Error> {
+    let mut p = Vec::new();
+    push_byte(&mut p, b'[')?;
+    match tip_height.checked_add(1) {
+        Some(next) => push_u64_decimal(&mut p, next as u64)?,
+        None => push_bytes(&mut p, b"4294967296".as_slice())?,
+    }
+    push_byte(&mut p, b']')?;
+    Ok(p)
+}
+
+fn find_absent_hash(store: &Archive, seed: &[u8; 32]) -> Result<[u8; 32], Error> {
+    let mut cand = *seed;
+    cand[0] = cand[0] ^ 0x01;
+    cand[31] = cand[31] ^ 0x80;
+    for _ in 0usize..1_024 {
+        if store.height_of(&cand)?.is_none() {
+            return Ok(cand);
+        }
+        cand[0] = cand[0].wrapping_add(1);
+        cand[1] = cand[1].wrapping_add(3);
+    }
+    Err(Error::Corrupt)
+}
+
+fn chunk_case(
+    kind: CaseKind,
+    batch_cap: usize,
+    singles: Vec<Vec<u8>>,
+    ids: Vec<Vec<u8>>,
+) -> Result<WorkloadCase, Error> {
+    if singles.is_empty() || singles.len() != ids.len() {
+        return Err(Error::Corrupt);
+    }
+    if !is_valid_batch_size(batch_cap) {
+        return Err(Error::Limit);
+    }
+    let total_items = singles.len();
+    let mut chunks: Vec<CaseChunk> = Vec::new();
+    let mut single_req_total: usize = 0;
+    let mut batch_req_total: usize = 0;
+    let mut pos: usize = 0;
+
+    loop {
+        if pos >= total_items {
+            break;
+        }
+        let Some(remaining) = total_items.checked_sub(pos) else {
+            return Err(Error::Corrupt);
+        };
+        let take = if batch_cap <= remaining {
+            batch_cap
+        } else {
+            remaining
+        };
+        let Some(end) = pos.checked_add(take) else {
+            return Err(Error::Limit);
+        };
+        let mut chunk_singles: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_ids: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_single_bytes: usize = 0;
+        for idx in pos..end {
+            let s = singles.as_slice().get(idx).ok_or(Error::Corrupt)?;
+            let id = ids.as_slice().get(idx).ok_or(Error::Corrupt)?;
+            chunk_single_bytes = chunk_single_bytes.checked_add(s.len()).ok_or(Error::Limit)?;
+            if chunk_singles.try_push(s.clone()).is_err() {
+                return Err(Error::Temporary);
+            }
+            if chunk_ids.try_push(id.clone()).is_err() {
+                return Err(Error::Temporary);
+            }
+        }
+        let batch_req = build_batch_request(chunk_singles.as_slice())?;
+        single_req_total = single_req_total
+            .checked_add(chunk_single_bytes)
+            .ok_or(Error::Limit)?;
+        batch_req_total = batch_req_total
+            .checked_add(batch_req.len())
+            .ok_or(Error::Limit)?;
+        let chunk = CaseChunk {
+            singles: chunk_singles,
+            ids: chunk_ids,
+            batch_req,
+            single_req_bytes: chunk_single_bytes,
+        };
+        if chunks.try_push(chunk).is_err() {
+            return Err(Error::Temporary);
+        }
+        pos = end;
+    }
+
+    Ok(WorkloadCase {
+        kind,
+        batch_cap,
+        total_items,
+        single_req_bytes: single_req_total,
+        batch_req_bytes: batch_req_total,
+        chunks,
+    })
+}
+
+fn push_item(
+    singles: &mut Vec<Vec<u8>>,
+    ids: &mut Vec<Vec<u8>>,
+    id_raw: Vec<u8>,
+    req: Vec<u8>,
+) -> Result<(), Error> {
+    if singles.try_push(req).is_err() {
+        return Err(Error::Temporary);
+    }
+    if ids.try_push(id_raw).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+fn build_meta_mixed_case(
+    tip_height: u32,
+    missing_hash: &[u8; 32],
+    batch_size: usize,
+) -> Result<WorkloadCase, Error> {
+    let mut singles: Vec<Vec<u8>> = Vec::new();
+    let mut ids: Vec<Vec<u8>> = Vec::new();
+
+    let id0 = b"\"info\"".as_slice().to_vec();
+    let req0 = build_single_request(
+        id0.as_slice(),
+        b"getblockchaininfo".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id0, req0)?;
+
+    let id1 = b"1".as_slice().to_vec();
+    let req1 = build_single_request(
+        id1.as_slice(),
+        b"getblockcount".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id1, req1)?;
+
+    let id2 = b"\"tip\"".as_slice().to_vec();
+    let req2 = build_single_request(
+        id2.as_slice(),
+        b"getbestblockhash".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id2, req2)?;
+
+    let id3 = b"2".as_slice().to_vec();
+    let req3 = build_single_request(
+        id3.as_slice(),
+        b"listfluxnodes".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id3, req3)?;
+
+    let id4 = b"\"oob\"".as_slice().to_vec();
+    let oob_params = build_oob_height_param(tip_height)?;
+    let req4 = build_single_request(
+        id4.as_slice(),
+        b"getblockhash".as_slice(),
+        oob_params.as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id4, req4)?;
+
+    let id5 = b"null".as_slice().to_vec();
+    let miss_params = build_hash_verbosity_param(missing_hash, 0)?;
+    let req5 = build_single_request(
+        id5.as_slice(),
+        b"getblock".as_slice(),
+        miss_params.as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id5, req5)?;
+
+    let id6 = b"\"net\"".as_slice().to_vec();
+    let req6 = build_single_request(
+        id6.as_slice(),
+        b"getnetworkinfo".as_slice(),
+        b"[]".as_slice(),
+    )?;
+    push_item(&mut singles, &mut ids, id6, req6)?;
+
+    let cap = if batch_size <= 7 { batch_size } else { 7 };
+    chunk_case(CaseKind::MetaMixed, cap, singles, ids)
+}
+
+/// Build all seven deterministic explorer workload cases from the pinned
+/// read-only archive snapshot over `range`.
+#[unconfined]
+pub fn build_workloads(
+    store: &Archive,
+    anchor: &SnapshotAnchor,
+    range: HeightRange,
+    batch_size: usize,
+) -> Result<WorkloadPlan, Error> {
+    if !is_valid_batch_size(batch_size) {
+        return Err(Error::Limit);
+    }
+    if range.tip() != anchor.head.height {
+        return Err(Error::Stale);
+    }
+    verify_anchor(store, anchor)?;
+
+    let missing_hash = find_absent_hash(store, &anchor.head.tip)?;
+
+    let mut hash_singles: Vec<Vec<u8>> = Vec::new();
+    let mut hash_ids: Vec<Vec<u8>> = Vec::new();
+    let mut hdr_raw_singles: Vec<Vec<u8>> = Vec::new();
+    let mut hdr_raw_ids: Vec<Vec<u8>> = Vec::new();
+    let mut hdr_json_singles: Vec<Vec<u8>> = Vec::new();
+    let mut hdr_json_ids: Vec<Vec<u8>> = Vec::new();
+    let mut raw_blk_singles: Vec<Vec<u8>> = Vec::new();
+    let mut raw_blk_ids: Vec<Vec<u8>> = Vec::new();
+    let mut v1_singles: Vec<Vec<u8>> = Vec::new();
+    let mut v1_ids: Vec<Vec<u8>> = Vec::new();
+    let mut v2_singles: Vec<Vec<u8>> = Vec::new();
+    let mut v2_ids: Vec<Vec<u8>> = Vec::new();
+    let mut total_disk_body_bytes: usize = 0;
+
+    for offset in 0usize..range.len() {
+        let off_u32 = u32::try_from(offset).map_err(|_| Error::Limit)?;
+        let height = range.start().checked_add(off_u32).ok_or(Error::Limit)?;
+        let row = store.at_height(height)?;
+        if row.height != height {
+            return Err(Error::Corrupt);
+        }
+        let disk_raw = store.read_block(height)?;
+        total_disk_body_bytes = total_disk_body_bytes
+            .checked_add(disk_raw.len())
+            .ok_or(Error::Limit)?;
+
+        let id_h = make_mixed_id(b"hash".as_slice(), offset, height)?;
+        let p_h = build_height_param(height)?;
+        let req_h = build_single_request(
+            id_h.as_slice(),
+            b"getblockhash".as_slice(),
+            p_h.as_slice(),
+        )?;
+        push_item(&mut hash_singles, &mut hash_ids, id_h, req_h)?;
+
+        let id_hr = make_mixed_id(b"hr".as_slice(), offset, height)?;
+        let p_hr = build_hash_bool_param(&row.tip, false)?;
+        let req_hr = build_single_request(
+            id_hr.as_slice(),
+            b"getblockheader".as_slice(),
+            p_hr.as_slice(),
+        )?;
+        push_item(&mut hdr_raw_singles, &mut hdr_raw_ids, id_hr, req_hr)?;
+
+        let id_hj = make_mixed_id(b"hj".as_slice(), offset, height)?;
+        let p_hj = build_hash_bool_param(&row.tip, true)?;
+        let req_hj = build_single_request(
+            id_hj.as_slice(),
+            b"getblockheader".as_slice(),
+            p_hj.as_slice(),
+        )?;
+        push_item(&mut hdr_json_singles, &mut hdr_json_ids, id_hj, req_hj)?;
+
+        let id_rb = make_mixed_id(b"raw".as_slice(), offset, height)?;
+        let p_rb = build_height_verbosity_param(height, 0)?;
+        let req_rb = build_single_request(
+            id_rb.as_slice(),
+            b"getblock".as_slice(),
+            p_rb.as_slice(),
+        )?;
+        push_item(&mut raw_blk_singles, &mut raw_blk_ids, id_rb, req_rb)?;
+
+        let id_v1 = make_mixed_id(b"v1".as_slice(), offset, height)?;
+        let p_v1 = build_hash_verbosity_param(&row.tip, 1)?;
+        let req_v1 = build_single_request(
+            id_v1.as_slice(),
+            b"getblock".as_slice(),
+            p_v1.as_slice(),
+        )?;
+        push_item(&mut v1_singles, &mut v1_ids, id_v1, req_v1)?;
+
+        let id_v2 = make_mixed_id(b"v2".as_slice(), offset, height)?;
+        let p_v2 = build_height_verbosity_param(height, 2)?;
+        let req_v2 = build_single_request(
+            id_v2.as_slice(),
+            b"getblock".as_slice(),
+            p_v2.as_slice(),
+        )?;
+        push_item(&mut v2_singles, &mut v2_ids, id_v2, req_v2)?;
+    }
+
+    verify_anchor(store, anchor)?;
+
+    let raw_cap = effective_batch_cap(batch_size, true);
+    let mut cases: Vec<WorkloadCase> = Vec::new();
+    let c0 = chunk_case(CaseKind::Hashes, batch_size, hash_singles, hash_ids)?;
+    if cases.try_push(c0).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c1 = chunk_case(CaseKind::HeadersRaw, batch_size, hdr_raw_singles, hdr_raw_ids)?;
+    if cases.try_push(c1).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c2 = chunk_case(CaseKind::HeadersJson, batch_size, hdr_json_singles, hdr_json_ids)?;
+    if cases.try_push(c2).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c3 = chunk_case(CaseKind::RawBlocks, raw_cap, raw_blk_singles, raw_blk_ids)?;
+    if cases.try_push(c3).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c4 = chunk_case(CaseKind::BlocksV1, batch_size, v1_singles, v1_ids)?;
+    if cases.try_push(c4).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c5 = chunk_case(CaseKind::BlocksV2, batch_size, v2_singles, v2_ids)?;
+    if cases.try_push(c5).is_err() {
+        return Err(Error::Temporary);
+    }
+    let c6 = build_meta_mixed_case(anchor.head.height, &missing_hash, batch_size)?;
+    if cases.try_push(c6).is_err() {
+        return Err(Error::Temporary);
+    }
+
+    Ok(WorkloadPlan {
+        cases,
+        missing_hash,
+        total_disk_body_bytes,
+    })
+}
+
+/// Dispatch `singles` in batches under `max_bytes`, halving the chunk size on an
+/// exact atomic `-1` batch-budget error or `Error::Limit` up to `MAX_RETRY_SPLITS`.
+/// Fails closed with `Error::Limit` if even a 1-item batch exceeds `max_bytes`.
+#[unconfined]
+pub fn respond_with_bounded_retry(
+    store: &Archive,
+    singles: &[Vec<u8>],
+    ids: &[Vec<u8>],
+    max_bytes: usize,
+    initial_chunk_size: usize,
+) -> Result<RetryOutcome, Error> {
+    if singles.is_empty() || singles.len() != ids.len() {
+        return Err(Error::Malformed);
+    }
+    if !is_valid_response_budget(max_bytes) || !is_valid_batch_size(initial_chunk_size) {
+        return Err(Error::Limit);
+    }
+
+    let mut chunk_size = if initial_chunk_size <= singles.len() {
+        initial_chunk_size
+    } else {
+        singles.len()
+    };
+    let mut split_retries: usize = 0;
+    let mut completed_chunks: usize = 0;
+    let mut total_reply_bytes: usize = 0;
+    let mut pos: usize = 0;
+    let mut acc = Sha256::new();
+    acc.update(b"[".as_slice());
+
+    loop {
+        if pos >= singles.len() {
+            break;
+        }
+        let Some(remaining) = singles.len().checked_sub(pos) else {
+            return Err(Error::Corrupt);
+        };
+        let take = if chunk_size <= remaining {
+            chunk_size
+        } else {
+            remaining
+        };
+        let Some(slice_end) = pos.checked_add(take) else {
+            return Err(Error::Limit);
+        };
+        let Some(sub_singles) = singles.get(pos..slice_end) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(sub_ids) = ids.get(pos..slice_end) else {
+            return Err(Error::Corrupt);
+        };
+        let batch_req = build_batch_request(sub_singles)?;
+        let expected_budget_err = build_budget_error_batch(sub_ids)?;
+
+        match explorer::respond(store, batch_req.as_slice(), max_bytes) {
+            Ok(reply) => {
+                if reply.as_slice() == expected_budget_err.as_slice() {
+                    let next = next_retry_chunk(take);
+                    if next == 0 || split_retries >= MAX_RETRY_SPLITS {
+                        return Err(Error::Limit);
+                    }
+                    chunk_size = next;
+                    split_retries = split_retries.checked_add(1).ok_or(Error::Limit)?;
+                } else {
+                    if reply.len() < 2
+                        || reply.first() != Some(&b'[')
+                        || reply.last() != Some(&b']')
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    let inner_end = reply.len().checked_sub(1).ok_or(Error::Corrupt)?;
+                    let Some(inner) = reply.get(1..inner_end) else {
+                        return Err(Error::Corrupt);
+                    };
+                    if inner.is_empty() {
+                        return Err(Error::Corrupt);
+                    }
+                    if completed_chunks > 0 {
+                        acc.update(b",".as_slice());
+                    }
+                    acc.update(inner);
+                    total_reply_bytes = total_reply_bytes
+                        .checked_add(reply.len())
+                        .ok_or(Error::Limit)?;
+                    completed_chunks = completed_chunks.checked_add(1).ok_or(Error::Limit)?;
+                    pos = slice_end;
+                }
+            }
+            Err(Error::Limit) => {
+                let next = next_retry_chunk(take);
+                if next == 0 || split_retries >= MAX_RETRY_SPLITS {
+                    return Err(Error::Limit);
+                }
+                chunk_size = next;
+                split_retries = split_retries.checked_add(1).ok_or(Error::Limit)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    acc.update(b"]".as_slice());
+    Ok(RetryOutcome {
+        split_retries,
+        final_chunk_size: chunk_size,
+        completed_chunks,
+        total_reply_bytes,
+        stitched_digest: acc.finalize(),
+    })
+}

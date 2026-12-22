@@ -1,0 +1,201 @@
+//! Bodies on their way from the network thread to its queue.
+//!
+//! Parsing a body hashes every transaction in it, and that costs more than all
+//! other work of the network thread together. So this thread only looks up
+//! which block a body claims to be, and a helper parses it. The body stays
+//! under way, and charged to the memory budget, until the network thread takes
+//! the outcome and puts it into the queue.
+use authbatch::Lanes;
+use block::OwnedBlock;
+use outcome::Error;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Bodies of this many bytes together are worth the attention of a helper.
+const PARCEL_BYTES: usize = 65_536;
+
+/// A body whose header names a wanted block.
+#[derive(Drop)]
+pub(super) struct Arrival {
+    pub(super) sender: u64,
+    pub(super) id: [u8; 32],
+    pub(super) at: u64,
+    pub(super) bytes: Vec<u8>,
+    /// Memory that its parsed table may keep.
+    pub(super) room: usize,
+}
+
+/// An arrival after `OwnedBlock::decode`.
+#[derive(Drop)]
+pub(super) struct Parsed {
+    pub(super) sender: u64,
+    pub(super) id: [u8; 32],
+    pub(super) at: u64,
+    pub(super) body: Result<OwnedBlock, Error>,
+}
+
+impl Arrival {
+    pub(super) fn parse(self) -> Parsed {
+        let Arrival { sender, id, at, bytes, room } = self;
+        Parsed { sender, id, at, body: OwnedBlock::decode(bytes, room) }
+    }
+}
+
+/// Memory to keep free for the parsed table of a body of `len` bytes. The
+/// table of an ordinary block is far smaller. One that does not fit is parsed
+/// again whenever somebody needs it.
+#[total]
+pub(super) fn table_room(len: usize) -> usize { len.saturating_mul(16).saturating_add(16_384) }
+
+/// Some arrivals that one thread parses together.
+#[derive(Drop)]
+struct Parcel {
+    bytes: usize,
+    room: usize,
+    /// Empty once a thread has started.
+    closed: Mutex<Vec<Arrival>>,
+    opened: OnceLock<Mutex<Result<Vec<Parsed>, Error>>>,
+}
+
+impl Parcel {
+    /// Parse the bodies, unless another thread has started.
+    fn open(&self) {
+        let arrivals = std::mem::replace(&mut *self.closed.lock(), Vec::new());
+        if arrivals.is_empty() { return; }
+        let mut bodies = Vec::new();
+        let mut outcome = bodies.try_reserve_exact(arrivals.len()).map_err(|_| Error::Temporary);
+        for arrival in arrivals {
+            if outcome.is_ok() { outcome = bodies.try_push(arrival.parse()).map_err(|_| Error::Temporary); }
+        }
+        let _ = self.opened.set(Mutex::new(outcome.map(|()| bodies)));
+    }
+}
+
+/// Arrivals that are not in the queue yet, in their order.
+#[derive(Drop)]
+pub(super) struct Intake {
+    next: Vec<Arrival>,
+    next_bytes: usize,
+    next_room: usize,
+    parcels: VecDeque<Arc<Parcel>>,
+    bytes: usize,
+    room: usize,
+}
+
+impl Intake {
+    pub(super) fn new() -> Intake {
+        Intake {
+            next: Vec::new(), next_bytes: 0, next_room: 0, parcels: VecDeque::new(), bytes: 0, room: 0,
+        }
+    }
+
+    /// The size of all bodies in here.
+    pub(super) fn bytes(&self) -> usize { self.bytes }
+
+    pub(super) fn parcels(&self) -> usize { self.parcels.len() }
+
+    /// The memory that is kept free for their parsed tables.
+    pub(super) fn room(&self) -> usize { self.room }
+
+    pub(super) fn add(&mut self, lanes: &Lanes, arrival: Arrival) -> Result<(), Error> {
+        let (bytes, room) = (arrival.bytes.len(), arrival.room);
+        self.next.try_push(arrival).map_err(|_| Error::Temporary)?;
+        self.next_bytes = self.next_bytes.saturating_add(bytes);
+        self.next_room = self.next_room.saturating_add(room);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.room = self.room.saturating_add(room);
+        if self.next_bytes < PARCEL_BYTES { return Ok(()); }
+        self.send(lanes)
+    }
+
+    /// Give the latest arrivals to a helper. Without one, `next` parses them.
+    pub(super) fn send(&mut self, lanes: &Lanes) -> Result<(), Error> {
+        if self.next.is_empty() { return Ok(()); }
+        let parcel = Arc::new(Parcel {
+            bytes: std::mem::replace(&mut self.next_bytes, 0),
+            room: std::mem::replace(&mut self.next_room, 0),
+            closed: Mutex::new(std::mem::replace(&mut self.next, Vec::new())),
+            opened: OnceLock::new(),
+        });
+        self.parcels.try_reserve(1).map_err(|_| Error::Temporary)?;
+        self.parcels.push_back(parcel.clone());
+        if let Err(task) = lanes.submit(Box::new(move || parcel.open())) { task(); }
+        Ok(())
+    }
+
+    /// The first parcel, once it is parsed. With `wait`, this thread parses it
+    /// if no other one has started.
+    pub(super) fn next(&mut self, wait: bool) -> Result<Option<Vec<Parsed>>, Error> {
+        match self.parcels.front() {
+            None => return Ok(None),
+            Some(parcel) if wait => parcel.open(),
+            Some(parcel) => if parcel.opened.get().is_none() { return Ok(None); },
+        }
+        let Some(parcel) = self.parcels.pop_front() else { return Ok(None); };
+        self.bytes = self.bytes.saturating_sub(parcel.bytes);
+        self.room = self.room.saturating_sub(parcel.room);
+        let bodies = std::mem::replace(&mut *parcel.opened.wait().lock(), Ok(Vec::new()));
+        bodies.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arrival(sender: u64, bytes: &[u8]) -> Arrival {
+        Arrival { sender, id: [0; 32], at: 7, bytes: bytes.to_vec(), room: table_room(bytes.len()) }
+    }
+
+    #[test]
+    fn bodies_come_back_in_order_whoever_parses_them() {
+        let (first, second) = (samples::first_block().unwrap(), samples::second_block().unwrap());
+        for helpers in 0usize..2 {
+            // No thread serves these lanes, so a task that they accept only waits.
+            let lanes = Lanes::new(helpers);
+            let mut intake = Intake::new();
+            assert!(intake.next(true).unwrap().is_none());
+            intake.add(&lanes, arrival(1, &first)).unwrap();
+            intake.add(&lanes, arrival(2, &[0; 100])).unwrap();
+            intake.send(&lanes).unwrap();
+            intake.add(&lanes, arrival(3, &second)).unwrap();
+            intake.send(&lanes).unwrap();
+            intake.send(&lanes).unwrap();
+            assert_eq!(intake.parcels(), 2);
+            let sizes = [first.len(), 100, second.len()];
+            assert_eq!(intake.bytes(), sizes.iter().sum::<usize>());
+            assert_eq!(intake.room(), sizes.iter().map(|len| table_room(*len)).sum::<usize>());
+            if helpers == 1 { assert!(intake.next(false).unwrap().is_none()); }
+            let bodies = intake.next(helpers == 1).unwrap().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let good = bodies.first().unwrap();
+            assert_eq!((good.sender, good.at), (1, 7));
+            let body = good.body.as_ref().unwrap();
+            assert_eq!(body.raw(), first.as_slice());
+            assert!(body.retained_metadata_bytes() > 0);
+            let bad = bodies.last().unwrap();
+            assert_eq!(bad.sender, 2);
+            assert!(bad.body.is_err());
+            let bodies = intake.next(true).unwrap().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies.first().unwrap().sender, 3);
+            assert!(intake.next(true).unwrap().is_none());
+            assert_eq!((intake.parcels(), intake.bytes(), intake.room()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn a_full_parcel_leaves_at_once() {
+        let lanes = Lanes::new(1);
+        let block = samples::first_block().unwrap();
+        let mut intake = Intake::new();
+        let mut before = 0usize;
+        for sender in 0u64..100 {
+            if intake.parcels() != 0 { break; }
+            before = intake.bytes();
+            intake.add(&lanes, arrival(sender, &block)).unwrap();
+        }
+        assert_eq!(intake.parcels(), 1);
+        assert!(before < PARCEL_BYTES && intake.bytes() >= PARCEL_BYTES);
+    }
+}

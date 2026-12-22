@@ -1,0 +1,1177 @@
+//! Pure Rattle mainnet Proof of Node (PoN) contextual header verification
+//! integrating wire decoding (`header`), ancestry and active-tip timing
+//! (`history`, `params`), exact PoN difficulty retarget (`retarget`),
+//! PoN target and fixed chainwork (`chainwork`, `pon`), parent FluxNode
+//! operator lookup (`fluxnode`), and regular DER / mainnet 2-of-4 emergency
+//! multisig signature verification (`ponsig`).
+//!
+//! Reference compatibility baseline:
+//! - Flux C++ v9.1.0 (`src/main.cpp:5318-5631, 8983-8989`, `src/pon/pon.cpp:26-327`,
+//!   `src/pon/pon-fork.cpp:13-47`, `src/emergencyblock.cpp:18-191`,
+//!   `src/fluxnode/fluxnode.cpp:285-290, 695-711`, `src/coins.cpp:630-686`,
+//!   `src/pow.cpp:282-290`, `src/chainparams.cpp:103-106, 152-154, 242-254`).
+//! - Cross-checked against pinned `fluxd-rust` d8c2e40
+//!   (`crates/pon/src/{slot,validation}.rs`,
+//!   `crates/chainstate/src/state.rs:2230-2380, 2605-2745, 2881-2988, 4314-4332, 7380-7399, 7986-8049, 10497-10564`).
+//!
+//! Recorded pinned Flux C++ v9.1.0 source rules and discrepancies vs Rust:
+//! 1. Operator status lookup (`pon.cpp:290`, `fluxnode.cpp:695-711`):
+//!    `ContextualCheckPONBlockHeader` calls `g_fluxnodeCache.GetFluxnodeData`,
+//!    which resolves active entries across `Started`, `DosProtection`, and
+//!    `Confirmed` (only mining/ranking helpers `pon-minter.cpp:141` and
+//!    `GetEligibleNodes` restrict to `Confirmed`). `fluxd-rust` matches C++
+//!    (`state.rs:7380-7399, 10497-10516`). `poncheck` therefore queries
+//!    `FluxnodeState::get_record` and preserves exact `OperatorStatus` in `auth()`.
+//! 2. Collateral UTXO lookup:
+//!    Neither Flux C++ v9.1.0 (`main.cpp:5318-5631`, `pon.cpp:197-327`,
+//!    `main.cpp:3791-4170`) nor `fluxd-rust` (`state.rs:4314-4332`) queries the
+//!    UTXO set for `block.nodesCollateral` during PoN header validation.
+//!    Collateral existence, maturity, and tier are checked on FluxNode START/CONFIRM
+//!    connection (`coins.cpp:630-686`), and spending a confirmed collateral removes
+//!    the confirmed node at block connection (`fluxnode.cpp:285-290`), whereas
+//!    spent `Started`/`DosProtection` records remain until DoS expiry. Adding a
+//!    direct `utxo` rejection here would diverge from Flux v9.1.0.
+//! 3. Future timestamp allowance (`main.cpp:5358-5378` vs `state.rs:2245, 2641, 2903`):
+//!    C++ selects 7200s vs 300s using `chainActive.Height()` (`active_tip < 125_000`)
+//!    and treats future drift as temporary rather than hash-invalidating. Rust
+//!    selects using candidate `height` and returns `InvalidHeader`. `poncheck`
+//!    follows C++ via `params::future_seconds(active_tip, true)` and `Error::Temporary`.
+//! 4. Uncommitted signature failures (`pon.cpp:226-319`, `main.cpp:5333-5337` vs `validation.rs:79-81`):
+//!    `vchBlockSig` is excluded from PoN header IDs. Oversized regular signatures
+//!    (`> 73` bytes) fail with `Error::Malformed` even before state lookup
+//!    (`main.cpp:5334`). Missing parent FluxNode state returns `Error::Incomplete`
+//!    for regular headers rather than deferring or faking acceptance. Absent
+//!    collateral at the exact parent returns `Error::Invalid`; bad/empty/wrong-key
+//!    signatures return `Error::Malformed`.
+//! 5. Pre-genesis slot calculation (`pon.cpp:88-93` vs `slot.rs:9-15`):
+//!    C++ casts negative `(time - genesis) / 30` to `uint32_t`, whereas Rust and
+//!    `pon` clamp `<= genesis` to slot 0. Regular PoN headers with
+//!    `time < MAINNET_GENESIS_TIME` fail closed with `Error::Unsupported`.
+//!
+//! Scope limits:
+//! - Returning `Ok(CheckedPonHeader)` from `check_bytes` / `check_header` covers
+//!   public contextual header verification only and NEVER asserts full block,
+//!   Merkle root, transaction, script, shielded proof, Sapling root, coinbase
+//!   subsidy, FluxNode payout, or checkpoint validity.
+//! - `check_candidate` is strictly non-authoritative peer download routing for
+//!   one complete PoN header: it never returns `CheckedPonHeader` and never grants
+//!   chainwork, FluxNode registry validity, connection, or publication. For
+//!   ordinary PoN headers, parent registry lookup and operator ECDSA verification
+//!   remain exclusively in `check_bytes` / `check_header` on the mandatory
+//!   connector path.
+//! - Public header verification only: no signing, key generation, mining, or
+//!   regtest/testnet bypasses.
+#![targets("x86_64-linux")]
+
+use fluxnode::{FluxnodeState, NodeStatus};
+use header::Header;
+use history::Ancestor;
+use outcome::Error;
+use ponsig::{
+    BoundPonHeader, OperatorLookup, OperatorRecord, PonContext, VerifiedPonHeader,
+};
+use transaction::OutPoint;
+
+pub use ponsig::{OperatorStatus, PonAuthKind};
+
+// Local scalar copies of mainnet constants for AnTT contracts; exact parity with
+// `params`, `header`, `pon`, `ponsig`, and `chainwork` is asserted in tests.
+
+/// Mainnet LWMA activation height switching future timestamp allowance (`chainparams.cpp:117`).
+pub const MAINNET_LWMA_HEIGHT: u32 = 125_000;
+/// Mainnet PoN activation height (`chainparams.cpp:153`).
+pub const MAINNET_PON_HEIGHT: u32 = 2_020_000;
+/// First mainnet height applying steady-state 30-block PoN retarget and `PON_LIMIT` (`pon.cpp:40, 120`).
+pub const MAINNET_PON_LIMIT_SWITCH_HEIGHT: u32 = 2_020_030;
+/// Last mainnet active-tip height using the 5,000-block deep reorg limit (`main.cpp:8984`).
+pub const MAINNET_DEEP_REORG_END: u32 = 2_025_000;
+/// Mainnet genesis timestamp (`chainparams.cpp:185`).
+pub const MAINNET_GENESIS_TIME: u32 = 1_516_980_000;
+/// Mainnet PoN difficulty averaging window length in blocks (`chainparams.cpp:106`).
+pub const MAINNET_PON_DIFFICULTY_WINDOW: usize = 30;
+/// Minimum consensus block header version (`main.cpp:5325`).
+pub const MIN_BLOCK_VERSION: i32 = 4;
+/// Minimum block header version selecting PoN serialization (`primitives/block.h:31`).
+pub const PON_VERSION: i32 = 100;
+/// Exact serialized preimage length hashed for PoN block IDs (`primitives/block.h:56-72`).
+pub const PON_PREIMAGE_BYTES: usize = 144;
+/// Maximum serialized wire length of a single regular PoN DER signature (`consensus/consensus.h:27`).
+pub const MAX_REGULAR_SIG_BYTES: usize = 73;
+/// Maximum serialized wire length of an emergency PoN multisig payload (`consensus/consensus.h:29`).
+pub const MAX_EMERGENCY_SIG_BYTES: usize = 512;
+
+/// Minimum strict X.690 DER length for a nonzero secp256k1 signature (`secp::MIN_DER_SIGNATURE_LEN`).
+const MIN_REGULAR_DER_SIG_BYTES: usize = 8;
+/// Maximum strict X.690 DER length for a canonical secp256k1 signature (`secp::MAX_DER_SIGNATURE_LEN`).
+const MAX_REGULAR_DER_SIG_BYTES: usize = 72;
+
+/// Explicit parent FluxNode state binding for regular PoN header operator lookup.
+///
+/// Binding `block_id` and `height` to `state` prevents validating a candidate
+/// against a stale or mismatched FluxNode cache snapshot.
+#[derive(Clone, Copy)]
+pub enum ParentNodes<'a> {
+    /// Exact FluxNode state snapshot immediately after connecting `(block_id, height)`.
+    AtParent {
+        block_id: [u8; 32],
+        height: u32,
+        state: &'a FluxnodeState,
+    },
+    /// Parent FluxNode state has not been connected or loaded yet.
+    Unavailable,
+}
+
+/// Private-field receipt certifying that a public mainnet PoN header passed
+/// exact byte binding, height/version, parent linkage, active-tip reorg window,
+/// timing, exact PoN retarget, slot target (regular), parent FluxNode operator
+/// lookup (regular), and regular DER or mainnet 2-of-4 emergency multisig checks.
+///
+/// Holding this value covers public header verification only and NEVER establishes
+/// full block, transaction, Merkle, Sapling-root, coinbase, or payout validity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckedPonHeader {
+    height: u32,
+    id: [u8; 32],
+    prev: [u8; 32],
+    merkle: [u8; 32],
+    final_root: [u8; 32],
+    version: i32,
+    time: u32,
+    bits: u32,
+    work: [u8; 32],
+    auth: PonAuthKind,
+    start: usize,
+    end: usize,
+    hash_end: usize,
+    sig_start: usize,
+    sig_end: usize,
+}
+
+impl CheckedPonHeader {
+    /// Checked `history::Ancestor` entry for extending a branch header window.
+    #[total]
+    pub fn ancestor(&self) -> Ancestor
+        ensures {
+            (result.height ≡ self.now.height)
+            × (result.id ≡ self.now.id)
+            × (result.prev ≡ self.now.prev)
+            × (result.time ≡ self.now.time)
+            × (result.bits ≡ self.now.bits)
+        }
+    {
+        Ancestor {
+            height: self.height,
+            id: self.id,
+            prev: self.prev,
+            time: self.time,
+            bits: self.bits,
+        }
+    }
+
+    /// Fixed per-block PoN chainwork (`2^40`, `chainwork::PON_BLOCK_WORK`).
+    #[total]
+    pub fn work(&self) -> [u8; 32]
+        ensures { result ≡ self.now.work }
+    {
+        self.work
+    }
+
+    /// Verified PoN header authentication path (`RegularOperator` or `EmergencyMultisig`).
+    #[total]
+    pub fn auth(&self) -> PonAuthKind
+        ensures { result ≡ self.now.auth }
+    {
+        self.auth
+    }
+
+    #[total]
+    pub fn height(&self) -> u32
+        ensures { result ≡ self.now.height }
+    {
+        self.height
+    }
+
+    #[total]
+    pub fn header_id(&self) -> [u8; 32]
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    #[total]
+    pub fn prev(&self) -> [u8; 32]
+        ensures { result ≡ self.now.prev }
+    {
+        self.prev
+    }
+
+    #[total]
+    pub fn merkle(&self) -> [u8; 32]
+        ensures { result ≡ self.now.merkle }
+    {
+        self.merkle
+    }
+
+    #[total]
+    pub fn final_root(&self) -> [u8; 32]
+        ensures { result ≡ self.now.final_root }
+    {
+        self.final_root
+    }
+
+    #[total]
+    pub fn version(&self) -> i32
+        ensures { result ≡ self.now.version }
+    {
+        self.version
+    }
+
+    #[total]
+    pub fn time(&self) -> u32
+        ensures { result ≡ self.now.time }
+    {
+        self.time
+    }
+
+    #[total]
+    pub fn bits(&self) -> u32
+        ensures { result ≡ self.now.bits }
+    {
+        self.bits
+    }
+
+    #[total]
+    pub fn start(&self) -> usize
+        ensures { result ≡ self.now.start }
+    {
+        self.start
+    }
+
+    #[total]
+    pub fn end(&self) -> usize
+        ensures { result ≡ self.now.end }
+    {
+        self.end
+    }
+
+    #[total]
+    pub fn hash_end(&self) -> usize
+        ensures { result ≡ self.now.hash_end }
+    {
+        self.hash_end
+    }
+
+    #[total]
+    pub fn sig_start(&self) -> usize
+        ensures { result ≡ self.now.sig_start }
+    {
+        self.sig_start
+    }
+
+    #[total]
+    pub fn sig_end(&self) -> usize
+        ensures { result ≡ self.now.sig_end }
+    {
+        self.sig_end
+    }
+
+    /// True iff this header was authenticated via the mainnet 2-of-4 emergency multisig path.
+    #[total]
+    pub fn is_emergency(&self) -> bool {
+        match self.auth {
+            PonAuthKind::EmergencyMultisig { .. } => true,
+            PonAuthKind::RegularOperator { .. } => false,
+        }
+    }
+}
+
+// ---- Proved scalar and contextual rule helpers
+
+/// Checks block header version against Flux mainnet PoN activation at `height`.
+///
+/// Returns:
+/// - `Ok(())` iff `height >= 2_020_000` and `version >= 100`.
+/// - `Err(Error::Unsupported)` for valid PoW versions (`4..=99`) below PoN activation.
+/// - `Err(Error::Invalid)` for `version < 4`, premature PoN (`version >= 100` before
+///   `2_020_000`), or non-PoN (`version < 100`) at or above `2_020_000`.
+#[total]
+pub fn check_version_era(version: i32, height: u32) -> Result<(), Error>
+    ensures exact { result ≡ specs.version_era_check version height }
+    ensures accepted {
+        elim result [
+            | Ok _ ↦ (specs.is_pon_ver version ≡ true) × (specs.mainnet_pon_active height ≡ true)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if version < MIN_BLOCK_VERSION {
+        return Err(Error::Invalid);
+    }
+    let is_pon = header::is_pon_version(version);
+    if params::pon_active(height) {
+        if is_pon {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    } else if is_pon {
+        Err(Error::Invalid)
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Minimum newest-first ancestor entries needed to compute exact PoN retarget at `height`.
+#[total]
+pub fn required_history_len(height: u32) -> usize
+    ensures { result ≡ specs.required_history height }
+{
+    if height < MAINNET_PON_LIMIT_SWITCH_HEIGHT {
+        1
+    } else {
+        MAINNET_PON_DIFFICULTY_WINDOW
+    }
+}
+
+/// Checks Flux v9.1.0 active-tip reorganization window against `parent_height` (`main.cpp:5484`).
+#[total]
+pub fn check_reorg_window(active_tip: u32, parent_height: u32) -> Result<(), Error>
+    ensures { result ≡ specs.reorg_check active_tip parent_height }
+{
+    if params::parent_within_window(active_tip, parent_height) {
+        Ok(())
+    } else {
+        Err(Error::Stale)
+    }
+}
+
+/// Checks Flux v9.1.0 PoN future drift (selected from `active_tip`) and parent-time monotonicity.
+///
+/// Future-time violations return `Error::Temporary` (never hash-poisoning); timestamps
+/// at or before `parent_time` return `Error::Invalid` (`main.cpp:5358-5378, 5565`).
+#[total]
+pub fn check_pon_timing(
+    active_tip: u32,
+    adjusted_time: u64,
+    parent_time: u32,
+    header_time: u32,
+) -> Result<(), Error>
+    ensures { result ≡ specs.pon_timing_check active_tip adjusted_time parent_time header_time }
+{
+    let allowance = params::future_seconds(active_tip, true);
+    if !history::within_allowance(header_time, adjusted_time, allowance) {
+        return Err(Error::Temporary);
+    }
+    if parent_time < header_time {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+/// True when `header_time` is at or after mainnet genesis, avoiding C++ signed-to-unsigned
+/// negative slot wrapping vs Rust zero clamping (`pon.cpp:91-92` vs `slot.rs:11-13`).
+#[total]
+pub fn regular_slot_time_supported(header_time: u32) -> bool
+    ensures { result ≡ specs.slot_time_supported header_time }
+{
+    header_time >= MAINNET_GENESIS_TIME
+}
+
+/// Enforces C++ `CheckBlockHeader` regular PoN signature wire ceiling (`<= 73` bytes).
+/// Returns `Error::Malformed` on oversize so uncommitted signatures never poison block hashes.
+#[total]
+pub fn check_regular_sig_wire_bound(sig_len: usize) -> Result<(), Error>
+    ensures { result ≡ specs.regular_sig_wire_check sig_len }
+{
+    if sig_len <= MAX_REGULAR_SIG_BYTES {
+        Ok(())
+    } else {
+        Err(Error::Malformed)
+    }
+}
+
+/// Verifies newest-first parent linkage and contiguous ancestor history up to the
+/// 30-block PoN retarget window, returning the child height `parent.height + 1`.
+#[total]
+pub fn check_parent_history(
+    chain: &[Ancestor],
+    expected_prev: &[u8; 32],
+) -> Result<u32, Error> {
+    let Some(parent) = chain.first() else {
+        return Err(Error::Incomplete);
+    };
+    if parent.id != *expected_prev {
+        return Err(Error::Stale);
+    }
+    let Some(height) = parent.height.checked_add(1) else {
+        return Err(Error::Unsupported);
+    };
+    let limit = if chain.len() > MAINNET_PON_DIFFICULTY_WINDOW {
+        MAINNET_PON_DIFFICULTY_WINDOW
+    } else {
+        chain.len()
+    };
+    let Some(window) = chain.get(..limit) else {
+        return Err(Error::Corrupt);
+    };
+    let mut expected_id = parent.id;
+    let mut above = height;
+    for item in window {
+        if item.id != expected_id {
+            return Err(Error::Stale);
+        }
+        match item.height.checked_add(1) {
+            Some(next) => {
+                if next != above {
+                    return Err(Error::Stale);
+                }
+            }
+            None => return Err(Error::Stale),
+        }
+        if item.height == 0 && item.prev != [0u8; 32] {
+            return Err(Error::Stale);
+        }
+        expected_id = item.prev;
+        above = item.height;
+    }
+    Ok(height)
+}
+
+/// Verifies that any supplied `ParentNodes::AtParent` snapshot matches the exact
+/// immediate parent `(id, height)`. Returns `Error::Stale` on mismatch.
+#[total]
+pub fn check_parent_binding(
+    parent: &Ancestor,
+    parent_nodes: ParentNodes<'_>,
+) -> Result<(), Error> {
+    match parent_nodes {
+        ParentNodes::Unavailable => Ok(()),
+        ParentNodes::AtParent {
+            block_id,
+            height,
+            state: _,
+        } => {
+            if block_id != parent.id || height != parent.height {
+                return Err(Error::Stale);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves a regular PoN header's operator public key from parent `FluxnodeState`,
+/// matching Flux C++ v9.1.0 `FluxnodeCache::GetFluxnodeData` (`Started`, `DosProtection`,
+/// and `Confirmed`) while distinguishing unavailable state (`StateUnavailable`) from
+/// parent mismatch (`Error::Stale`) and absent collateral (`NotFound`).
+#[total]
+pub fn resolve_parent_operator<'a>(
+    parent: &Ancestor,
+    collateral: pon::Collateral,
+    parent_nodes: ParentNodes<'a>,
+) -> Result<OperatorLookup<'a>, Error> {
+    match parent_nodes {
+        ParentNodes::Unavailable => Ok(OperatorLookup::StateUnavailable),
+        ParentNodes::AtParent {
+            block_id,
+            height,
+            state,
+        } => {
+            if block_id != parent.id || height != parent.height {
+                return Err(Error::Stale);
+            }
+            let outpoint = OutPoint {
+                hash: collateral.hash,
+                index: collateral.index,
+            };
+            let Some(record) = state.get_record(&outpoint) else {
+                return Ok(OperatorLookup::NotFound);
+            };
+            let stored = record.collateral();
+            if stored.hash != outpoint.hash || stored.index != outpoint.index {
+                return Err(Error::Corrupt);
+            }
+            let status = match record.status {
+                NodeStatus::Started => OperatorStatus::Started,
+                NodeStatus::DosProtection => OperatorStatus::DosProtection,
+                NodeStatus::Confirmed => OperatorStatus::Confirmed,
+            };
+            Ok(OperatorLookup::Found(OperatorRecord {
+                collateral,
+                status,
+                pubkey: record.operator_pubkey.as_slice(),
+            }))
+        }
+    }
+}
+
+// ---- Exact raw-to-header binding and full contextual PoN verification
+
+#[total]
+fn headers_equal(a: &Header, b: &Header) -> bool {
+    if a.start != b.start
+        || a.end != b.end
+        || a.version != b.version
+        || a.prev != b.prev
+        || a.merkle != b.merkle
+        || a.final_root != b.final_root
+        || a.time != b.time
+        || a.bits != b.bits
+        || a.id != b.id
+        || a.extra_start != b.extra_start
+        || a.extra_end != b.extra_end
+        || a.hash_end != b.hash_end
+    {
+        return false;
+    }
+    match (a.proof, b.proof) {
+        (
+            header::ProofFields::Pow { nonce: na },
+            header::ProofFields::Pow { nonce: nb },
+        ) => na == nb,
+        (
+            header::ProofFields::Pon { collateral: ca },
+            header::ProofFields::Pon { collateral: cb },
+        ) => ca.hash == cb.hash && ca.index == cb.index,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedPonHeader<'a> {
+    parent: Ancestor,
+    height: u32,
+    decoded: Header,
+    bound: BoundPonHeader<'a>,
+    sig_payload: &'a [u8],
+    is_emergency: bool,
+    wire_len: usize,
+}
+
+#[total]
+fn check_parent_context(
+    chain: &[Ancestor],
+    expected_prev: &[u8; 32],
+) -> Result<(Ancestor, u32), Error>
+    ensures {
+        elim result [
+            | Ok pair ↦ (pair.1 ≡ pair.0.height + 1) × (0 < length chain.now)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let Some(parent) = chain.first() else {
+        return Err(Error::Incomplete);
+    };
+    let height = check_parent_history(chain, expected_prev)?;
+    let Some(expected_height) = parent.height.checked_add(1) else {
+        return Err(Error::Unsupported);
+    };
+    if height != expected_height {
+        return Err(Error::Corrupt);
+    }
+    Ok((*parent, height))
+}
+
+#[total]
+fn signed_pon_sig_len_allowed(is_emergency: bool, sig_len: usize) -> bool
+    ensures { result ≡ specs.signed_pon_sig_len_ok is_emergency sig_len }
+{
+    if is_emergency {
+        sig_len > 0 && sig_len <= MAX_EMERGENCY_SIG_BYTES
+    } else {
+        sig_len >= MIN_REGULAR_DER_SIG_BYTES && sig_len <= MAX_REGULAR_DER_SIG_BYTES
+    }
+}
+
+#[total]
+fn check_signed_pon_wire_bounds(
+    is_emergency: bool,
+    sig_len: usize,
+    wire_len: usize,
+) -> Result<(), Error>
+    ensures exact { result ≡ specs.signed_pon_wire_check is_emergency sig_len wire_len }
+    ensures bounds {
+        elim result [
+            | Ok _ ↦ (1 ≤ sig_len)
+                × (sig_len ≤ 512)
+                × (146 ≤ wire_len)
+                × (wire_len ≤ 659)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !signed_pon_sig_len_allowed(is_emergency, sig_len) {
+        return Err(Error::Malformed);
+    }
+    let Some(expected_len) = header::expected_pon_bytes(sig_len) else {
+        return Err(Error::Malformed);
+    };
+    if wire_len != expected_len {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// Shared regular PoN signature wire check: enforces the <= 73-byte ceiling,
+/// exact canonical header wire length, strict X.690 DER bounds (8..=72) and
+/// encoding, and nonzero canonical secp256k1 scalars `(r, s)` (accepting
+/// high-S per C++ `CPubKey::Verify` and Rust `validate_pon_signature`).
+///
+/// Always classifies excluded signature byte failures as recoverable `Error::Malformed`.
+#[total]
+fn check_regular_signed_wire(sig_payload: &[u8], wire_len: usize) -> Result<(), Error>
+    ensures {
+        elim result [
+            | Ok _ ↦ (specs.signed_pon_wire_check false (length sig_payload.now) wire_len ≡ Ok tt)
+                × (8 ≤ length sig_payload.now)
+                × (length sig_payload.now ≤ 72)
+                × (153 ≤ wire_len)
+                × (wire_len ≤ 217)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let sig_len = sig_payload.len();
+    check_regular_sig_wire_bound(sig_len)?;
+    check_signed_pon_wire_bounds(false, sig_len, wire_len)?;
+    let Ok(parsed) = secp::parse_der(sig_payload) else {
+        return Err(Error::Malformed);
+    };
+    if !parsed.is_nonzero() {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+#[total]
+fn check_verified_consistency(
+    decoded: &Header,
+    height: u32,
+    is_emergency: bool,
+    verified: &VerifiedPonHeader,
+    raw_len: usize,
+) -> Result<(), Error>
+    ensures {
+        elim result [
+            | Ok _ ↦
+                (verified.now.start ≡ decoded.now.start)
+                × (verified.now.end ≡ decoded.now.end)
+                × (verified.now.end ≤ raw_len)
+                × (verified.now.version ≡ decoded.now.version)
+                × (verified.now.height ≡ height)
+                × (verified.now.time ≡ decoded.now.time)
+                × (verified.now.bits ≡ decoded.now.bits)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if verified.start != decoded.start
+        || verified.end != decoded.end
+        || verified.end > raw_len
+        || verified.header_id != decoded.id
+        || verified.prev != decoded.prev
+        || verified.version != decoded.version
+        || verified.height != height
+        || verified.time != decoded.time
+        || verified.bits != decoded.bits
+    {
+        return Err(Error::Corrupt);
+    }
+    let auth_is_emergency = match verified.auth {
+        PonAuthKind::EmergencyMultisig { .. } => true,
+        PonAuthKind::RegularOperator { .. } => false,
+    };
+    if auth_is_emergency != is_emergency {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// Shared contextual, retarget, wire-binding, non-null collateral, and regular
+/// slot-target verification common to `check_decoded` and `check_candidate`.
+fn check_pon_context_and_target<'a>(
+    raw: &'a [u8],
+    decoded: Header,
+    parent: Ancestor,
+    height: u32,
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+) -> Result<PreparedPonHeader<'a>, Error>
+    ensures {
+        elim result [
+            | Ok p ↦
+                (p.height ≡ height)
+                × (p.parent.height ≡ parent.height)
+                × (p.parent.time ≡ parent.time)
+                × (p.decoded.start ≡ decoded.start)
+                × (p.decoded.end ≡ decoded.end)
+                × (p.decoded.end ≤ length raw.now)
+                × (p.decoded.hash_end ≡ p.decoded.start + 144)
+                × (p.decoded.version ≡ decoded.version)
+                × (p.decoded.time ≡ decoded.time)
+                × (p.decoded.bits ≡ decoded.bits)
+                × (p.wire_len ≡ p.decoded.end - p.decoded.start)
+                × (length p.sig_payload.now ≤ 512)
+                × (specs.is_pon_ver p.decoded.version ≡ true)
+                × (specs.mainnet_pon_active p.height ≡ true)
+                × (specs.reorg_allowed active_tip p.parent.height ≡ true)
+                × (p.parent.time < p.decoded.time)
+                × (p.decoded.time - adjusted_time ≤ specs.pon_future_secs active_tip)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    check_reorg_window(active_tip, parent.height)?;
+    check_version_era(decoded.version, height)?;
+    check_pon_timing(active_tip, adjusted_time, parent.time, decoded.time)?;
+
+    let checked_height = history::check_child(
+        active_tip,
+        adjusted_time,
+        chain,
+        &decoded.prev,
+        decoded.version,
+        decoded.time,
+    )?;
+    if checked_height != height {
+        return Err(Error::Corrupt);
+    }
+
+    let expected_bits = retarget::required_bits(chain)?;
+    if decoded.bits != expected_bits {
+        return Err(Error::Invalid);
+    }
+
+    let bound = ponsig::bind_pon_header(raw, &decoded)?;
+    if bound.collateral().is_null() {
+        return Err(Error::Invalid);
+    }
+
+    let Some(expected_hash_end) = decoded.start.checked_add(PON_PREIMAGE_BYTES) else {
+        return Err(Error::Malformed);
+    };
+    if decoded.hash_end != expected_hash_end
+        || decoded.end > raw.len()
+        || decoded.extra_end < decoded.extra_start
+        || decoded.extra_end != decoded.end
+    {
+        return Err(Error::Malformed);
+    }
+    let Some(wire_len) = decoded.end.checked_sub(decoded.start) else {
+        return Err(Error::Malformed);
+    };
+    let sig_payload = bound.sig_payload();
+    let expected_sig_len = decoded.extra_end - decoded.extra_start;
+    if sig_payload.len() != expected_sig_len {
+        return Err(Error::Corrupt);
+    }
+    let compact_len = header::compact_size_len(expected_sig_len);
+    let Some(expected_extra_start) = expected_hash_end.checked_add(compact_len) else {
+        return Err(Error::Malformed);
+    };
+    if decoded.extra_start != expected_extra_start {
+        return Err(Error::Malformed);
+    }
+    let Some(expected_wire_len) = header::expected_pon_bytes(expected_sig_len) else {
+        return Err(Error::Malformed);
+    };
+    if wire_len != expected_wire_len {
+        return Err(Error::Malformed);
+    }
+
+    let is_emergency = bound.is_emergency();
+    if !is_emergency {
+        if !regular_slot_time_supported(decoded.time) {
+            return Err(Error::Unsupported);
+        }
+        let slot = pon::slot_for_network(decoded.time, pon::Network::Mainnet);
+        let stake_hash = pon::pon_hash(bound.collateral(), &decoded.prev, slot);
+        chainwork::check_pon_target(height, decoded.bits, &stake_hash)?;
+    }
+
+    Ok(PreparedPonHeader {
+        parent,
+        height,
+        decoded,
+        bound,
+        sig_payload,
+        is_emergency,
+        wire_len,
+    })
+}
+
+/// Shared mainnet 2-of-4 emergency multisig verification over a prepared emergency
+/// PoN header. Fails with recoverable `Error::Malformed` on any signature or payload failure.
+#[total]
+fn verify_emergency_bound(
+    raw_len: usize,
+    prepared: &PreparedPonHeader<'_>,
+) -> Result<VerifiedPonHeader, Error>
+    ensures {
+        elim result [
+            | Ok v ↦
+                (v.start ≡ prepared.now.decoded.start)
+                × (v.end ≡ prepared.now.decoded.end)
+                × (v.end ≤ raw_len)
+                × (v.hash_end ≡ v.start + 144)
+                × (v.version ≡ prepared.now.decoded.version)
+                × (v.height ≡ prepared.now.height)
+                × (v.time ≡ prepared.now.decoded.time)
+                × (v.bits ≡ prepared.now.decoded.bits)
+                × (specs.is_pon_ver v.version ≡ true)
+                × (specs.mainnet_pon_active v.height ≡ true)
+                × (146 ≤ prepared.now.wire_len)
+                × (prepared.now.wire_len ≤ 659)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !prepared.is_emergency {
+        return Err(Error::Corrupt);
+    }
+    check_signed_pon_wire_bounds(true, prepared.sig_payload.len(), prepared.wire_len)?;
+    // Active-tip future drift (7200s pre-LWMA, 300s from LWMA onward, failing with
+    // Error::Temporary) and `decoded.time > parent.time` were already enforced above.
+    // Pass `now_time: decoded.time` so `ponsig` does not override active-tip timing
+    // with a hardcoded u32 +300s `Error::Invalid` rejection.
+    let ctx = PonContext {
+        height: prepared.height,
+        prev_time: prepared.parent.time,
+        now_time: prepared.decoded.time,
+    };
+    let verified = ponsig::verify_mainnet_pon_header_bound(
+        &prepared.bound,
+        ctx,
+        OperatorLookup::StateUnavailable,
+    )?;
+    check_verified_consistency(&prepared.decoded, prepared.height, true, &verified, raw_len)?;
+    Ok(verified)
+}
+
+#[total]
+fn finalize_checked_pon(
+    decoded: &Header,
+    verified: VerifiedPonHeader,
+) -> Result<CheckedPonHeader, Error>
+    ensures {
+        elim result [
+            | Ok c ↦
+                (c.start ≡ verified.start)
+                × (c.end ≡ verified.end)
+                × (c.hash_end ≡ verified.hash_end)
+                × (c.version ≡ verified.version)
+                × (c.height ≡ verified.height)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let work = chainwork::block_work(verified.height, verified.bits)?;
+    if work != chainwork::PON_BLOCK_WORK {
+        return Err(Error::Corrupt);
+    }
+    Ok(CheckedPonHeader {
+        height: verified.height,
+        id: verified.header_id,
+        prev: verified.prev,
+        merkle: decoded.merkle,
+        final_root: decoded.final_root,
+        version: verified.version,
+        time: verified.time,
+        bits: verified.bits,
+        work,
+        auth: verified.auth,
+        start: verified.start,
+        end: verified.end,
+        hash_end: verified.hash_end,
+        sig_start: verified.sig_start,
+        sig_end: verified.sig_end,
+    })
+}
+
+fn check_decoded(
+    raw: &[u8],
+    decoded: Header,
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+    parent_nodes: ParentNodes<'_>,
+) -> Result<CheckedPonHeader, Error>
+    ensures {
+        elim result [
+            | Ok c ↦
+                (c.start ≡ decoded.start)
+                × (c.end ≡ decoded.end)
+                × (c.end ≤ length raw.now)
+                × (c.hash_end ≡ c.start + 144)
+                × (specs.is_pon_ver c.version ≡ true)
+                × (specs.mainnet_pon_active c.height ≡ true)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let (parent, height) = check_parent_context(chain, &decoded.prev)?;
+    check_parent_binding(&parent, parent_nodes)?;
+    let prepared = check_pon_context_and_target(
+        raw,
+        decoded,
+        parent,
+        height,
+        active_tip,
+        adjusted_time,
+        chain,
+    )?;
+
+    if prepared.is_emergency {
+        let verified = verify_emergency_bound(raw.len(), &prepared)?;
+        return finalize_checked_pon(&prepared.decoded, verified);
+    }
+
+    check_regular_sig_wire_bound(prepared.sig_payload.len())?;
+    let operator = resolve_parent_operator(
+        &prepared.parent,
+        prepared.bound.collateral(),
+        parent_nodes,
+    )?;
+    match operator {
+        OperatorLookup::NotFound => return Err(Error::Invalid),
+        OperatorLookup::Found(_) => {}
+        OperatorLookup::StateUnavailable => {}
+    }
+    check_regular_signed_wire(prepared.sig_payload, prepared.wire_len)?;
+
+    // Active-tip future drift (7200s pre-LWMA, 300s from LWMA onward, failing with
+    // Error::Temporary) and `decoded.time > parent.time` were already enforced above.
+    // Pass `now_time: decoded.time` so `ponsig` does not override active-tip timing
+    // with a hardcoded u32 +300s `Error::Invalid` rejection.
+    let ctx = PonContext {
+        height: prepared.height,
+        prev_time: prepared.parent.time,
+        now_time: prepared.decoded.time,
+    };
+    let verified = ponsig::verify_mainnet_pon_header_bound(&prepared.bound, ctx, operator)?;
+    check_verified_consistency(&prepared.decoded, prepared.height, false, &verified, raw.len())?;
+    finalize_checked_pon(&prepared.decoded, verified)
+}
+
+/// The operator signature that a claimed header still owes, with the key that
+/// its exact parent state assigns to that collateral.
+#[derive(Drop)]
+pub struct OperatorDebt {
+    header: Header,
+    ctx: PonContext,
+    collateral: pon::Collateral,
+    status: OperatorStatus,
+    pubkey: Vec<u8>,
+}
+
+impl OperatorDebt {
+    /// Bind `raw` again and run the complete signature check. `raw` starts
+    /// with the bytes that the header was claimed from.
+    pub fn settle(&self, raw: &[u8]) -> Result<CheckedPonHeader, Error> {
+        let bound = ponsig::bind_pon_header(raw, &self.header)?;
+        let operator = OperatorLookup::Found(OperatorRecord {
+            collateral: self.collateral, status: self.status, pubkey: self.pubkey.as_slice(),
+        });
+        let verified = ponsig::verify_mainnet_pon_header_bound(&bound, self.ctx, operator)?;
+        check_verified_consistency(&self.header, self.ctx.height, false, &verified, raw.len())?;
+        finalize_checked_pon(&self.header, verified)
+    }
+}
+
+/// `check_header`, except that the signature of an ordinary operator becomes a
+/// debt. The result is the work of the header. Nothing may publish its block
+/// before the debt is settled with success.
+pub fn claim_header(
+    raw: &[u8],
+    hdr: &Header,
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+    parent_nodes: ParentNodes<'_>,
+) -> Result<([u8; 32], Option<OperatorDebt>), Error> {
+    let bound_raw = raw.get(..hdr.end).ok_or(Error::Incomplete)?;
+    let mut cursor = hdr.start;
+    let decoded = match header::decode(bound_raw, &mut cursor) {
+        Ok(h) => h,
+        Err(Error::Incomplete) => return Err(Error::Malformed),
+        Err(err) => return Err(err),
+    };
+    if cursor != hdr.end || !headers_equal(&decoded, hdr) { return Err(Error::Malformed); }
+    let (parent, height) = check_parent_context(chain, &decoded.prev)?;
+    check_parent_binding(&parent, parent_nodes)?;
+    let prepared = check_pon_context_and_target(
+        bound_raw, decoded, parent, height, active_tip, adjusted_time, chain,
+    )?;
+    if prepared.is_emergency {
+        let verified = verify_emergency_bound(bound_raw.len(), &prepared)?;
+        return Ok((finalize_checked_pon(&prepared.decoded, verified)?.work(), None));
+    }
+    check_regular_sig_wire_bound(prepared.sig_payload.len())?;
+    let record = match resolve_parent_operator(&prepared.parent, prepared.bound.collateral(), parent_nodes)? {
+        OperatorLookup::Found(record) => record,
+        OperatorLookup::NotFound => return Err(Error::Invalid),
+        OperatorLookup::StateUnavailable => return Err(Error::Incomplete),
+    };
+    check_regular_signed_wire(prepared.sig_payload, prepared.wire_len)?;
+    let work = chainwork::block_work(height, prepared.decoded.bits)?;
+    if work != chainwork::PON_BLOCK_WORK { return Err(Error::Corrupt); }
+    let mut pubkey = Vec::new();
+    pubkey.try_extend_from_copies(record.pubkey).map_err(|_| Error::Temporary)?;
+    Ok((work, Some(OperatorDebt {
+        header: prepared.decoded,
+        ctx: PonContext { height, prev_time: parent.time, now_time: prepared.decoded.time },
+        collateral: record.collateral, status: record.status, pubkey,
+    })))
+}
+
+/// Decodes and checks EXACTLY ONE complete serialized mainnet PoN header for
+/// strictly non-authoritative peer download routing only (never returning
+/// `CheckedPonHeader`, chainwork, operator registry validity, or connection/publication
+/// authority).
+///
+/// Enforces exact single-header wire framing (`header::decode_exact`), contiguous
+/// parent history, active-tip reorg window, PoN version/era, active-tip future drift
+/// and parent-time monotonicity, exact PoN difficulty retarget (`nBits`), byte
+/// binding, non-null collateral, slot target eligibility (regular), strict regular
+/// X.690 DER signature wire form and canonical wire bounds, and full mainnet 2-of-4
+/// emergency multisig verification (emergency).
+///
+/// For ordinary PoN headers the caller does not have parent `FluxnodeState`, so
+/// operator lookup and cryptographic operator signature verification remain
+/// exclusively in `check_bytes` / `check_header` on the mandatory connector path.
+/// Excluded signature byte failures return recoverable `Error::Malformed`; `Error::Invalid`
+/// is reserved for committed consensus data.
+pub fn check_candidate(
+    raw: &[u8],
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+) -> Result<Ancestor, Error>
+    ensures {
+        elim result [
+            | Ok a ↦
+                (specs.mainnet_pon_active a.height ≡ true)
+                × (specs.reorg_allowed active_tip (a.height - 1) ≡ true)
+                × (a.time - adjusted_time ≤ specs.pon_future_secs active_tip)
+                × (0 < length chain.now)
+                × (146 ≤ length raw.now)
+                × (length raw.now ≤ 659)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let decoded = header::decode_exact(raw)?;
+    let (parent, height) = check_parent_context(chain, &decoded.prev)?;
+    let prepared = check_pon_context_and_target(
+        raw,
+        decoded,
+        parent,
+        height,
+        active_tip,
+        adjusted_time,
+        chain,
+    )?;
+
+    if prepared.is_emergency {
+        let verified = verify_emergency_bound(raw.len(), &prepared)?;
+        return Ok(Ancestor {
+            height: verified.height,
+            id: verified.header_id,
+            prev: verified.prev,
+            time: verified.time,
+            bits: verified.bits,
+        });
+    }
+
+    check_regular_signed_wire(prepared.sig_payload, prepared.wire_len)?;
+    Ok(Ancestor {
+        height: prepared.height,
+        id: prepared.decoded.id,
+        prev: prepared.decoded.prev,
+        time: prepared.decoded.time,
+        bits: prepared.decoded.bits,
+    })
+}
+
+/// Decodes and verifies one standalone serialized mainnet PoN header against its
+/// newest-first ancestor slice `chain` and explicit parent FluxNode state.
+///
+/// Passing this check covers public header verification only and NEVER establishes
+/// full block, Merkle root, transaction, script, shielded, or payout validity.
+pub fn check_bytes(
+    raw: &[u8],
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+    parent_nodes: ParentNodes<'_>,
+) -> Result<CheckedPonHeader, Error>
+    ensures {
+        elim result [
+            | Ok c ↦
+                (c.start ≡ 0)
+                × (c.end ≡ length raw.now)
+                × (c.hash_end ≡ 144)
+                × (specs.is_pon_ver c.version ≡ true)
+                × (specs.mainnet_pon_active c.height ≡ true)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    let decoded = header::decode_exact(raw)?;
+    check_decoded(raw, decoded, active_tip, adjusted_time, chain, parent_nodes)
+}
+
+/// Verifies a pre-decoded `header::Header` embedded at `hdr.start..hdr.end` inside
+/// `raw` (such as a serialized full block or headers batch) against its newest-first
+/// ancestor slice `chain` and explicit parent FluxNode state.
+///
+/// Re-decodes `raw[hdr.start..hdr.end]` preserving absolute offsets and rejects any
+/// field, offset, collateral, or digest mismatch with `Error::Malformed`.
+/// Passing this check covers public header verification only and NEVER establishes
+/// full block, Merkle root, transaction, script, shielded, or payout validity.
+pub fn check_header(
+    raw: &[u8],
+    hdr: &Header,
+    active_tip: u32,
+    adjusted_time: u64,
+    chain: &[Ancestor],
+    parent_nodes: ParentNodes<'_>,
+) -> Result<CheckedPonHeader, Error>
+    ensures {
+        elim result [
+            | Ok c ↦
+                (c.start ≡ hdr.now.start)
+                × (c.end ≡ hdr.now.end)
+                × (c.end ≤ length raw.now)
+                × (c.hash_end ≡ c.start + 144)
+                × (specs.is_pon_ver c.version ≡ true)
+                × (specs.mainnet_pon_active c.height ≡ true)
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if hdr.start > hdr.end {
+        return Err(Error::Malformed);
+    }
+    if hdr.end > raw.len() {
+        return Err(Error::Incomplete);
+    }
+    let Some(bound_raw) = raw.get(..hdr.end) else {
+        return Err(Error::Incomplete);
+    };
+    let mut cursor = hdr.start;
+    let decoded = match header::decode(bound_raw, &mut cursor) {
+        Ok(h) => h,
+        Err(Error::Incomplete) => return Err(Error::Malformed),
+        Err(err) => return Err(err),
+    };
+    if cursor != hdr.end || !headers_equal(&decoded, hdr) {
+        return Err(Error::Malformed);
+    }
+    check_decoded(bound_raw, decoded, active_tip, adjusted_time, chain, parent_nodes)
+}
+
+#[cfg(test)]
+mod tests;

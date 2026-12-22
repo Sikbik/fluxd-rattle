@@ -1,0 +1,218 @@
+//! A single bounded outbound handshake and its negotiated message stream.
+//! The caller supplies a connected socket, so tests require no discovery.
+use outcome::Error;
+use peer::{EncodedMessage, HandshakeConfig, OutboundSession, SessionEvent};
+use std::net::TcpStream;
+use std::time::Instant;
+use transport::{Packet, Stream};
+
+const MAX_HANDSHAKE_FRAMES: usize = 16;
+const HANDSHAKE_BUDGET: usize = 65_536 + framing::FRAME_HEADER_BYTES;
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Link {
+    id: u64,
+    session: OutboundSession,
+    // Only a complete, checked header can continue this peer's branch.
+    pub(super) header_cursor: Option<[u8; 32]>,
+    pub(super) header_misses: u8,
+    pub(super) header_after: u64,
+    pub(super) endpoint: Option<discovery::Endpoint>,
+    /// Time to open the connection, about one round trip.
+    pub(super) distance_ms: u64,
+    /// The peer has never ignored a request for the names of its blocks.
+    pub(super) gives_names: bool,
+    /// Walks ahead of the download that this link has not finished.
+    pub(super) walk_faults: u8,
+    /// Requests no more bodies, because the scouts wait for this link.
+    pub(super) resting: bool,
+    wire: Stream,
+}
+
+#[unconfined]
+fn write(wire: &mut Stream, msg: EncodedMessage, end: Instant) -> Result<(), Error> {
+    wire.send(msg.command, &msg.payload, end)
+}
+
+impl Link {
+    /// Peer IDs are local socket identities, never peer-supplied nonces.
+    #[unconfined]
+    pub fn start(id: u64, socket: TcpStream, config: &HandshakeConfig, end: Instant)
+        -> Result<Link, Error>
+    {
+        let (session, hello) = OutboundSession::start(config)?;
+        let mut wire = Stream::new(socket);
+        write(&mut wire, hello, end)?;
+        Ok(Link { id, session, endpoint: None, distance_ms: 0, gives_names: true, walk_faults: 0,
+            resting: false, header_cursor: None,
+            header_misses: 0, header_after: 0, wire })
+    }
+
+    pub fn id(&self) -> u64 { self.id }
+
+    /// A partial frame or a poll timeout may still be resumed.
+    pub fn failed(&self) -> bool { self.wire.failed() || self.session.is_rejected() }
+
+    pub(super) fn stream(&self) -> &Stream { &self.wire }
+
+    pub fn retained_bytes(&self) -> usize { self.wire.retained_bytes() }
+
+    #[unconfined]
+    pub fn readable(&self, timeout_ms: u32) -> Result<bool, Error> {
+        if self.failed() { return Err(Error::Stale); }
+        self.wire.readable(timeout_ms)
+    }
+
+    pub fn best_height(&self) -> Result<u32, Error> {
+        if !self.session.is_ready() || self.wire.failed() { return Err(Error::Stale); }
+        let info = self.session.peer_info().ok_or(Error::Stale)?;
+        if info.start_height < 0 { return Err(Error::Incomplete); }
+        Ok(info.start_height.cast_unsigned())
+    }
+
+    pub(super) fn identity(&self) -> Result<(u64, u64), Error> {
+        if self.failed() || !self.session.is_ready() { return Err(Error::Stale); }
+        let info = self.session.peer_info().ok_or(Error::Stale)?;
+        Ok((info.nonce, info.services))
+    }
+
+    pub fn update_tip(&mut self, height: u32) -> Result<(), Error> {
+        self.session.update_local_height(height)
+    }
+
+    /// Bound negotiation by both message count and one absolute deadline.
+    #[unconfined]
+    pub fn negotiate(&mut self, end: Instant) -> Result<(), Error> {
+        self.negotiate_mode(end, false)
+    }
+
+    /// Opt in to receiving BIP 155 addresses before our verack. A peer's
+    /// sendaddrv2 message expresses the reverse preference independently.
+    #[unconfined]
+    pub fn negotiate_addresses(&mut self, end: Instant) -> Result<(), Error> {
+        self.negotiate_mode(end, true)?;
+        self.request_addresses(end)
+    }
+
+    #[unconfined]
+    pub(super) fn request_addresses(&mut self, end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_getaddr()?;
+        write(&mut self.wire, msg, end)
+    }
+
+    #[unconfined]
+    pub(super) fn negotiate_mode(&mut self, end: Instant, addresses: bool) -> Result<(), Error> {
+        for _ in 0..MAX_HANDSHAKE_FRAMES {
+            if self.session.is_ready() { return Ok(()); }
+            let _ = self.read_message(HANDSHAKE_BUDGET, end, addresses, false)?;
+        }
+        if self.session.is_ready() { Ok(()) } else { Err(Error::Limit) }
+    }
+
+    #[unconfined]
+    pub(super) fn next(&mut self, budget: usize, end: Instant)
+        -> Result<(SessionEvent, Packet), Error>
+    {
+        self.read_message(budget, end, false, false)
+    }
+
+    #[unconfined]
+    pub(super) fn next_ready(&mut self, budget: usize, end: Instant)
+        -> Result<(SessionEvent, Packet), Error>
+    {
+        self.read_message(budget, end, false, true)
+    }
+
+    #[unconfined]
+    fn read_message(&mut self, budget: usize, end: Instant, addresses: bool, nonblocking: bool)
+        -> Result<(SessionEvent, Packet), Error>
+    {
+        let packet = if nonblocking {
+            self.wire.try_receive(budget)?
+        } else {
+            self.wire.receive(budget, end)?
+        };
+        let step = self.session.on_message(packet.command(), packet.payload())?;
+        if addresses && matches!(step.event, SessionEvent::VersionAccepted) {
+            let request = self.session.build_sendaddrv2()?;
+            write(&mut self.wire, request, end)?;
+        }
+        if let Some(reply) = step.reply {
+            write(&mut self.wire, reply, end)?;
+        }
+        Ok((step.event, packet))
+    }
+
+    #[unconfined]
+    pub(super) fn headers(&mut self, locator: &[[u8; 32]], end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_getheaders(locator, [0; 32])?;
+        write(&mut self.wire, msg, end)
+    }
+
+    /// Ask which blocks follow the first one in `locator` that the peer knows.
+    #[unconfined]
+    pub(super) fn names(&mut self, locator: &[[u8; 32]], end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_getblocks(locator, [0; 32])?;
+        write(&mut self.wire, msg, end)
+    }
+
+    #[unconfined]
+    pub(super) fn blocks(&mut self, ids: &[[u8; 32]], end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_getdata_blocks(ids)?;
+        write(&mut self.wire, msg, end)
+    }
+
+    /// The ordinary sync path never opts into compact reconstruction.
+    #[unconfined]
+    pub(super) fn offer_compact(&mut self, end: Instant) -> Result<(), Error> {
+        let info = self.session.peer_info().ok_or(Error::Stale)?;
+        if !peer::sendcmpct_protocol_supported(info.protocol_version) { return Ok(()); }
+        let msg = self.session.build_sendcmpct()?;
+        write(&mut self.wire, msg, end)
+    }
+
+    pub(super) fn compact_ready(&self) -> bool {
+        self.session.local_sendcmpct_sent() && self.session.peer_supports_compact()
+    }
+
+    #[unconfined]
+    pub(super) fn compact_blocks(&mut self, ids: &[[u8; 32]], end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_getdata_cmpct_blocks(ids)?;
+        write(&mut self.wire, msg, end)
+    }
+
+    #[unconfined]
+    pub(super) fn missing_txns(&mut self, payload: &[u8], end: Instant) -> Result<(), Error> {
+        self.wire.send(framing::Command::GetBlockTxn, payload, end)
+    }
+
+    #[unconfined]
+    pub(super) fn not_found(&mut self, hashes: &[[u8; 32]], end: Instant) -> Result<(), Error> {
+        let msg = self.session.build_notfound_blocks(hashes)?;
+        write(&mut self.wire, msg, end)
+    }
+
+    /// The payload is untrusted. Only connect::origin can authorize creation.
+    #[unconfined]
+    pub(super) fn fetch_genesis_bytes(&mut self, end: Instant) -> Result<Vec<u8>, Error> {
+        let expected = hexcodec::from_display(params::GENESIS_HASH_HEX.as_bytes())?;
+        self.blocks(&[expected], end)?;
+        for _ in 0..MAX_HANDSHAKE_FRAMES {
+            let (event, packet) = self.next(params::MAX_BLOCK_BYTES + framing::FRAME_HEADER_BYTES, end)?;
+            match event {
+                SessionEvent::BlockPayload => {
+                    return Ok(packet.into_payload());
+                }
+                SessionEvent::NotFoundBlocks(missing) => {
+                    for id in missing.as_slice() {
+                        if *id == expected { return Err(Error::Incomplete); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(Error::Limit)
+    }
+}

@@ -1,0 +1,317 @@
+//! One reader and one writer thread for each link. The reader stamps every
+//! reply with the time a peer at the simulated distance could start sending it,
+//! so pipelined requests still overlap. The writer sends replies in order.
+use crate::{Corpus, header_run};
+use framing::Command;
+use outcome::Error;
+use peer::{EncodedMessage, NetAddr, VersionPayload};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use transport::Stream;
+
+const USER_AGENT: &[u8] = b"/fluxd-archivepeer:0.1.0/";
+const READ_BUDGET: usize = framing::PROVISIONAL_MAX_MESSAGE_BYTES + framing::FRAME_HEADER_BYTES;
+/// The last mainnet checkpoint of the reference node, v9.1.0.
+const LAST_CHECKPOINT: u32 = 2_029_000;
+/// Replies that are due together share one write of about this size.
+const WRITE_BYTES: usize = 262_144;
+
+/// Simulated distance and bandwidth of every link. Zero turns either off.
+/// `forged` names a PoN height whose body the link serves with the signature of
+/// another block, to test that a client refuses it. The block ID covers no
+/// signature, so nothing before the full check of the block can notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub rtt_ms: u64,
+    pub kib_per_sec: u64,
+    pub forged: Option<u32>,
+}
+
+/// `body` with the header signature of `donor`. Both are PoN blocks.
+pub(crate) fn forge(body: &[u8], donor: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut at = 0;
+    let own = header::decode(body, &mut at)?;
+    at = 0;
+    let other = header::decode(donor, &mut at)?;
+    if own.version < header::PON_VERSION || other.version < header::PON_VERSION { return Err(Error::Unsupported); }
+    let mut out = Vec::new();
+    for part in [
+        body.get(..own.hash_end), donor.get(other.hash_end..other.end), body.get(own.end..),
+    ] {
+        out.try_extend_from_copies(part.ok_or(Error::Corrupt)?).map_err(|_| Error::Temporary)?;
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+enum Reply {
+    Message(EncodedMessage),
+    Headers { anchor: u32, count: u32, compact: bool },
+    Block(u32),
+}
+
+#[derive(Drop)]
+struct Due {
+    at: Instant,
+    reply: Reply,
+}
+
+#[derive(Drop)]
+struct State {
+    queue: VecDeque<Due>,
+    closed: bool,
+}
+
+#[derive(Drop)]
+struct Outbox {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+impl Outbox {
+    fn new() -> Outbox {
+        Outbox {
+            state: Mutex::new(State { queue: VecDeque::new(), closed: false }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, at: Instant, reply: Reply) {
+        self.state.lock().queue.push_back(Due { at, reply });
+        self.ready.notify_one();
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    /// Wait for the next reply, or `None` once the reader has finished.
+    fn next(&self) -> Option<Due> {
+        let mut state = self.ready.wait_while(self.state.lock(), |s| s.queue.is_empty() && !s.closed);
+        state.queue.pop_front()
+    }
+
+    /// Another reply that is already due, without waiting for one.
+    fn next_due(&self, now: Instant) -> Option<Due> {
+        let mut state = self.state.lock();
+        match state.queue.front() {
+            Some(due) if due.at <= now => state.queue.pop_front(),
+            _ => None,
+        }
+    }
+}
+
+#[unconfined]
+fn clock() -> Result<Instant, Error> { Instant::try_now().map_err(|_| Error::Temporary) }
+
+#[unconfined]
+fn sleep_until(at: Instant) -> Result<(), Error> {
+    let left = at.saturating_duration_since(clock()?);
+    if left.is_zero() { return Ok(()); }
+    std::thread::try_sleep(left).map_err(|_| Error::Temporary)
+}
+
+#[unconfined]
+fn send(socket: &mut TcpStream, mut bytes: &[u8]) -> Result<(), Error> {
+    while !bytes.is_empty() {
+        match socket.write(bytes) {
+            Ok(0) => return Err(Error::Incomplete),
+            Ok(n) => bytes = bytes.get(n..).ok_or(Error::Temporary)?,
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(Error::Incomplete),
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn render(corpus: &Corpus, reply: Reply, shape: Shape, out: &mut Vec<u8>) -> Result<(), Error> {
+    let frame = match reply {
+        Reply::Message(msg) => framing::frame_bytes(msg.command, &msg.payload)?,
+        Reply::Block(height) => {
+            let mut body = corpus.block(height)?;
+            if shape.forged == Some(height) {
+                body = forge(&body, &corpus.block(height.saturating_sub(1))?)?;
+            }
+            framing::frame_bytes(Command::Block, &body)?
+        }
+        Reply::Headers { anchor, count, compact } => {
+            let mut entries = Vec::new();
+            for step in 0..count {
+                let height = anchor.saturating_add(step).saturating_add(1);
+                entries.try_push(corpus.header(height, compact)?).map_err(|_| Error::Temporary)?;
+            }
+            let msg = if compact {
+                peer::cmpheaders_message(&entries)?
+            } else {
+                peer::headers_message(&entries)?
+            };
+            framing::frame_bytes(msg.command, &msg.payload)?
+        }
+    };
+    out.try_extend_from_copies(&frame).map_err(|_| Error::Temporary)
+}
+
+#[unconfined]
+fn write_loop(corpus: &Corpus, socket: &mut TcpStream, outbox: &Outbox, shape: Shape)
+    -> Result<(), Error>
+{
+    let mut free_at = clock()?;
+    let mut buffer = Vec::new();
+    while let Some(due) = outbox.next() {
+        sleep_until(due.at)?;
+        buffer.clear();
+        render(corpus, due.reply, shape, &mut buffer)?;
+        if shape.kib_per_sec == 0 {
+            let now = clock()?;
+            while buffer.len() < WRITE_BYTES {
+                let Some(more) = outbox.next_due(now) else { break; };
+                render(corpus, more.reply, shape, &mut buffer)?;
+            }
+        } else {
+            sleep_until(free_at)?;
+            let bytes_per_ms = shape.kib_per_sec.saturating_mul(1_024) / 1_000;
+            let nanos = (buffer.len() as u64).saturating_mul(1_000_000)
+                .checked_div(bytes_per_ms).ok_or(Error::Limit)?;
+            free_at = clock()?.checked_add(Duration::from_nanos(nanos)).ok_or(Error::Limit)?;
+        }
+        send(socket, &buffer)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn hello(corpus: &Corpus, client: &VersionPayload, local: u16, remote: u16)
+    -> Result<EncodedMessage, Error>
+{
+    let secs = UNIX_EPOCH.try_elapsed().map_err(|_| Error::Temporary)?.as_secs();
+    let mut user_agent = Vec::new();
+    user_agent.try_extend_from_copies(USER_AGENT).map_err(|_| Error::Temporary)?;
+    let version = VersionPayload {
+        protocol_version: params::PROTOCOL_VERSION,
+        services: peer::NODE_NETWORK,
+        timestamp: i64::try_from(secs).map_err(|_| Error::Limit)?,
+        addr_recv: NetAddr::ipv4(client.services, [127, 0, 0, 1], remote),
+        addr_from: NetAddr::ipv4(peer::NODE_NETWORK, [127, 0, 0, 1], local),
+        nonce: 0x464c_5558_4152_0000 ^ u64::from(local),
+        user_agent,
+        start_height: i32::try_from(corpus.last()).map_err(|_| Error::Limit)?,
+        relay: false,
+    };
+    let mut payload = Vec::new();
+    peer::encode_version_payload(&version, &mut payload)?;
+    Ok(EncodedMessage { command: Command::Version, payload })
+}
+
+#[unconfined]
+fn read_loop(
+    corpus: &Corpus, wire: &mut Stream, outbox: &Outbox, shape: Shape, ports: (u16, u16),
+) -> Result<(), Error> {
+    let delay = Duration::from_millis(shape.rtt_ms.min(crate::MAX_RTT_MS));
+    let mut compact = false;
+    loop {
+        if !wire.readable(1_000)? { continue; }
+        let end = transport::deadline(Duration::from_millis(30_000))?;
+        let packet = wire.receive(READ_BUDGET, end)?;
+        let at = clock()?.checked_add(delay).ok_or(Error::Limit)?;
+        match packet.command() {
+            Command::Version => {
+                let client = peer::decode_version_payload(packet.payload())?;
+                compact = client.supports_cmpheaders();
+                outbox.push(at, Reply::Message(hello(corpus, &client, ports.0, ports.1)?));
+                outbox.push(at, Reply::Message(peer::verack_message()));
+            }
+            Command::Ping => {
+                let nonce = peer::decode_ping_payload(packet.payload())?;
+                outbox.push(at, Reply::Message(peer::pong_message(nonce)));
+            }
+            Command::GetHeaders => {
+                let request = peer::decode_getheaders_payload(packet.payload())?;
+                let anchor = request.locator.as_slice().iter()
+                    .find_map(|id| corpus.height_of(id)).unwrap_or(corpus.first());
+                // The reference node sends compact headers only from below its
+                // last checkpoint. Any later reply has at most 160 full ones.
+                let short = compact && anchor.saturating_add(1) < LAST_CHECKPOINT;
+                let cap = if short { peer::MAX_CMPHEADERS_ITEMS } else { peer::MAX_HEADERS_ITEMS };
+                let count = header_run(anchor, corpus.last(), cap as u32);
+                outbox.push(at, Reply::Headers { anchor, count, compact: short && count > 0 });
+            }
+            Command::GetBlocks => {
+                let request = peer::decode_getheaders_payload(packet.payload())?;
+                let anchor = request.locator.as_slice().iter()
+                    .find_map(|id| corpus.height_of(id)).unwrap_or(corpus.first());
+                let count = header_run(anchor, corpus.last(), peer::MAX_GETBLOCKS_ITEMS as u32);
+                let mut ids = Vec::new();
+                for step in 1..=count {
+                    ids.try_push(corpus.id_at(anchor.saturating_add(step))?).map_err(|_| Error::Temporary)?;
+                }
+                if !ids.is_empty() { outbox.push(at, Reply::Message(peer::inv_blocks_message(&ids)?)); }
+            }
+            Command::GetData => {
+                let mut missing = Vec::new();
+                for id in peer::decode_getdata_blocks(packet.payload())?.as_slice() {
+                    match corpus.height_of(id) {
+                        Some(height) => outbox.push(at, Reply::Block(height)),
+                        None => missing.try_push(*id).map_err(|_| Error::Temporary)?,
+                    }
+                }
+                if !missing.is_empty() {
+                    outbox.push(at, Reply::Message(peer::notfound_blocks_message(&missing)?));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Bind an ephemeral port on 127.0.0.1 only.
+#[unconfined]
+pub fn bind() -> Result<(TcpListener, u16), Error> {
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let listener = TcpListener::bind(addr).map_err(|_| Error::Temporary)?;
+    let port = listener.local_addr().map_err(|_| Error::Temporary)?.port();
+    Ok((listener, port))
+}
+
+/// Serve one client until it disconnects. A client can leave at any time, so
+/// only an error in the local archive is reported.
+#[unconfined]
+pub fn serve_connection(corpus: &Corpus, socket: TcpStream, shape: Shape) -> Result<(), Error> {
+    let local = socket.local_addr().map_err(|_| Error::Temporary)?.port();
+    let remote = socket.peer_addr().map_err(|_| Error::Temporary)?.port();
+    let _ = socket.set_nodelay(true);
+    let mut sink = socket.try_clone().map_err(|_| Error::Temporary)?;
+    let mut wire = Stream::new(socket);
+    let outbox = Outbox::new();
+    let (read, written) = std::thread::join(
+        || {
+            let end = read_loop(corpus, &mut wire, &outbox, shape, (local, remote));
+            outbox.close();
+            end
+        },
+        || {
+            let end = write_loop(corpus, &mut sink, &outbox, shape);
+            // Unblock the reader when the client or the archive failed first.
+            let _ = sink.shutdown(Shutdown::Both);
+            end
+        },
+    );
+    for end in [read, written] {
+        if let Err(err) = end {
+            if matches!(err, Error::Corrupt | Error::Unsupported | Error::Limit) { return Err(err); }
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+pub fn serve_forever(corpus: &Corpus, listener: &TcpListener, shape: Shape) -> Result<(), Error> {
+    loop {
+        let (socket, _) = listener.accept().map_err(|_| Error::Temporary)?;
+        serve_connection(corpus, socket, shape)?;
+    }
+}

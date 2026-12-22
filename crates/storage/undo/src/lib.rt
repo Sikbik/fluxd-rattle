@@ -1,0 +1,1143 @@
+//! Canonical, versioned, sparse payload codec for transparent `utxo::BlockUndo`
+//! records stored inside `segment` undo records.
+//!
+//! Format separation:
+//! - Genesis height 0 uses the existing stand-alone 1-byte `[0]` tag owned
+//!   externally by `connect`. This codec refuses `[0]` and height 0.
+//! - Non-genesis transparent `utxo::BlockUndo` payloads use `PAYLOAD_TAG = 1`
+//!   and `FORMAT_VERSION = 1`.
+//!
+//! Layout for tag 1, version 1:
+//!   tag[1]          = 1u8 (disjoint from genesis stand-alone 0u8)
+//!   version[1]      = 1u8
+//!   height[4]       = block height u32 little endian (must be >= 1)
+//!   group_count     = canonical CompactSize of distinct txid groups
+//!   groups[count]   = strictly ascending by 32-byte raw txid:
+//!     txid[32]        = raw wire/digest order txid
+//!     entry_count     = canonical CompactSize (must be >= 1)
+//!     entries[count]  = strictly ascending by output index:
+//!       index_field     = canonical CompactSize: exact index for entry 0,
+//!                         then delta = (index - prev_index) - 1 for entry j > 0
+//!       entry_tag[1]    = packed mutation kind and coin metadata flags:
+//!                           bits 0..=1: 1=Created, 2=Spent, 3=Replaced (0 forbidden)
+//!                           bit 2: expected_coinbase (0 if absent)
+//!                           bit 3: expected_same_height (0 if absent)
+//!                           bit 4: restore_coinbase (0 if absent)
+//!                           bit 5: restore_same_height (0 if absent)
+//!                           bits 6..=7: reserved (must be 0; nonzero -> Unsupported)
+//!       expected_coin?  = present for Created and Replaced
+//!       restore_coin?   = present for Spent and Replaced (must differ from expected)
+//!   CompactCoin:
+//!     value           = canonical CompactSize (0 <= value <= MAX_MONEY)
+//!     height_diff?    = omitted when same_height is set; otherwise canonical
+//!                       CompactSize of (block_height - coin.height) - 1
+//!     script_len      = canonical CompactSize (<= MAX_SCRIPT_SIZE)
+//!     script[len]     = raw script_pubkey bytes (must be spendable)
+//!
+//! This crate encodes and decodes local undo data only. Decoding an undo
+//! payload conveys no consensus validity or tip publication authority, and
+//! codec failures never produce `Error::Invalid`.
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.outcome.types use Invalid };
+
+use outcome::Error;
+use utxo::{BlockUndo, Coin, DeltaEntry, OutPoint, UndoEntry, UtxoDelta};
+
+// Reversing a delta exchanges its two borrowed preimages. The writer must
+// measure the sparse record before allocating or copying any script bytes.
+trait Reversal {
+    fn key(&self) -> OutPoint;
+    fn expected_coin(&self) -> Option<&Coin>;
+    fn restore_coin(&self) -> Option<&Coin>;
+}
+
+impl Reversal for DeltaEntry {
+    #[total]
+    fn key(&self) -> OutPoint { self.outpoint }
+    #[total]
+    fn expected_coin(&self) -> Option<&Coin> { self.after.as_ref() }
+    #[total]
+    fn restore_coin(&self) -> Option<&Coin> { self.before.as_ref() }
+}
+
+impl Reversal for UndoEntry {
+    #[total]
+    fn key(&self) -> OutPoint { self.outpoint }
+    #[total]
+    fn expected_coin(&self) -> Option<&Coin> { self.expected.as_ref() }
+    #[total]
+    fn restore_coin(&self) -> Option<&Coin> { self.restore.as_ref() }
+}
+
+/// Stand-alone genesis empty-undo payload tag owned externally by `connect`.
+pub const GENESIS_EMPTY_TAG: u8 = 0;
+/// Non-genesis transparent `utxo::BlockUndo` payload tag (disjoint from genesis `[0]`).
+pub const PAYLOAD_TAG: u8 = 1;
+/// Current transparent undo payload format version.
+pub const FORMAT_VERSION: u8 = 1;
+
+/// Maximum undo payload bytes matching `segment::MAX_UNDO_BYTES` (8,000,000).
+pub const MAX_UNDO_BYTES: usize = 8_000_000;
+/// Maximum spendable coin script length matching `utxo::MAX_SCRIPT_SIZE` (10,000).
+pub const MAX_SCRIPT_SIZE: usize = 10_000;
+/// Maximum folded `UndoEntry` records per block (above the 2 MB block output ceiling).
+pub const MAX_ENTRIES: usize = 262_144;
+/// Maximum distinct txid groups fitting inside `MAX_UNDO_BYTES` at `MIN_GROUP_BYTES`.
+pub const MAX_GROUPS: usize = 216_216;
+
+/// Fixed non-genesis header bytes before `group_count`: tag(1) + version(1) + height(4).
+pub const FIXED_HEADER_BYTES: usize = 6;
+/// Minimum encoded non-genesis undo payload bytes: fixed header(6) + group_count(1).
+pub const MIN_HEADER_BYTES: usize = 7;
+/// Minimum encoded bytes per `CompactCoin`: value(1) + script_len(1).
+pub const MIN_COIN_BYTES: usize = 2;
+/// Minimum encoded bytes per grouped mutation entry: index(1) + tag(1) + coin(2).
+pub const MIN_ENTRY_BYTES: usize = 4;
+/// Minimum encoded bytes per txid group: txid(32) + entry_count(1) + entry(4).
+pub const MIN_GROUP_BYTES: usize = 37;
+
+const MAX_MONEY_U64: u64 = 44_000_000_000_000_000;
+
+/// Folded non-empty mutation kind for a single `UndoEntry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    /// Output created by the block (`expected: Some`, `restore: None`).
+    Created,
+    /// Prior output spent by the block (`expected: None`, `restore: Some`).
+    Spent,
+    /// Same outpoint spent and recreated (`expected: Some`, `restore: Some`, distinct).
+    Replaced,
+}
+
+/// Unpacked canonical metadata flags from an entry's 1-byte descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryFlags {
+    pub kind: EntryKind,
+    pub expected_coinbase: bool,
+    pub expected_same_height: bool,
+    pub restore_coinbase: bool,
+    pub restore_same_height: bool,
+}
+
+// ---- Pure format, tag, relative-encoding and pre-allocation rules
+
+/// Classify the leading payload tag byte.
+/// Exact `[0]` is reserved for genesis in `connect` and rejected as `Unsupported`.
+#[total]
+pub fn classify_tag(first_byte: u8, total_len: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.classify_tag first_byte total_len }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if first_byte == GENESIS_EMPTY_TAG {
+        if total_len == 1 {
+            return Err(Error::Unsupported);
+        }
+        return Err(Error::Malformed);
+    }
+    if first_byte == PAYLOAD_TAG {
+        return Ok(());
+    }
+    Err(Error::Unsupported)
+}
+
+/// Verify that the payload format version is supported by this codec.
+#[total]
+pub fn check_version(version: u8) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_version version }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if version == FORMAT_VERSION {
+        Ok(())
+    } else {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Verify that a decoded non-genesis undo payload carries a non-zero block height.
+#[total]
+pub fn check_block_height(height: u32) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_block_height height }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if height == 0 {
+        Err(Error::Malformed)
+    } else {
+        Ok(())
+    }
+}
+
+/// Verify block height on encode, rejecting genesis height 0 cleanly.
+#[total]
+pub fn check_encode_height(height: u32, is_empty: bool) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_encode_height height is_empty }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if height == 0 {
+        if is_empty {
+            return Err(Error::Unsupported);
+        }
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+
+/// Canonical Bitcoin/Flux CompactSize width in bytes for `value`.
+#[total]
+pub fn compact_len(value: u64) -> usize
+    ensures { result ≡ specs.compact_len value }
+{
+    if value < 253 {
+        1
+    } else if value <= 65_535 {
+        3
+    } else if value <= 4_294_967_295 {
+        5
+    } else {
+        9
+    }
+}
+
+/// Pack canonical mutation flags into the 1-byte entry descriptor (`1..=63`).
+#[total]
+pub fn encode_entry_tag(flags: EntryFlags) -> Result<u8, Error>
+    ensures exact { result ≡ specs.encode_entry_tag flags }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let ec: u8 = if flags.expected_coinbase { 4 } else { 0 };
+    let es: u8 = if flags.expected_same_height { 8 } else { 0 };
+    let rc: u8 = if flags.restore_coinbase { 16 } else { 0 };
+    let rs: u8 = if flags.restore_same_height { 32 } else { 0 };
+    match flags.kind {
+        EntryKind::Created => {
+            if flags.restore_coinbase || flags.restore_same_height {
+                return Err(Error::Malformed);
+            }
+            Ok((((1 + ec) + es) + rc) + rs)
+        }
+        EntryKind::Spent => {
+            if flags.expected_coinbase || flags.expected_same_height {
+                return Err(Error::Malformed);
+            }
+            Ok((((2 + ec) + es) + rc) + rs)
+        }
+        EntryKind::Replaced => Ok((((3 + ec) + es) + rc) + rs),
+    }
+}
+
+/// Unpack and validate a 1-byte entry descriptor.
+/// Rejects reserved high bits (`>= 64`) as `Unsupported` and illegal combinations as `Malformed`.
+#[total]
+pub fn decode_entry_tag(raw: u8) -> Result<EntryFlags, Error>
+    ensures exact { result ≡ specs.decode_entry_tag raw }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if raw >= 64 {
+        return Err(Error::Unsupported);
+    }
+    let kind_bits = raw % 4;
+    let expected_coinbase = (raw / 4) % 2 == 1;
+    let expected_same_height = (raw / 8) % 2 == 1;
+    let restore_coinbase = (raw / 16) % 2 == 1;
+    let restore_same_height = (raw / 32) % 2 == 1;
+    if kind_bits == 0 {
+        return Err(Error::Malformed);
+    }
+    if kind_bits == 1 {
+        if restore_coinbase || restore_same_height {
+            return Err(Error::Malformed);
+        }
+        return Ok(EntryFlags {
+            kind: EntryKind::Created,
+            expected_coinbase,
+            expected_same_height,
+            restore_coinbase: false,
+            restore_same_height: false,
+        });
+    }
+    if kind_bits == 2 {
+        if expected_coinbase || expected_same_height {
+            return Err(Error::Malformed);
+        }
+        return Ok(EntryFlags {
+            kind: EntryKind::Spent,
+            expected_coinbase: false,
+            expected_same_height: false,
+            restore_coinbase,
+            restore_same_height,
+        });
+    }
+    Ok(EntryFlags {
+        kind: EntryKind::Replaced,
+        expected_coinbase,
+        expected_same_height,
+        restore_coinbase,
+        restore_same_height,
+    })
+}
+
+/// Encode `coin_height` relative to `block_height`: `None` when equal, or
+/// `Some((block_height - coin_height) - 1)` when strictly older and non-genesis.
+#[total]
+pub fn encode_coin_height(block_height: u32, coin_height: u32) -> Result<Option<u32>, Error>
+    ensures exact { result ≡ specs.encode_coin_height block_height coin_height }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if block_height == 0 {
+        return Err(Error::Malformed);
+    }
+    if coin_height == 0 || coin_height > block_height {
+        return Err(Error::Malformed);
+    }
+    if coin_height == block_height {
+        return Ok(None);
+    }
+    Ok(Some((block_height - coin_height) - 1))
+}
+
+/// Decode a relative coin height against `block_height`, enforcing `1 <= height <= block_height`.
+#[total]
+pub fn decode_coin_height(block_height: u32, height_diff: Option<u64>) -> Result<u32, Error>
+    ensures exact { result ≡ specs.decode_coin_height block_height height_diff }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match height_diff {
+        None => {
+            if block_height == 0 {
+                return Err(Error::Malformed);
+            }
+            Ok(block_height)
+        }
+        Some(diff) => {
+            if block_height < 2 {
+                return Err(Error::Malformed);
+            }
+            let max_diff = block_height - 2;
+            if diff > max_diff as u64 {
+                return Err(Error::Malformed);
+            }
+            let d = diff as u32;
+            Ok((block_height - d) - 1)
+        }
+    }
+}
+
+/// Encode strictly ascending intra-group output index delta `(next - prev) - 1`.
+#[total]
+pub fn encode_index_delta(prev_index: u32, next_index: u32) -> Result<u32, Error>
+    ensures exact { result ≡ specs.encode_index_delta prev_index next_index }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if next_index <= prev_index {
+        return Err(Error::Malformed);
+    }
+    Ok((next_index - prev_index) - 1)
+}
+
+/// Decode strictly ascending intra-group output index `(prev + 1) + delta` without overflow.
+#[total]
+pub fn decode_index_delta(prev_index: u32, delta: u64) -> Result<u32, Error>
+    ensures exact { result ≡ specs.decode_index_delta prev_index delta }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if prev_index == u32::MAX {
+        return Err(Error::Malformed);
+    }
+    let max_delta = (u32::MAX - prev_index) - 1;
+    if delta > max_delta as u64 {
+        return Err(Error::Malformed);
+    }
+    let d = delta as u32;
+    Ok((prev_index + 1) + d)
+}
+
+/// Compute exact encoded byte length of one `CompactCoin` after checking money and script bounds.
+#[total]
+pub fn coin_encoded_len(
+    value: u64,
+    height_diff: Option<u32>,
+    script_len: usize,
+) -> Result<usize, Error>
+    ensures exact { result ≡ specs.coin_encoded_len value height_diff script_len }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if value > MAX_MONEY_U64 {
+        return Err(Error::Malformed);
+    }
+    if script_len > MAX_SCRIPT_SIZE {
+        return Err(Error::Limit);
+    }
+    let h_len = match height_diff {
+        None => 0,
+        Some(d) => compact_len(d as u64),
+    };
+    Ok(((compact_len(value) + h_len) + compact_len(script_len as u64)) + script_len)
+}
+
+/// Verify that `group_count` stays within `MAX_GROUPS` and fits in `remaining` bytes before allocation.
+#[total]
+pub fn check_groups_fit(group_count: usize, remaining: usize) -> Result<(), Error>
+    ensures exact { result ≡ specs.check_groups_fit group_count remaining }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if group_count > MAX_GROUPS {
+        return Err(Error::Limit);
+    }
+    if remaining < group_count * MIN_GROUP_BYTES {
+        return Err(Error::Incomplete);
+    }
+    Ok(())
+}
+
+/// Verify that a group's `entry_count` is non-zero, respects `MAX_ENTRIES`, and fits
+/// together with `groups_left` remaining groups in `remaining` bytes before allocation.
+#[total]
+pub fn check_group_entries_fit(
+    total_so_far: usize,
+    entry_count: usize,
+    groups_left: usize,
+    remaining: usize,
+) -> Result<usize, Error>
+    ensures exact {
+        result ≡ specs.check_group_entries_fit total_so_far entry_count groups_left remaining
+    }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if entry_count == 0 {
+        return Err(Error::Malformed);
+    }
+    if total_so_far > MAX_ENTRIES {
+        return Err(Error::Limit);
+    }
+    if entry_count > MAX_ENTRIES - total_so_far {
+        return Err(Error::Limit);
+    }
+    if groups_left > MAX_GROUPS {
+        return Err(Error::Limit);
+    }
+    let min_needed = (entry_count * MIN_ENTRY_BYTES) + (groups_left * MIN_GROUP_BYTES);
+    if remaining < min_needed {
+        return Err(Error::Incomplete);
+    }
+    Ok(total_so_far + entry_count)
+}
+
+// ---- Checked error, wire and allocation helpers
+
+#[total]
+fn non_invalid(err: Error) -> Error
+    ensures { result ≢ Invalid }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+#[total]
+fn read_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u8(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_u32(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_hash(bytes: &[u8], cursor: &mut usize) -> Result<[u8; 32], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::read_hash(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::take(bytes, cursor, len) {
+        Ok(slice) => Ok(slice),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_compact(bytes: &[u8], cursor: &mut usize) -> Result<u64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match wire::compact(bytes, cursor) {
+        Ok(v) => Ok(v),
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn read_count(bytes: &[u8], cursor: &mut usize, limit: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok n ↦ n ≤ limit
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    match wire::count(bytes, cursor, limit) {
+        Ok(n) => {
+            if n > limit {
+                return Err(Error::Limit);
+            }
+            Ok(n)
+        }
+        Err(err) => Err(non_invalid(err)),
+    }
+}
+
+#[total]
+fn reserve_bytes(out: &mut Vec<u8>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn reserve_entries(out: &mut Vec<UndoEntry>, additional: usize) -> Result<(), Error>
+    ensures keeps { out.new ≡ out.old }
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_reserve(additional) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn push_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(byte) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn extend_bytes(out: &mut Vec<u8>, slice: &[u8]) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_extend_from_copies(slice) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn push_entry(out: &mut Vec<UndoEntry>, entry: UndoEntry) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match out.try_push(entry) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(Error::Temporary),
+    }
+}
+
+#[total]
+fn add_undo_money(total: i64, value: i64) -> Result<i64, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match utxo::checked_add_money(total, value) {
+        Ok(sum) => Ok(sum),
+        Err(_) => Err(Error::Malformed),
+    }
+}
+
+#[total]
+fn checked_add_len(left: usize, right: usize) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    match left.checked_add(right) {
+        Some(sum) => Ok(sum),
+        None => Err(Error::Limit),
+    }
+}
+
+// ---- Pass 1: validation and exact byte-length measurement
+
+#[total]
+fn validate_coin_for_encode(block_height: u32, coin: &Coin) -> Result<(Option<u32>, usize), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if !utxo::money_range(coin.value) {
+        return Err(Error::Malformed);
+    }
+    let raw_value = match u64::try_from(coin.value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    if coin.script_pubkey.len() > MAX_SCRIPT_SIZE {
+        return Err(Error::Limit);
+    }
+    if utxo::is_unspendable_script(coin.script_pubkey.as_slice()) {
+        return Err(Error::Malformed);
+    }
+    let height_diff = encode_coin_height(block_height, coin.height)?;
+    let bytes = coin_encoded_len(raw_value, height_diff, coin.script_pubkey.len())?;
+    Ok((height_diff, bytes))
+}
+
+#[total]
+fn measure_entry<E: Reversal>(
+    block_height: u32,
+    entry: &E,
+    index_bytes: usize,
+    expected_total: &mut i64,
+    restore_total: &mut i64,
+) -> Result<usize, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let tag_and_idx = checked_add_len(index_bytes, 1)?;
+    match (entry.expected_coin(), entry.restore_coin()) {
+        (None, None) => Err(Error::Malformed),
+        (Some(exp), None) => {
+            let (_, exp_bytes) = validate_coin_for_encode(block_height, exp)?;
+            *expected_total = add_undo_money(*expected_total, exp.value)?;
+            checked_add_len(tag_and_idx, exp_bytes)
+        }
+        (None, Some(res)) => {
+            let (_, res_bytes) = validate_coin_for_encode(block_height, res)?;
+            *restore_total = add_undo_money(*restore_total, res.value)?;
+            checked_add_len(tag_and_idx, res_bytes)
+        }
+        (Some(exp), Some(res)) => {
+            if exp == res {
+                return Err(Error::Malformed);
+            }
+            let (_, exp_bytes) = validate_coin_for_encode(block_height, exp)?;
+            let (_, res_bytes) = validate_coin_for_encode(block_height, res)?;
+            *expected_total = add_undo_money(*expected_total, exp.value)?;
+            *restore_total = add_undo_money(*restore_total, res.value)?;
+            let with_exp = checked_add_len(tag_and_idx, exp_bytes)?;
+            checked_add_len(with_exp, res_bytes)
+        }
+    }
+}
+
+#[total]
+fn measure_and_validate<E: Reversal>(height: u32, entries: &[E]) -> Result<(usize, usize), Error>
+    ensures {
+        elim result [
+            | Ok pair ↦ (7 ≤ pair.1) × (pair.1 ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    check_encode_height(height, entries.is_empty())?;
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::Limit);
+    }
+    if entries.is_empty() {
+        return Ok((0, MIN_HEADER_BYTES));
+    }
+
+    let mut group_count: usize = 0;
+    let mut body_bytes: usize = 0;
+    let mut cur_txid: Option<[u8; 32]> = None;
+    let mut cur_group_entries: usize = 0;
+    let mut prev_index: u32 = 0;
+    let mut expected_total: i64 = 0;
+    let mut restore_total: i64 = 0;
+
+    for entry in entries.iter() {
+        if entry.key().is_null() {
+            return Err(Error::Malformed);
+        }
+        let same_group = match cur_txid {
+            Some(tx) => tx == entry.key().txid,
+            None => false,
+        };
+        let index_bytes = if same_group {
+            let delta = encode_index_delta(prev_index, entry.key().index)?;
+            prev_index = entry.key().index;
+            cur_group_entries = checked_add_len(cur_group_entries, 1)?;
+            compact_len(delta as u64)
+        } else {
+            if let Some(prev_tx) = cur_txid {
+                if entry.key().txid <= prev_tx {
+                    return Err(Error::Malformed);
+                }
+                body_bytes = checked_add_len(body_bytes, compact_len(cur_group_entries as u64))?;
+            }
+            group_count = checked_add_len(group_count, 1)?;
+            if group_count > MAX_GROUPS {
+                return Err(Error::Limit);
+            }
+            body_bytes = checked_add_len(body_bytes, 32)?;
+            cur_txid = Some(entry.key().txid);
+            cur_group_entries = 1;
+            prev_index = entry.key().index;
+            compact_len(entry.key().index as u64)
+        };
+
+        let entry_bytes = measure_entry(
+            height,
+            entry,
+            index_bytes,
+            &mut expected_total,
+            &mut restore_total,
+        )?;
+        body_bytes = checked_add_len(body_bytes, entry_bytes)?;
+        if body_bytes > MAX_UNDO_BYTES {
+            return Err(Error::Limit);
+        }
+    }
+
+    body_bytes = checked_add_len(body_bytes, compact_len(cur_group_entries as u64))?;
+    let header_bytes = checked_add_len(FIXED_HEADER_BYTES, compact_len(group_count as u64))?;
+    let total_len = checked_add_len(header_bytes, body_bytes)?;
+    if total_len < MIN_HEADER_BYTES {
+        return Err(Error::Malformed);
+    }
+    if total_len > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok((group_count, total_len))
+}
+
+/// Validate `undo` and return its exact canonical encoded payload length in bytes.
+#[total]
+pub fn encoded_len(undo: &BlockUndo) -> Result<usize, Error>
+    ensures {
+        elim result [
+            | Ok len ↦ (7 ≤ len) × (len ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let (_, total_len) = measure_and_validate(undo.height, undo.entries.as_slice())?;
+    Ok(total_len)
+}
+
+// ---- Pass 2: exact canonical sparse encoder
+
+#[total]
+fn write_coin(out: &mut Vec<u8>, coin: &Coin, height_diff: Option<u32>) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw_value = match u64::try_from(coin.value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    wire::put_compact(out, raw_value);
+    if let Some(diff) = height_diff {
+        wire::put_compact(out, diff as u64);
+    }
+    wire::put_compact(out, coin.script_pubkey.len() as u64);
+    extend_bytes(out, coin.script_pubkey.as_slice())
+}
+
+#[total]
+fn write_entry<E: Reversal>(
+    out: &mut Vec<u8>,
+    block_height: u32,
+    entry: &E,
+    index_field: u32,
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    wire::put_compact(out, index_field as u64);
+    match (entry.expected_coin(), entry.restore_coin()) {
+        (None, None) => Err(Error::Malformed),
+        (Some(exp), None) => {
+            let exp_diff = encode_coin_height(block_height, exp.height)?;
+            let tag = encode_entry_tag(EntryFlags {
+                kind: EntryKind::Created,
+                expected_coinbase: exp.coinbase,
+                expected_same_height: exp_diff.is_none(),
+                restore_coinbase: false,
+                restore_same_height: false,
+            })?;
+            push_byte(out, tag)?;
+            write_coin(out, exp, exp_diff)
+        }
+        (None, Some(res)) => {
+            let res_diff = encode_coin_height(block_height, res.height)?;
+            let tag = encode_entry_tag(EntryFlags {
+                kind: EntryKind::Spent,
+                expected_coinbase: false,
+                expected_same_height: false,
+                restore_coinbase: res.coinbase,
+                restore_same_height: res_diff.is_none(),
+            })?;
+            push_byte(out, tag)?;
+            write_coin(out, res, res_diff)
+        }
+        (Some(exp), Some(res)) => {
+            let exp_diff = encode_coin_height(block_height, exp.height)?;
+            let res_diff = encode_coin_height(block_height, res.height)?;
+            let tag = encode_entry_tag(EntryFlags {
+                kind: EntryKind::Replaced,
+                expected_coinbase: exp.coinbase,
+                expected_same_height: exp_diff.is_none(),
+                restore_coinbase: res.coinbase,
+                restore_same_height: res_diff.is_none(),
+            })?;
+            push_byte(out, tag)?;
+            write_coin(out, exp, exp_diff)?;
+            write_coin(out, res, res_diff)
+        }
+    }
+}
+
+#[total]
+fn write_group<E: Reversal>(
+    out: &mut Vec<u8>,
+    block_height: u32,
+    txid: &[u8; 32],
+    group: &[E],
+) -> Result<(), Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    if group.is_empty() {
+        return Err(Error::Malformed);
+    }
+    extend_bytes(out, txid.as_slice())?;
+    wire::put_compact(out, group.len() as u64);
+    let mut prev_index: Option<u32> = None;
+    for entry in group.iter() {
+        let index_field = match prev_index {
+            None => entry.key().index,
+            Some(prev) => encode_index_delta(prev, entry.key().index)?,
+        };
+        prev_index = Some(entry.key().index);
+        write_entry(out, block_height, entry, index_field)?;
+    }
+    Ok(())
+}
+
+/// Encode a non-genesis transparent `utxo::BlockUndo` into its canonical,
+/// versioned sparse payload for storage inside a `segment` undo record.
+///
+/// Validates height, strict mutation ordering, non-null outpoints, folded
+/// non-noop entries, `utxo` coin invariants, aggregate supply bounds, and
+/// `MAX_UNDO_BYTES` before allocating the output buffer.
+#[total]
+pub fn encode(undo: &BlockUndo) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (7 ≤ length bytes) × (length bytes ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    encode_entries(undo.height, undo.entries.as_slice())
+}
+
+/// Encode directly from the sorted, folded changes, without cloning coins.
+#[total]
+pub fn encode_delta(delta: &UtxoDelta, height: u32) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (7 ≤ length bytes) × (length bytes ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    encode_entries(height, delta.entries.as_slice())
+}
+
+#[total]
+fn encode_entries<E: Reversal>(height: u32, entries: &[E]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            | Ok bytes ↦ (7 ≤ length bytes) × (length bytes ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    let (group_count, total_len) = measure_and_validate(height, entries)?;
+    let mut out = Vec::new();
+    reserve_bytes(&mut out, total_len)?;
+    push_byte(&mut out, PAYLOAD_TAG)?;
+    push_byte(&mut out, FORMAT_VERSION)?;
+    extend_bytes(&mut out, height.to_le_bytes().as_slice())?;
+    wire::put_compact(&mut out, group_count as u64);
+
+    let mut pos: usize = 0;
+    for _ in 0..group_count {
+        let Some(rest) = entries.get(pos..) else {
+            return Err(Error::Malformed);
+        };
+        let Some(first) = rest.first() else {
+            return Err(Error::Malformed);
+        };
+        let txid = first.key().txid;
+        let mut group_len: usize = 0;
+        for item in rest.iter() {
+            if item.key().txid != txid {
+                break;
+            }
+            group_len = checked_add_len(group_len, 1)?;
+        }
+        let Some(group_slice) = rest.get(..group_len) else {
+            return Err(Error::Malformed);
+        };
+        write_group(&mut out, height, &txid, group_slice)?;
+        pos = checked_add_len(pos, group_len)?;
+    }
+
+    if pos != entries.len() || out.len() != total_len {
+        return Err(Error::Malformed);
+    }
+    if out.len() < MIN_HEADER_BYTES {
+        return Err(Error::Malformed);
+    }
+    if out.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    Ok(out)
+}
+
+// ---- Bounded canonical sparse decoder
+
+#[total]
+fn decode_coin(
+    bytes: &[u8],
+    cursor: &mut usize,
+    block_height: u32,
+    coinbase: bool,
+    same_height: bool,
+) -> Result<Coin, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let raw_value = read_compact(bytes, cursor)?;
+    let value = match i64::try_from(raw_value) {
+        Ok(v) => v,
+        Err(_) => return Err(Error::Malformed),
+    };
+    if !utxo::money_range(value) {
+        return Err(Error::Malformed);
+    }
+    let height = if same_height {
+        decode_coin_height(block_height, None)?
+    } else {
+        let diff = read_compact(bytes, cursor)?;
+        decode_coin_height(block_height, Some(diff))?
+    };
+    let script_len = read_count(bytes, cursor, MAX_SCRIPT_SIZE)?;
+    let script_slice = take(bytes, cursor, script_len)?;
+    if utxo::is_unspendable_script(script_slice) {
+        return Err(Error::Malformed);
+    }
+    let mut script_pubkey = Vec::new();
+    extend_bytes(&mut script_pubkey, script_slice)?;
+    Ok(Coin::new(value, script_pubkey, height, coinbase))
+}
+
+#[total]
+fn decode_entry(
+    bytes: &[u8],
+    cursor: &mut usize,
+    block_height: u32,
+    txid: [u8; 32],
+    prev_index: &mut Option<u32>,
+    expected_total: &mut i64,
+    restore_total: &mut i64,
+) -> Result<UndoEntry, Error>
+    ensures err_not_invalid { (err : _) → result ≡ Err err → err ≢ Invalid }
+{
+    let index = match *prev_index {
+        None => {
+            let raw_idx = read_compact(bytes, cursor)?;
+            match u32::try_from(raw_idx) {
+                Ok(v) => v,
+                Err(_) => return Err(Error::Malformed),
+            }
+        }
+        Some(prev) => {
+            let delta = read_compact(bytes, cursor)?;
+            decode_index_delta(prev, delta)?
+        }
+    };
+    *prev_index = Some(index);
+    let outpoint = OutPoint::new(txid, index);
+    if outpoint.is_null() {
+        return Err(Error::Malformed);
+    }
+
+    let raw_tag = read_u8(bytes, cursor)?;
+    let flags = decode_entry_tag(raw_tag)?;
+    let (expected, restore) = match flags.kind {
+        EntryKind::Created => {
+            let exp = decode_coin(
+                bytes,
+                cursor,
+                block_height,
+                flags.expected_coinbase,
+                flags.expected_same_height,
+            )?;
+            *expected_total = add_undo_money(*expected_total, exp.value)?;
+            (Some(exp), None)
+        }
+        EntryKind::Spent => {
+            let res = decode_coin(
+                bytes,
+                cursor,
+                block_height,
+                flags.restore_coinbase,
+                flags.restore_same_height,
+            )?;
+            *restore_total = add_undo_money(*restore_total, res.value)?;
+            (None, Some(res))
+        }
+        EntryKind::Replaced => {
+            let exp = decode_coin(
+                bytes,
+                cursor,
+                block_height,
+                flags.expected_coinbase,
+                flags.expected_same_height,
+            )?;
+            let res = decode_coin(
+                bytes,
+                cursor,
+                block_height,
+                flags.restore_coinbase,
+                flags.restore_same_height,
+            )?;
+            if exp == res {
+                return Err(Error::Malformed);
+            }
+            *expected_total = add_undo_money(*expected_total, exp.value)?;
+            *restore_total = add_undo_money(*restore_total, res.value)?;
+            (Some(exp), Some(res))
+        }
+    };
+    Ok(UndoEntry {
+        outpoint,
+        expected,
+        restore,
+    })
+}
+
+/// Decode a canonical, versioned non-genesis transparent `utxo::BlockUndo` payload.
+///
+/// Enforces exact byte consumption, canonical `wire` CompactSize, strict
+/// ascending outpoint order, `utxo` coin and supply invariants, and memory
+/// bounds before allocation. Rejects the stand-alone genesis `[0]` tag as
+/// `Error::Unsupported` so it remains handled externally by `connect`.
+#[total]
+pub fn decode(bytes: &[u8]) -> Result<BlockUndo, Error>
+    ensures {
+        elim result [
+            | Ok undo ↦
+                (1 ≤ undo.height)
+                × (length undo.entries ≤ 262144)
+                × (7 ≤ length bytes.now)
+                × (length bytes.now ≤ 8000000)
+            | Err err ↦ err ≢ Invalid
+        ]
+    }
+{
+    if bytes.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut cursor: usize = 0;
+    let tag = read_u8(bytes, &mut cursor)?;
+    classify_tag(tag, bytes.len())?;
+    let version = read_u8(bytes, &mut cursor)?;
+    check_version(version)?;
+    let height = read_u32(bytes, &mut cursor)?;
+    check_block_height(height)?;
+    let group_count = read_count(bytes, &mut cursor, MAX_GROUPS)?;
+
+    let Some(remaining) = bytes.len().checked_sub(cursor) else {
+        return Err(Error::Incomplete);
+    };
+    check_groups_fit(group_count, remaining)?;
+
+    let mut entries: Vec<UndoEntry> = Vec::new();
+    reserve_entries(&mut entries, group_count)?;
+
+    let mut prev_txid: Option<[u8; 32]> = None;
+    let mut total_entries: usize = 0;
+    let mut expected_total: i64 = 0;
+    let mut restore_total: i64 = 0;
+
+    for g in 0..group_count {
+        let txid = read_hash(bytes, &mut cursor)?;
+        if let Some(prev) = prev_txid {
+            if txid <= prev {
+                return Err(Error::Malformed);
+            }
+        }
+        prev_txid = Some(txid);
+
+        let entry_count = read_count(bytes, &mut cursor, MAX_ENTRIES)?;
+        let Some(g_next) = g.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(groups_left) = group_count.checked_sub(g_next) else {
+            return Err(Error::Malformed);
+        };
+        let Some(rem_group) = bytes.len().checked_sub(cursor) else {
+            return Err(Error::Incomplete);
+        };
+        let next_total =
+            check_group_entries_fit(total_entries, entry_count, groups_left, rem_group)?;
+        reserve_entries(&mut entries, entry_count)?;
+        total_entries = next_total;
+
+        let mut prev_index: Option<u32> = None;
+        for _ in 0..entry_count {
+            let entry = decode_entry(
+                bytes,
+                &mut cursor,
+                height,
+                txid,
+                &mut prev_index,
+                &mut expected_total,
+                &mut restore_total,
+            )?;
+            push_entry(&mut entries, entry)?;
+        }
+    }
+
+    if cursor < MIN_HEADER_BYTES || cursor != bytes.len() {
+        return Err(Error::Malformed);
+    }
+    if bytes.len() > MAX_UNDO_BYTES {
+        return Err(Error::Limit);
+    }
+    if height == 0 {
+        return Err(Error::Malformed);
+    }
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::Limit);
+    }
+    Ok(BlockUndo { height, entries })
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,56 @@
+# How a sync works
+
+One process does everything. It fetches blocks from public peers, checks them on many threads, connects them in order and stores them durably. This page follows a block on its way.
+
+```mermaid
+flowchart LR
+  P[Peers] --> N[Network thread]
+  N -->|bodies| H[Helper threads]
+  H -->|verdicts| W[Writer]
+  W -->|scripts, operator signatures, roots| H
+  W --> S[Scribe]
+  S --> A[(Archive)]
+  W -->|once a minute| C[(State checkpoint)]
+```
+
+## Find the blocks
+
+With four or more peers, a quarter of the links walks the chain ahead of the download, because a peer names at most 500 blocks per reply. The walks start from known blocks at every 5,000th height, so they cover several parts of the chain at once. The identifiers that they find select bodies to request and nothing else. A walk that makes no progress for a second goes to the next link with room. When all walks fail, the pool goes back to the headers that it has checked. With fewer peers the pool asks for the next headers from its last checked header while bodies are still queued. Buffered blocks stay charged to the same memory budget throughout.
+
+A sync from public peers uses up to 16 links. Each attempt to open one runs on its own thread, so a sync begins with the first four links and the others join while it runs. Block requests go to the nearest links first. When other links have to deliver the blocks that one owes, a new link takes its place. `sync-seeds` and `sync-mainnet` make at most 1,024 connection attempts per invocation and hold at most 20 links and handshakes at a time. The peer protocol (v1) is not encrypted. The daemon accepts no connections from other peers.
+
+The [known blocks](../crates/network/ingest/src/anchors.rt) only say where to look. They are no checkpoints: every block is checked against its real parent from genesis on, and a sync without them would only take longer.
+
+## Check and connect them
+
+One thread receives bodies and asks for more while the writer works. Up to 30 helper threads, two fewer than the available processors, parse each body as soon as it arrives. They take the lowest height first and check Equihash solutions, FluxNode signatures and shielded proofs. One writer applies the blocks in order against their real parent and leaves transparent scripts, PoN operator signatures and Sapling roots to the helpers. Another thread seals the transitions and writes them as an uncommitted tail. On a straight extension up to 2,048 blocks or 32 MiB share one publication. A new tip becomes visible only after every check of every block in the group has succeeded and the data is durable. Any failure unwinds the group, and a strict pass over the same blocks decides. After a refused body the blocks below it are published first and its replacement alone, so a peer that repeats the fault costs one block and not a long group. Replacement branches, speculative non-tip forks and windows across the PoN activation seam keep the 32-body limit.
+
+The writer verifies each block against its parent before publishing a receipt. Unavailable verification or corrupt committed data stops progress. It is never treated as a verdict on a block.
+
+## Switch branches
+
+For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.
+
+The rejection limit for reorganizations follows the active tip: 40 blocks, and 5,000 blocks during the first 5,000 heights of Proof of Node.
+
+## Store and recover
+
+The archive holds append-only block records, a fixed-width index of receipts and reversible undo data in rotating files. `CURRENT` names the published head and changes last. Recovery replays committed blocks, checks the undo data and restores the active height and hash indexes. A read-only open never shortens the files. See [archive replay](REPLAY.md) for the file format, the negative cases and the remaining limits.
+
+[Disk-backed validation](COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`. During a sync, the RAM-state workspace is saved after 65,536 blocks, but no more than once a minute, and after two minutes in any case. After a crash the blocks since then are validated again. Several threads copy the state of one height while the writer waits for about 50 milliseconds, and another thread writes the copy while the writer goes on.
+
+## Verify shielded transactions
+
+`shieldedverify::Verifier` checks JoinSplit Ed25519 signatures, Sapling spend and binding signatures, and the proof format for the block height. It prepares the three Groth16 keys and the fixed Sprout pairing inputs once. Each Sprout PHGR proof still has five independent pairing checks. Historical Flux transactions require a separate Sprout PHGR verifier. The public key is 1,449 bytes with SHA-256 `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`, pinned by the [historical Flux parameter manifest](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/zcutil/fetch-params.sh#L215).
+
+## Where the time goes
+
+Measured on an i7-13700K with a gigabit line, in the order of the chain:
+
+| Heights | What limits the sync |
+| :--- | :--- |
+| 0 to 850,000 | The processor. Shielded proofs, Equihash solutions and signatures fill all threads. |
+| 850,000 to 2,020,000 | Large blocks. The line carries up to 107 MB/s, and FluxNode signatures use most of the processor. |
+| 2,020,000 to the tip | Small blocks. The round trips to the peers set the pace, at 9,000 to 13,000 blocks per second. |
+
+[The measurement protocol](BENCHMARKS.md) explains how to repeat any part of this.

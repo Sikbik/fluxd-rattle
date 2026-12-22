@@ -1,0 +1,418 @@
+//! Checks downloaded bodies before the ordered writer asks for them.
+//!
+//! `Pipeline` serves one publication and drains at its end. `Lanes` outlives
+//! publications: each body becomes a `Ticket` when it arrives, and idle helpers
+//! take the lowest height first. A ticket owns its immutable body and gets one
+//! verdict from the same checks as every other entry point. The writer can
+//! always check a ticket that no helper has started, so it never needs one.
+//! No helper has any reference to parent state or a publication handle.
+use crate::{Authorized, Checker, roll_nodes};
+use crate::crew::{Crew, WHOLE_PROOFS};
+use block::{Block, BoundTx, OwnedBlock};
+use nodecheck::Roll;
+use outcome::Error;
+use shieldedverify::{SerialWorkspace4x, proof_count};
+use std::collections::{BTreeMap, VecDeque};
+use std::marker::Unconditional;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Historical proofs that fill the four AVX2 lanes three times.
+const GROUP_PROOFS: usize = 12;
+const GROUP_BLOCKS: usize = 24;
+
+/// From this many proofs on, helpers share the checks of one body.
+const CREW_PROOFS: usize = 16;
+
+/// Independent work that some thread runs once.
+pub type Task = Box<dyn FnOnce() + Drop + Send + Unconditional>;
+
+/// Work that decides whether one block is valid.
+pub type Check = Box<dyn FnOnce() -> Result<(), Error> + Drop + Send + Unconditional>;
+
+#[derive(Drop)]
+pub(crate) struct Passed {
+    roll: Roll,
+    /// The checksum that the archive stores with this body.
+    record: segment::RecordSeal,
+}
+
+/// One downloaded body at its expected height, with the verdict of its checks.
+#[derive(Drop)]
+pub struct Ticket {
+    body: OwnedBlock,
+    height: u32,
+    solve: bool,
+    proofs: usize,
+    claimed: AtomicBool,
+    verdict: OnceLock<Result<Passed, Error>>,
+}
+
+/// A group never takes more than an equal share of the bodies that wait.
+#[total]
+fn group_limit(waiting: usize, helpers: usize) -> usize
+    ensures { result ≡ specs.group_limit waiting helpers }
+    ensures { (1 ≤ result) × (result ≤ 24) }
+{
+    let helpers = if helpers == 0 { 1 } else { helpers };
+    let share = waiting / helpers;
+    if share >= GROUP_BLOCKS { GROUP_BLOCKS } else { share + 1 }
+}
+
+#[total]
+fn group_full(blocks: usize, limit: usize, proofs: usize) -> bool
+    ensures { result ≡ specs.group_full blocks limit proofs }
+{
+    proofs == 0 || proofs >= GROUP_PROOFS || blocks >= limit
+}
+
+fn proofs_in(view: &Block<'_>) -> usize {
+    let mut count = 0usize;
+    for tx in view.transactions() {
+        if tx.has_shielded() { count = count.saturating_add(proof_count(tx)); }
+    }
+    count
+}
+
+impl Ticket {
+    /// With `solve`, the checks include this header's Equihash solution.
+    pub fn new(body: OwnedBlock, height: u32, solve: bool) -> Result<Ticket, Error> {
+        let proofs = if height < shieldedverify::ACADIA_HEIGHT { proofs_in(&body.view()?) } else { 0 };
+        Ok(Ticket {
+            body, height, solve, proofs,
+            claimed: AtomicBool::new(false), verdict: OnceLock::new(),
+        })
+    }
+
+    pub fn body(&self) -> &OwnedBlock { &self.body }
+
+    pub fn height(&self) -> u32 { self.height }
+
+    /// The checksum of the archive record of this body, once its checks passed.
+    pub fn record_seal(&self) -> Option<&segment::RecordSeal> {
+        match self.verdict.get() { Some(Ok(passed)) => Some(&passed.record), _ => None }
+    }
+
+    pub(crate) fn claim(&self) -> bool { !self.claimed.swap(true, Ordering::AcqRel) }
+
+    pub(crate) fn settle(&self, verdict: Result<Passed, Error>) { let _ = self.verdict.set(verdict); }
+
+    /// Every check of this body except its shielded proofs and signatures.
+    fn open(&self, checker: &Checker) -> Result<(Block<'_>, Passed), Error> {
+        if self.height == 0 { return Err(Error::Unsupported); }
+        self.body.check_context(self.height)?;
+        if self.solve { self.body.check_solution(self.height)?; }
+        let view = self.body.view()?;
+        let roll = roll_nodes(&view, self.height, Some(&checker.signers))?;
+        let record = segment::seal_block(self.height, &self.body.id(), self.body.raw())?;
+        Ok((view, Passed { roll, record }))
+    }
+
+    fn prove(&self, checker: &Checker, view: &Block<'_>) -> Result<(), Error> {
+        let mut bounds = Vec::new();
+        push_bounds(view, self.height, &mut bounds)?;
+        match bounds.first() {
+            None => Ok(()),
+            Some((bound, height)) if bounds.len() == 1 => checker.verifier.verify_bound_serial(*bound, *height),
+            Some(_) => checker.verifier.verify_bounds_batch_serial(bounds.as_slice()),
+        }
+    }
+}
+
+pub(crate) fn push_bounds<'v>(
+    view: &'v Block<'_>, height: u32, out: &mut Vec<(BoundTx<'v>, u32)>,
+) -> Result<(), Error> {
+    for (index, tx) in view.transactions().iter().enumerate() {
+        if tx.has_shielded() {
+            let bound = view.bound_transaction(index).ok_or(Error::Corrupt)?;
+            out.try_push((bound, height)).map_err(|_| Error::Temporary)?;
+        }
+    }
+    Ok(())
+}
+
+/// Share the pairing lanes between the historical proofs of several bodies.
+/// Each body still gets the first error of its own transactions.
+pub(crate) fn check_together(checker: &Checker, tickets: &[Arc<Ticket>], ws: &mut SerialWorkspace4x) {
+    let mut opened = Vec::new();
+    for ticket in tickets {
+        match ticket.open(checker) {
+            Err(err) => ticket.settle(Err(err)),
+            Ok((view, passed)) => {
+                if opened.try_push((ticket, view, passed)).is_err() { ticket.settle(Err(Error::Temporary)); }
+            }
+        }
+    }
+    let mut ends = Vec::new();
+    let mut outcomes: Vec<Result<(), Error>> = Vec::new();
+    let ran = {
+        let mut bounds = Vec::new();
+        let mut ready = Ok(());
+        for (ticket, view, _) in opened.iter() {
+            if ready.is_ok() { ready = push_bounds(view, ticket.height, &mut bounds); }
+            if ends.try_push(bounds.len()).is_err() { ready = Err(Error::Temporary); }
+        }
+        if ready.is_ok() && outcomes.try_resize(bounds.len(), Ok(())).is_err() {
+            ready = Err(Error::Temporary);
+        }
+        ready.and_then(|()| checker.verifier
+            .verify_bounds_each_serial_ws(bounds.as_slice(), outcomes.as_mut_slice(), ws))
+    };
+    let mut start = 0usize;
+    for ((ticket, _view, passed), end) in opened.into_iter().zip(ends.iter()) {
+        let own = outcomes.get(start..*end);
+        start = *end;
+        let failure = match (ran, own) {
+            (Err(err), _) => Some(err),
+            (Ok(()), None) => Some(Error::Corrupt),
+            (Ok(()), Some(own)) => own.iter().find_map(|outcome| outcome.err()),
+        };
+        ticket.settle(match failure { Some(err) => Err(err), None => Ok(passed) });
+    }
+}
+
+#[derive(Drop)]
+struct Queue {
+    ahead: BTreeMap<u32, Arc<Ticket>>,
+    /// Heavy bodies that want more helpers, by height.
+    crews: BTreeMap<u32, Arc<Crew>>,
+    tasks: VecDeque<Task>,
+    closed: bool,
+}
+
+#[derive(Drop)]
+enum Work {
+    Closed,
+    Task(Task),
+    Crew(Arc<Crew>),
+    Tickets(Vec<Arc<Ticket>>),
+}
+
+#[derive(Drop)]
+pub struct Lanes {
+    helpers: usize,
+    crew_proofs: usize,
+    whole_proofs: usize,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Lanes {
+    /// `helpers` is the number of threads that will call `work`.
+    pub fn new(helpers: usize) -> Lanes { Lanes::sharing(helpers, CREW_PROOFS, WHOLE_PROOFS) }
+
+    /// Helpers share the checks of each body with at least `crew_proofs` proofs,
+    /// and of each transaction in it with more than `whole_proofs`.
+    pub(crate) fn sharing(helpers: usize, crew_proofs: usize, whole_proofs: usize) -> Lanes {
+        Lanes {
+            helpers,
+            crew_proofs,
+            whole_proofs,
+            queue: Mutex::new(Queue {
+                ahead: BTreeMap::new(), crews: BTreeMap::new(), tasks: VecDeque::new(), closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub fn helpers(&self) -> usize { self.helpers }
+
+    /// Let helpers check `ticket` in advance. Without memory or helpers, the
+    /// writer checks it later.
+    pub fn offer(&self, ticket: &Arc<Ticket>) {
+        if self.helpers == 0 { return; }
+        let mut queue = self.queue.lock();
+        if queue.closed || queue.ahead.try_put(ticket.height, ticket.clone()).is_err() { return; }
+        drop(queue);
+        self.ready.notify_one();
+    }
+
+    /// Runs `task` on a helper, or returns it when there is none.
+    pub fn submit(&self, task: Task) -> Result<(), Task> {
+        if self.helpers == 0 { return Err(task); }
+        let mut queue = self.queue.lock();
+        if queue.closed || queue.tasks.try_reserve(1).is_err() { return Err(task); }
+        queue.tasks.push_back(task);
+        drop(queue);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    /// Drop the body at `height` if no thread has started it.
+    pub fn withdraw(&self, height: u32) {
+        if self.helpers != 0 { let _ = self.queue.lock().ahead.remove(&height); }
+    }
+
+    /// Drop every body that no thread has started.
+    pub fn forget(&self) { self.queue.lock().ahead.clear(); }
+
+    pub fn close(&self) {
+        let mut queue = self.queue.lock();
+        queue.closed = true;
+        queue.ahead.clear();
+        drop(queue);
+        self.ready.notify_all();
+    }
+
+    fn next(&self) -> Work {
+        let mut queue = self.ready.wait_while(self.queue.lock(), |q| {
+            !q.closed && q.tasks.is_empty() && q.crews.is_empty() && q.ahead.is_empty()
+        });
+        if let Some(task) = queue.tasks.pop_front() { return Work::Task(task); }
+        if queue.closed { return Work::Closed; }
+        if let Some((height, crew)) = queue.crews.first_key_value() {
+            let lower = queue.ahead.range(..*height).next().is_some();
+            if !lower { return Work::Crew(crew.clone()); }
+        }
+        let limit = group_limit(queue.ahead.len(), self.helpers);
+        let mut group = Vec::new();
+        let mut proofs = 0usize;
+        while let Some((_, ticket)) = queue.ahead.first_key_value() {
+            // A body for a crew is never part of a group.
+            if !group.is_empty() && ticket.proofs >= self.crew_proofs { break; }
+            let Some((_, ticket)) = queue.ahead.pop_first() else { break; };
+            if group.try_reserve(1).is_err() { break; }
+            if !ticket.claim() { continue; }
+            proofs = proofs.saturating_add(ticket.proofs);
+            group.push(ticket);
+            if group_full(group.len(), limit, proofs) { break; }
+        }
+        Work::Tickets(group)
+    }
+
+    /// A queued task for a thread that would otherwise wait for it.
+    fn take_task(&self) -> Option<Task> { self.queue.lock().tasks.pop_front() }
+
+    /// Settle a claimed ticket. Idle helpers share the work of a heavy one.
+    fn check(&self, checker: &Checker, ticket: &Arc<Ticket>) {
+        let (view, passed) = match ticket.open(checker) {
+            Ok(opened) => opened,
+            Err(err) => return ticket.settle(Err(err)),
+        };
+        if self.helpers == 0 || proofs_in(&view) < self.crew_proofs {
+            return ticket.settle(ticket.prove(checker, &view).map(|()| passed));
+        }
+        let crew = match Crew::new(ticket.clone(), &view, passed, self.whole_proofs) {
+            Ok(crew) => Arc::new(crew),
+            Err(err) => return ticket.settle(Err(err)),
+        };
+        // Without room for it in the queue this thread does every share.
+        let shared = self.queue.lock().crews.try_put(ticket.height, crew.clone()).is_ok();
+        if shared { self.ready.notify_all(); }
+        crew.help(checker);
+        if shared { self.dismiss(&crew, ticket.height); }
+    }
+
+    /// Every share of `crew` has been started, so it needs no more helpers.
+    fn dismiss(&self, crew: &Arc<Crew>, height: u32) {
+        let mut queue = self.queue.lock();
+        let same = match queue.crews.get(&height) { Some(other) => Arc::ptr_eq(crew, other), None => false };
+        if same { let _ = queue.crews.remove(&height); }
+    }
+
+    fn crew_of(&self, ticket: &Arc<Ticket>) -> Option<Arc<Crew>> {
+        let queue = self.queue.lock();
+        let crew = queue.crews.get(&ticket.height)?;
+        if crew.serves(ticket) { Some(crew.clone()) } else { None }
+    }
+
+    /// Serve until `close`. Queued tasks still run, because a writer waits for them.
+    pub fn work(&self, checker: &Checker) {
+        let mut ws = SerialWorkspace4x::new();
+        loop {
+            match self.next() {
+                Work::Closed => return,
+                Work::Task(task) => task(),
+                Work::Crew(crew) => crew.help(checker),
+                Work::Tickets(group) => match group.as_slice() {
+                    [ticket] => self.check(checker, ticket),
+                    group => {
+                        check_together(checker, group, &mut ws);
+                        // Nobody else can settle a claimed ticket.
+                        for ticket in group { ticket.settle(Err(Error::Corrupt)); }
+                    }
+                },
+            }
+        }
+    }
+
+    /// The verdict on `ticket`, from this thread if no helper has started it.
+    pub fn authorized<'t>(&self, checker: &Checker, ticket: &'t Arc<Ticket>) -> Result<Authorized<'t>, Error> {
+        if ticket.claim() {
+            self.check(checker, ticket);
+        } else if ticket.verdict.get().is_none() {
+            if let Some(crew) = self.crew_of(ticket) { crew.help(checker); }
+        }
+        match ticket.verdict.wait() {
+            Err(err) => Err(*err),
+            Ok(passed) => Authorized::lent(ticket.body.view()?, ticket.height, &passed.roll),
+        }
+    }
+}
+
+/// Checks of consecutive blocks that other threads finish while the writer
+/// goes on. Only `settle` makes a `Settled`, and only after all of them.
+#[derive(Drop)]
+pub struct Debts<'l> {
+    lanes: Option<&'l Lanes>,
+    floor: u32,
+    height: u32,
+    open: Vec<Arc<OnceLock<Result<(), Error>>>>,
+}
+
+/// Every check of every block after `floor` up to `height` has succeeded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled {
+    floor: u32,
+    height: u32,
+}
+
+impl Settled {
+    pub fn covers(&self, floor: u32, height: u32) -> bool { self.floor == floor && self.height == height }
+}
+
+impl<'l> Debts<'l> {
+    pub fn new(lanes: Option<&'l Lanes>, floor: u32) -> Debts<'l> {
+        Debts { lanes, floor, height: floor, open: Vec::new() }
+    }
+
+    fn advance(&mut self, height: u32) -> Result<(), Error> {
+        if self.height.checked_add(1) != Some(height) { return Err(Error::Corrupt); }
+        self.height = height;
+        Ok(())
+    }
+
+    /// The next block has passed every check.
+    pub fn clear(&mut self, height: u32) -> Result<(), Error> { self.advance(height) }
+
+    /// The next block is valid only if all of `checks` succeed. Without a
+    /// helper to run them, they run now.
+    pub fn owe(&mut self, height: u32, checks: Vec<Check>) -> Result<(), Error> {
+        self.advance(height)?;
+        for check in checks {
+            let verdict = Arc::new(OnceLock::new());
+            self.open.try_push(verdict.clone()).map_err(|_| Error::Temporary)?;
+            let task: Task = Box::new(move || { let _ = verdict.set(check()); });
+            match self.lanes {
+                None => task(),
+                Some(lanes) => if let Err(task) = lanes.submit(task) { task(); },
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for every check. Meanwhile help with the tasks that no thread has
+    /// started. The error is the one of the lowest block that has any.
+    pub fn settle(self) -> Result<Settled, Error> {
+        let mut first = Ok(());
+        for verdict in self.open.iter() {
+            while verdict.get().is_none() {
+                let Some(task) = self.lanes.and_then(|lanes| lanes.take_task()) else { break; };
+                task();
+            }
+            let found = *verdict.wait();
+            if first.is_ok() { first = found; }
+        }
+        first.map(|()| Settled { floor: self.floor, height: self.height })
+    }
+}

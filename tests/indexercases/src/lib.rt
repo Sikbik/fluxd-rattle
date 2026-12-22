@@ -1,0 +1,1392 @@
+//! Offline concurrent loopback integration harness for Gate 4 of `docs/PLAN.md`.
+//!
+//! Opens exactly one disposable archive strictly via `archive::Archive::read_only`
+//! (shared lock, verified replay from genesis, zero archive writes), binds one
+//! short-lived `127.0.0.1:0` HTTP/1.1 listener served by `rpcserve::serve_one`
+//! with synthetic in-memory Basic auth, and drives up to three concurrent
+//! independent pure-Rattle TCP client streams via `std::thread::join`.
+//!
+//! The optional `--disk FRESH_ABS_DIR` prefix opens the same archive through
+//! `archive::Archive::read_only_disk` instead. The replay then derives its coin
+//! layers with the second coin backend inside that fresh separate workspace only,
+//! the archive still sees zero writes, and the same three streams run unchanged.
+//! Snapshot pinning reads only scalar state through `Archive::active`.
+//!
+//! Primary engineering reference: `fluxd-rust` d8c2e40 `crates/node/src/rpc.rs`
+//! (`MAX_RPC_BATCH_SIZE = 64`, `getblockchaininfo`, `getnetworkinfo`,
+//! `getblockcount`, `getbestblockhash`, `getblockhash`, `getblockheader`,
+//! `getblock` verbosity 0/1/2, `listfluxnodes`, `getrawtransaction`,
+//! `getrawmempool`/`getmempoolinfo`, HTTP host/origin/content-type/auth checks),
+//! cross-checked with Flux C++ v9.1.0 and `docs/PLAN.md` Gate 4 explorer rules
+//! (mixed height and decoded-block batches up to 100 items, independent raw-block
+//! batches of 15, up to three concurrent workers, `getblockhash` + raw fallback
+//! when `getrawtransaction` is unavailable, and explicitly disabled mempool paths).
+//!
+//! Explicit scope limits:
+//! - Indexer-shaped offline compatibility harness only. It does not run an actual
+//!   external indexer database, makes no claim of public network sync or timing
+//!   performance, never opens existing node data, never writes to the archive,
+//!   never dials remote addresses, and never logs credentials.
+#![targets("x86_64-linux")]
+
+mod client;
+mod streams;
+mod verify;
+
+use archive::{ActiveChain, Archive};
+use manifest::Receipt;
+use outcome::Error;
+use std::net::SocketAddr;
+use std::path::RefPath;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub const MIN_CONCURRENT_CLIENTS: usize = 1;
+pub const MAX_CONCURRENT_CLIENTS: usize = 3;
+
+pub const MIN_RANGE_BLOCKS: usize = 1;
+pub const MAX_RANGE_BLOCKS: usize = 10_000;
+pub const DEFAULT_AUTO_MAX_HEIGHT: u32 = 114;
+
+pub const MIN_BATCH_ITEMS: usize = 1;
+pub const MAX_MIXED_BATCH_ITEMS: usize = rpc::DEFAULT_MAX_BATCH_LEN;
+pub const RUST_MAX_BATCH_ITEMS: usize = rpc::RUST_MAX_BATCH_LEN;
+pub const RAW_BATCH_ITEMS: usize = rpc::RAW_BLOCK_BATCH_TARGET;
+
+pub const MAX_REQUEST_HEAD_BYTES: usize = rpcserve::MAX_REQUEST_HEADER_BYTES;
+pub const MAX_REQUEST_BODY_BYTES: usize = rpcserve::MAX_REQUEST_BODY_BYTES;
+pub const MAX_RESPONSE_HEAD_BYTES: usize = rpcserve::MAX_RESPONSE_HEADER_BYTES;
+pub const MAX_RESPONSE_BODY_BYTES: usize = rpcserve::MAX_RESPONSE_BODY_BYTES;
+pub const MAX_WIRE_RESPONSE_BYTES: usize = 67_112_960;
+
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_CLIENT_READ_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_CLIENT_WRITE_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_PHASE_TIMEOUT_MS: u64 = 30_000;
+pub const MIN_SESSION_TIMEOUT_MS: u64 = 1_000;
+pub const DEFAULT_SESSION_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_SESSION_TIMEOUT_MS: u64 = 120_000;
+
+pub const MAX_RETRY_SPLITS: usize = 7;
+pub const MAX_TOTAL_CONNECTIONS: usize = 4_096;
+pub const RETAINED_ORACLE_BYTES_CAP: usize = 8_388_608;
+
+/// Run argument tail lengths: `ARCHIVE_DIR` alone, or with `START_HEIGHT END_HEIGHT`.
+pub const RUN_TAIL_AUTO_ARGS: usize = 1;
+pub const RUN_TAIL_RANGE_ARGS: usize = 3;
+/// Arguments consumed by the optional `--disk FRESH_ABS_DIR` prefix.
+pub const DISK_PREFIX_ARGS: usize = 2;
+/// Largest accepted count: `--disk FRESH_ABS_DIR ARCHIVE_DIR START_HEIGHT END_HEIGHT`.
+pub const MAX_CLI_ARGS: usize = 5;
+/// One past `MAX_CLI_ARGS`, so the runner still sees and rejects a surplus argument.
+pub const CLI_ARG_READ_CAP: usize = 6;
+
+/// Truthful development client version integer for `0.1.0` per `peer` and `blockjson`.
+pub const OFFLINE_CLIENT_VERSION: u32 = 10_000;
+/// Empty depth-29 Sprout commitment root in conventional display hex.
+pub const EMPTY_SPROUT_ROOT_HEX: &str =
+    "59d2cde5e65c1414c32ba54f0fe4bdb3d67618125286e6a191317917c812c6d7";
+/// Lower bound on a signed per-block shielded value-pool delta (`-rpc::MAX_MONEY_ZATOSHIS`).
+pub const NEG_MAX_MONEY_ZATOSHIS: i64 = -44_000_000_000_000_000;
+/// Depth-29 Sprout commitment tree capacity (`2^29`).
+pub const SPROUT_MAX_COMMITMENTS: u64 = 536_870_912;
+/// Depth-32 Sapling commitment tree capacity (`2^32`).
+pub const SAPLING_MAX_COMMITMENTS: u64 = 4_294_967_296;
+/// Mainnet softfork majority parameters (`chainparams.cpp:92-94`, `params.rs:361-363`).
+pub const SOFTFORK_ENFORCE_REQUIRED: u32 = 750;
+pub const SOFTFORK_REJECT_REQUIRED: u32 = 950;
+pub const SOFTFORK_WINDOW: u32 = 4_000;
+pub const SOFTFORK_WINDOW_MAX_HEIGHT: u32 = 3_999;
+/// Last pre-LWMA height where `consensus.nextblock` transitions to `SAPLING_BRANCH_ID`.
+pub const MAINNET_LWMA_PRE_HEIGHT: u32 = 124_999;
+/// Mainnet consensus branch ID from LWMA onward (`params::branch_id(LWMA_HEIGHT)`).
+pub const SAPLING_BRANCH_ID: u32 = 0x76b8_09bb;
+
+// ---- Proved core policy and bounds rules matching specs/Lib.antt
+
+/// Harness transport, framing, authentication, and compatibility checks never emit
+/// consensus `Error::Invalid`.
+#[total]
+pub fn is_harness_outcome(err: Error) -> bool
+    ensures { result ≡ specs.is_harness_outcome err }
+{
+    match err {
+        Error::Incomplete
+        | Error::Malformed
+        | Error::NonCanonical
+        | Error::Limit
+        | Error::Unsupported
+        | Error::Stale
+        | Error::Temporary
+        | Error::Corrupt => true,
+        Error::Invalid => false,
+    }
+}
+
+#[total]
+pub(crate) fn sanitize_harness_outcome(err: Error) -> Error
+    ensures { specs.is_harness_outcome result ≡ true }
+{
+    match err {
+        Error::Incomplete => Error::Incomplete,
+        Error::Malformed => Error::Malformed,
+        Error::NonCanonical => Error::NonCanonical,
+        Error::Limit => Error::Limit,
+        Error::Unsupported => Error::Unsupported,
+        Error::Stale => Error::Stale,
+        Error::Temporary => Error::Temporary,
+        Error::Corrupt => Error::Corrupt,
+        Error::Invalid => Error::Malformed,
+    }
+}
+
+/// Checks strict IPv4 localhost endpoint `127.0.0.1` with non-zero ephemeral port.
+#[total]
+pub fn is_loopback_ipv4_octets(a: u8, b: u8, c: u8, d: u8, port: u16) -> bool
+    ensures { result ≡ specs.loopback_ipv4_endpoint a b c d port }
+{
+    a == 127 && b == 0 && c == 0 && d == 1 && port > 0
+}
+
+/// Checks that a `SocketAddr` is strictly IPv4 `127.0.0.1` with a non-zero port.
+#[total]
+pub fn is_loopback_ipv4_socket(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().to_bits() == 0x7f00_0001 && v4.port() > 0,
+        SocketAddr::V6(_) => false,
+    }
+}
+
+/// Checks that an accepted peer `SocketAddr` is strictly IPv4 loopback (`127.0.0.0/8`)
+/// with a non-zero port.
+#[total]
+pub fn is_ipv4_loopback_peer(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().is_loopback() && v4.port() > 0,
+        SocketAddr::V6(_) => false,
+    }
+}
+
+/// Checks inclusive active height range `0 <= start <= end <= tip` and `len <= 10_000`.
+#[total]
+pub fn is_valid_range(start: u32, end: u32, tip: u32) -> bool
+    ensures { result ≡ specs.valid_range start end tip }
+{
+    if start > end || end > tip {
+        return false;
+    }
+    (end - start) < MAX_RANGE_BLOCKS as u32
+}
+
+/// Checks concurrency cap: 1 to 3 independent client streams.
+#[total]
+pub fn is_valid_client_streams(n: usize) -> bool
+    ensures { result ≡ specs.valid_client_streams n }
+{
+    n >= MIN_CONCURRENT_CLIENTS && n <= MAX_CONCURRENT_CLIENTS
+}
+
+/// Checks mixed/decoded batch cap (`1..=100`).
+#[total]
+pub fn is_valid_mixed_batch(n: usize) -> bool
+    ensures { result ≡ specs.valid_mixed_batch n }
+{
+    n >= MIN_BATCH_ITEMS && n <= MAX_MIXED_BATCH_ITEMS
+}
+
+/// Checks independent raw-block batch cap (`1..=15`).
+#[total]
+pub fn is_valid_raw_batch(n: usize) -> bool
+    ensures { result ≡ specs.valid_raw_batch n }
+{
+    n >= MIN_BATCH_ITEMS && n <= RAW_BATCH_ITEMS
+}
+
+/// Checks per-phase connect/read/write timeout (`1..=30_000` ms).
+#[total]
+pub fn is_valid_phase_timeout(ms: u64) -> bool
+    ensures { result ≡ specs.valid_phase_timeout ms }
+{
+    ms > 0 && ms <= MAX_PHASE_TIMEOUT_MS
+}
+
+/// Checks hard overall session deadline (`1_000..=120_000` ms).
+#[total]
+pub fn is_valid_session_timeout(ms: u64) -> bool
+    ensures { result ≡ specs.valid_session_timeout ms }
+{
+    ms >= MIN_SESSION_TIMEOUT_MS && ms <= MAX_SESSION_TIMEOUT_MS
+}
+
+/// Checks bounded wire HTTP response ceiling (`1..=67_112_960` bytes).
+#[total]
+pub fn is_valid_wire_budget(bytes: usize) -> bool
+    ensures { result ≡ specs.valid_wire_budget bytes }
+{
+    bytes > 0 && bytes <= MAX_WIRE_RESPONSE_BYTES
+}
+
+/// Checks explicit offline read-only indexer policy: mempool polling disabled,
+/// live `getrawtransaction` lookup disabled, zero archive writes, single
+/// read-only archive open, and loopback-only transport.
+#[total]
+pub fn offline_indexer_policy_ok(
+    mempool_enabled: bool,
+    live_tx_enabled: bool,
+    archive_writes: bool,
+    single_readonly: bool,
+    loopback_only: bool,
+) -> bool
+    ensures {
+        result ≡ specs.offline_indexer_policy_ok
+            mempool_enabled
+            live_tx_enabled
+            archive_writes
+            single_readonly
+            loopback_only
+    }
+{
+    !mempool_enabled
+        && !live_tx_enabled
+        && !archive_writes
+        && single_readonly
+        && loopback_only
+}
+
+/// Bounded halving retry step (`0` stops once a singleton still overflows).
+#[total]
+pub fn next_retry_chunk(current: usize) -> usize
+    ensures { result ≡ specs.next_retry_chunk current }
+{
+    if current <= 1 {
+        0
+    } else {
+        current / 2
+    }
+}
+
+/// Exact byte length of a JSON-RPC batch array stitched from `items` single replies.
+#[total]
+pub fn single_batch_framed_bytes(single_total: usize, items: usize) -> Option<usize>
+    ensures {
+        elim result [
+            | Some total ↦ total ≡ specs.single_batch_framed_bytes single_total items
+            | None ↦ ⊤
+        ]
+    }
+{
+    let Some(with_items) = single_total.checked_add(items) else {
+        return None;
+    };
+    with_items.checked_add(1)
+}
+
+#[total]
+pub fn commitments_in_bounds(sprout_leaves: u64, sapling_leaves: u64) -> bool
+    ensures { result ≡ specs.commitments_in_bounds sprout_leaves sapling_leaves }
+{
+    sprout_leaves <= SPROUT_MAX_COMMITMENTS && sapling_leaves <= SAPLING_MAX_COMMITMENTS
+}
+
+#[total]
+pub fn next_block_branch_id(height: u32) -> u32
+    ensures { result ≡ specs.next_block_branch_id height }
+{
+    if height < MAINNET_LWMA_PRE_HEIGHT {
+        0
+    } else {
+        SAPLING_BRANCH_ID
+    }
+}
+
+#[total]
+pub fn softfork_found_count(height: u32) -> u32
+    ensures { result ≡ specs.softfork_found height }
+{
+    if height >= SOFTFORK_WINDOW_MAX_HEIGHT {
+        SOFTFORK_WINDOW
+    } else {
+        height + 1
+    }
+}
+
+/// Checks the run argument tail `ARCHIVE_DIR [START_HEIGHT END_HEIGHT]` (1 or 3 items),
+/// shared by the plain form and the `--disk FRESH_ABS_DIR` prefixed form.
+#[total]
+pub fn is_valid_run_tail_len(n: usize) -> bool
+    ensures { result ≡ specs.valid_run_tail_len n }
+{
+    n == RUN_TAIL_AUTO_ARGS || n == RUN_TAIL_RANGE_ARGS
+}
+
+// ---- Core proved configuration and policy types
+
+/// Requested height range before binding against the opened archive tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeRequest {
+    Auto,
+    Explicit { start: u32, end: u32 },
+}
+
+/// Validated inclusive active height range `[start, end]` within `0..=tip`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeightRange {
+    start: u32,
+    end: u32,
+    tip: u32,
+    len: usize,
+    ghost ordered: { start ≤ end },
+    ghost active_end: { end ≤ tip },
+    ghost len_exact: { len ≡ specs.range_len start end },
+    ghost len_bounded: { (1 ≤ len) × (len ≤ 10000) },
+}
+
+impl HeightRange {
+    #[total]
+    pub fn new(start: u32, end: u32, tip: u32) -> Result<HeightRange, Error>
+        ensures {
+            elim result [
+                | Ok r ↦ (r.start ≡ start) × (r.end ≡ end) × (r.tip ≡ tip)
+                | Err e ↦ specs.is_harness_outcome e ≡ true
+            ]
+        }
+    {
+        if start > end {
+            return Err(Error::Malformed);
+        }
+        if end > tip {
+            return Err(Error::Stale);
+        }
+        let diff = (end - start) as usize;
+        if diff >= MAX_RANGE_BLOCKS {
+            return Err(Error::Limit);
+        }
+        let len = diff + 1;
+        Ok(HeightRange {
+            start,
+            end,
+            tip,
+            len,
+        })
+    }
+
+    #[total]
+    pub fn resolve(request: RangeRequest, tip: u32) -> Result<HeightRange, Error> {
+        match request {
+            RangeRequest::Auto => {
+                let end = if tip > DEFAULT_AUTO_MAX_HEIGHT {
+                    DEFAULT_AUTO_MAX_HEIGHT
+                } else {
+                    tip
+                };
+                HeightRange::new(0, end, tip)
+            }
+            RangeRequest::Explicit { start, end } => HeightRange::new(start, end, tip),
+        }
+    }
+
+    #[total]
+    pub fn start(self) -> u32
+        ensures { result ≡ self.start }
+    {
+        self.start
+    }
+
+    #[total]
+    pub fn end(self) -> u32
+        ensures { (result ≡ self.end) × (self.start ≤ result) × (result ≤ self.tip) }
+    {
+        self.end
+    }
+
+    #[total]
+    pub fn tip(self) -> u32
+        ensures { result ≡ self.tip }
+    {
+        self.tip
+    }
+
+    #[total]
+    pub fn len(self) -> usize
+        ensures { (result ≡ self.len) × (1 ≤ result) × (result ≤ 10000) }
+    {
+        self.len
+    }
+}
+
+/// Proved offline compatibility policy explicitly disabling optional mempool
+/// polling, live `getrawtransaction` lookup, and archive writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerPolicy {
+    mempool_polling: bool,
+    live_tx_lookup: bool,
+    archive_writes: bool,
+    single_readonly_archive: bool,
+    loopback_only: bool,
+    ghost policy_valid: {
+        specs.offline_indexer_policy_ok
+            mempool_polling
+            live_tx_lookup
+            archive_writes
+            single_readonly_archive
+            loopback_only
+            ≡ true
+    },
+    ghost fields_exact: {
+        (mempool_polling ≡ false)
+            × (live_tx_lookup ≡ false)
+            × (archive_writes ≡ false)
+            × (single_readonly_archive ≡ true)
+            × (loopback_only ≡ true)
+    },
+}
+
+impl IndexerPolicy {
+    #[total]
+    pub fn offline_archive_only() -> IndexerPolicy
+        ensures {
+            (result.mempool_polling ≡ false)
+            × (result.live_tx_lookup ≡ false)
+            × (result.archive_writes ≡ false)
+            × (result.single_readonly_archive ≡ true)
+            × (result.loopback_only ≡ true)
+        }
+    {
+        IndexerPolicy {
+            mempool_polling: false,
+            live_tx_lookup: false,
+            archive_writes: false,
+            single_readonly_archive: true,
+            loopback_only: true,
+        }
+    }
+
+    #[total]
+    pub fn mempool_polling(self) -> bool
+        ensures { result ≡ false }
+    {
+        self.mempool_polling
+    }
+
+    #[total]
+    pub fn live_tx_lookup(self) -> bool
+        ensures { result ≡ false }
+    {
+        self.live_tx_lookup
+    }
+
+    #[total]
+    pub fn archive_writes(self) -> bool
+        ensures { result ≡ false }
+    {
+        self.archive_writes
+    }
+
+    #[total]
+    pub fn single_readonly_archive(self) -> bool
+        ensures { result ≡ true }
+    {
+        self.single_readonly_archive
+    }
+
+    #[total]
+    pub fn loopback_only(self) -> bool
+        ensures { result ≡ true }
+    {
+        self.loopback_only
+    }
+}
+
+/// Bounded concurrent loopback harness configuration with proved caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HarnessConfig {
+    client_streams: usize,
+    mixed_batch_cap: usize,
+    raw_batch_cap: usize,
+    connect_timeout_ms: u64,
+    client_read_timeout_ms: u64,
+    client_write_timeout_ms: u64,
+    session_timeout_ms: u64,
+    max_wire_response_bytes: usize,
+    ghost streams_ok: { (1 ≤ client_streams) × (client_streams ≤ 3) },
+    ghost mixed_ok: { (1 ≤ mixed_batch_cap) × (mixed_batch_cap ≤ 100) },
+    ghost raw_ok: { (1 ≤ raw_batch_cap) × (raw_batch_cap ≤ 15) },
+    ghost connect_ok: { (0 < connect_timeout_ms) × (connect_timeout_ms ≤ 30000) },
+    ghost read_ok: { (0 < client_read_timeout_ms) × (client_read_timeout_ms ≤ 30000) },
+    ghost write_ok: { (0 < client_write_timeout_ms) × (client_write_timeout_ms ≤ 30000) },
+    ghost session_ok: { (1000 ≤ session_timeout_ms) × (session_timeout_ms ≤ 120000) },
+    ghost wire_ok: { (0 < max_wire_response_bytes) × (max_wire_response_bytes ≤ 67112960) },
+}
+
+impl HarnessConfig {
+    #[total]
+    pub fn default_config() -> HarnessConfig {
+        HarnessConfig {
+            client_streams: MAX_CONCURRENT_CLIENTS,
+            mixed_batch_cap: MAX_MIXED_BATCH_ITEMS,
+            raw_batch_cap: RAW_BATCH_ITEMS,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            client_read_timeout_ms: DEFAULT_CLIENT_READ_TIMEOUT_MS,
+            client_write_timeout_ms: DEFAULT_CLIENT_WRITE_TIMEOUT_MS,
+            session_timeout_ms: DEFAULT_SESSION_TIMEOUT_MS,
+            max_wire_response_bytes: MAX_WIRE_RESPONSE_BYTES,
+        }
+    }
+
+    /// Computes a bounded default config scaling only the overall session deadline
+    /// for larger ranges (up to `MAX_SESSION_TIMEOUT_MS = 120_000` ms for 0..=5500).
+    #[total]
+    pub fn default_for_range(range: HeightRange) -> HarnessConfig {
+        let blocks = range.len() as u64;
+        let scaled = 20_000u64.saturating_add(blocks.saturating_mul(20));
+        let session_timeout_ms = if scaled > MAX_SESSION_TIMEOUT_MS {
+            MAX_SESSION_TIMEOUT_MS
+        } else if scaled < DEFAULT_SESSION_TIMEOUT_MS {
+            DEFAULT_SESSION_TIMEOUT_MS
+        } else {
+            scaled
+        };
+        HarnessConfig {
+            client_streams: MAX_CONCURRENT_CLIENTS,
+            mixed_batch_cap: MAX_MIXED_BATCH_ITEMS,
+            raw_batch_cap: RAW_BATCH_ITEMS,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            client_read_timeout_ms: DEFAULT_CLIENT_READ_TIMEOUT_MS,
+            client_write_timeout_ms: DEFAULT_CLIENT_WRITE_TIMEOUT_MS,
+            session_timeout_ms,
+            max_wire_response_bytes: MAX_WIRE_RESPONSE_BYTES,
+        }
+    }
+
+    #[total]
+    pub fn new(
+        client_streams: usize,
+        mixed_batch_cap: usize,
+        raw_batch_cap: usize,
+        connect_timeout_ms: u64,
+        client_read_timeout_ms: u64,
+        client_write_timeout_ms: u64,
+        session_timeout_ms: u64,
+        max_wire_response_bytes: usize,
+    ) -> Result<HarnessConfig, Error>
+        ensures {
+            elim result [
+                | Ok cfg ↦ (cfg.client_streams ≡ client_streams)
+                    × (cfg.mixed_batch_cap ≡ mixed_batch_cap)
+                    × (cfg.raw_batch_cap ≡ raw_batch_cap)
+                | Err e ↦ specs.is_harness_outcome e ≡ true
+            ]
+        }
+    {
+        if !is_valid_client_streams(client_streams) {
+            return Err(Error::Limit);
+        }
+        if !is_valid_mixed_batch(mixed_batch_cap) {
+            return Err(Error::Limit);
+        }
+        if !is_valid_raw_batch(raw_batch_cap) {
+            return Err(Error::Limit);
+        }
+        if !is_valid_phase_timeout(connect_timeout_ms)
+            || !is_valid_phase_timeout(client_read_timeout_ms)
+            || !is_valid_phase_timeout(client_write_timeout_ms)
+        {
+            return Err(Error::Limit);
+        }
+        if !is_valid_session_timeout(session_timeout_ms) {
+            return Err(Error::Limit);
+        }
+        if !is_valid_wire_budget(max_wire_response_bytes) {
+            return Err(Error::Limit);
+        }
+        Ok(HarnessConfig {
+            client_streams,
+            mixed_batch_cap,
+            raw_batch_cap,
+            connect_timeout_ms,
+            client_read_timeout_ms,
+            client_write_timeout_ms,
+            session_timeout_ms,
+            max_wire_response_bytes,
+        })
+    }
+
+    #[total]
+    pub fn client_streams(self) -> usize
+        ensures { (result ≡ self.client_streams) × (1 ≤ result) × (result ≤ 3) }
+    {
+        self.client_streams
+    }
+
+    #[total]
+    pub fn mixed_batch_cap(self) -> usize
+        ensures { (result ≡ self.mixed_batch_cap) × (1 ≤ result) × (result ≤ 100) }
+    {
+        self.mixed_batch_cap
+    }
+
+    #[total]
+    pub fn raw_batch_cap(self) -> usize
+        ensures { (result ≡ self.raw_batch_cap) × (1 ≤ result) × (result ≤ 15) }
+    {
+        self.raw_batch_cap
+    }
+
+    #[total]
+    pub fn connect_timeout_ms(self) -> u64 {
+        self.connect_timeout_ms
+    }
+
+    #[total]
+    pub fn client_read_timeout_ms(self) -> u64 {
+        self.client_read_timeout_ms
+    }
+
+    #[total]
+    pub fn client_write_timeout_ms(self) -> u64 {
+        self.client_write_timeout_ms
+    }
+
+    #[total]
+    pub fn session_timeout_ms(self) -> u64 {
+        self.session_timeout_ms
+    }
+
+    #[total]
+    pub fn max_wire_response_bytes(self) -> usize {
+        self.max_wire_response_bytes
+    }
+}
+
+// ---- Reports and CLI types
+
+/// Coin backend that replayed the single read-only archive behind one harness run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoinBackend {
+    /// `Archive::read_only`: active coins held in the in-memory table.
+    Memory,
+    /// `Archive::read_only_disk`: coin layers derived in a fresh separate workspace.
+    Disk,
+}
+
+impl CoinBackend {
+    /// Stable lowercase label for runner output.
+    #[total]
+    pub fn label(self) -> &'static str {
+        match self {
+            CoinBackend::Memory => "memory",
+            CoinBackend::Disk => "disk",
+        }
+    }
+}
+
+/// Parsed CLI action for `indexercases_runner`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Help,
+    Run {
+        dir: &'a str,
+        range: RangeRequest,
+    },
+    /// `--disk FRESH_ABS_DIR ARCHIVE_DIR [START_HEIGHT END_HEIGHT]`.
+    RunDisk {
+        dir: &'a str,
+        scratch: &'a str,
+        range: RangeRequest,
+    },
+}
+
+/// Immutable pinned archive snapshot identity verified before and after all traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotAnchor {
+    pub head: Receipt,
+    pub bits: u32,
+    pub median_time: u32,
+    pub transparent: i64,
+    pub sprout: i64,
+    pub sapling: i64,
+    pub sprout_anchor: [u8; 32],
+    pub sprout_leaves: u64,
+    pub sapling_leaves: u64,
+    pub committed_bytes: u64,
+}
+
+/// Summary for one independent concurrent loopback client stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamSummary {
+    pub stream_id: u8,
+    pub connections: usize,
+    pub rpc_items: usize,
+    pub ok_http_responses: usize,
+    pub error_http_responses: usize,
+    pub direct_byte_matches: usize,
+    pub digest_matches: usize,
+    pub wire_request_bytes: usize,
+    pub wire_response_bytes: usize,
+    pub body_bytes: usize,
+    pub combined_digest: [u8; 32],
+}
+
+/// Summary of the live two-step `getrawtransaction` -> `getblockhash` + raw `getblock(0)` fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackSummary {
+    pub unavailable_single_checked: bool,
+    pub unavailable_batch_checked: bool,
+    pub targets_verified: usize,
+    pub non_coinbase_verified: bool,
+    pub first_height: u32,
+    pub first_txid: [u8; 32],
+    pub first_tx_bytes: usize,
+    pub last_height: u32,
+    pub last_txid: [u8; 32],
+    pub last_tx_bytes: usize,
+}
+
+/// Summary of disabled mempool, non-ASCII, filter, IP/Host, auth, and envelope error checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErrorPolicySummary {
+    pub mempool_disabled_checks: usize,
+    pub non_ascii_checks: usize,
+    pub filter_checks: usize,
+    pub ip_host_checks: usize,
+    pub auth_framing_checks: usize,
+    pub rpc_envelope_checks: usize,
+    pub interleaved_valid_checks: usize,
+}
+
+/// Summary of the short-lived `127.0.0.1:0` `rpcserve::serve_one` server loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerSummary {
+    pub bound_port: u16,
+    pub accepted_connections: usize,
+    pub served_ok: usize,
+    pub http_rejections: usize,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+}
+
+/// Complete compatibility report emitted by one offline loopback harness run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HarnessReport {
+    pub anchor: SnapshotAnchor,
+    pub range: HeightRange,
+    pub policy: IndexerPolicy,
+    pub config: HarnessConfig,
+    pub server: ServerSummary,
+    pub stream0: StreamSummary,
+    pub stream1: StreamSummary,
+    pub stream2: StreamSummary,
+    pub fallback: FallbackSummary,
+    pub error_policy: ErrorPolicySummary,
+    pub total_supply: i64,
+    pub max_mixed_batch_seen: usize,
+    pub max_raw_batch_seen: usize,
+    /// Backend observed through `Archive::active` on the opened archive.
+    pub backend: CoinBackend,
+}
+
+// ---- Bounded formatting, parsing, and byte-slice helpers
+
+/// Encode a 32-byte digest in lowercase hex in raw byte order.
+pub fn hex_lower(digest: &[u8; 32]) -> String {
+    let alphabet = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest.as_slice() {
+        let hi = (byte / 16) as usize;
+        let lo = (byte % 16) as usize;
+        if let Some(&ch_hi) = alphabet.as_slice().get(hi) {
+            out.push(ch_hi as char);
+        }
+        if let Some(&ch_lo) = alphabet.as_slice().get(lo) {
+            out.push(ch_lo as char);
+        }
+    }
+    out
+}
+
+/// Encode a 32-byte wire hash or little-endian chainwork in conventional big-endian display hex.
+pub fn display_hash(hash: &[u8; 32]) -> String {
+    hexcodec::to_display(hash)
+}
+
+pub(crate) fn push_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), Error> {
+    if out.try_push(byte).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+pub(crate) fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if out.try_extend_from_copies(bytes).is_err() {
+        return Err(Error::Temporary);
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    push_bytes(&mut out, bytes)?;
+    Ok(out)
+}
+
+pub(crate) fn push_bool(out: &mut Vec<u8>, value: bool) -> Result<(), Error> {
+    if value {
+        push_bytes(out, b"true".as_slice())
+    } else {
+        push_bytes(out, b"false".as_slice())
+    }
+}
+
+pub(crate) fn push_u64_decimal(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    if value == 0 {
+        return push_byte(out, b'0');
+    }
+    let mut rev = [b'0'; 20];
+    let mut len: usize = 0;
+    let mut v = value;
+    for i in 0usize..20 {
+        if v == 0 {
+            break;
+        }
+        let digit = (v % 10) as u8;
+        if let Some(slot) = rev.as_mut_slice().get_mut(i) {
+            *slot = b'0' + digit;
+        }
+        v = v / 10;
+        len = i + 1;
+    }
+    let mut rem = len;
+    for _ in 0usize..20 {
+        if rem == 0 {
+            break;
+        }
+        rem = rem - 1;
+        if let Some(&digit) = rev.as_slice().get(rem) {
+            push_byte(out, digit)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn push_i32_decimal(out: &mut Vec<u8>, value: i32) -> Result<(), Error> {
+    if value.is_negative() {
+        push_byte(out, b'-')?;
+    }
+    push_u64_decimal(out, value.unsigned_abs() as u64)
+}
+
+pub(crate) fn push_i64_decimal(out: &mut Vec<u8>, value: i64) -> Result<(), Error> {
+    if value.is_negative() {
+        push_byte(out, b'-')?;
+    }
+    push_u64_decimal(out, value.unsigned_abs())
+}
+
+pub(crate) fn push_hex_u32(out: &mut Vec<u8>, value: u32) -> Result<(), Error> {
+    let bytes = value.to_be_bytes();
+    let alphabet = b"0123456789abcdef";
+    for &b in bytes.as_slice() {
+        let hi = (b / 16) as usize;
+        let lo = (b % 16) as usize;
+        let Some(&ch_hi) = alphabet.as_slice().get(hi) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(&ch_lo) = alphabet.as_slice().get(lo) else {
+            return Err(Error::Corrupt);
+        };
+        push_byte(out, ch_hi)?;
+        push_byte(out, ch_lo)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn push_hex_u64(out: &mut Vec<u8>, value: u64) -> Result<(), Error> {
+    let bytes = value.to_be_bytes();
+    let alphabet = b"0123456789abcdef";
+    for &b in bytes.as_slice() {
+        let hi = (b / 16) as usize;
+        let lo = (b % 16) as usize;
+        let Some(&ch_hi) = alphabet.as_slice().get(hi) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(&ch_lo) = alphabet.as_slice().get(lo) else {
+            return Err(Error::Corrupt);
+        };
+        push_byte(out, ch_hi)?;
+        push_byte(out, ch_lo)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn push_display_hash(out: &mut Vec<u8>, wire_hash: &[u8; 32]) -> Result<(), Error> {
+    let text = hexcodec::to_display(wire_hash);
+    push_bytes(out, text.as_bytes())
+}
+
+/// Find the first byte offset >= `start` where `needle` appears in `haystack`.
+pub fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start > haystack.len() {
+        return None;
+    }
+    let rem = haystack.len().checked_sub(start)?;
+    if needle.len() > rem {
+        return None;
+    }
+    let last = haystack.len().checked_sub(needle.len())?;
+    let mut pos = start;
+    loop {
+        if let Some(tail) = haystack.get(pos..) {
+            if tail.starts_with(needle) {
+                return Some(pos);
+            }
+        }
+        if pos >= last {
+            break;
+        }
+        pos = pos.checked_add(1)?;
+    }
+    None
+}
+
+/// Count occurrences of `needle` in `haystack`.
+pub fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+    let mut count: usize = 0;
+    let mut pos: usize = 0;
+    loop {
+        let Some(found) = find_subslice(haystack, needle, pos) else {
+            break;
+        };
+        count = count.saturating_add(1);
+        match found.checked_add(1) {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    count
+}
+
+/// Strictly parse a canonical unsigned decimal `u32` within `[min, max]`.
+pub fn parse_bounded_u32(arg: &[u8], min: u32, max: u32) -> Result<u32, Error>
+    ensures {
+        elim result [
+            | Ok value ↦ (min ≤ value) × (value ≤ max)
+            | Err e ↦ specs.is_harness_outcome e ≡ true
+        ]
+    }
+{
+    if arg.is_empty() {
+        return Err(Error::Malformed);
+    }
+    if arg.len() > 10 {
+        return Err(Error::Limit);
+    }
+    if arg.len() > 1 {
+        if let Some(&first) = arg.first() {
+            if first == b'0' {
+                return Err(Error::NonCanonical);
+            }
+        }
+    }
+    let mut acc: u32 = 0;
+    for &byte in arg {
+        if byte < b'0' || byte > b'9' {
+            return Err(Error::Malformed);
+        }
+        let digit = (byte - b'0') as u32;
+        let Some(mul) = acc.checked_mul(10) else {
+            return Err(Error::Limit);
+        };
+        let Some(sum) = mul.checked_add(digit) else {
+            return Err(Error::Limit);
+        };
+        acc = sum;
+    }
+    if acc < min {
+        return Err(Error::Malformed);
+    }
+    if acc > max {
+        return Err(Error::Limit);
+    }
+    Ok(acc)
+}
+
+/// Strictly validate an absolute UTF-8 archive directory path with no NUL bytes.
+pub fn parse_directory_str(bytes: &[u8]) -> Result<&str, Error> {
+    if bytes.is_empty() {
+        return Err(Error::Malformed);
+    }
+    for &byte in bytes {
+        if byte == 0 {
+            return Err(Error::Malformed);
+        }
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(Error::Malformed);
+    };
+    let path = RefPath::new(text);
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(Error::Malformed);
+    }
+    Ok(text)
+}
+
+/// True when any `/`-separated segment of `bytes` is exactly `.` or `..`.
+fn has_dot_segment(bytes: &[u8]) -> bool {
+    let mut seg_len: usize = 0;
+    let mut only_dots = true;
+    for &byte in bytes {
+        if byte == b'/' {
+            if only_dots && (seg_len == 1 || seg_len == 2) {
+                return true;
+            }
+            seg_len = 0;
+            only_dots = true;
+        } else {
+            if byte != b'.' {
+                only_dots = false;
+            }
+            seg_len = seg_len.saturating_add(1);
+        }
+    }
+    only_dots && (seg_len == 1 || seg_len == 2)
+}
+
+/// Strictly validate the fresh absolute coin workspace path given to `--disk`:
+/// the archive directory rules plus no `.` or `..` segment. Whether the name is
+/// unused and resolves outside the archive is decided by `Archive::read_only_disk`.
+pub fn parse_scratch_str(bytes: &[u8]) -> Result<&str, Error> {
+    let text = parse_directory_str(bytes)?;
+    if has_dot_segment(bytes) {
+        return Err(Error::Malformed);
+    }
+    Ok(text)
+}
+
+/// True when two paths are equal or one is a component-wise ancestor of the other.
+fn paths_overlap(a: RefPath<'_>, b: RefPath<'_>) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_help_flag(arg: &[u8]) -> bool {
+    arg == b"--help".as_slice() || arg == b"-h".as_slice()
+}
+
+fn is_disk_flag(arg: &[u8]) -> bool {
+    arg == b"--disk".as_slice()
+}
+
+/// Parse the run tail `ARCHIVE_DIR [START_HEIGHT END_HEIGHT]` shared by both forms.
+fn parse_run_tail<'a>(tail: &[&'a [u8]]) -> Result<(&'a str, RangeRequest), Error> {
+    if !is_valid_run_tail_len(tail.len()) {
+        return Err(Error::Malformed);
+    }
+    let Some(&a0) = tail.get(0) else {
+        return Err(Error::Malformed);
+    };
+    let dir = parse_directory_str(a0)?;
+    if tail.len() == RUN_TAIL_AUTO_ARGS {
+        return Ok((dir, RangeRequest::Auto));
+    }
+    let Some(&a1) = tail.get(1) else {
+        return Err(Error::Malformed);
+    };
+    let Some(&a2) = tail.get(2) else {
+        return Err(Error::Malformed);
+    };
+    let start = parse_bounded_u32(a1, 0, u32::MAX)?;
+    let end = parse_bounded_u32(a2, 0, u32::MAX)?;
+    if start > end {
+        return Err(Error::Malformed);
+    }
+    let diff = (end - start) as usize;
+    if diff >= MAX_RANGE_BLOCKS {
+        return Err(Error::Limit);
+    }
+    Ok((dir, RangeRequest::Explicit { start, end }))
+}
+
+/// Parse bounded CLI arguments:
+/// `--help` | `[--disk FRESH_ABS_DIR] ARCHIVE_DIR [START_HEIGHT END_HEIGHT]`
+///
+/// The prefix is accepted only in first position. Its workspace must be lexically
+/// disjoint from `ARCHIVE_DIR`; the canonical check stays with the archive.
+pub fn parse_cli_args<'a>(args: &[&'a [u8]]) -> Result<CliAction<'a>, Error> {
+    let Some(&a0) = args.get(0) else {
+        return Err(Error::Malformed);
+    };
+    if is_help_flag(a0) {
+        if args.len() == 1 {
+            return Ok(CliAction::Help);
+        }
+        return Err(Error::Malformed);
+    }
+    if !is_disk_flag(a0) {
+        let (dir, range) = parse_run_tail(args)?;
+        return Ok(CliAction::Run { dir, range });
+    }
+    let Some(&raw_scratch) = args.get(1) else {
+        return Err(Error::Malformed);
+    };
+    let Some(tail) = args.get(DISK_PREFIX_ARGS..) else {
+        return Err(Error::Malformed);
+    };
+    if !is_valid_run_tail_len(tail.len()) {
+        return Err(Error::Malformed);
+    }
+    let scratch = parse_scratch_str(raw_scratch)?;
+    let (dir, range) = parse_run_tail(tail)?;
+    if paths_overlap(RefPath::new(dir), RefPath::new(scratch)) {
+        return Err(Error::Malformed);
+    }
+    Ok(CliAction::RunDisk {
+        dir,
+        scratch,
+        range,
+    })
+}
+
+// ---- Top-level offline concurrent loopback integration runner
+
+/// Opens exactly one disposable archive strictly via `Archive::read_only`,
+/// spins one short-lived `127.0.0.1:0` HTTP listener backed by `rpcserve::serve_one`,
+/// runs three concurrent independent pure-Rattle TCP client streams via
+/// `std::thread::join`, verifies bytes, exact IDs, HTTP status, fallback,
+/// disabled mempool paths, non-ASCII/filter/IP errors, and independent archive
+/// values, and confirms snapshot immutability on exit.
+#[unconfined]
+pub fn run_harness(dir: RefPath<'_>, range_req: RangeRequest) -> Result<HarnessReport, Error> {
+    let store = open_read_only(dir, None)?;
+    run_on_opened(&store, CoinBackend::Memory, range_req, None)
+}
+
+/// Runs the harness with explicit caller-supplied bounded `HarnessConfig`.
+#[unconfined]
+pub fn run_harness_with_config(
+    dir: RefPath<'_>,
+    range_req: RangeRequest,
+    config: HarnessConfig,
+) -> Result<HarnessReport, Error> {
+    let store = open_read_only(dir, None)?;
+    run_on_opened(&store, CoinBackend::Memory, range_req, Some(config))
+}
+
+/// Runs the same harness after replaying the archive with the second coin backend.
+///
+/// Opens exactly one archive strictly via `Archive::read_only_disk`: the shared lock,
+/// verified replay from genesis and zero archive writes are unchanged, and the derived
+/// coin layers go only to `scratch`. That path must be absolute, must not exist yet and
+/// must lie outside the archive. Every open needs a new one. The three client streams,
+/// the synthetic authorization fixture and all verification gates are shared with
+/// `run_harness`.
+#[unconfined]
+pub fn run_harness_disk(
+    dir: RefPath<'_>,
+    scratch: RefPath<'_>,
+    range_req: RangeRequest,
+) -> Result<HarnessReport, Error> {
+    let store = open_read_only(dir, Some(scratch))?;
+    run_on_opened(&store, CoinBackend::Disk, range_req, None)
+}
+
+/// Opens the single archive under a shared lock with zero archive writes. A workspace
+/// selects the second coin backend, whose replay writes stay inside that directory.
+#[unconfined]
+fn open_read_only(dir: RefPath<'_>, scratch: Option<RefPath<'_>>) -> Result<Archive, Error> {
+    if !dir.is_absolute() || dir.file_name().is_none() {
+        return Err(Error::Malformed);
+    }
+    let opened = match scratch {
+        None => Archive::read_only(dir),
+        Some(workspace) => {
+            if !workspace.is_absolute() || workspace.file_name().is_none() {
+                return Err(Error::Malformed);
+            }
+            Archive::read_only_disk(dir, workspace)
+        }
+    };
+    opened.map_err(sanitize_harness_outcome)
+}
+
+/// Reports which coin backend replayed the opened archive, through `Archive::active`.
+fn opened_backend(store: &Archive) -> Result<CoinBackend, Error> {
+    match store.active().map_err(sanitize_harness_outcome)? {
+        ActiveChain::Memory(_) => Ok(CoinBackend::Memory),
+        ActiveChain::Disk(_) => Ok(CoinBackend::Disk),
+    }
+}
+
+/// Shared path for both coin backends: confirm the opened backend is the requested
+/// one, pin the snapshot, bind the range and run the same three client streams.
+#[unconfined]
+fn run_on_opened(
+    store: &Archive,
+    expected: CoinBackend,
+    range_req: RangeRequest,
+    config: Option<HarnessConfig>,
+) -> Result<HarnessReport, Error> {
+    let backend = opened_backend(store)?;
+    if backend != expected {
+        return Err(Error::Corrupt);
+    }
+    let anchor = verify::capture_anchor(store).map_err(sanitize_harness_outcome)?;
+    let range = HeightRange::resolve(range_req, anchor.head.height)?;
+    let config = match config {
+        Some(explicit) => explicit,
+        None => HarnessConfig::default_for_range(range),
+    };
+    run_on_pinned_archive(store, backend, anchor, range, config)
+}
+
+#[unconfined]
+fn run_on_pinned_archive(
+    store: &Archive,
+    backend: CoinBackend,
+    anchor: SnapshotAnchor,
+    range: HeightRange,
+    config: HarnessConfig,
+) -> Result<HarnessReport, Error> {
+    let policy = IndexerPolicy::offline_archive_only();
+    if policy.mempool_polling()
+        || policy.live_tx_lookup()
+        || policy.archive_writes()
+        || !policy.single_readonly_archive()
+        || !policy.loopback_only()
+    {
+        return Err(Error::Corrupt);
+    }
+    if config.client_streams() != MAX_CONCURRENT_CLIENTS {
+        return Err(Error::Limit);
+    }
+
+    let (listener, addr, port) = client::bind_ephemeral_ipv4_loopback()?;
+    let expected_auth = client::synthetic_expected_auth()?;
+
+    // Build all three independent stream workloads and independently cross-check
+    // every JSON-RPC payload against direct `explorer::respond` and `&store`.
+    let built = streams::build_all_streams(store, &anchor, range, config, port)?;
+    let total_connections = built.total_connections;
+    if total_connections == 0 || total_connections > MAX_TOTAL_CONNECTIONS {
+        return Err(Error::Limit);
+    }
+
+    verify::verify_anchor(store, &anchor)?;
+
+    let session_end = rpcserve::deadline(Duration::from_millis(config.session_timeout_ms()))?;
+    let serve_cfg = rpcserve::Config::default_explorer();
+    let client_timeouts = client::ClientTimeouts {
+        connect_ms: config.connect_timeout_ms(),
+        read_ms: config.client_read_timeout_ms(),
+        write_ms: config.client_write_timeout_ms(),
+        max_wire_bytes: config.max_wire_response_bytes(),
+    };
+
+    let clients_done = AtomicBool::new(false);
+    let done_ref = &clients_done;
+    let plan0 = built.stream0.as_slice();
+    let plan1 = built.stream1.as_slice();
+    let plan2 = built.stream2.as_slice();
+    let fallback_plan = &built.fallback_plan;
+
+    // Run THREE concurrent independent loopback client streams via nested
+    // `std::thread::join`, while the calling thread serves accepted sockets
+    // against the single read-only `&Archive` via `rpcserve::serve_one`.
+    let ((res0, res1, res2), server_res) = std::thread::join(
+        move || {
+            let (r0, (r1, r2)) = std::thread::join(
+                || streams::execute_exchange_stream(0, addr, plan0, client_timeouts, session_end),
+                || {
+                    std::thread::join(
+                        || {
+                            streams::execute_raw_and_fallback_stream(
+                                addr,
+                                port,
+                                plan1,
+                                fallback_plan,
+                                client_timeouts,
+                                session_end,
+                            )
+                        },
+                        || {
+                            streams::execute_exchange_stream(
+                                2,
+                                addr,
+                                plan2,
+                                client_timeouts,
+                                session_end,
+                            )
+                        },
+                    )
+                },
+            );
+            done_ref.store(true, Ordering::Release);
+            (r0, r1, r2)
+        },
+        || {
+            client::run_server_loop(
+                store,
+                &listener,
+                &expected_auth,
+                serve_cfg,
+                total_connections,
+                &clients_done,
+                session_end,
+            )
+        },
+    );
+
+    let server = server_res?;
+    let stream0 = res0?;
+    let (stream1, fallback_obs) = res1?;
+    let stream2 = res2?;
+
+    // Verify the live two-step TCP fallback outputs independently against `&store`.
+    let fallback = streams::verify_fallback_observations(store, fallback_plan, &fallback_obs)?;
+
+    let client_total_conns = stream0
+        .connections
+        .checked_add(stream1.connections)
+        .and_then(|n| n.checked_add(stream2.connections))
+        .ok_or(Error::Limit)?;
+    if client_total_conns != total_connections || server.accepted_connections != total_connections {
+        return Err(Error::Corrupt);
+    }
+    let client_total_req = stream0
+        .wire_request_bytes
+        .checked_add(stream1.wire_request_bytes)
+        .and_then(|n| n.checked_add(stream2.wire_request_bytes))
+        .ok_or(Error::Limit)?;
+    let client_total_resp = stream0
+        .wire_response_bytes
+        .checked_add(stream1.wire_response_bytes)
+        .and_then(|n| n.checked_add(stream2.wire_response_bytes))
+        .ok_or(Error::Limit)?;
+    if server.request_bytes != client_total_req || server.response_bytes != client_total_resp {
+        return Err(Error::Corrupt);
+    }
+
+    // Confirm the single read-only archive snapshot remained strictly immutable.
+    verify::verify_anchor(store, &anchor)?;
+
+    Ok(HarnessReport {
+        anchor,
+        range,
+        policy,
+        config,
+        server,
+        stream0,
+        stream1,
+        stream2,
+        fallback,
+        error_policy: built.error_policy,
+        total_supply: built.total_supply,
+        max_mixed_batch_seen: built.max_mixed_batch_seen,
+        max_raw_batch_seen: built.max_raw_batch_seen,
+        backend,
+    })
+}
+
+#[cfg(test)]
+mod tests;

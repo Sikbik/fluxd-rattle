@@ -1,0 +1,1020 @@
+//! Bounded transparent UTXO overlay with ordered mutation journal,
+//! first-preimage preservation, same-block spends, duplicate prevention,
+//! and preimage-based rollback.
+//!
+//! This module implements state transition mechanics only. Callers layer
+//! consensus validity checks separately and must never treat an overlay
+//! transition as full block validation.
+
+use std::collections::BTreeMap;
+
+use outcome::Error;
+
+use crate::rules::{
+    Coin, CoinTerms, OUTPOINT_BYTES, OutPoint, OverlayLimits, UtxoTotals,
+    checked_add_money, checked_sub_money, money_range, within_limits,
+};
+
+/// Read-only view of a pinned transparent UTXO state generation.
+pub trait UtxoView {
+    /// Monotonic generation identifier of this snapshot.
+    fn generation(&self) -> u64;
+
+    /// Aggregate count and total monetary value of coins in this view.
+    fn totals(&self) -> UtxoTotals;
+
+    /// Fetch an exact coin by outpoint. Storage errors propagate without being
+    /// conflated with consensus rejection.
+    fn get_coin(&self, outpoint: &OutPoint) -> Result<Option<Coin>, Error>;
+
+    /// Find the lowest-indexed live outpoint for `txid` with `index >= start_index`.
+    fn next_outpoint_for_txid(
+        &self,
+        txid: &[u8; 32],
+        start_index: u32,
+    ) -> Result<Option<OutPoint>, Error>;
+}
+
+/// A view that also looks up many coins in one call.
+pub trait BulkView: UtxoView {
+    /// What `get_coin` says about each of `outpoints`, without the scripts.
+    fn coin_terms(&self, outpoints: &[OutPoint]) -> Result<Vec<Option<CoinTerms>>, Error> {
+        let mut out = Vec::new();
+        if out.try_reserve_exact(outpoints.len()).is_err() { return Err(Error::Temporary); }
+        for outpoint in outpoints {
+            out.push(self.get_coin(outpoint)?.map(|coin| coin.terms()));
+        }
+        Ok(out)
+    }
+}
+
+/// Kind of individual staged mutation recorded in execution order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationKind {
+    Create,
+    Spend,
+}
+
+/// One ordered mutation step in the overlay journal, carrying its exact preimage.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub outpoint: OutPoint,
+    pub kind: MutationKind,
+    /// Previous staged coin. The first spend of a base coin uses the entry's
+    /// base preimage instead. Rolling back its last touch drops the entry.
+    pub prior: Option<Coin>,
+    /// Value of the coin created or spent by this step.
+    pub value: i64,
+    /// Accounted byte footprint of this journal entry.
+    pub accounted_bytes: usize,
+}
+
+/// One folded net change against the base generation.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct DeltaEntry {
+    pub outpoint: OutPoint,
+    /// First preimage observed in the base view before any overlay mutation.
+    pub before: Option<Coin>,
+    /// Final coin state after folding all staged mutations.
+    pub after: Option<Coin>,
+}
+
+/// Canonical sorted state transition folded from an overlay.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct UtxoDelta {
+    pub base_generation: u64,
+    /// Strictly ascending by `OutPoint`; folded no-ops are omitted.
+    pub entries: Vec<DeltaEntry>,
+}
+
+impl UtxoDelta {
+    /// Derive the exact preimage-based disconnect record inverting this delta.
+    #[total]
+    pub fn to_undo(&self, height: u32) -> BlockUndo {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for item in self.entries.iter() {
+            entries.push(UndoEntry {
+                outpoint: item.outpoint,
+                expected: item.after.clone(),
+                restore: item.before.clone(),
+            });
+        }
+        BlockUndo { height, entries }
+    }
+}
+
+/// One preimage-based reversal entry for disconnecting a block.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct UndoEntry {
+    pub outpoint: OutPoint,
+    /// Coin state expected before applying the reversal.
+    pub expected: Option<Coin>,
+    /// Coin state to restore.
+    pub restore: Option<Coin>,
+}
+
+/// Canonical sorted preimage disconnect record for one block height.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct BlockUndo {
+    pub height: u32,
+    /// Strictly ascending by `OutPoint`.
+    pub entries: Vec<UndoEntry>,
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+struct OverlayEntry {
+    base_preimage: Option<Coin>,
+    current: Option<Coin>,
+    touch_count: usize,
+    accounted_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CreatePlan {
+    new_count: u64,
+    new_total_value: i64,
+    c_bytes: usize,
+    new_journal_len: usize,
+    new_journal_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpendPlan {
+    new_total_value: i64,
+    new_count: u64,
+    new_touch: usize,
+    new_entry_bytes: usize,
+    new_entries_bytes: usize,
+    journal_item_bytes: usize,
+    new_journal_bytes: usize,
+}
+
+/// Bounded in-memory UTXO overlay supporting ordered staging, repeated mutations,
+/// same-block spends, duplicate prevention, and checkpoint rollback.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct UtxoOverlay {
+    base_generation: u64,
+    base_totals: UtxoTotals,
+    limits: OverlayLimits,
+    entries: BTreeMap<OutPoint, OverlayEntry>,
+    journal: Vec<JournalEntry>,
+    entries_bytes: usize,
+    journal_bytes: usize,
+    effective_totals: UtxoTotals,
+    staging_block: bool,
+}
+
+impl UtxoOverlay {
+    /// Open a bounded overlay pinned to `base.generation()`.
+    #[total]
+    pub fn new<V: UtxoView>(base: &V, limits: OverlayLimits) -> Result<UtxoOverlay, Error> {
+        let base_totals = base.totals();
+        if !money_range(base_totals.total_value) {
+            return Err(Error::Corrupt);
+        }
+        Ok(UtxoOverlay {
+            base_generation: base.generation(),
+            base_totals,
+            limits,
+            entries: BTreeMap::new(),
+            journal: Vec::new(),
+            entries_bytes: 0,
+            journal_bytes: 0,
+            effective_totals: base_totals,
+            staging_block: false,
+        })
+    }
+
+    /// Preserve transaction order while the coinbase credits fees before
+    /// their inputs are spent. Only the final live set carries a supply cap.
+    /// Individual coins and transaction amounts always retain MoneyRange.
+    #[total]
+    pub fn for_block<V: UtxoView>(base: &V, limits: OverlayLimits) -> Result<UtxoOverlay, Error> {
+        let mut view = Self::new(base, limits)?;
+        view.staging_block = true;
+        Ok(view)
+    }
+
+    #[total]
+    fn add_value(&self, amount: i64) -> Result<i64, Error>
+        ensures {
+            elim result [
+                | Ok sum ↦ sum ≡ self.now.effective_totals.total_value +ℤ amount
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let total = self.effective_totals.total_value;
+        if !self.staging_block { return checked_add_money(total, amount); }
+        if !money_range(amount) || total < 0 { return Err(Error::Invalid); }
+        total.checked_add(amount).ok_or(Error::Limit)
+    }
+
+    #[total]
+    fn subtract_value(&self, amount: i64) -> Result<i64, Error>
+        ensures {
+            elim result [
+                | Ok rem ↦ rem ≡ self.now.effective_totals.total_value -ℤ amount
+                | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let total = self.effective_totals.total_value;
+        if !self.staging_block { return checked_sub_money(total, amount); }
+        if !money_range(amount) || total < amount { return Err(Error::Invalid); }
+        Ok(total - amount)
+    }
+
+    #[total]
+    pub fn check_final_total(&self) -> Result<(), Error>
+        ensures {
+            elim result [
+                | Ok _ ↦ specs.money_range self.now.effective_totals.total_value ≡ true
+                | Err _ ↦ specs.money_range self.now.effective_totals.total_value ≡ false
+            ]
+        }
+    {
+        if money_range(self.effective_totals.total_value) { Ok(()) } else { Err(Error::Invalid) }
+    }
+
+    #[total]
+    pub fn base_generation(&self) -> u64 {
+        self.base_generation
+    }
+
+    #[total]
+    pub fn limits(&self) -> OverlayLimits {
+        self.limits
+    }
+
+    #[total]
+    pub fn dirty_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[total]
+    pub fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
+
+    #[total]
+    pub fn entries_bytes(&self) -> usize {
+        self.entries_bytes
+    }
+
+    #[total]
+    pub fn journal_bytes(&self) -> usize {
+        self.journal_bytes
+    }
+
+    /// Combined accounted bytes across overlay map entries and rollback journal.
+    #[total]
+    pub fn used_bytes(&self) -> usize {
+        match self.entries_bytes.checked_add(self.journal_bytes) {
+            Some(total) => total,
+            None => usize::MAX,
+        }
+    }
+
+    #[total]
+    pub fn totals(&self) -> UtxoTotals {
+        self.effective_totals
+    }
+
+    #[total]
+    pub fn base_totals(&self) -> UtxoTotals {
+        self.base_totals
+    }
+
+    /// Capture a savepoint handle for later preimage-based rollback.
+    #[total]
+    pub fn checkpoint(&self) -> usize {
+        self.journal.len()
+    }
+
+    /// Inspect staged mutations in exact execution order.
+    #[total]
+    pub fn journal(&self) -> &[JournalEntry] {
+        self.journal.as_slice()
+    }
+
+    /// Look up only the staged overlay state without touching the base view.
+    /// Returns `None` if untouched, `Some(Some(&coin))` if live, `Some(None)` if spent.
+    #[total]
+    pub fn get_staged(&self, outpoint: &OutPoint) -> Option<Option<&Coin>> {
+        match self.entries.get(outpoint) {
+            Some(entry) => Some(entry.current.as_ref()),
+            None => None,
+        }
+    }
+
+    /// Resolve an outpoint against the staged overlay first, then the pinned base view.
+    #[total]
+    pub fn get<V: UtxoView>(&self, base: &V, outpoint: &OutPoint) -> Result<Option<Coin>, Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        if let Some(entry) = self.entries.get(outpoint) {
+            return match entry.current.as_ref() {
+                Some(coin) => Ok(Some(coin.clone())),
+                None => Ok(None),
+            };
+        }
+        base.get_coin(outpoint)
+    }
+
+    /// Check whether `txid` currently has any live unspent output in the merged
+    /// overlay plus base view (BIP30 duplicate-transaction check).
+    #[total]
+    pub fn has_unspent_txid<V: UtxoView>(
+        &self,
+        base: &V,
+        txid: &[u8; 32],
+    ) -> Result<bool, Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        if self.has_live_staged_txid(txid) {
+            return Ok(true);
+        }
+        self.has_unshadowed_base_txid(base, txid)
+    }
+
+    #[total]
+    fn has_live_staged_txid(&self, txid: &[u8; 32]) -> bool {
+        let start = OutPoint::new(*txid, 0);
+        for (outpoint, entry) in self.entries.range(start..) {
+            if outpoint.txid != *txid {
+                break;
+            }
+            if entry.current.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[total]
+    fn has_unshadowed_base_txid<V: UtxoView>(
+        &self,
+        base: &V,
+        txid: &[u8; 32],
+    ) -> Result<bool, Error> {
+        let start = OutPoint::new(*txid, 0);
+        let mut min_next: u32 = 0;
+        let mut base_probe = base.next_outpoint_for_txid(txid, 0)?;
+        for (outpoint, _entry) in self.entries.range(start..) {
+            if outpoint.txid != *txid {
+                break;
+            }
+            let Some(found) = base_probe else {
+                return Ok(false);
+            };
+            if found.txid != *txid || found.index < min_next {
+                return Err(Error::Corrupt);
+            }
+            if found.index < outpoint.index {
+                return Ok(true);
+            }
+            if found.index == outpoint.index {
+                match outpoint.index.checked_add(1) {
+                    Some(next_idx) => {
+                        min_next = next_idx;
+                        base_probe = base.next_outpoint_for_txid(txid, next_idx)?;
+                    }
+                    None => {
+                        base_probe = None;
+                    }
+                }
+            }
+        }
+        match base_probe {
+            Some(found) => {
+                if found.txid != *txid || found.index < min_next {
+                    return Err(Error::Corrupt);
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Stage creating a live coin at `outpoint`.
+    ///
+    /// Rejects duplicate live outpoints (`Error::Invalid`), monetary out-of-range
+    /// or aggregate overflow (`Error::Invalid`), policy limits (`Error::Limit`),
+    /// and generation mismatch (`Error::Stale`), leaving state unchanged on error.
+    #[total]
+    pub fn create<V: UtxoView>(
+        &mut self,
+        base: &V,
+        outpoint: OutPoint,
+        coin: Coin,
+    ) -> Result<(), Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        let plan = self.plan_create(&coin)?;
+        if self.entries.contains_key(&outpoint) {
+            return self.create_existing(outpoint, coin, plan);
+        }
+        if base.get_coin(&outpoint)?.is_some() {
+            return Err(Error::Invalid);
+        }
+        self.create_fresh(outpoint, coin, plan)
+    }
+
+    #[total]
+    fn plan_create(&self, coin: &Coin) -> Result<CreatePlan, Error> {
+        if !money_range(coin.value) {
+            return Err(Error::Invalid);
+        }
+        if coin.script_pubkey.len() > self.limits.max_script_bytes {
+            return Err(Error::Limit);
+        }
+        let c_bytes = coin.accounted_bytes()?;
+        let new_total_value = self.add_value(coin.value)?;
+        let Some(new_count) = self.effective_totals.count.checked_add(1) else {
+            return Err(Error::Invalid);
+        };
+        let Some(new_journal_len) = self.journal.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_journal_bytes) = self.journal_bytes.checked_add(OUTPOINT_BYTES) else {
+            return Err(Error::Limit);
+        };
+        Ok(CreatePlan {
+            new_count,
+            new_total_value,
+            c_bytes,
+            new_journal_len,
+            new_journal_bytes,
+        })
+    }
+
+    #[total]
+    fn create_existing(
+        &mut self,
+        outpoint: OutPoint,
+        coin: Coin,
+        plan: CreatePlan,
+    ) -> Result<(), Error> {
+        let (new_touch, new_entry_bytes, new_entries_bytes) = match self.entries.get(&outpoint) {
+            Some(existing) => {
+                if existing.current.is_some() {
+                    return Err(Error::Invalid);
+                }
+                let Some(t) = existing.touch_count.checked_add(1) else {
+                    return Err(Error::Limit);
+                };
+                let Some(eb) = existing.accounted_bytes.checked_add(plan.c_bytes) else {
+                    return Err(Error::Limit);
+                };
+                let Some(all_eb) = self.entries_bytes.checked_add(plan.c_bytes) else {
+                    return Err(Error::Limit);
+                };
+                (t, eb, all_eb)
+            }
+            None => return Err(Error::Corrupt),
+        };
+        let Some(new_total_bytes) = new_entries_bytes.checked_add(plan.new_journal_bytes) else {
+            return Err(Error::Limit);
+        };
+        if !within_limits(self.entries.len(), plan.new_journal_len, new_total_bytes, self.limits) {
+            return Err(Error::Limit);
+        }
+
+        let value = coin.value;
+        let Some(entry_mut) = self.entries.get_mut(&outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        entry_mut.current = Some(coin);
+        entry_mut.touch_count = new_touch;
+        entry_mut.accounted_bytes = new_entry_bytes;
+        self.entries_bytes = new_entries_bytes;
+        self.journal.push(JournalEntry {
+            outpoint,
+            kind: MutationKind::Create,
+            prior: None,
+            value,
+            accounted_bytes: OUTPOINT_BYTES,
+        });
+        self.journal_bytes = plan.new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: plan.new_count,
+            total_value: plan.new_total_value,
+        };
+        Ok(())
+    }
+
+    #[total]
+    fn create_fresh(
+        &mut self,
+        outpoint: OutPoint,
+        coin: Coin,
+        plan: CreatePlan,
+    ) -> Result<(), Error> {
+        let Some(new_entries_len) = self.entries.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(entry_bytes) = OUTPOINT_BYTES.checked_add(plan.c_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_add(entry_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_total_bytes) = new_entries_bytes.checked_add(plan.new_journal_bytes) else {
+            return Err(Error::Limit);
+        };
+        if !within_limits(new_entries_len, plan.new_journal_len, new_total_bytes, self.limits) {
+            return Err(Error::Limit);
+        }
+
+        let value = coin.value;
+        let _ = self.entries.insert(
+            outpoint,
+            OverlayEntry {
+                base_preimage: None,
+                current: Some(coin),
+                touch_count: 1,
+                accounted_bytes: entry_bytes,
+            },
+        );
+        self.entries_bytes = new_entries_bytes;
+        self.journal.push(JournalEntry {
+            outpoint,
+            kind: MutationKind::Create,
+            prior: None,
+            value,
+            accounted_bytes: OUTPOINT_BYTES,
+        });
+        self.journal_bytes = plan.new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: plan.new_count,
+            total_value: plan.new_total_value,
+        };
+        Ok(())
+    }
+
+    /// Stage spending a live coin at `outpoint`, returning the exact spent coin.
+    ///
+    /// Resolves same-block outputs from the overlay before consulting `base`.
+    /// Missing or already-spent inputs return `Error::Invalid` without mutating state.
+    #[total]
+    pub fn spend<V: UtxoView>(
+        &mut self,
+        base: &V,
+        outpoint: OutPoint,
+    ) -> Result<Coin, Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        let Some(new_journal_len) = self.journal.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        if self.entries.contains_key(&outpoint) {
+            return self.spend_staged(outpoint, new_journal_len);
+        }
+        let Some(base_coin) = base.get_coin(&outpoint)? else {
+            return Err(Error::Invalid);
+        };
+        self.spend_from_base(outpoint, base_coin, new_journal_len)
+    }
+
+    #[total]
+    fn spend_staged(
+        &mut self,
+        outpoint: OutPoint,
+        new_journal_len: usize,
+    ) -> Result<Coin, Error> {
+        let plan = self.plan_spend_staged(&outpoint)?;
+        let Some(new_total_bytes) = plan.new_entries_bytes.checked_add(plan.new_journal_bytes) else {
+            return Err(Error::Limit);
+        };
+        if !within_limits(self.entries.len(), new_journal_len, new_total_bytes, self.limits) {
+            return Err(Error::Limit);
+        }
+
+        let Some(entry_mut) = self.entries.get_mut(&outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(spent) = entry_mut.current.take() else {
+            return Err(Error::Corrupt);
+        };
+        let spent_value = spent.value;
+        let returned = spent.clone();
+        entry_mut.touch_count = plan.new_touch;
+        entry_mut.accounted_bytes = plan.new_entry_bytes;
+        self.entries_bytes = plan.new_entries_bytes;
+        self.journal.push(JournalEntry {
+            outpoint,
+            kind: MutationKind::Spend,
+            prior: Some(spent),
+            value: spent_value,
+            accounted_bytes: plan.journal_item_bytes,
+        });
+        self.journal_bytes = plan.new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: plan.new_count,
+            total_value: plan.new_total_value,
+        };
+        Ok(returned)
+    }
+
+    #[total]
+    fn plan_spend_staged(&self, outpoint: &OutPoint) -> Result<SpendPlan, Error> {
+        let Some(existing) = self.entries.get(outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(coin_ref) = existing.current.as_ref() else {
+            return Err(Error::Invalid);
+        };
+        if !money_range(coin_ref.value) {
+            return Err(Error::Corrupt);
+        }
+        let new_total_value = match self.subtract_value(coin_ref.value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        let Some(new_count) = self.effective_totals.count.checked_sub(1) else {
+            return Err(Error::Corrupt);
+        };
+        let spent_bytes = coin_ref.accounted_bytes()?;
+        let Some(new_touch) = existing.touch_count.checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_entry_bytes) = existing.accounted_bytes.checked_sub(spent_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_sub(spent_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(journal_item_bytes) = OUTPOINT_BYTES.checked_add(spent_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_journal_bytes) = self.journal_bytes.checked_add(journal_item_bytes) else {
+            return Err(Error::Limit);
+        };
+        Ok(SpendPlan {
+            new_total_value,
+            new_count,
+            new_touch,
+            new_entry_bytes,
+            new_entries_bytes,
+            journal_item_bytes,
+            new_journal_bytes,
+        })
+    }
+
+    #[total]
+    fn spend_from_base(
+        &mut self,
+        outpoint: OutPoint,
+        base_coin: Coin,
+        new_journal_len: usize,
+    ) -> Result<Coin, Error> {
+        if !money_range(base_coin.value) {
+            return Err(Error::Corrupt);
+        }
+        let new_total_value = match self.subtract_value(base_coin.value) {
+            Ok(v) => v,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        let Some(new_count) = self.effective_totals.count.checked_sub(1) else {
+            return Err(Error::Corrupt);
+        };
+        let c_bytes = base_coin.accounted_bytes()?;
+        let Some(new_entries_len) = self.entries.len().checked_add(1) else {
+            return Err(Error::Limit);
+        };
+        let Some(entry_bytes) = OUTPOINT_BYTES.checked_add(c_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_add(entry_bytes) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_journal_bytes) = self.journal_bytes.checked_add(OUTPOINT_BYTES) else {
+            return Err(Error::Limit);
+        };
+        let Some(new_total_bytes) = new_entries_bytes.checked_add(new_journal_bytes) else {
+            return Err(Error::Limit);
+        };
+        if !within_limits(new_entries_len, new_journal_len, new_total_bytes, self.limits) {
+            return Err(Error::Limit);
+        }
+
+        let spent_value = base_coin.value;
+        // The first touch owns a single preimage shared by rollback and undo.
+        let preimage = base_coin.clone();
+        let _ = self.entries.insert(
+            outpoint,
+            OverlayEntry {
+                base_preimage: Some(preimage),
+                current: None,
+                touch_count: 1,
+                accounted_bytes: entry_bytes,
+            },
+        );
+        self.entries_bytes = new_entries_bytes;
+        self.journal.push(JournalEntry {
+            outpoint,
+            kind: MutationKind::Spend,
+            prior: None,
+            value: spent_value,
+            accounted_bytes: OUTPOINT_BYTES,
+        });
+        self.journal_bytes = new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: new_count,
+            total_value: new_total_value,
+        };
+        Ok(base_coin)
+    }
+
+    /// Roll back all staged mutations strictly after `checkpoint` using exact preimages.
+    #[total]
+    pub fn rollback_to(&mut self, checkpoint: usize) -> Result<(), Error> {
+        let Some(steps) = self.journal.len().checked_sub(checkpoint) else {
+            return Err(Error::Invalid);
+        };
+        for _ in 0..steps {
+            self.rollback_one()?;
+        }
+        Ok(())
+    }
+
+    /// Roll back every staged mutation, restoring an empty overlay matching `base`.
+    #[total]
+    pub fn rollback_all(&mut self) -> Result<(), Error> {
+        self.rollback_to(0)
+    }
+
+    #[total]
+    fn rollback_one(&mut self) -> Result<(), Error> {
+        let Some(step) = self.journal.pop() else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_journal_bytes) = self.journal_bytes.checked_sub(step.accounted_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        let touch_count = match self.entries.get(&step.outpoint) {
+            Some(entry) => entry.touch_count,
+            None => return Err(Error::Corrupt),
+        };
+        if touch_count == 0 {
+            return Err(Error::Corrupt);
+        }
+        if touch_count == 1 {
+            return self.rollback_final_touch(step, new_journal_bytes);
+        }
+        let Some(new_touch) = touch_count.checked_sub(1) else {
+            return Err(Error::Corrupt);
+        };
+        match step.kind {
+            MutationKind::Create => self.rollback_create_step(step, new_touch, new_journal_bytes),
+            MutationKind::Spend => self.rollback_spend_step(step, new_touch, new_journal_bytes),
+        }
+    }
+
+    #[total]
+    fn rollback_final_touch(
+        &mut self,
+        step: JournalEntry,
+        new_journal_bytes: usize,
+    ) -> Result<(), Error> {
+        let new_totals = match step.kind {
+            MutationKind::Create => {
+                let v = match self.subtract_value(step.value) {
+                    Ok(val) => val,
+                    Err(_) => return Err(Error::Corrupt),
+                };
+                let Some(c) = self.effective_totals.count.checked_sub(1) else {
+                    return Err(Error::Corrupt);
+                };
+                UtxoTotals { count: c, total_value: v }
+            }
+            MutationKind::Spend => {
+                let v = match self.add_value(step.value) {
+                    Ok(val) => val,
+                    Err(_) => return Err(Error::Corrupt),
+                };
+                let Some(c) = self.effective_totals.count.checked_add(1) else {
+                    return Err(Error::Corrupt);
+                };
+                UtxoTotals { count: c, total_value: v }
+            }
+        };
+        let Some(removed) = self.entries.remove(&step.outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_sub(removed.accounted_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        self.entries_bytes = new_entries_bytes;
+        self.journal_bytes = new_journal_bytes;
+        self.effective_totals = new_totals;
+        Ok(())
+    }
+
+    #[total]
+    fn rollback_create_step(
+        &mut self,
+        step: JournalEntry,
+        new_touch: usize,
+        new_journal_bytes: usize,
+    ) -> Result<(), Error> {
+        let new_val = match self.subtract_value(step.value) {
+            Ok(val) => val,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        let Some(new_count) = self.effective_totals.count.checked_sub(1) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(entry_mut) = self.entries.get_mut(&step.outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(created) = entry_mut.current.take() else {
+            return Err(Error::Corrupt);
+        };
+        let c_bytes = created.accounted_bytes()?;
+        let Some(new_entry_bytes) = entry_mut.accounted_bytes.checked_sub(c_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_sub(c_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        entry_mut.touch_count = new_touch;
+        entry_mut.accounted_bytes = new_entry_bytes;
+        self.entries_bytes = new_entries_bytes;
+        self.journal_bytes = new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: new_count,
+            total_value: new_val,
+        };
+        Ok(())
+    }
+
+    #[total]
+    fn rollback_spend_step(
+        &mut self,
+        step: JournalEntry,
+        new_touch: usize,
+        new_journal_bytes: usize,
+    ) -> Result<(), Error> {
+        let Some(restored) = step.prior else {
+            return Err(Error::Corrupt);
+        };
+        let new_val = match self.add_value(restored.value) {
+            Ok(val) => val,
+            Err(_) => return Err(Error::Corrupt),
+        };
+        let Some(new_count) = self.effective_totals.count.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        let c_bytes = restored.accounted_bytes()?;
+        let Some(entry_mut) = self.entries.get_mut(&step.outpoint) else {
+            return Err(Error::Corrupt);
+        };
+        if entry_mut.current.is_some() {
+            return Err(Error::Corrupt);
+        }
+        let Some(new_entry_bytes) = entry_mut.accounted_bytes.checked_add(c_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        let Some(new_entries_bytes) = self.entries_bytes.checked_add(c_bytes) else {
+            return Err(Error::Corrupt);
+        };
+        entry_mut.current = Some(restored);
+        entry_mut.touch_count = new_touch;
+        entry_mut.accounted_bytes = new_entry_bytes;
+        self.entries_bytes = new_entries_bytes;
+        self.journal_bytes = new_journal_bytes;
+        self.effective_totals = UtxoTotals {
+            count: new_count,
+            total_value: new_val,
+        };
+        Ok(())
+    }
+
+    /// Stage a preimage-based disconnect record atomically inside the overlay.
+    ///
+    /// Every entry verifies that the current state equals `expected` before reversing.
+    /// Any mismatch or limit error rolls back to the pre-call checkpoint.
+    #[total]
+    pub fn stage_undo<V: UtxoView>(&mut self, base: &V, undo: &BlockUndo) -> Result<(), Error> {
+        if base.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        let cp = self.checkpoint();
+        if let Err(err) = self.verify_undo_preimages(base, undo) {
+            self.rollback_to(cp)?;
+            return Err(err);
+        }
+        for item in undo.entries.iter() {
+            if item.expected.is_some() {
+                if let Err(err) = self.spend(base, item.outpoint) {
+                    self.rollback_to(cp)?;
+                    return Err(err);
+                }
+            }
+        }
+        for item in undo.entries.iter() {
+            if let Some(coin) = item.restore.as_ref() {
+                if let Err(err) = self.create(base, item.outpoint, coin.clone()) {
+                    self.rollback_to(cp)?;
+                    return Err(err);
+                }
+            }
+        }
+        if self.check_final_total().is_err() {
+            self.rollback_to(cp)?;
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn verify_undo_preimages<V: UtxoView>(
+        &self,
+        base: &V,
+        undo: &BlockUndo,
+    ) -> Result<(), Error> {
+        let mut prev_key: Option<OutPoint> = None;
+        for item in undo.entries.iter() {
+            if let Some(prev) = prev_key {
+                if item.outpoint <= prev {
+                    return Err(Error::Corrupt);
+                }
+            }
+            prev_key = Some(item.outpoint);
+            if item.expected == item.restore { return Err(Error::Corrupt); }
+            if let Some(restore) = item.restore.as_ref() {
+                if !money_range(restore.value) { return Err(Error::Corrupt); }
+            }
+            let current = self.get(base, &item.outpoint)?;
+            if current != item.expected {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fold repeated mutations into a canonical sorted delta against the base generation.
+    /// Transient pairs whose final state equals the first preimage are omitted.
+    #[total]
+    pub fn fold_delta(&self) -> UtxoDelta {
+        let mut out = Vec::new();
+        for (outpoint, entry) in self.entries.iter() {
+            if entry.base_preimage == entry.current {
+                continue;
+            }
+            out.push(DeltaEntry {
+                outpoint: *outpoint,
+                before: entry.base_preimage.clone(),
+                after: entry.current.clone(),
+            });
+        }
+        UtxoDelta {
+            base_generation: self.base_generation,
+            entries: out,
+        }
+    }
+
+    /// Consume the journal and move the surviving scripts into a sorted delta.
+    /// Unlike fold_delta, this does not clone the live or spent coin buffers.
+    #[total]
+    pub fn into_delta(self) -> Result<UtxoDelta, Error> {
+        self.check_final_total()?;
+        let UtxoOverlay { base_generation, entries, .. } = self;
+        let mut net = Vec::new();
+        net.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
+        for (outpoint, entry) in entries {
+            let OverlayEntry { base_preimage, current, .. } = entry;
+            if base_preimage != current {
+                net.try_push(DeltaEntry { outpoint, before: base_preimage, after: current })
+                    .map_err(|_| Error::Temporary)?;
+            }
+        }
+        Ok(UtxoDelta { base_generation, entries: net })
+    }
+
+    /// Build the canonical sorted preimage disconnect record for this overlay.
+    #[total]
+    pub fn build_undo(&self, height: u32) -> BlockUndo {
+        let mut out = Vec::new();
+        for (outpoint, entry) in self.entries.iter() {
+            if entry.base_preimage == entry.current {
+                continue;
+            }
+            out.push(UndoEntry {
+                outpoint: *outpoint,
+                expected: entry.current.clone(),
+                restore: entry.base_preimage.clone(),
+            });
+        }
+        BlockUndo {
+            height,
+            entries: out,
+        }
+    }
+}

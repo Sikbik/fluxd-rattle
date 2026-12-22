@@ -1,0 +1,857 @@
+//! Outbound v1 acquisition. Header work and buffered bodies are deliberately
+//! separate from the archive's connected state.
+#![targets("x86_64-linux")]
+
+use archive::Archive;
+use authbatch::{Lanes, Ticket};
+use connect::Transition;
+use manifest::Receipt;
+use fork::Graph;
+use outcome::Error;
+use peer::{CompactHeadersBatch, SessionEvent};
+use scheduler::{Config, Scheduler, SchedulerStats};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+mod anchors;
+mod batch;
+mod exchange;
+mod outbound;
+mod overlap;
+mod parcel;
+mod link;
+mod pool;
+mod replacement;
+mod roster;
+mod routes;
+mod runner;
+mod trail;
+pub use link::Link;
+pub use outbound::PeerSource;
+pub use pool::{
+    MAX_LINKS, Connections, Observer, SyncReport, SyncSession, WorkspaceChoice, open_loopback,
+    open_loopback_disk, open_loopback_workspace, open_mainnet, open_mainnet_disk,
+    open_mainnet_workspace, sync_mainnet, sync_peers_loopback, sync_compact_loopback,
+};
+pub use runner::{archive_config, sync_loopback, sync_loopback_disk, sync_loopback_workspace};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Notice,
+    Announced(usize),
+    UnknownParent,
+    DeferredHeaders,
+    Headers(usize),
+    Hints(usize),
+    Requeued(usize),
+    Buffered(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    height: u32,
+    prev: [u8; 32],
+}
+
+/// What a request sets aside until its body arrives. Consensus allows 2 MB, but
+/// few blocks come near it, and setting that aside for each would leave most of
+/// a distant peer unused. A body that does not fit when it arrives is asked for
+/// again with its real size.
+pub(crate) const BODY_RESERVE: usize = 131_072;
+/// Blocks that one session asks for ahead of the writer. Hints from the trail
+/// name them, so the graph of candidate headers can be smaller.
+pub(crate) const MAX_TRACKED: usize = 16_384;
+
+/// Only the writer has a connected transition. The request table can also
+/// contain unverified compact hints, which can never influence chainwork.
+#[derive(Drop)]
+pub struct Download {
+    graph: Graph,
+    routing: Option<ponpath::Candidate>,
+    queue: Scheduler,
+    compact: compactfetch::CompactFetch,
+    compact_requested: u64,
+    requests: BTreeMap<[u8; 32], Request>,
+    bodies: BTreeMap<u32, Arc<Ticket>>,
+    lanes: Arc<Lanes>,
+    metadata_limit: usize,
+    metadata_bytes: usize,
+    receive_budget: usize,
+    partial_frames: BTreeMap<u64, usize>,
+    refill: bool,
+    /// Times that queued work was given up for the checked headers.
+    restarts: u32,
+    target: u32,
+}
+
+// Keep parsed transactions only when the shared metadata budget allows it.
+// All bodies retain the same immutable bytes even on a cache miss.
+#[total]
+fn metadata_budget(buffered_limit: usize) -> usize
+    ensures { result ≡ specs.metadata_budget buffered_limit }
+{
+    buffered_limit / 4
+}
+
+#[total]
+fn metadata_charge(limit: usize, used: usize, extra: usize) -> bool
+    ensures { result ≡ specs.metadata_charge limit used extra }
+{
+    used <= limit && extra <= limit - used
+}
+
+#[total]
+fn room(budget: usize, buffered: usize) -> usize
+    ensures { result ≡ specs.room budget buffered }
+{
+    budget.saturating_sub(buffered)
+}
+
+#[total]
+fn stream_budget(total: usize, buffered: usize, retained: usize, current: usize) -> usize
+    ensures { result ≡ specs.stream_budget total buffered retained current }
+{
+    room(total, buffered).saturating_sub(retained.saturating_sub(current))
+}
+
+#[total]
+fn reject_response(err: Error) -> bool
+    ensures { result ≡ specs.reject_response err }
+{
+    matches!(err, Error::Malformed | Error::NonCanonical | Error::Invalid)
+}
+
+// Scheduling cannot apply PoN operator and payout state ahead of its parent.
+// Require the right era even for an untrusted hint.
+#[total]
+fn hint_era(height: u32, pon: bool) -> bool
+    ensures { result ≡ specs.hint_era height pon }
+{
+    params::pon_active(height) == pon
+}
+
+#[total]
+fn fits(total: usize, tracked: usize) -> bool
+    ensures { result ≡ specs.fits total tracked }
+{
+    total >= 2_000_024 && tracked > 0 && tracked <= MAX_TRACKED
+}
+
+#[total]
+fn advance_cursor(complete: bool, candidate: bool, prior: u32, height: u32, target: u32) -> bool
+    ensures { result ≡ specs.advance_cursor complete candidate prior height target }
+    ensures { result ≡ true → prior < height }
+    ensures { result ≡ true → height ≤ target }
+{
+    complete && candidate && prior < height && height <= target
+}
+
+#[total]
+fn history_error(error: Error) -> Error {
+    match error {
+        Error::Temporary | Error::Limit | Error::Unsupported => error,
+        _ => Error::Corrupt,
+    }
+}
+
+/// True when the queue had no room for a valid body and will ask for it again.
+/// That is no fault of the peer that sent it.
+fn returned(queue: &Scheduler, height: u32, err: Error) -> bool {
+    err == Error::Limit
+        && matches!(queue.block_snapshot(height), Some(slot) if slot.state == scheduler::BlockState::Pending)
+}
+
+/// Give a delivered body its own set of checks. A header that passed full
+/// validation keeps its checked Equihash solution.
+fn body_ticket(graph: &Graph, height: u32, body: block::OwnedBlock) -> Result<Arc<Ticket>, Error> {
+    let solve = height < params::PON_HEIGHT && graph.checked_pow(height, &body.id()).is_none();
+    Ok(Arc::new(Ticket::new(body, height, solve)?))
+}
+
+/// An extension of the head uses the checks that are already under way. Any
+/// other parent takes the ordinary replacement path.
+#[unconfined]
+fn activate_tickets(
+    store: &mut Archive, lanes: &Lanes, base: u32, tickets: &[Arc<Ticket>],
+    pow: &[Option<&block::CheckedPow>], supplied: &mut usize,
+) -> Result<Receipt, Error> {
+    if store.head()?.height == base {
+        return store.activate_ahead(lanes, base, tickets, pow, supplied);
+    }
+    let mut bodies = Vec::new();
+    bodies.try_reserve_exact(tickets.len()).map_err(|_| Error::Temporary)?;
+    for ticket in tickets { bodies.push(ticket.body()); }
+    store.activate_owned(base, bodies.as_slice(), pow, supplied)
+}
+
+impl Download {
+    pub fn new(anchor: &Transition<'_>, config: Config) -> Result<Download, Error> {
+        Download::start(Graph::new(anchor, fork::MAX_CANDIDATES)?, config)
+    }
+
+    #[unconfined]
+    pub fn resume(store: &Archive, config: Config) -> Result<Download, Error> {
+        let mut download = Download::start(Graph::from_archive(store, fork::MAX_CANDIDATES)?, config)?;
+        download.restore_context(store)?;
+        Ok(download)
+    }
+
+    /// A fork at the deepest permitted parent still needs its own retarget
+    /// history. Fetch missing predecessors only from the active archive.
+    /// A broken archived edge is a storage failure, never a peer verdict.
+    #[unconfined]
+    fn restore_context(&mut self, store: &Archive) -> Result<(), Error> {
+        self.require_anchor(store)?;
+        let missing = self.graph.missing_committed_history();
+        if missing > fork::MAX_COMMITTED { return Err(Error::Corrupt); }
+        for _ in 0..missing {
+            let height = self.graph.next_committed_history_height().ok_or(Error::Corrupt)?;
+            let stored = store.published_block(height)?;
+            if !self.graph.extend_published_history(&stored).map_err(history_error)? {
+                return Err(Error::Corrupt);
+            }
+        }
+        if self.graph.missing_committed_history() != 0 { return Err(Error::Corrupt); }
+        Ok(())
+    }
+
+    fn start(graph: Graph, config: Config) -> Result<Download, Error> {
+        // A partially read 24-byte prefix on any other stream must never
+        // consume the only reservation that can close the frontier gap.
+        let prefixes = framing::FRAME_HEADER_BYTES.checked_mul(config.max_peers)
+            .ok_or(Error::Limit)?;
+        let receive_budget = config.max_total_bytes.checked_add(prefixes).ok_or(Error::Limit)?;
+        if !fits(receive_budget, config.max_tracked_blocks)
+            || config.max_total_bytes < params::MAX_BLOCK_BYTES
+            || config.max_in_flight_per_peer_bytes < params::MAX_BLOCK_BYTES
+            || config.max_buffered_bytes < params::MAX_BLOCK_BYTES {
+            return Err(Error::Limit);
+        }
+        let start = graph.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        let metadata_limit = metadata_budget(config.max_buffered_bytes);
+        let queue = Scheduler::new(config, start)?;
+        let compact = exchange::new_fetch(queue.generation())?;
+        Ok(Download {
+            graph, routing: None, refill: false, restarts: 0, target: u32::MAX, partial_frames: BTreeMap::new(),
+            queue, compact, compact_requested: 0,
+            requests: BTreeMap::new(), bodies: BTreeMap::new(), receive_budget,
+            lanes: Arc::new(Lanes::new(0)),
+            metadata_limit, metadata_bytes: 0,
+        })
+    }
+
+    pub fn stats(&self) -> SchedulerStats { self.queue.stats() }
+    pub fn hedge_stats(&self) -> scheduler::HedgeStats { self.queue.hedge_stats() }
+    pub fn best_header(&self) -> fork::Vertex { self.graph.best() }
+    pub fn connected(&self) -> fork::Vertex { self.graph.connected() }
+
+    pub fn attach(&mut self, link: &Link) -> Result<(), Error> {
+        let height = link.best_height()?;
+        if self.queue.peer_snapshot(link.id()).is_some() { return Err(Error::Stale); }
+        if link.retained_bytes() != 0 { return Err(Error::Stale); }
+        self.queue.register_peer(link.id(), height)?;
+        if self.partial_frames.try_put(link.id(), 0).is_err() {
+            let _ = self.queue.remove_peer(link.id());
+            return Err(Error::Temporary);
+        }
+        Ok(())
+    }
+
+    pub fn detach(&mut self, link: &Link) -> usize {
+        let _ = self.partial_frames.remove(&link.id());
+        let _ = self.compact.discard_peer(link.id());
+        self.queue.remove_peer(link.id())
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        let mut held = 0usize;
+        for &bytes in self.partial_frames.values() { held = held.saturating_add(bytes); }
+        held
+    }
+
+    fn sync_link_tip(&mut self, link: &mut Link) -> Result<(), Error> {
+        if !self.partial_frames.contains_key(&link.id()) { return Err(Error::Stale); }
+        if let Err(err) = link.update_tip(self.connected().header.height) {
+            let _ = self.detach(link);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn frame_fits(&self, link: &Link) -> bool {
+        let budget = stream_budget(
+            self.receive_budget, self.stats().buffered_bytes, self.retained_bytes(), link.retained_bytes(),
+        );
+        link.stream().frame_fits(budget)
+    }
+
+    pub fn retained_metadata_bytes(&self) -> usize { self.metadata_bytes }
+
+    fn release_body(&mut self, height: u32) -> Result<usize, Error> {
+        let ticket = self.bodies.remove(&height).ok_or(Error::Corrupt)?;
+        self.lanes.withdraw(height);
+        let body = ticket.body();
+        self.metadata_bytes = self.metadata_bytes.checked_sub(body.retained_metadata_bytes())
+            .ok_or(Error::Corrupt)?;
+        Ok(body.raw().len())
+    }
+
+    /// Release one distant, already buffered body. Never evict a ready
+    /// prefix or exclude the peer that supplied valid lookahead.
+    fn release_lookahead(&mut self) -> Result<bool, Error> {
+        let Some(slot) = self.queue.evict_buffered_lookahead() else { return Ok(false); };
+        if self.release_body(slot.height)? != slot.buffered_bytes { return Err(Error::Corrupt); }
+        let req = self.requests.get(&slot.hash).ok_or(Error::Corrupt)?;
+        if req.height != slot.height { return Err(Error::Corrupt); }
+        Ok(true)
+    }
+
+    /// Account for all other streams. A caller may resume the current partial
+    /// frame without having to pay twice for bytes it already holds.
+    #[unconfined]
+    fn read_packet(&mut self, link: &mut Link, end: Instant, nonblocking: bool)
+        -> Result<(SessionEvent, transport::Packet), Error>
+    {
+        self.sync_link_tip(link)?;
+        let id = link.id();
+        let current = self.partial_frames.get(&id).copied().ok_or(Error::Stale)?;
+        if current != link.retained_bytes() { return Err(Error::Stale); }
+        let budget = stream_budget(
+            self.receive_budget, self.stats().buffered_bytes, self.retained_bytes(), current,
+        );
+        let result = if nonblocking {
+            link.next_ready(budget, end)
+        } else {
+            link.next(budget, end)
+        };
+        if link.failed() {
+            let _ = self.detach(link);
+        } else {
+            *self.partial_frames.get_mut(&id).ok_or(Error::Stale)? = link.retained_bytes();
+        }
+        result
+    }
+
+    pub fn expire(&mut self, now: u64) -> usize {
+        let expired = self.queue.expire_deadlines(now);
+        for slot in expired.as_slice() {
+            self.forget_compact(slot.peer, &slot.hash);
+        }
+        expired.len()
+    }
+
+    pub fn writer_backlog(&mut self, blocks: usize, bytes: usize) {
+        self.queue.set_writer_backlog(blocks, bytes);
+    }
+
+    /// Ask only from complete, independently checked locator entries.
+    #[unconfined]
+    pub fn request_headers(
+        &mut self, store: &Archive, link: &mut Link, end: Instant,
+    ) -> Result<(), Error> {
+        self.sync_link_tip(link)?;
+        let locator = self.locate(store, link.header_cursor)?;
+        let result = link.headers(&locator, end);
+        if link.failed() { let _ = self.detach(link); }
+        result
+    }
+
+    // Locate the proposed suffix by following verified full headers. Older
+    // entries are resolved against the same committed receipt generation.
+    #[unconfined]
+    pub fn locator(&self, store: &Archive) -> Result<Vec<[u8; 32]>, Error> {
+        self.locate(store, None)
+    }
+
+    fn require_anchor(&self, store: &Archive) -> Result<(), Error> {
+        let tip = self.graph.connected();
+        let chain = store.active()?;
+        if chain.tip().id != tip.header.id || chain.tip().height != tip.header.height
+            || chain.work() != tip.work {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    pub fn request_blocks(
+        &mut self, link: &mut Link, now: u64, max: usize, end: Instant,
+    ) -> Result<usize, Error> {
+        let id = link.id();
+        self.sync_link_tip(link)?;
+        if self.refill && self.requests.len() <= self.queue.config().max_tracked_blocks / 2 {
+            self.route_pon()?;
+        }
+        let cap = max.min(peer::MAX_INV_ITEMS).min(self.queue.config().max_in_flight_per_peer_blocks);
+        let mut hashes = Vec::new();
+        hashes.try_reserve_exact(cap).map_err(|_| Error::Temporary)?;
+        let plan = self.queue.plan_download(id, now, cap)?;
+        if plan.is_empty() { return Ok(0); }
+        for a in plan.as_slice() { hashes.push(a.hash); }
+        if let Err(err) = self.send_requests(link, &plan, &hashes, now, end) {
+            // No reservation may survive a failed write to this socket.
+            let _ = self.detach(link);
+            return Err(err);
+        }
+        Ok(hashes.len())
+    }
+
+    /// At most one frame per step. A noisy peer cannot hold the reader by
+    /// continually supplying valid notices between requested messages.
+    #[unconfined]
+    pub fn receive(
+        &mut self, link: &mut Link, now: u64, adjusted_time: u64, end: Instant,
+    ) -> Result<Progress, Error> {
+        self.receive_at(link, now, adjusted_time, end, None, None, false)
+    }
+
+    /// Only the explicitly configured discovery path ingests addresses. A
+    /// version message or an advertisement alone never starts a connection.
+    #[unconfined]
+    pub fn receive_with_registry(
+        &mut self, link: &mut Link, now: u64, adjusted_time: u64, end: Instant,
+        registry: &mut discovery::Registry,
+    ) -> Result<Progress, Error> {
+        self.receive_at(link, now, adjusted_time, end, None, Some(registry), false)
+    }
+
+    #[unconfined]
+    fn receive_at(
+        &mut self, link: &mut Link, now: u64, adjusted_time: u64, end: Instant,
+        started: Option<Instant>, registry: Option<&mut discovery::Registry>,
+        nonblocking: bool,
+    ) -> Result<Progress, Error> {
+        let id = link.id();
+        let (event, packet) = self.read_packet(link, end, nonblocking)?;
+        let received = match started {
+            Some(start) => now.saturating_add(runner::elapsed_ms(start)?),
+            None => now,
+        };
+        match event {
+            SessionEvent::Headers(batch) => {
+                let _ = self.graph.expire_abandoned(received);
+                let progress = self.headers(packet.payload(), &batch, adjusted_time);
+                let mut last = None;
+                for h in batch.headers.as_slice().iter().rev() {
+                    if self.observed_height(&h.id).is_some() {
+                        last = Some(h.id);
+                        break;
+                    }
+                }
+                self.observe_headers(link, progress, last, true)
+            }
+            SessionEvent::CmpHeaders(batch) => {
+                let _ = self.graph.expire_abandoned(received);
+                let progress = self.compact_headers(packet.payload(), &batch, adjusted_time);
+                let mut last = None;
+                for h in batch.hints.as_slice().iter().rev() {
+                    let id = h.hint_id();
+                    if self.observed_height(&id).is_some() {
+                        last = Some(id);
+                        break;
+                    }
+                }
+                self.observe_headers(link, progress, last, batch.pow_hint_count == 0)
+            }
+            SessionEvent::Notice(command) => {
+                if matches!(command, framing::Command::CmpctBlock | framing::Command::BlockTxn) {
+                    return self.compact_reply(link, command, packet.payload(), received, end);
+                }
+                if let Some(sink) = registry {
+                    let source = discovery::SourceId::peer(id);
+                    if command == framing::Command::AddrV2 {
+                        let _ = sink.ingest_addrv2_payload(packet.payload(), source, adjusted_time)?;
+                    } else if command == framing::Command::Addr {
+                        let _ = sink.ingest_addr_payload(packet.payload(), source, adjusted_time)?;
+                    }
+                }
+                Ok(Progress::Notice)
+            }
+            SessionEvent::NotFoundBlocks(hashes) => self.declined(link, &hashes, end),
+            SessionEvent::BlockPayload => self.deliver(id, packet.into_payload(), received),
+            SessionEvent::InvBlocks(hashes) => Ok(Progress::Announced(hashes.len())),
+            SessionEvent::GetDataBlocks(hashes) => {
+                // We advertised no inbound serving capability.
+                if !hashes.is_empty() {
+                    let reply = link.not_found(&hashes, end);
+                    if link.failed() { let _ = self.detach(link); }
+                    reply?;
+                }
+                Ok(Progress::Notice)
+            }
+            _ => Ok(Progress::Notice),
+        }
+    }
+
+    // The peer can send past our target or the queue cap. Its last wire
+    // identifier need not be an entry we actually accepted for download.
+    fn observed_height(&self, id: &[u8; 32]) -> Option<u32> {
+        let height = self.routed_height(id).or_else(|| self.requests.get(id).map(|r| r.height))?;
+        if height > self.target { return None; }
+        Some(height)
+    }
+
+    fn observe_headers(
+        &mut self, link: &mut Link, progress: Result<Progress, Error>,
+        last: Option<[u8; 32]>, complete: bool,
+    ) -> Result<Progress, Error> {
+        let event = match progress {
+            Err(Error::Temporary) => return Ok(Progress::DeferredHeaders),
+            Err(Error::Incomplete | Error::Stale) => {
+                link.header_cursor = None;
+                return Ok(Progress::UnknownParent);
+            }
+            other => other?,
+        };
+        if let Some(hash) = last {
+            if let Some(height) = self.observed_height(&hash) {
+                // Neither old overlaps nor claimed compact PoW ids can
+                // move the next locator away from a verified cursor.
+                let previous = link.header_cursor.and_then(|id| {
+                    if self.graph.is_committed(&id) { None } else { self.routed_height(&id) }
+                });
+                let known = self.routed_height(&hash).is_some() && !self.graph.is_committed(&hash);
+                if advance_cursor(complete, known, previous.unwrap_or(0), height, self.target) {
+                    link.header_cursor = Some(hash);
+                }
+                self.observe_height(link.id(), height)?;
+            }
+        }
+        Ok(event)
+    }
+
+    // The initial version height can lag later announcements. This only
+    // changes scheduling eligibility. It never changes the checked tip.
+    fn observe_height(&mut self, id: u64, height: u32) -> Result<(), Error> {
+        let peer = self.queue.peer_snapshot(id).ok_or(Error::Stale)?;
+        if height > peer.best_height { self.queue.update_peer_height(id, height)?; }
+        Ok(())
+    }
+
+    /// The last block of a queue without gaps, or the connected tip.
+    fn queue_tip(&self) -> Option<(u32, [u8; 32])> {
+        let count = self.queue.stats().tracked_blocks;
+        if count == 0 {
+            let tip = self.graph.connected().header;
+            return Some((tip.height, tip.id));
+        }
+        let past = self.queue.next_connect_height().checked_add(u32::try_from(count).ok()?)?;
+        let height = past.checked_sub(1)?;
+        Some((height, self.queue.block_snapshot(height)?.hash))
+    }
+
+    /// Queue bodies by hints that continue the queue.
+    fn enqueue_hints(&mut self, mut height: u32, mut prev: [u8; 32], ids: &[[u8; 32]]) -> Result<(), Error> {
+        for id in ids {
+            height = height.checked_add(1).ok_or(Error::Unsupported)?;
+            if !self.enqueue(height, prev, *id)? { break; }
+            prev = *id;
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, height: u32, prev: [u8; 32], hash: [u8; 32]) -> Result<bool, Error> {
+        if height > self.target { return Ok(false); }
+        // A peer that delivers the frame shows its real size.
+        if !self.queue.enqueue(height, hash, BODY_RESERVE)? { return Ok(false); }
+        if self.requests.try_put(hash, Request { height, prev }).is_err() {
+            // Never allow a ticket without an exact parent binding.
+            self.clear_requests()?;
+            return Err(Error::Temporary);
+        }
+        Ok(true)
+    }
+
+    /// Only a change to the verified best path can supersede pending work.
+    fn follow_best(&mut self) -> Result<(), Error> {
+        let (base, path) = self.graph.selected_path()?;
+        self.schedule_path(base.header.height, path.as_slice())
+    }
+
+    fn schedule_path(&mut self, base: u32, path: &[history::Ancestor]) -> Result<(), Error> {
+        if self.queue.staged_blocks() != 0 { return Err(Error::Stale); }
+        let next = base.checked_add(1).ok_or(Error::Unsupported)?;
+        if self.queue.next_connect_height() != next {
+            self.reset_to(next)?;
+        }
+        let limit = self.queue.config().max_tracked_blocks.min(path.len());
+        self.refill = path.len() > limit;
+        let selected = path.get(..limit).ok_or(Error::Corrupt)?;
+        for h in selected {
+            if let Some(entry) = self.queue.block_snapshot(h.height) {
+                if entry.hash != h.id {
+                    self.clear_requests()?;
+                    break;
+                }
+            }
+        }
+        for h in selected {
+            let _ = self.enqueue(h.height, h.prev, h.id)?;
+        }
+        Ok(())
+    }
+
+    fn clear_requests(&mut self) -> Result<(), Error> {
+        self.reset_to(self.queue.next_connect_height())
+    }
+
+    fn reset_to(&mut self, next: u32) -> Result<(), Error> {
+        let _ = self.queue.reset_generation(next)?;
+        let _ = self.compact.advance_generation(self.queue.generation())?;
+        self.bodies.clear();
+        self.lanes.forget();
+        self.metadata_bytes = 0;
+        self.requests.clear();
+        Ok(())
+    }
+
+    fn queue_hint(
+        &mut self, prev: [u8; 32], height: u32, claimed_prev: [u8; 32],
+        id: [u8; 32], pon: bool,
+    ) -> Result<bool, Error> {
+        if prev != claimed_prev { return Err(Error::Stale); }
+        if !hint_era(height, pon) || prev == id || self.graph.lookup(&id).is_some() {
+            return Err(Error::Malformed);
+        }
+        self.enqueue(height, prev, id)
+    }
+
+    /// Only extend the best checked tip. A hint cannot replace a branch or
+    /// supply the peer's next locator, even if it claims more work.
+    fn hints(&mut self, batch: &CompactHeadersBatch) -> Result<Progress, Error> {
+        if !batch.is_hint_contiguous() { return Err(Error::Malformed); }
+        let best = self.graph.best().header;
+        let mut prev = best.id;
+        let mut height = best.height;
+        let mut seen = BTreeMap::new();
+        let mut overlap = 0usize;
+        // A pipelined cmpheaders reply may start before graph's 40-block
+        // committed window if commits advanced while the request was in flight.
+        // Anchor directly on `best` inside the contiguous batch when present,
+        // while still validating any overlapping headers retained in `graph`.
+        let mut anchored_at_best = false;
+        for (idx, hint) in batch.hints.as_slice().iter().enumerate() {
+            if hint.hint_id() == best.id {
+                if best.prev != hint.prev || best.bits != hint.bits || best.time != hint.time
+                    || !hint_era(best.height, hint.is_pon()) {
+                    return Err(Error::Malformed);
+                }
+                overlap = idx.checked_add(1).ok_or(Error::Limit)?;
+                anchored_at_best = true;
+                break;
+            }
+        }
+        if anchored_at_best {
+            for hint in batch.hints.get(..overlap).ok_or(Error::Corrupt)? {
+                if let Some(known) = self.graph.lookup(&hint.hint_id()) {
+                    let h = known.header;
+                    if h.prev != hint.prev || h.bits != hint.bits || h.time != hint.time
+                        || !hint_era(h.height, hint.is_pon()) {
+                        return Err(Error::Malformed);
+                    }
+                }
+            }
+        } else {
+            for hint in batch.hints.as_slice() {
+                let Some(known) = self.graph.lookup(&hint.hint_id()) else { break; };
+                let h = known.header;
+                if h.prev != hint.prev || h.bits != hint.bits || h.time != hint.time
+                    || !hint_era(h.height, hint.is_pon()) {
+                    return Err(Error::Malformed);
+                }
+                overlap = overlap.checked_add(1).ok_or(Error::Limit)?;
+            }
+        }
+        let fresh = batch.hints.get(overlap..).ok_or(Error::Corrupt)?;
+        // Validate the whole response, including the suffix that may not fit
+        // this window. Conflicting hints cannot install a partial prefix.
+        for hint in fresh {
+            height = height.checked_add(1).ok_or(Error::Unsupported)?;
+            let id = hint.hint_id();
+            if height <= self.target && self.graph.admission_deferred(&id) {
+                return Err(Error::Temporary);
+            }
+            if prev != hint.prev { return Err(Error::Stale); }
+            if !hint_era(height, hint.is_pon()) || prev == id || self.graph.lookup(&id).is_some()
+                || seen.contains_key(&id) {
+                return Err(Error::Malformed);
+            }
+            if let Some(req) = self.requests.get(&id) {
+                if req.height != height || req.prev != prev { return Err(Error::Stale); }
+            }
+            if let Some(entry) = self.queue.block_snapshot(height) {
+                if entry.hash != id { return Err(Error::Stale); }
+            }
+            let _ = seen.try_put(id, height).map_err(|_| Error::Temporary)?;
+            prev = id;
+        }
+        let mut added = 0usize;
+        prev = best.id;
+        for hint in fresh {
+            if self.requests.len() >= self.queue.config().max_tracked_blocks { break; }
+            let id = hint.hint_id();
+            let height = seen.get(&id).copied().ok_or(Error::Corrupt)?;
+            if self.queue_hint(prev, height, hint.prev, id, hint.is_pon())? {
+                added = added.checked_add(1).ok_or(Error::Limit)?;
+            }
+            prev = id;
+        }
+        Ok(Progress::Hints(added))
+    }
+
+    fn not_found(&mut self, id: u64, hashes: &[[u8; 32]]) -> Result<Progress, Error> {
+        let generation = self.queue.generation();
+        let mut count = 0usize;
+        for hash in hashes {
+            let Some(req) = self.requests.get(hash) else { continue; };
+            match self.queue.record_notfound(id, generation, req.height, *hash) {
+                Ok(()) => count = count.checked_add(1).ok_or(Error::Limit)?,
+                Err(Error::Stale) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Progress::Requeued(count))
+    }
+
+    /// Check the assignment, syntax and Merkle commitment before choosing a
+    /// winner. A bad response releases only its own assignment, so a pending
+    /// honest response to the same request is still useful.
+    fn deliver(&mut self, id: u64, bytes: Vec<u8>, now: u64) -> Result<Progress, Error> {
+        let mut cursor = 0;
+        let h = match header::decode(&bytes, &mut cursor) {
+            Ok(h) => h,
+            Err(err) => {
+                // There is no usable identity, so any assignment on this
+                // stream could have produced the truncated response.
+                let _ = self.partial_frames.remove(&id);
+                let _ = self.compact.discard_peer(id);
+                let _ = self.queue.remove_peer(id);
+                return Err(err);
+            }
+        };
+        let Some(req) = self.requests.get(&h.id).copied() else {
+            if self.graph.is_committed(&h.id) { return Ok(Progress::Notice); }
+            return Err(Error::Stale);
+        };
+        if self.bodies.contains_key(&req.height) { return Ok(Progress::Notice); }
+        let slot = self.queue.block_snapshot(req.height).ok_or(Error::Corrupt)?;
+        let backup = self.queue.hedge_snapshot(req.height);
+        if slot.hash != h.id || (slot.assigned_peer != Some(id)
+            && !matches!(backup, Some(hedge) if hedge.peer == id)) {
+            return Err(Error::Stale);
+        }
+        if h.prev != req.prev {
+            // A compact hint can name a real header with a different parent.
+            self.retry_from_checked_headers()?;
+            return Err(Error::Stale);
+        }
+        let generation = self.queue.generation();
+        let free = self.metadata_limit.checked_sub(self.metadata_bytes).ok_or(Error::Corrupt)?;
+        let body = match block::OwnedBlock::decode(bytes, free) {
+            Ok(body) => body,
+            Err(err) => {
+                if reject_response(err) || err == Error::Incomplete {
+                    self.forget_compact(id, &h.id);
+                    self.queue.record_notfound(id, generation, req.height, h.id)?;
+                }
+                return Err(err);
+            }
+        };
+        let len = body.raw().len();
+        let extra = body.retained_metadata_bytes();
+        if body.id() != h.id || !metadata_charge(self.metadata_limit, self.metadata_bytes, extra) {
+            return Err(Error::Corrupt);
+        }
+        let used = self.metadata_bytes.checked_add(extra).ok_or(Error::Corrupt)?;
+        let ticket = body_ticket(&self.graph, req.height, body)?;
+        // Allocate the map slot before releasing any redundant request.
+        self.bodies.try_put(req.height, ticket.clone()).map_err(|_| Error::Temporary)?;
+        self.metadata_bytes = used;
+        if let Err(err) = self.queue.record_delivery(id, generation, req.height, h.id, len, now) {
+            let _ = self.release_body(req.height)?;
+            if returned(&self.queue, req.height, err) { return Ok(Progress::Requeued(1)); }
+            return Err(err);
+        }
+        self.lanes.offer(&ticket);
+        let _ = self.compact.on_full_block_delivered(&h.id);
+        Ok(Progress::Buffered(req.height))
+    }
+
+    /// The writer must check consensus against its own current parent and state.
+    /// This view cannot mark the body as connected, durable or servable.
+    pub fn next_body(&self) -> Result<Option<block::Block<'_>>, Error> {
+        let Some(front) = self.queue.next_ready() else { return Ok(None); };
+        let body = self.bodies.get(&front.height).ok_or(Error::Corrupt)?.body();
+        if body.raw().len() != front.buffered_bytes { return Err(Error::Corrupt); }
+        let view = body.view()?;
+        if view.header().id != front.hash { return Err(Error::Corrupt); }
+        Ok(Some(view))
+    }
+
+    /// Only a successful append can advance the queue. Reject bad responses
+    /// without charging a peer for local resource or storage failures.
+    #[unconfined]
+    pub fn commit_ready(&mut self, store: &mut Archive) -> Result<Option<Receipt>, Error> {
+        self.require_anchor(store)?;
+        let Some(front) = self.queue.next_ready() else { return Ok(None); };
+        let req = self.requests.get(&front.hash).ok_or(Error::Corrupt)?;
+        if req.prev != self.connected().header.id || req.height != front.height
+            || self.connected().header.height.checked_add(1) != Some(front.height) {
+            return Err(Error::Stale);
+        }
+        let result = {
+            let view = self.next_body()?.ok_or(Error::Corrupt)?;
+            store.append(&view)
+        };
+        let row = match result {
+            Ok(row) => row,
+            Err(err) => {
+                if reject_response(err) {
+                    self.reject_at(front)?;
+                }
+                return Err(err);
+            }
+        };
+        if row.tip != front.hash || row.height != front.height { return Err(Error::Corrupt); }
+        let _ = self.queue.mark_connected(front.generation, front.height, front.hash)?;
+        let _ = self.requests.remove(&front.hash);
+        let _ = self.release_body(front.height)?;
+        self.graph.advance_archive(store)?;
+        self.advance_routing(1);
+        self.restore_context(store)?;
+        if self.refill {
+            self.route_pon()?;
+        }
+        Ok(Some(row))
+    }
+
+    /// An Invalid verdict on a connected candidate discards only the bad
+    /// vertex and descendants. A peer cannot invalidate an active ancestor.
+    fn discard_invalid(&mut self, hash: &[u8; 32]) -> Result<(), Error> {
+        if self.graph.is_committed(hash) { return Err(Error::Corrupt); }
+        if self.graph.lookup(hash).is_some() {
+            let _ = self.graph.prune_branch(hash)?;
+        }
+        self.retry_from_checked_headers()
+    }
+
+    fn restart_route(&mut self) -> Result<(), Error> {
+        self.restarts = self.restarts.saturating_add(1);
+        let next = self.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        self.reset_to(next)?;
+        self.route_pon()
+    }
+
+    /// Discard an unusable body or hint path without blacklisting the hash.
+    pub fn retry_from_checked_headers(&mut self) -> Result<(), Error> {
+        self.restarts = self.restarts.saturating_add(1);
+        self.routing = None;
+        let next = self.connected().header.height.checked_add(1).ok_or(Error::Unsupported)?;
+        self.reset_to(next)?;
+        self.follow_best()
+    }
+}
+
+#[cfg(test)]
+mod tests;

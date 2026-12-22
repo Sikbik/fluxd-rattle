@@ -1,0 +1,354 @@
+//! Explicit public mainnet and seed discovery modes. Address advertisements
+//! are never dialed by a configured-only client or a loopback session.
+//!
+//! Every attempt to open a link has a thread of its own, because an address
+//! can take seconds to fail. The driver starts attempts and collects their
+//! results, and it never waits for one while it has any link.
+use crate::{Link, MAX_LINKS};
+use crate::runner::{elapsed_ms, epoch, nonce};
+use discovery::{Config, Endpoint, PortPolicy, Registry};
+use outcome::Error;
+use peer::HandshakeConfig;
+use seeds::DnsConfig;
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_ATTEMPTS: u64 = 1_024;
+const MAX_DISCOVERED_LINKS: usize = 16;
+/// Links that open while slow ones still hold the places they will take.
+pub(super) const MAX_SPARES: usize = 4;
+/// A session begins with this many links, or with those that it has after a
+/// while. The others join later.
+const FIRST_LINKS: usize = 4;
+const FIRST_MS: u64 = 2_000;
+pub(super) const DIAL_POLL_MS: u64 = 5;
+const CONNECT_MS: u64 = 3_000;
+const HANDSHAKE_MS: u64 = 5_000;
+
+/// Room for one more attempt. `active` counts links and attempts.
+#[total]
+fn may_dial(active: usize, limit: usize, attempts: u64) -> bool
+    ensures { result ≡ specs.may_dial active limit attempts }
+{
+    active < limit && limit <= MAX_LINKS + MAX_SPARES && attempts < MAX_ATTEMPTS
+}
+
+#[total]
+fn destination_ok(discover: bool, public: bool, port: u16) -> bool
+    ensures { result ≡ specs.destination_ok discover public port }
+{
+    public && port > 0 && (!discover || port == params::DEFAULT_PORT)
+}
+
+#[derive(Drop)]
+pub struct PeerSource {
+    explicit: Vec<Endpoint>,
+    bootstrap: Option<DnsConfig>,
+}
+
+impl PeerSource {
+    /// A finite list of numeric public endpoints. No resolver or implicit
+    /// fallback peers are consulted, even if every connection fails.
+    pub fn configured(bytes: &[u8]) -> Result<PeerSource, Error> {
+        if bytes.is_empty() { return Err(Error::Malformed); }
+        if bytes.len() > 2_063 { return Err(Error::Limit); }
+        let mut explicit = Vec::new();
+        for item in bytes.split(|b| *b == b',') {
+            if explicit.len() >= MAX_LINKS { return Err(Error::Limit); }
+            let host = std::str::from_utf8(item).map_err(|_| Error::Malformed)?;
+            let endpoint = seeds::parse_configured_endpoint(host, params::DEFAULT_PORT)?;
+            if !destination_ok(false, discovery::is_public_routable_ip(endpoint.ip), endpoint.port) {
+                return Err(Error::Unsupported);
+            }
+            if explicit.contains(&endpoint) { return Err(Error::Malformed); }
+            explicit.try_push(endpoint).map_err(|_| Error::Temporary)?;
+        }
+        Ok(PeerSource { explicit, bootstrap: None })
+    }
+
+    /// The literal 'fallback' uses only the pinned bootstrap addresses.
+    /// A numeric resolver enables a bounded DNS lookup through that socket.
+    pub fn seeded(bytes: &[u8]) -> Result<PeerSource, Error> {
+        let dns = if bytes == b"fallback" {
+            DnsConfig::disabled()
+        } else {
+            let resolver = std::str::from_utf8(bytes).map_err(|_| Error::Malformed)?;
+            DnsConfig::udp_from_str(resolver)?
+        };
+        Ok(PeerSource { explicit: Vec::new(), bootstrap: Some(dns) })
+    }
+
+    #[unconfined]
+    pub(super) fn open(self) -> Result<Dialer, Error> {
+        let now = epoch()?;
+        let mut config = Config::public_mainnet();
+        let discover = self.bootstrap.is_some();
+        if discover { config.port_policy = PortPolicy::DefaultOnly; }
+        let mut registry = Registry::new(config)?;
+        let cap = match self.bootstrap {
+            Some(dns) => {
+                let _ = seeds::bootstrap_with_dns(
+                    &mut registry, &[], &dns, true, MAX_DISCOVERED_LINKS, now,
+                )?;
+                MAX_DISCOVERED_LINKS
+            }
+            None => {
+                for &ep in self.explicit.as_slice() { registry.add_configured(ep, now)?; }
+                self.explicit.len()
+            }
+        };
+        if registry.is_empty() { return Err(Error::Incomplete); }
+        Ok(Dialer::new(registry, cap, discover))
+    }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Dialer {
+    registry: Registry,
+    cap: usize,
+    discover: bool,
+    /// Whether other addresses may take the places of slow links.
+    spares: bool,
+    attempts: u64,
+    /// Attempts whose results `collect` has not returned yet.
+    open: usize,
+    finished: Arc<Mutex<Vec<Attempt>>>,
+}
+
+type Attempt = (Endpoint, Result<Link, Error>);
+
+#[unconfined]
+fn connect_one(endpoint: Endpoint, id: u64, height: u32, discover: bool) -> Result<Link, Error> {
+    let address = seeds::endpoint_to_socket_addr(endpoint);
+    let opened = Instant::try_now().map_err(|_| Error::Temporary)?;
+    let socket = TcpStream::connect_timeout(&address, Duration::from_millis(CONNECT_MS))
+        .map_err(|_| Error::Temporary)?;
+    let distance_ms = elapsed_ms(opened)?;
+    let _ = socket.set_nodelay(true);
+    let now = i64::try_from(epoch()?).map_err(|_| Error::Temporary)?;
+    let config = HandshakeConfig::new(nonce()?, height, now, endpoint.to_net_addr(peer::NODE_NETWORK));
+    let end = transport::deadline(Duration::from_millis(HANDSHAKE_MS))?;
+    let mut link = Link::start(id, socket, &config, end)?;
+    link.negotiate_mode(end, discover)?;
+    let _ = link.best_height()?;
+    link.endpoint = Some(endpoint);
+    link.distance_ms = distance_ms;
+    Ok(link)
+}
+
+impl Dialer {
+    fn new(registry: Registry, cap: usize, discover: bool) -> Dialer {
+        Dialer {
+            registry, cap, discover, spares: discover, attempts: 0, open: 0,
+            finished: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub(super) fn registry(&mut self) -> Option<&mut Registry> {
+        if self.discover { Some(&mut self.registry) } else { None }
+    }
+
+    /// The most links that this session uses.
+    pub(super) fn cap(&self) -> usize { self.cap }
+
+    /// Attempts that are still under way or wait to be collected.
+    pub(super) fn open(&self) -> usize { self.open }
+
+    pub(super) fn disconnected(&mut self, link: &Link, now: u64) -> Result<(), Error> {
+        let ep = link.endpoint.ok_or(Error::Corrupt)?;
+        self.registry.mark_disconnected(ep, now, true)
+    }
+
+    /// Close a good link that no place was left for.
+    pub(super) fn dismissed(&mut self, link: &Link, now: u64) -> Result<(), Error> {
+        let ep = link.endpoint.ok_or(Error::Corrupt)?;
+        self.registry.mark_disconnected(ep, now, false)
+    }
+
+    /// Forget the address of a link that was too slow. The registry prefers
+    /// addresses that worked before, so it would soon choose this one again.
+    pub(super) fn retired(&mut self, link: &Link) {
+        if let Some(ep) = link.endpoint { let _ = self.registry.remove(ep); }
+    }
+
+    fn select(&mut self, active: usize, limit: usize, now: u64) -> Result<Option<(Endpoint, u64)>, Error> {
+        if !may_dial(active, limit, self.attempts) { return Ok(None); }
+        let Some(ep) = self.registry.select_next(now) else { return Ok(None); };
+        let policy = self.registry.config().address_policy;
+        if !destination_ok(self.discover, discovery::ip_allowed(policy, ep.ip), ep.port) {
+            return Err(Error::Corrupt);
+        }
+        self.attempts = self.attempts.checked_add(1).ok_or(Error::Limit)?;
+        Ok(Some((ep, self.attempts)))
+    }
+
+    /// Try one more address on a thread of its own. Every new stream gets a
+    /// new local scheduler ID. False when there is no address or no room.
+    #[unconfined]
+    fn start(&mut self, active: usize, limit: usize, height: u32) -> Result<bool, Error> {
+        let now = epoch()?;
+        let Some((ep, id)) = self.select(active, limit, now)? else { return Ok(false); };
+        // Room for the result first, so that no attempt can get lost.
+        if self.finished.lock().try_reserve(self.open.saturating_add(1)).is_err() {
+            self.registry.record_failure(ep, now)?;
+            return Err(Error::Temporary);
+        }
+        self.open = self.open.saturating_add(1);
+        let discover = self.discover;
+        let finished = self.finished.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let result = connect_one(ep, id, height, discover);
+            finished.lock().push((ep, result));
+        });
+        if spawned.is_err() { self.finished.lock().push((ep, Err(Error::Temporary))); }
+        Ok(true)
+    }
+
+    /// Keep an attempt under way for every link that is missing. `links`
+    /// counts all that are in use, and `slow` those that others may replace.
+    #[unconfined]
+    pub(super) fn fill(&mut self, links: usize, slow: usize, height: u32) -> Result<(), Error> {
+        let spares = if self.spares { slow.min(MAX_SPARES) } else { 0 };
+        let limit = self.cap.saturating_add(spares);
+        while self.start(links.saturating_add(self.open), limit, height)? {}
+        Ok(())
+    }
+
+    /// The next link that opened, if any. A failed attempt only leaves a note
+    /// in the registry.
+    #[unconfined]
+    pub(super) fn collect(&mut self, peers: &[Link]) -> Result<Option<Link>, Error> {
+        loop {
+            let Some((ep, result)) = self.finished.lock().pop() else { return Ok(None); };
+            self.open = self.open.saturating_sub(1);
+            let now = epoch()?;
+            match result {
+                Err(_) => self.registry.record_failure(ep, now)?,
+                Ok(link) => if self.admit(peers, ep, &link, now)? { return Ok(Some(link)); },
+            }
+        }
+    }
+
+    /// Two addresses can lead to the same node.
+    fn admit(&mut self, peers: &[Link], ep: Endpoint, link: &Link, now: u64) -> Result<bool, Error> {
+        let Ok((remote, services)) = link.identity() else {
+            self.registry.record_failure(ep, now)?;
+            return Ok(false);
+        };
+        let known = remote > 1
+            && peers.iter().any(|other| matches!(other.identity(), Ok((id, _)) if id == remote));
+        if known {
+            self.registry.record_failure(ep, now)?;
+            return Ok(false);
+        }
+        self.registry.mark_connected(ep, now, services)?;
+        Ok(true)
+    }
+
+    /// The first few links, the nearest one in front. Others go on opening and
+    /// join later.
+    #[unconfined]
+    pub(super) fn initial_peers(&mut self, height: u32) -> Result<Vec<Link>, Error> {
+        let mut peers = Vec::new();
+        peers.try_reserve_exact(self.cap).map_err(|_| Error::Temporary)?;
+        let goal = self.cap.min(FIRST_LINKS);
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        loop {
+            self.fill(peers.len(), 0, height)?;
+            while let Some(link) = self.collect(peers.as_slice())? { peers.push(link); }
+            let late = elapsed_ms(start)? >= FIRST_MS && !peers.is_empty();
+            if peers.len() >= goal || late || self.open == 0 { break; }
+            std::thread::sleep(Duration::from_millis(DIAL_POLL_MS));
+        }
+        let mut nearest = 0usize;
+        let mut distance_ms = u64::MAX;
+        for (index, link) in peers.iter().enumerate() {
+            if link.distance_ms < distance_ms { nearest = index; distance_ms = link.distance_ms; }
+        }
+        if nearest >= peers.len() { return Err(Error::Temporary); }
+        peers.swap(0, nearest);
+        Ok(peers)
+    }
+}
+
+#[cfg(test)]
+#[unconfined]
+pub(super) fn local_test_dialer(addresses: &[Endpoint]) -> Dialer {
+    let mut registry = Registry::new(Config::loopback_only()).unwrap();
+    for &ep in addresses {
+        assert!(registry.add_configured(ep, epoch().unwrap()).unwrap());
+    }
+    Dialer::new(registry, addresses.len(), false)
+}
+
+/// Uses at most `cap` links and replaces the slow ones.
+#[cfg(test)]
+#[unconfined]
+pub(super) fn local_spare_dialer(addresses: &[Endpoint], cap: usize) -> Dialer {
+    let mut dialer = local_test_dialer(addresses);
+    dialer.cap = cap;
+    dialer.spares = true;
+    dialer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_destinations_are_only_the_requested_public_endpoints() {
+        let requested = PeerSource::configured(b"9.9.9.9,8.8.8.8:16126,[2606:4700:4700::1111]:16125").unwrap();
+        assert_eq!(requested.explicit.len(), 3);
+        assert!(requested.bootstrap.is_none());
+        assert_eq!(requested.explicit[1].port, 16_126);
+        for text in [
+            b"".as_slice(), b"8.8.8.8,", b"127.0.0.1", b"::1", b"[::ffff:127.0.0.1]:16125",
+            b"192.168.1.1", b"10.0.0.1", b"169.254.1.1", b"224.0.0.1", b"::", b"fc00::1",
+            b"example.org", b"9.9.9.9:0", b"9.9.9.9:65536", b"8.8.8.8,8.8.8.8:16125",
+        ] {
+            assert!(PeerSource::configured(text).is_err());
+        }
+        assert!(PeerSource::seeded(b"fallback").is_ok());
+        assert!(PeerSource::seeded(b"127.0.0.1:53").is_ok());
+        assert!(PeerSource::seeded(b"example.org").is_err());
+    }
+
+    #[test]
+    #[unconfined]
+    fn fallback_bootstrap_is_offline_and_capped() {
+        let mut seeded = PeerSource::seeded(b"fallback").unwrap().open().unwrap();
+        assert!(seeded.discover);
+        assert_eq!(seeded.cap, MAX_DISCOVERED_LINKS);
+        assert_eq!(seeded.registry.config().address_policy, discovery::AddressPolicy::PublicRoutable);
+        let mut selected = Vec::new();
+        for i in 0..16 {
+            if let Some((ep, id)) = seeded.select(i, MAX_DISCOVERED_LINKS, epoch().unwrap()).unwrap() {
+                assert_eq!(id, selected.len() as u64 + 1);
+                assert!(discovery::is_public_routable_ip(ep.ip));
+                assert_eq!(ep.port, params::DEFAULT_PORT);
+                assert!(!selected.contains(&ep));
+                selected.push(ep);
+            }
+        }
+        assert!(!selected.is_empty());
+        assert!(selected.len() <= MAX_DISCOVERED_LINKS);
+    }
+
+    #[test]
+    fn attempt_and_destination_gates() {
+        assert!(may_dial(15, 16, 1_023));
+        assert!(may_dial(19, 20, 0));
+        assert!(!may_dial(16, 16, 0));
+        assert!(!may_dial(0, 21, 0));
+        assert!(!may_dial(8, 8, 0));
+        assert!(!may_dial(0, 8, 1_024));
+        assert!(destination_ok(true, true, 16_125));
+        assert!(!destination_ok(true, true, 16_126));
+        assert!(destination_ok(false, true, 16_126));
+        assert!(!destination_ok(false, true, 0));
+        assert!(!destination_ok(false, false, 16_125));
+    }
+}

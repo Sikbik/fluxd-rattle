@@ -1,0 +1,438 @@
+//! Only a verifier over one immutable block or transaction and exact spent
+//! outputs cross the join. No base view, overlay, or fee state does.
+use block::Block;
+use outcome::Error;
+use script::{KeyTableCache, SpendVerifier};
+use utxo::Coin;
+
+const LIMIT: usize = 128;
+const BLOCK_LIMIT: usize = 512;
+/// A debt keeps as many script bytes as the block has itself, or this many.
+/// Longer scripts run at once.
+const DEBT_BYTES: usize = 65_536;
+/// The spends of a debt that one task runs.
+const PART_SPENDS: usize = 64;
+
+#[total]
+fn block_script_split(n: usize) -> usize
+    ensures { result ≡ specs.block_script_split n }
+    ensures { result ≤ n }
+{
+    if n < 4 || n > BLOCK_LIMIT { 0 } else { n / 2 }
+}
+
+#[total]
+fn script_split(n: usize) -> usize
+    ensures { result ≡ specs.script_split n }
+    ensures { result ≤ n }
+{
+    if n < 32 || n > LIMIT { 0 } else { n / 2 }
+}
+
+#[total]
+fn script_start(end: usize, n: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.script_start end n }
+    ensures { (i : _) → result ≡ Ok i → i + n ≡ end }
+{
+    if n > LIMIT || n > end { return Err(Error::Corrupt); }
+    Ok(end - n)
+}
+
+#[total]
+fn script_result(left: Result<(), Error>, right: Result<(), Error>) -> Result<(), Error>
+    ensures { result ≡ specs.script_result left right }
+{
+    match left {
+        Ok(()) => right,
+        Err(err) => Err(err),
+    }
+}
+
+fn verify(verifier: &SpendVerifier<'_, '_>, first: usize, coins: &[Coin]) -> Result<(), Error> {
+    let chunks = coins.len() / 8;
+    for c in 0usize..chunks {
+        let offset = c * 8;
+        let base = first.checked_add(offset).ok_or(Error::Corrupt)?;
+        let scripts = [
+            coins[offset].script_pubkey.as_slice(),
+            coins[offset + 1].script_pubkey.as_slice(),
+            coins[offset + 2].script_pubkey.as_slice(),
+            coins[offset + 3].script_pubkey.as_slice(),
+            coins[offset + 4].script_pubkey.as_slice(),
+            coins[offset + 5].script_pubkey.as_slice(),
+            coins[offset + 6].script_pubkey.as_slice(),
+            coins[offset + 7].script_pubkey.as_slice(),
+        ];
+        let amounts = [
+            coins[offset].value,
+            coins[offset + 1].value,
+            coins[offset + 2].value,
+            coins[offset + 3].value,
+            coins[offset + 4].value,
+            coins[offset + 5].value,
+            coins[offset + 6].value,
+            coins[offset + 7].value,
+        ];
+        verifier.verify_input_chunk_8(base, scripts, amounts)?;
+    }
+    let tail_start = chunks * 8;
+    let tail_len = coins.len() - tail_start;
+    if tail_len >= 2 {
+        let base = first.checked_add(tail_start).ok_or(Error::Corrupt)?;
+        let mut scripts: [&[u8]; 8] = [&[]; 8];
+        let mut amounts = [0i64; 8];
+        for l in 0usize..tail_len {
+            scripts[l] = coins[tail_start + l].script_pubkey.as_slice();
+            amounts[l] = coins[tail_start + l].value;
+        }
+        verifier.verify_input_chunk(base, &scripts[..tail_len], &amounts[..tail_len])?;
+    } else if tail_len == 1 {
+        let index = first.checked_add(tail_start).ok_or(Error::Corrupt)?;
+        verifier.verify_input(index, &coins[tail_start].script_pubkey, coins[tail_start].value)?;
+    }
+    Ok(())
+}
+
+// At most two levels of joins. A leaf always runs on its caller.
+fn run_group(verifier: &SpendVerifier<'_, '_>, start: usize, coins: &[Coin], depth: u8) -> Result<(), Error> {
+    let mid = script_split(coins.len());
+    if depth == 0 || mid == 0 {
+        return verify(verifier, start, coins);
+    }
+    let (left, right) = coins.split_at(mid);
+    let split = start.checked_add(mid).ok_or(Error::Corrupt)?;
+    let next = depth - 1;
+    let (a, b) = std::thread::join(
+        || run_group(verifier, start, left, next),
+        || run_group(verifier, split, right, next),
+    );
+    script_result(a, b)
+}
+
+/// The 128 retained scripts use at most 1,280,000 bytes of capacity.
+/// No script is copied. On reservation failure the caller works serially.
+#[derive(Drop)]
+pub(super) struct Checks {
+    pending: Vec<Coin>,
+    batch: bool,
+    parallel: bool,
+}
+
+impl Checks {
+    pub(super) fn new(count: usize, parallel: bool) -> Self {
+        let cap = count.min(LIMIT);
+        let mut pending = Vec::new();
+        let batch = cap >= 2 && pending.try_reserve_exact(cap).is_ok();
+        Self { pending, batch, parallel }
+    }
+
+    pub(super) fn check(
+        &mut self, verifier: &SpendVerifier<'_, '_>, index: usize, coin: Coin,
+    ) -> Result<(), Error> {
+        if !self.batch {
+            return verifier.verify_input(index, &coin.script_pubkey, coin.value);
+        }
+        if self.pending.len() == LIMIT || coin.script_pubkey.capacity() > utxo::MAX_SCRIPT_SIZE {
+            self.finish(verifier, index)?;
+        }
+        if coin.script_pubkey.capacity() > utxo::MAX_SCRIPT_SIZE {
+            return verifier.verify_input(index, &coin.script_pubkey, coin.value);
+        }
+        match self.pending.push_within_capacity(coin) {
+            Ok(()) => Ok(()),
+            Err(coin) => {
+                self.finish(verifier, index)?;
+                verifier.verify_input(index, &coin.script_pubkey, coin.value)
+            }
+        }
+    }
+
+    // On an input resolution error, end is that input's index, so all
+    // earlier scripts must succeed before the later error can be returned.
+    pub(super) fn finish(&mut self, verifier: &SpendVerifier<'_, '_>, end: usize) -> Result<(), Error> {
+        let n = self.pending.len();
+        if n == 0 { return Ok(()); }
+        let start = script_start(end, n)?;
+        if self.parallel {
+            run_group(verifier, start, self.pending.as_slice(), 2)?;
+        } else if n >= 64 {
+            run_group(verifier, start, self.pending.as_slice(), 1)?;
+        } else {
+            verify(verifier, start, self.pending.as_slice())?;
+        }
+        self.pending.truncate(0);
+        Ok(())
+    }
+}
+
+#[derive(Drop)]
+struct PendingSpend {
+    tx_index: usize,
+    input_index: usize,
+    coin: Coin,
+}
+
+fn verify_pending_run(
+    verifier: &SpendVerifier<'_, '_>,
+    first: usize,
+    items: &[PendingSpend],
+) -> Result<(), Error> {
+    let chunks = items.len() / 8;
+    for c in 0usize..chunks {
+        let offset = c * 8;
+        let base = first.checked_add(offset).ok_or(Error::Corrupt)?;
+        let scripts = [
+            items[offset].coin.script_pubkey.as_slice(),
+            items[offset + 1].coin.script_pubkey.as_slice(),
+            items[offset + 2].coin.script_pubkey.as_slice(),
+            items[offset + 3].coin.script_pubkey.as_slice(),
+            items[offset + 4].coin.script_pubkey.as_slice(),
+            items[offset + 5].coin.script_pubkey.as_slice(),
+            items[offset + 6].coin.script_pubkey.as_slice(),
+            items[offset + 7].coin.script_pubkey.as_slice(),
+        ];
+        let amounts = [
+            items[offset].coin.value,
+            items[offset + 1].coin.value,
+            items[offset + 2].coin.value,
+            items[offset + 3].coin.value,
+            items[offset + 4].coin.value,
+            items[offset + 5].coin.value,
+            items[offset + 6].coin.value,
+            items[offset + 7].coin.value,
+        ];
+        verifier.verify_input_chunk_8(base, scripts, amounts)?;
+    }
+    let tail_start = chunks * 8;
+    let tail_len = items.len() - tail_start;
+    if tail_len >= 2 {
+        let base = first.checked_add(tail_start).ok_or(Error::Corrupt)?;
+        let mut scripts: [&[u8]; 8] = [&[]; 8];
+        let mut amounts = [0i64; 8];
+        for l in 0usize..tail_len {
+            scripts[l] = items[tail_start + l].coin.script_pubkey.as_slice();
+            amounts[l] = items[tail_start + l].coin.value;
+        }
+        verifier.verify_input_chunk(base, &scripts[..tail_len], &amounts[..tail_len])?;
+    } else if tail_len == 1 {
+        let index = first.checked_add(tail_start).ok_or(Error::Corrupt)?;
+        verifier.verify_input(
+            index,
+            &items[tail_start].coin.script_pubkey,
+            items[tail_start].coin.value,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_block_slice(
+    view: &Block<'_>,
+    height: u32,
+    items: &[PendingSpend],
+    key_cache: Option<&KeyTableCache>,
+) -> Result<(), Error> {
+    let mut pos = 0usize;
+    while pos < items.len() {
+        let tx_index = items[pos].tx_index;
+        let first_input = items[pos].input_index;
+        let Some(mut end) = pos.checked_add(1) else {
+            return Err(Error::Corrupt);
+        };
+        while end < items.len()
+            && items[end].tx_index == tx_index
+            && items[end].input_index == first_input.saturating_add(end.saturating_sub(pos))
+        {
+            end = end.checked_add(1).ok_or(Error::Corrupt)?;
+        }
+        let bound = view.bound_transaction(tx_index).ok_or(Error::Corrupt)?;
+        let transaction = script::Verifier::from_bound(bound, height)?;
+        let verifier = match key_cache {
+            Some(cache) => transaction.for_spends_with_cache(cache),
+            None => transaction.for_spends(),
+        };
+        let run = items.get(pos..end).ok_or(Error::Corrupt)?;
+        verify_pending_run(&verifier, first_input, run)?;
+        pos = end;
+    }
+    Ok(())
+}
+
+fn verify_single_spend(
+    view: &Block<'_>,
+    height: u32,
+    key_cache: Option<&KeyTableCache>,
+    tx_index: usize,
+    input_index: usize,
+    coin: &Coin,
+) -> Result<(), Error> {
+    let bound = view.bound_transaction(tx_index).ok_or(Error::Corrupt)?;
+    let transaction = script::Verifier::from_bound(bound, height)?;
+    let verifier = match key_cache {
+        Some(cache) => transaction.for_spends_with_cache(cache),
+        None => transaction.for_spends(),
+    };
+    verifier.verify_input(input_index, &coin.script_pubkey, coin.value)
+}
+
+fn run_block_group(
+    view: &Block<'_>,
+    height: u32,
+    items: &[PendingSpend],
+    key_cache: Option<&KeyTableCache>,
+    depth: u8,
+) -> Result<(), Error> {
+    let mid = block_script_split(items.len());
+    if depth == 0 || mid == 0 {
+        return verify_block_slice(view, height, items, key_cache);
+    }
+    let (left, right) = items.split_at(mid);
+    let next = depth - 1;
+    let (a, b) = std::thread::join(
+        || run_block_group(view, height, left, key_cache, next),
+        || run_block_group(view, height, right, key_cache, next),
+    );
+    script_result(a, b)
+}
+
+/// Bounded block-wide script verifier across resolved inputs from all
+/// non-coinbase transactions in one block. Preserves exact wire error ordering.
+#[derive(Drop)]
+pub(super) struct BlockChecks {
+    pending: Vec<PendingSpend>,
+    active: bool,
+    limit: usize,
+    /// Script bytes that may wait, and what is left of them.
+    budget: usize,
+    room: usize,
+}
+
+impl BlockChecks {
+    pub(super) fn new(spends: usize, parallel: bool) -> Self {
+        if !parallel || spends < 4 {
+            return Self { pending: Vec::new(), active: false, limit: BLOCK_LIMIT, budget: usize::MAX, room: usize::MAX };
+        }
+        let cap = spends.min(BLOCK_LIMIT);
+        let mut pending = Vec::new();
+        let active = pending.try_reserve_exact(cap).is_ok();
+        Self { pending, active, limit: BLOCK_LIMIT, budget: usize::MAX, room: usize::MAX }
+    }
+
+    /// Collect every spend of a block of `bytes` for `leave`.
+    pub(super) fn owing(spends: usize, bytes: usize) -> Self {
+        let mut pending = Vec::new();
+        let active = pending.try_reserve_exact(spends).is_ok();
+        let budget = bytes.max(DEBT_BYTES);
+        Self { pending, active, limit: spends, budget, room: budget }
+    }
+
+    /// Hand the spends that have not run to `debt`.
+    pub(super) fn leave(self, debt: &mut ScriptDebt) { debt.pending = self.pending; }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(super) fn push(
+        &mut self,
+        view: &Block<'_>,
+        height: u32,
+        key_cache: Option<&KeyTableCache>,
+        tx_index: usize,
+        input_index: usize,
+        coin: Coin,
+    ) -> Result<(), Error> {
+        let size = coin.script_pubkey.capacity();
+        if self.pending.len() >= self.limit || size > utxo::MAX_SCRIPT_SIZE || size > self.room {
+            self.finish(view, height, key_cache)?;
+        }
+        if coin.script_pubkey.capacity() > utxo::MAX_SCRIPT_SIZE {
+            return verify_single_spend(view, height, key_cache, tx_index, input_index, &coin);
+        }
+        self.room = self.room.saturating_sub(size);
+        let item = PendingSpend { tx_index, input_index, coin };
+        match self.pending.push_within_capacity(item) {
+            Ok(()) => Ok(()),
+            Err(item) => {
+                self.finish(view, height, key_cache)?;
+                verify_single_spend(view, height, key_cache, item.tx_index, item.input_index, &item.coin)
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        view: &Block<'_>,
+        height: u32,
+        key_cache: Option<&KeyTableCache>,
+    ) -> Result<(), Error> {
+        let n = self.pending.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let depth = if n >= 32 {
+            3
+        } else if n >= 8 {
+            2
+        } else {
+            1
+        };
+        let res = run_block_group(view, height, self.pending.as_slice(), key_cache, depth);
+        self.pending.truncate(0);
+        self.room = self.budget;
+        res
+    }
+}
+
+/// Scripts of one block that still have to run, with the outputs they spend.
+#[derive(Drop)]
+pub struct ScriptDebt {
+    block: [u8; 32],
+    height: u32,
+    pending: Vec<PendingSpend>,
+}
+
+impl ScriptDebt {
+    pub(super) fn new(view: &Block<'_>, height: u32) -> ScriptDebt {
+        ScriptDebt { block: view.header().id, height, pending: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool { self.pending.is_empty() }
+
+    /// The number of tasks that together run every script.
+    pub fn parts(&self) -> usize { self.pending.len().div_ceil(PART_SPENDS) }
+
+    /// Run every script on this thread.
+    pub fn settle(&self, view: &Block<'_>, mut keys: Option<&mut KeyTableCache>) -> Result<(), Error> {
+        for part in 0..self.parts() { self.settle_part(part, view, keys.as_deref_mut())?; }
+        self.require(view)
+    }
+
+    /// The block ID commits to all bytes of the scripts, so another block
+    /// cannot settle the debt.
+    fn require(&self, view: &Block<'_>) -> Result<(), Error> {
+        if view.header().id != self.block { return Err(Error::Corrupt); }
+        Ok(())
+    }
+
+    /// Run the scripts of one part on this thread.
+    pub fn settle_part(
+        &self, part: usize, view: &Block<'_>, mut keys: Option<&mut KeyTableCache>,
+    ) -> Result<(), Error> {
+        self.require(view)?;
+        if part >= self.parts() { return Err(Error::Corrupt); }
+        let start = part.checked_mul(PART_SPENDS).ok_or(Error::Limit)?;
+        let end = start.saturating_add(PART_SPENDS).min(self.pending.len());
+        let items = self.pending.get(start..end).ok_or(Error::Corrupt)?;
+        if let Some(cache) = &mut keys {
+            let mut last = None;
+            for item in items {
+                if last == Some(item.tx_index) { continue; }
+                last = Some(item.tx_index);
+                let tx = view.transactions().get(item.tx_index).ok_or(Error::Corrupt)?;
+                cache.prepare_tx(view.raw(), tx);
+            }
+        }
+        let cache = match keys { Some(cache) => Some(&*cache), None => None };
+        verify_block_slice(view, self.height, items, cache)
+    }
+}

@@ -1,0 +1,165 @@
+//! Shares the shielded checks of one heavy body between helpers.
+//!
+//! A single transaction can carry a thousand proofs, which take one thread
+//! seconds. Its signatures and value bounds are one share, and its proofs are
+//! others, a few in each. Whoever ends the last share settles the ticket, and
+//! only if every share succeeded.
+use crate::Checker;
+use crate::ahead::{Passed, Ticket, push_bounds};
+use block::{Block, BoundTx};
+use outcome::Error;
+use shieldedverify::proof_count;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Enough proofs to fill the pairing lanes of the historical ones.
+const SHARE_PROOFS: usize = 4;
+/// Transactions with no more proofs stay whole, and follow each other in one
+/// share until it has as many.
+pub(crate) const WHOLE_PROOFS: usize = 8;
+
+/// A part of the checks that one thread does. It names transactions by their
+/// place among the shielded ones of the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Share {
+    /// The transactions `start..end`.
+    Whole(usize, usize),
+    /// One transaction, except its proofs.
+    Rest(usize),
+    /// The proofs `start..end` of one transaction.
+    Proofs(usize, usize, usize),
+}
+
+#[total]
+fn share_end(start: usize, count: usize) -> usize
+    requires { start < count }
+    ensures { result ≡ specs.share_end start count }
+    ensures { (start < result) × (result ≤ count) }
+{
+    if count - start > SHARE_PROOFS { start + SHARE_PROOFS } else { count }
+}
+
+/// Every proof and every other check of `counts.len()` transactions, once.
+#[total]
+pub(crate) fn plan(counts: &[usize], whole: usize) -> Result<Vec<Share>, Error> {
+    let mut shares = Vec::new();
+    let mut run = 0usize;
+    let mut proofs = 0usize;
+    for (index, count) in counts.iter().enumerate() {
+        let heavy = *count > whole;
+        if (heavy || proofs >= whole) && run < index {
+            shares.try_push(Share::Whole(run, index)).map_err(|_| Error::Temporary)?;
+            run = index;
+            proofs = 0;
+        }
+        if heavy {
+            shares.try_push(Share::Rest(index)).map_err(|_| Error::Temporary)?;
+            for part in 0..(*count / SHARE_PROOFS + 1) {
+                let start = part * SHARE_PROOFS;
+                if start < *count {
+                    let share = Share::Proofs(index, start, share_end(start, *count));
+                    shares.try_push(share).map_err(|_| Error::Temporary)?;
+                }
+            }
+            run = index.saturating_add(1);
+        } else {
+            proofs = proofs.saturating_add(*count);
+        }
+    }
+    if run < counts.len() {
+        shares.try_push(Share::Whole(run, counts.len())).map_err(|_| Error::Temporary)?;
+    }
+    Ok(shares)
+}
+
+fn check_share(checker: &Checker, bounds: &[(BoundTx<'_>, u32)], share: Share) -> Result<(), Error> {
+    match share {
+        Share::Whole(start, end) => {
+            let run = bounds.get(start..end).ok_or(Error::Corrupt)?;
+            checker.verifier.verify_bounds_batch_serial(run)
+        }
+        Share::Rest(index) => {
+            let (bound, height) = *bounds.get(index).ok_or(Error::Corrupt)?;
+            checker.verifier.verify_bound_without_proofs(bound, height)
+        }
+        Share::Proofs(index, start, end) => {
+            let (bound, _) = *bounds.get(index).ok_or(Error::Corrupt)?;
+            checker.verifier.verify_bound_proofs(bound, start, end)
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Outcome {
+    passed: Option<Passed>,
+    /// The failure of the first share that has one.
+    failure: Option<(usize, Error)>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Crew {
+    ticket: Arc<Ticket>,
+    shares: Vec<Share>,
+    next: AtomicUsize,
+    ended: AtomicUsize,
+    outcome: Mutex<Outcome>,
+}
+
+impl Crew {
+    /// `passed` is what the ticket gets once every share has succeeded.
+    pub(crate) fn new(
+        ticket: Arc<Ticket>, view: &Block<'_>, passed: Passed, whole: usize,
+    ) -> Result<Crew, Error> {
+        let mut counts = Vec::new();
+        for tx in view.transactions() {
+            if tx.has_shielded() { counts.try_push(proof_count(tx)).map_err(|_| Error::Temporary)?; }
+        }
+        let shares = plan(counts.as_slice(), whole)?;
+        if shares.is_empty() { return Err(Error::Corrupt); }
+        Ok(Crew {
+            ticket, shares, next: AtomicUsize::new(0), ended: AtomicUsize::new(0),
+            outcome: Mutex::new(Outcome { passed: Some(passed), failure: None }),
+        })
+    }
+
+    pub(crate) fn serves(&self, ticket: &Arc<Ticket>) -> bool { Arc::ptr_eq(&self.ticket, ticket) }
+
+    /// Do shares until each has been started.
+    pub(crate) fn help(&self, checker: &Checker) {
+        let view = self.ticket.body().view();
+        let mut bounds = Vec::new();
+        let ready = match &view {
+            Ok(view) => push_bounds(view, self.ticket.height(), &mut bounds),
+            Err(err) => Err(*err),
+        };
+        loop {
+            let at = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(share) = self.shares.get(at) else { return; };
+            // One failure decides, so the others need not be found.
+            if self.outcome.lock().failure.is_none() {
+                let found = ready.and_then(|()| check_share(checker, bounds.as_slice(), *share));
+                if let Err(err) = found { self.fail(at, err); }
+            }
+            if self.ended.fetch_add(1, Ordering::AcqRel).checked_add(1) == Some(self.shares.len()) {
+                self.finish();
+            }
+        }
+    }
+
+    fn fail(&self, at: usize, err: Error) {
+        let mut outcome = self.outcome.lock();
+        let first = match outcome.failure { Some((other, _)) => at < other, None => true };
+        if first { outcome.failure = Some((at, err)); }
+    }
+
+    fn finish(&self) {
+        let mut outcome = self.outcome.lock();
+        let verdict = match (outcome.failure, outcome.passed.take()) {
+            (Some((_, err)), _) => Err(err),
+            (None, Some(passed)) => Ok(passed),
+            (None, None) => Err(Error::Corrupt),
+        };
+        drop(outcome);
+        self.ticket.settle(verdict);
+    }
+}

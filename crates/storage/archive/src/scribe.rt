@@ -1,0 +1,239 @@
+//! Writes the records of a publication on another thread than the one that
+//! validates its blocks.
+//!
+//! The writer applies a block to the active state and leaves a `Draft` of it on
+//! the `Desk`. The scribe takes the drafts in the same order. It seals each
+//! transition, builds the receipt on top of the previous one, writes the block,
+//! undo and receipt records, and makes them durable. All of this is an
+//! uncommitted tail. Only the writer can move CURRENT, after it has taken the
+//! receipts back and every check of every block has succeeded.
+use crate::{prepare_head, replay, sync, write_error};
+use crate::undostore::UndoWriter;
+use authbatch::{Lanes, Ticket};
+use connect::{Sealer, Unsealed};
+use manifest::Receipt;
+use outcome::Error;
+use segment::RecordSeal;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::RefPath;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const FLUSH_BYTES: usize = 4_194_304;
+
+/// The writer waits while this many blocks are ahead of the files.
+const DESK_ROOM: usize = 256;
+/// A shorter undo record costs the scribe less than the handover to a helper.
+const SHARED_UNDO: usize = 4_096;
+/// Waking a thread costs more than sealing a small block.
+const DESK_WAKE: usize = 8;
+
+/// The block and receipt records that no file holds yet.
+#[derive(Drop)]
+pub(super) struct Tail {
+    pub(super) records: Vec<u8>,
+    records_at: u64,
+    index: Vec<u8>,
+    index_at: u64,
+}
+
+impl Tail {
+    pub(super) fn after(last: &Receipt) -> Result<Tail, Error> {
+        Ok(Tail {
+            records: Vec::new(), records_at: last.end, index: Vec::new(), index_at: last.index_end()?,
+        })
+    }
+
+    pub(super) fn add_receipt(&mut self, row: &Receipt) -> Result<(), Error> {
+        let bytes = row.encode()?;
+        self.index.try_extend_from_copies(bytes.as_slice()).map_err(|_| Error::Temporary)
+    }
+
+    pub(super) fn is_large(&self) -> bool { self.records.len() >= FLUSH_BYTES }
+
+    #[unconfined]
+    pub(super) fn flush(&mut self, records: &File, index: &File) -> Result<(), Error> {
+        write_out(&mut self.records, &mut self.records_at, records)?;
+        write_out(&mut self.index, &mut self.index_at, index)
+    }
+}
+
+#[unconfined]
+fn write_out(bytes: &mut Vec<u8>, at: &mut u64, file: &File) -> Result<(), Error> {
+    if bytes.is_empty() { return Ok(()); }
+    file.write_all_at(bytes.as_slice(), *at).map_err(write_error)?;
+    *at = at.checked_add(bytes.len() as u64).ok_or(Error::Limit)?;
+    bytes.clear();
+    Ok(())
+}
+
+/// One applied block whose records are not written yet.
+#[derive(Drop)]
+pub(super) struct Draft {
+    open: Unsealed,
+    body: Arc<Ticket>,
+    claimed: AtomicBool,
+    undo_seal: OnceLock<Result<RecordSeal, Error>>,
+}
+
+impl Draft {
+    /// The scribe hashes the undo bytes twice, for the seal of the transition
+    /// and for the checksum of their record. The seals form a chain, but a
+    /// helper can compute a long checksum in advance.
+    pub(super) fn new(open: Unsealed, body: Arc<Ticket>, lanes: &Lanes) -> Arc<Draft> {
+        let long = open.undo().len() >= SHARED_UNDO;
+        let draft = Arc::new(Draft {
+            open, body, claimed: AtomicBool::new(false), undo_seal: OnceLock::new(),
+        });
+        if long {
+            let copy = draft.clone();
+            let _ = lanes.submit(Box::new(move || copy.hash_undo()));
+        }
+        draft
+    }
+
+    /// Compute the checksum, unless another thread has started.
+    fn hash_undo(&self) {
+        if self.claimed.swap(true, Ordering::AcqRel) { return; }
+        let at = self.open.ancestor();
+        let _ = self.undo_seal.set(segment::seal_undo(at.height, &at.id, self.open.undo()));
+    }
+
+    fn undo_seal(&self) -> Result<RecordSeal, Error> {
+        self.hash_undo();
+        *self.undo_seal.wait()
+    }
+}
+
+#[derive(Drop)]
+struct Tray {
+    drafts: VecDeque<Arc<Draft>>,
+    closed: bool,
+}
+
+/// Where the writer leaves drafts for the scribe.
+#[derive(Drop)]
+pub(super) struct Desk {
+    tray: Mutex<Tray>,
+    filled: Condvar,
+    emptied: Condvar,
+}
+
+impl Desk {
+    pub(super) fn new() -> Desk {
+        Desk {
+            tray: Mutex::new(Tray { drafts: VecDeque::new(), closed: false }),
+            filled: Condvar::new(), emptied: Condvar::new(),
+        }
+    }
+
+    /// Fails once the scribe has given up, which it reports itself.
+    pub(super) fn put(&self, draft: Arc<Draft>) -> Result<(), Error> {
+        let mut tray = self.emptied.wait_while(self.tray.lock(), |t| {
+            !t.closed && t.drafts.len() >= DESK_ROOM
+        });
+        if tray.closed || tray.drafts.try_reserve(1).is_err() { return Err(Error::Temporary); }
+        tray.drafts.push_back(draft);
+        let wake = tray.drafts.len() == DESK_WAKE;
+        drop(tray);
+        if wake { self.filled.notify_one(); }
+        Ok(())
+    }
+
+    /// No draft follows. The scribe finishes those that it has.
+    pub(super) fn close(&self) {
+        self.tray.lock().closed = true;
+        self.filled.notify_all();
+        self.emptied.notify_all();
+    }
+
+    /// Every draft on the desk, or none after the last one.
+    fn take(&self) -> VecDeque<Arc<Draft>> {
+        let mut tray = self.filled.wait_while(self.tray.lock(), |t| {
+            !t.closed && t.drafts.len() < DESK_WAKE
+        });
+        let taken = std::mem::replace(&mut tray.drafts, VecDeque::new());
+        drop(tray);
+        self.emptied.notify_one();
+        taken
+    }
+}
+
+/// The receipts of one publication, in block order, with the checksums of
+/// their block records and the seal of the last transition.
+#[derive(Drop)]
+pub(super) struct Written {
+    pub(super) rows: Vec<(Receipt, [u8; 32])>,
+    pub(super) sealer: Sealer,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Scribe<'f> {
+    pub(super) path: RefPath<'f>,
+    pub(super) directory: &'f File,
+    pub(super) records: &'f File,
+    pub(super) index: &'f File,
+    pub(super) undo: &'f mut UndoWriter,
+    pub(super) last: Receipt,
+    pub(super) sealer: Sealer,
+}
+
+impl Scribe<'_> {
+    /// Write every draft, make it durable, and prepare the next head.
+    #[unconfined]
+    pub(super) fn work(self, desk: &Desk) -> Result<Written, Error> {
+        let done = self.write(desk);
+        // The writer must not wait for a scribe that has stopped.
+        desk.close();
+        done
+    }
+
+    #[unconfined]
+    fn write(mut self, desk: &Desk) -> Result<Written, Error> {
+        let mut tail = Tail::after(&self.last)?;
+        let mut rows = Vec::new();
+        loop {
+            let drafts = desk.take();
+            if drafts.is_empty() { break; }
+            for draft in drafts {
+                let row = self.add(&mut tail, &draft)?;
+                rows.try_push(row).map_err(|_| Error::Temporary)?;
+            }
+        }
+        tail.flush(self.records, self.index)?;
+        self.undo.flush_buffered()?;
+        let Scribe { path, directory, records, index, undo, last, sealer } = self;
+        if rows.is_empty() { return Ok(Written { rows, sealer }); }
+        // The order among these barriers does not matter. All of them precede
+        // the one step that makes any of this data reachable.
+        let ((data, receipts), (undos, (entries, head))) = std::thread::join(
+            || std::thread::join(|| sync(records), || sync(index)),
+            || std::thread::join(
+                || undo.sync_active(),
+                || std::thread::join(|| sync(directory), || prepare_head(path, &last)),
+            ),
+        );
+        data.and(receipts).and(undos).and(entries).and(head)?;
+        Ok(Written { rows, sealer })
+    }
+
+    #[unconfined]
+    fn add(&mut self, tail: &mut Tail, draft: &Draft) -> Result<(Receipt, [u8; 32]), Error> {
+        let step = replay::Step {
+            at: draft.open.ancestor(), work: draft.open.work(), state: self.sealer.seal(&draft.open)?,
+            raw: draft.body.body().raw(),
+        };
+        let (row, checksum) = replay::on_parent(
+            &self.last, &self.last, &step, draft.body.record_seal(), &mut tail.records,
+        )?;
+        self.undo.append_sealed(self.path, &row, draft.open.undo(), &draft.undo_seal()?)?;
+        tail.add_receipt(&row)?;
+        if tail.is_large() { tail.flush(self.records, self.index)?; }
+        self.last = row;
+        Ok((row, checksum))
+    }
+}
