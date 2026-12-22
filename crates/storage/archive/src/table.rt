@@ -1,0 +1,428 @@
+//! What memory has of the published chain, however long that is.
+//!
+//! The receipts of all blocks are in a file, in the order in which they were written. This
+//! has a checksum of each of its pages, and tells which rows belong to the active chain.
+//! Of the newest blocks it knows everything else too. The facts about older ones are in the
+//! files of the workspace, or here as well if there is no workspace.
+use crate::facts::{BEFORE, CHANGE, Change, Facts, median};
+use crate::settled::{Addition, Settled};
+use manifest::Receipt;
+use outcome::Error;
+use rowfile::{Key, Page, Stored, Sums};
+use std::fs::File;
+use std::path::RefPath;
+use std::sync::Arc;
+use tagmap::Seed;
+
+/// This many of the last blocks never settle. No reorganization that the rules allow is half
+/// as deep, so a settled block stays in the chain.
+const DEEP: usize = 10_000;
+
+/// So many blocks have to settle before the files are written again.
+const LEAST: usize = 2_048;
+
+/// How many blocks of a chain of this length have settled.
+#[total]
+fn settled_end(len: usize, deep: usize) -> usize
+    ensures { result ≡ specs.settled_end len deep }
+{
+    len.saturating_sub(deep)
+}
+
+/// Blocks that follow each other in the chain and in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    height: u32,
+    sequence: u64,
+}
+
+/// A block for the end of the table. Its height follows from its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Block {
+    pub(super) id: [u8; 32],
+    pub(super) sequence: u64,
+    pub(super) facts: Facts,
+}
+
+/// What a reader needs to look a block up after the table is unlocked.
+#[derive(Clone, Copy)]
+pub(super) struct Lead {
+    pub(super) height: u32,
+    pub(super) sequence: u64,
+    page: Page,
+    /// None if they are in the files.
+    facts: Option<Facts>,
+}
+
+/// What is needed to find a block by its ID, taken at one moment.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Search {
+    settled: Option<Arc<Settled>>,
+    tag: u32,
+    /// The blocks that have not settled and may have the ID.
+    fresh: Vec<Lead>,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Table {
+    key: Key,
+    seed: Seed,
+    /// How many of the last blocks never settle.
+    deep: usize,
+    len: usize,
+    /// Of all receipts in the file, also those of blocks that left the chain.
+    receipts: Sums,
+    runs: Vec<Run>,
+    settled: Option<Arc<Settled>>,
+    /// The times of the blocks that have not settled, and of up to ten before them.
+    times: Vec<u32>,
+    /// The tags of the IDs of the blocks that have not settled.
+    tags: Vec<u32>,
+    /// The changes since then, and the last one before.
+    changes: Vec<Change>,
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> { out.try_extend_from_copies(bytes).map_err(|_| Error::Temporary) }
+
+fn copied<T: Copy>(items: &[T]) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    out.try_extend_from_copies(items).map_err(|_| Error::Temporary)?;
+    Ok(out)
+}
+
+fn count(bytes: &[u8]) -> Result<(usize, &[u8]), Error> {
+    let (count, rest) = bytes.split_first_chunk::<8>().ok_or(Error::Corrupt)?;
+    Ok((usize::try_from(u64::from_le_bytes(*count)).map_err(|_| Error::Corrupt)?, rest))
+}
+
+/// The first `count` rows of `width` bytes each, and what follows them.
+fn rows(bytes: &[u8], count: usize, width: usize) -> Result<(&[u8], &[u8]), Error> {
+    count.checked_mul(width).and_then(|size| bytes.split_at_checked(size)).ok_or(Error::Corrupt)
+}
+
+fn numbers(bytes: &[u8]) -> Result<(Vec<u32>, &[u8]), Error> {
+    let (count, rest) = count(bytes)?;
+    let (list, rest) = rows(rest, count, 4)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| Error::Temporary)?;
+    for item in list.as_chunks::<4>().0 { out.push(u32::from_le_bytes(*item)); }
+    Ok((out, rest))
+}
+
+/// Read the receipt with this number, which has to be the one that the table had seen.
+#[unconfined]
+pub(super) fn read_receipt(index: &File, page: &Page, sequence: u64, height: u32) -> Result<Receipt, Error> {
+    let receipt = manifest::decode(&page.read_row(index, sequence.checked_sub(1).ok_or(Error::Corrupt)?)?)?;
+    if receipt.sequence != sequence || receipt.height != height { return Err(Error::Corrupt); }
+    Ok(receipt)
+}
+
+impl Lead {
+    #[unconfined]
+    pub(super) fn receipt(&self, index: &File) -> Result<Receipt, Error> { read_receipt(index, &self.page, self.sequence, self.height) }
+
+    /// `settled` has to be from the same table.
+    #[unconfined]
+    pub(super) fn facts(&self, settled: Option<&Settled>) -> Result<Facts, Error> {
+        match self.facts { Some(facts) => Ok(facts), None => settled.ok_or(Error::Corrupt)?.facts(self.height) }
+    }
+}
+
+impl Search {
+    /// Find the block with this ID. `lead` asks the table, which may be newer by now, about
+    /// a block that has settled.
+    #[unconfined]
+    pub(super) fn run<F: Fn(u32) -> Result<Lead, Error> + Unconditional + Drop>(
+        &self, index: &File, id: &[u8; 32], lead: F,
+    ) -> Result<Option<Lead>, Error> {
+        for found in self.fresh.iter() {
+            if found.receipt(index)?.tip == *id { return Ok(Some(*found)); }
+        }
+        let old = match &self.settled { Some(settled) => settled.named(self.tag)?, None => Vec::new() };
+        for height in old {
+            let found = lead(height)?;
+            if found.receipt(index)?.tip == *id { return Ok(Some(found)); }
+        }
+        Ok(None)
+    }
+}
+
+impl Table {
+    /// With new secrets, so that nobody can make many equal tags.
+    #[unconfined]
+    pub(super) fn new() -> Result<Table, Error> {
+        let (mut key, mut seed) = ([0u8; 16], [0u8; 32]);
+        if std::os::linux::getrandom(&mut key, 0) != 16 || std::os::linux::getrandom(&mut seed, 0) != 32 {
+            return Err(Error::Temporary);
+        }
+        Ok(Table::with(Key(key), Seed::new(&seed), DEEP))
+    }
+
+    fn with(key: Key, seed: Seed, deep: usize) -> Table {
+        Table {
+            key, seed, deep, len: 0, receipts: Sums::new(key, manifest::ROW_BYTES), runs: Vec::new(), settled: None,
+            times: Vec::new(), tags: Vec::new(), changes: Vec::new(),
+        }
+    }
+
+    /// Tests have short chains.
+    #[cfg(test)]
+    pub(super) fn never_settle(&mut self, blocks: usize) { self.deep = blocks; }
+
+    /// How many blocks the chain has.
+    pub(super) fn len(&self) -> usize { self.len }
+
+    /// How many receipts the file has.
+    pub(super) fn written(&self) -> u64 { self.receipts.len() }
+
+    pub(super) fn settled(&self) -> Option<Arc<Settled>> { self.settled.clone() }
+
+    /// The first height that has not settled.
+    fn first(&self) -> usize { self.settled.as_ref().map_or(0, |settled| settled.len()) }
+
+    pub(super) fn sequence(&self, height: u32) -> Result<u64, Error> {
+        if height as usize >= self.len { return Err(Error::Incomplete); }
+        let run = self.runs.partition_point(|run| run.height <= height).checked_sub(1).and_then(|at| self.runs.get(at)).ok_or(Error::Corrupt)?;
+        run.sequence.checked_add(u64::from(height.saturating_sub(run.height))).ok_or(Error::Corrupt)
+    }
+
+    /// Where the receipt with this number is.
+    pub(super) fn page(&self, sequence: u64) -> Result<Page, Error> {
+        sequence.checked_sub(1).and_then(|row| self.receipts.page(row)).ok_or(Error::Corrupt)
+    }
+
+    /// None if the block has settled.
+    pub(super) fn facts(&self, height: u32) -> Result<Option<Facts>, Error> {
+        let (block, first) = (height as usize, self.first());
+        if block >= self.len { return Err(Error::Incomplete); }
+        if block < first { return Ok(None); }
+        let at = block.saturating_sub(first.saturating_sub(BEFORE));
+        let times = self.times.get(at.saturating_sub(BEFORE)..at.saturating_add(1)).ok_or(Error::Corrupt)?;
+        let time = times.last().copied().ok_or(Error::Corrupt)?;
+        let change = self.changes.partition_point(|change| change.height <= height).checked_sub(1);
+        let pools = change.and_then(|at| self.changes.get(at)).ok_or(Error::Corrupt)?.pools;
+        Ok(Some(Facts { time, median: median(times)?, pools }))
+    }
+
+    pub(super) fn lead(&self, height: u32) -> Result<Lead, Error> {
+        let sequence = self.sequence(height)?;
+        Ok(Lead { height, sequence, page: self.page(sequence)?, facts: self.facts(height)? })
+    }
+
+    /// Begin to look for the block with this ID.
+    pub(super) fn search(&self, id: &[u8; 32]) -> Result<Search, Error> {
+        let tag = self.seed.tag(id, 0);
+        let mut fresh = Vec::new();
+        for (at, found) in self.tags.iter().enumerate() {
+            if *found != tag { continue; }
+            let height = u32::try_from(self.first().saturating_add(at)).map_err(|_| Error::Corrupt)?;
+            fresh.try_push(self.lead(height)?).map_err(|_| Error::Temporary)?;
+        }
+        Ok(Search { settled: self.settled(), tag, fresh })
+    }
+
+    /// Check what `splice` will do and get the memory for it, so that it can't fail.
+    pub(super) fn prepare(&mut self, base: usize, blocks: &[Block], receipts: &[u8]) -> Result<(), Error> {
+        if base > self.len || base < self.first() { return Err(Error::Corrupt); }
+        let written = receipts.len() / manifest::ROW_BYTES;
+        if written.saturating_mul(manifest::ROW_BYTES) != receipts.len() { return Err(Error::Corrupt); }
+        let end = self.receipts.len().checked_add(written as u64).ok_or(Error::Limit)?;
+        let mut last = match base.checked_sub(1) {
+            Some(height) => self.sequence(u32::try_from(height).map_err(|_| Error::Limit)?)?,
+            None => 0,
+        };
+        for block in blocks {
+            if block.sequence <= last || block.sequence > end { return Err(Error::Corrupt); }
+            last = block.sequence;
+        }
+        let more = blocks.len();
+        if u32::try_from(base.saturating_add(more)).is_err() { return Err(Error::Limit); }
+        self.receipts.reserve(written)?;
+        self.runs.try_reserve(more).map_err(|_| Error::Temporary)?;
+        self.times.try_reserve(more).map_err(|_| Error::Temporary)?;
+        self.tags.try_reserve(more).map_err(|_| Error::Temporary)?;
+        self.changes.try_reserve(more).map_err(|_| Error::Temporary)
+    }
+
+    /// Let `blocks` follow the first `base` blocks instead of what was there. `receipts` are
+    /// the rows that the file got since the last time. After an error the table is unusable.
+    pub(super) fn splice(&mut self, base: usize, blocks: &[Block], receipts: &[u8]) -> Result<(), Error> {
+        self.receipts.add(receipts)?;
+        self.cut(base)?;
+        for block in blocks { self.push(block)?; }
+        Ok(())
+    }
+
+    /// Let the chain end after `len` blocks. Those that have settled can't go.
+    fn cut(&mut self, len: usize) -> Result<(), Error> {
+        let first = self.first();
+        if len > self.len || len < first { return Err(Error::Corrupt); }
+        self.len = len;
+        self.tags.truncate(len.saturating_sub(first));
+        self.times.truncate(len.saturating_sub(first.saturating_sub(BEFORE)));
+        while self.runs.last().is_some_and(|run| run.height as usize >= len) { let _ = self.runs.pop(); }
+        while self.changes.last().is_some_and(|change| change.height as usize >= len) { let _ = self.changes.pop(); }
+        Ok(())
+    }
+
+    fn push(&mut self, block: &Block) -> Result<(), Error> {
+        let height = u32::try_from(self.len).map_err(|_| Error::Limit)?;
+        let next = match height.checked_sub(1) { Some(below) => self.sequence(below)?.checked_add(1), None => Some(1) };
+        if next != Some(block.sequence) || height == 0 {
+            self.runs.try_push(Run { height, sequence: block.sequence }).map_err(|_| Error::Temporary)?;
+        }
+        let pools = block.facts.pools;
+        if self.changes.last().is_none_or(|last| last.pools != pools) {
+            self.changes.try_push(Change { height, pools }).map_err(|_| Error::Temporary)?;
+        }
+        self.times.try_push(block.facts.time).map_err(|_| Error::Temporary)?;
+        self.tags.try_push(self.seed.tag(&block.id, 0)).map_err(|_| Error::Temporary)?;
+        self.len = self.len.saturating_add(1);
+        Ok(())
+    }
+
+    /// The same table once more, to save it while this one goes on.
+    pub(super) fn copy(&self) -> Result<Table, Error> {
+        Ok(Table {
+            key: self.key, seed: self.seed, deep: self.deep, len: self.len, receipts: self.receipts.clone(),
+            runs: copied(&self.runs)?, settled: self.settled(), times: copied(&self.times)?, tags: copied(&self.tags)?,
+            changes: copied(&self.changes)?,
+        })
+    }
+
+    /// Move blocks that are deep enough to the files of the workspace, unless there are too
+    /// few of them. The new files count once a state that names them is stored.
+    #[unconfined]
+    pub(super) fn settle(&mut self, dir: RefPath<'_>) -> Result<(), Error> {
+        let (first, to) = (self.first(), settled_end(self.len, self.deep));
+        let more = to.saturating_sub(first);
+        if more < LEAST.min(self.deep) || more == 0 { return Ok(()); }
+        let kept = first.min(BEFORE);
+        let from = self.changes.partition_point(|change| (change.height as usize) < first);
+        let end = self.changes.partition_point(|change| (change.height as usize) < to);
+        let addition = Addition {
+            times: self.times.get(kept..kept.saturating_add(more)).ok_or(Error::Corrupt)?,
+            tags: self.tags.get(..more).ok_or(Error::Corrupt)?,
+            changes: self.changes.get(from..end).ok_or(Error::Corrupt)?,
+        };
+        let next = match &self.settled {
+            Some(settled) => settled.extend(dir, self.key, addition)?,
+            None => Settled::begin(dir, self.key)?.extend(dir, self.key, addition)?,
+        };
+        self.adopt(Arc::new(next))
+    }
+
+    /// Give up what these files have.
+    pub(super) fn adopt(&mut self, settled: Arc<Settled>) -> Result<(), Error> {
+        let (first, next) = (self.first(), settled.len());
+        if next < first || next > self.len { return Err(Error::Corrupt); }
+        let skipped = next.saturating_sub(BEFORE).saturating_sub(first.saturating_sub(BEFORE));
+        let last = self.changes.partition_point(|change| (change.height as usize) < next).saturating_sub(1);
+        let times = copied(self.times.get(skipped..).ok_or(Error::Corrupt)?)?;
+        let tags = copied(self.tags.get(next.saturating_sub(first)..).ok_or(Error::Corrupt)?)?;
+        let changes = copied(self.changes.get(last..).ok_or(Error::Corrupt)?)?;
+        self.times = times;
+        self.tags = tags;
+        self.changes = changes;
+        self.settled = Some(settled);
+        Ok(())
+    }
+
+    /// Everything that is not in the files.
+    pub(super) fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        put(&mut out, &self.key.0)?;
+        put(&mut out, &self.seed.bytes())?;
+        put(&mut out, &(self.len as u64).to_le_bytes())?;
+        self.receipts.encode(&mut out)?;
+        put(&mut out, &(self.runs.len() as u64).to_le_bytes())?;
+        for run in self.runs.iter() {
+            put(&mut out, &run.height.to_le_bytes())?;
+            put(&mut out, &run.sequence.to_le_bytes())?;
+        }
+        for list in [&self.times, &self.tags] {
+            put(&mut out, &(list.len() as u64).to_le_bytes())?;
+            for number in list.iter() { put(&mut out, &number.to_le_bytes())?; }
+        }
+        put(&mut out, &(self.changes.len() as u64).to_le_bytes())?;
+        for change in self.changes.iter() { change.put(&mut out)?; }
+        match &self.settled {
+            None => put(&mut out, &[0])?,
+            Some(settled) => {
+                put(&mut out, &[1])?;
+                settled.encode(&mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The table of a state, with the files that belong to it. `index` has the receipts.
+    #[unconfined]
+    pub(super) fn decode(bytes: &[u8], dir: RefPath<'_>, index: &File, writable: bool) -> Result<Table, Error> {
+        let (key, rest) = bytes.split_first_chunk::<16>().ok_or(Error::Corrupt)?;
+        let (seed, rest) = rest.split_first_chunk::<32>().ok_or(Error::Corrupt)?;
+        let (key, seed) = (Key(*key), Seed::new(seed));
+        let (len, rest) = count(rest)?;
+        let (receipts, rest) = Stored::decode(rest, key, manifest::ROW_BYTES)?;
+        let (runs, rest) = decode_runs(rest)?;
+        let (times, rest) = numbers(rest)?;
+        let (tags, rest) = numbers(rest)?;
+        let (changes, rest) = decode_changes(rest)?;
+        let (flag, rest) = rest.split_first().ok_or(Error::Corrupt)?;
+        let (settled, rest) = match flag {
+            0 => (None, rest),
+            1 => {
+                let (settled, rest) = Settled::open(dir, rest, key, writable)?;
+                (Some(Arc::new(settled)), rest)
+            }
+            _ => return Err(Error::Corrupt),
+        };
+        let first = settled.as_ref().map_or(0, |settled| settled.len());
+        let fresh = len.checked_sub(first).ok_or(Error::Corrupt)?;
+        if !rest.is_empty() || tags.len() != fresh || times.len() != fresh.saturating_add(first.min(BEFORE)) {
+            return Err(Error::Corrupt);
+        }
+        let known = changes.first().is_some_and(|change| change.height as usize <= first.saturating_sub(1));
+        let table = Table { key, seed, deep: DEEP, len, receipts: receipts.resume(index)?, runs, settled, times, tags, changes };
+        let last = u32::try_from(len.checked_sub(1).ok_or(Error::Corrupt)?).map_err(|_| Error::Corrupt)?;
+        let ends = table.changes.last().is_some_and(|change| change.height <= last) && table.runs.last().is_some_and(|run| run.height <= last);
+        if !known || !ends || table.sequence(last)? != table.receipts.len() { return Err(Error::Corrupt); }
+        Ok(table)
+    }
+}
+
+/// Both the heights and the places in the file only grow, beginning with the first block.
+fn decode_runs(bytes: &[u8]) -> Result<(Vec<Run>, &[u8]), Error> {
+    let (number, rest) = count(bytes)?;
+    let (list, rest) = rows(rest, number, 12)?;
+    let mut runs: Vec<Run> = Vec::new();
+    runs.try_reserve_exact(number).map_err(|_| Error::Temporary)?;
+    for row in list.as_chunks::<12>().0 {
+        let [a, b, c, d, e, f, g, h, i, j, k, l] = *row;
+        let run = Run { height: u32::from_le_bytes([a, b, c, d]), sequence: u64::from_le_bytes([e, f, g, h, i, j, k, l]) };
+        let follows = match runs.last() {
+            Some(last) => last.height < run.height && last.sequence < run.sequence,
+            None => run == Run { height: 0, sequence: 1 },
+        };
+        if !follows { return Err(Error::Corrupt); }
+        runs.push(run);
+    }
+    Ok((runs, rest))
+}
+
+fn decode_changes(bytes: &[u8]) -> Result<(Vec<Change>, &[u8]), Error> {
+    let (number, rest) = count(bytes)?;
+    let (list, rest) = rows(rest, number, CHANGE)?;
+    let mut changes: Vec<Change> = Vec::new();
+    changes.try_reserve_exact(number).map_err(|_| Error::Temporary)?;
+    for row in list.chunks_exact(CHANGE) {
+        let change = Change::read(row)?;
+        if changes.last().is_some_and(|last| last.height >= change.height) { return Err(Error::Corrupt); }
+        changes.push(change);
+    }
+    Ok((changes, rest))
+}

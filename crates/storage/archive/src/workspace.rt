@@ -3,13 +3,14 @@
 //! Each workspace directory is pinned by `(dev, ino)` via `O_NOFOLLOW | O_DIRECTORY`,
 //! locked independently (exclusive for writable opens/creates, shared for read-only
 //! reopens), kept strictly disjoint from archive directories, and bound to committed
-//! archive `CURRENT` via `statecheckpoint` (`STATE`, chained `marks-*.flx` and `coins-*.flx`).
+//! archive `CURRENT` via `statecheckpoint`.
 use crate::{
     ActiveChain, CURRENT, Catalog, INDEX, NEXT, RECORDS, directory, read_row_checked, stored_error,
     sync, write_error,
 };
 use crate::paths::{check_path, without_slash};
-use crate::saving::{Draft, Pinned, Saved, Source};
+use crate::saving::{Draft, Pinned, Saved, Stored, encode};
+use crate::table::Table;
 use coinplaces::{Places, Tape};
 use connect::Resumed;
 use fluxnode::FluxnodeState;
@@ -18,8 +19,7 @@ use outcome::Error;
 use shieldedstate::ShieldedState;
 use statecheckpoint::{
     CheckpointRelation, STATE_FILE, StateCheckpoint, check_checkpoint_relation, discard_pending_state,
-    is_workspace_filename, read_coins_file, read_marks_file_verified, read_state_verified, reclaim_stale_coins,
-    reclaim_stale_marks,
+    is_workspace_filename, read_coins_file, read_state_verified, reclaim_stale_files,
 };
 use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
@@ -35,7 +35,7 @@ use tagmap::Seed;
 #[partial]
 #[never_panics]
 struct Saving {
-    job: JoinHandle<Result<Saved, Error>>,
+    job: JoinHandle<Result<Stored, Error>>,
     done: Arc<AtomicBool>,
 }
 
@@ -45,8 +45,6 @@ struct Saving {
 pub(super) struct Workspace {
     dir: Pinned,
     saved: Saved,
-    /// The active chain left a block that the saved marks contain.
-    marks_diverged: bool,
     fast_reopened: bool,
     /// A save that another thread stores.
     saving: Option<Saving>,
@@ -54,15 +52,11 @@ pub(super) struct Workspace {
 
 impl Workspace {
     fn new(dir: Pinned, saved: Saved, fast_reopened: bool) -> Workspace {
-        Workspace { dir, saved, marks_diverged: false, fast_reopened, saving: None }
-    }
-
-    pub(super) fn mark_diverged(&mut self) {
-        self.marks_diverged = true;
+        Workspace { dir, saved, fast_reopened, saving: None }
     }
 
     /// The height of the last state that is known to be stored.
-    pub(super) fn saved_height(&self) -> u32 { self.saved.marks_height }
+    pub(super) fn saved_height(&self) -> u32 { self.saved.height }
 
     pub(super) fn fast_reopened(&self) -> bool {
         self.fast_reopened
@@ -74,25 +68,24 @@ impl Workspace {
     /// Save the state at `head` and return once it is durable.
     #[unconfined]
     pub(super) fn save_checkpoint(
-        &mut self, index: &File, head: &Receipt, chain: &ActiveChain, catalog: &Catalog,
+        &mut self, index: &File, head: &Receipt, chain: &ActiveChain, catalog: &mut Catalog,
     ) -> Result<(), Error> {
-        self.settle()?;
+        self.finish(catalog)?;
         let Some(draft) = self.draft(index, head, chain, catalog)? else { return Ok(()); };
         let result = draft.store();
-        self.take_over(result)?;
-        self.marks_diverged = false;
+        self.take_over(result, catalog)?;
         sync(&self.dir.file)
     }
 
     /// Start to save the state at `head`. Another thread makes it durable, and
-    /// the next save or `settle` reports how that went. False means that an
+    /// the next save or `finish` reports how that went. False means that an
     /// earlier save is still under way and that nothing was done.
     #[unconfined]
     pub(super) fn begin_checkpoint(
-        &mut self, index: &File, head: &Receipt, chain: &ActiveChain, catalog: &Catalog,
+        &mut self, index: &File, head: &Receipt, chain: &ActiveChain, catalog: &mut Catalog,
     ) -> Result<bool, Error> {
         if matches!(&self.saving, Some(saving) if !saving.done.load(Ordering::Acquire)) { return Ok(false); }
-        self.settle()?;
+        self.finish(catalog)?;
         let Some(draft) = self.draft(index, head, chain, catalog)? else { return Ok(true); };
         let desk = Arc::new(Mutex::new(Some(draft)));
         let done = Arc::new(AtomicBool::new(false));
@@ -103,13 +96,12 @@ impl Workspace {
             end.store(true, Ordering::Release);
             result
         });
-        self.marks_diverged = false;
         match job {
             Ok(job) => self.saving = Some(Saving { job, done }),
             Err(_) => {
                 let draft = desk.lock().take();
                 let result = draft.ok_or(Error::Corrupt).and_then(|draft| draft.store());
-                self.take_over(result)?;
+                self.take_over(result, catalog)?;
             }
         }
         Ok(true)
@@ -117,24 +109,23 @@ impl Workspace {
 
     /// Wait for the save that is under way, if there is one.
     #[unconfined]
-    pub(super) fn settle(&mut self) -> Result<(), Error> {
+    pub(super) fn finish(&mut self, catalog: &mut Catalog) -> Result<(), Error> {
         let Some(saving) = self.saving.take() else { return Ok(()); };
         let result = saving.job.join();
-        self.take_over(result)
+        self.take_over(result, catalog)
     }
 
     /// Note how a save went.
-    fn take_over(&mut self, result: Result<Saved, Error>) -> Result<(), Error> {
+    fn take_over(&mut self, result: Result<Stored, Error>, catalog: &mut Catalog) -> Result<(), Error> {
         match result {
-            Ok(saved) => {
+            Ok((saved, settled)) => {
                 self.saved = saved;
-                Ok(())
+                match settled { Some(settled) => catalog.adopt(settled), None => Ok(()) }
             }
             Err(err) => {
                 // The state file may name the old files or the new ones. The next save
                 // makes others, so it changes neither.
-                self.marks_diverged = true;
-                self.saved.marks_gen = self.saved.marks_gen.saturating_add(1);
+                self.saved.certain = false;
                 self.saved.coins_gen = self.saved.coins_gen.saturating_add(1);
                 Err(err)
             }
@@ -148,24 +139,17 @@ impl Workspace {
     ) -> Result<Option<Draft>, Error> {
         self.dir.verify()?;
         let before = self.saved;
-        if before.marks_gen > 0 && before.marks_tip_seq == head.sequence
-            && before.marks_height == head.height && !self.marks_diverged {
-            return Ok(None);
-        }
+        if before.certain && before.sequence == head.sequence { return Ok(None); }
         let (_, receipt_checksum) = read_row_checked(index, manifest::row_offset(head.sequence)?)?;
         let mut nodes = Vec::new();
         chain.nodes().encode_snapshot(&mut nodes)?;
         let mut previous = Vec::new();
         previous.try_extend_from_copies(chain.history()).map_err(|_| Error::Temporary)?;
-        let append = before.marks_gen > 0 && !self.marks_diverged && head.height >= before.marks_height
-            && matches!(catalog.mark_sequence(before.marks_height), Ok(seq) if seq == before.marks_tip_seq);
-        let first = if append { before.marks_height.checked_add(1).ok_or(Error::Limit)? } else { 0 };
-        let source = Source { chain, catalog, index, marks: (first, head.height) };
-        let (coins, shielded, marks) = source.encode()?;
+        let table = catalog.copy()?;
+        let (coins, shielded) = encode(chain)?;
         Ok(Some(Draft {
             dir: self.dir.share()?, before, genesis_hash: genesis_id()?, head: *head,
-            receipt_checksum, coins, marks, append, previous, shielded, nodes,
-            pool_changes: catalog.export_pool_changes()?,
+            receipt_checksum, coins, previous, shielded, nodes, table,
         }))
     }
 }
@@ -416,27 +400,23 @@ fn relation_to(cp: &StateCheckpoint, index: &File, head: &Receipt) -> Result<Che
     Ok(relation)
 }
 
-/// Read the marks of all blocks, which have to fit to the receipts and to the last headers.
+/// Read what the state has about its blocks, which has to fit to the receipts and to the
+/// last headers.
 #[unconfined]
-fn read_catalog(dir: RefPath<'_>, cp: &StateCheckpoint, index: &File) -> Result<Catalog, Error> {
-    let marks = read_marks_file_verified(
-        dir, cp.marks_gen, &cp.genesis_hash, cp.marks_height, &cp.marks_tip_digest,
-    )?;
-    let last = marks.last().ok_or(Error::Corrupt)?;
-    if last.height != cp.receipt.height || last.sequence != cp.receipt.sequence
-        || last.checksum != cp.receipt_checksum || last.tip != cp.receipt.tip {
+fn read_catalog(dir: RefPath<'_>, cp: &StateCheckpoint, index: &File, writable: bool) -> Result<Catalog, Error> {
+    let table = Table::decode(cp.block_bytes.as_slice(), dir, index, writable)?;
+    let tip = cp.receipt.height;
+    if table.len() != (tip as usize).saturating_add(1) || table.sequence(tip)? != cp.receipt.sequence {
         return Err(Error::Corrupt);
     }
-    let (row, checksum) = read_row_checked(index, 0)?;
-    let first = marks.first().ok_or(Error::Corrupt)?;
-    if first.sequence != row.sequence || first.checksum != checksum || first.tip != row.tip {
-        return Err(Error::Corrupt);
-    }
+    let settled = table.settled();
     for header in cp.previous.as_slice() {
-        let mark = marks.get(header.height as usize).ok_or(Error::Corrupt)?;
-        if mark.tip != header.id || mark.time != header.time { return Err(Error::Corrupt); }
+        let lead = table.lead(header.height)?;
+        if lead.receipt(index)?.tip != header.id || lead.facts(settled.as_deref())?.time != header.time {
+            return Err(Error::Corrupt);
+        }
     }
-    Catalog::from_checkpoint(marks.as_slice(), cp.pool_changes.as_slice())
+    Ok(Catalog::of(table))
 }
 
 /// Open the workspace of an archive that ends at `head`, or make a new one.
@@ -462,22 +442,16 @@ pub(super) fn prepare_workspace_for_open(
     let nodes = FluxnodeState::decode_snapshot(
         cp.fluxnode_bytes.as_slice(), fluxnode::StateLimits::default_bounds(),
     )?;
-    let pools = cp.pool_changes.last().ok_or(Error::Corrupt)?;
+    let catalog = read_catalog(path, &cp, index, writable)?;
+    let pools = catalog.newest()?.pools;
     if pools.anchor != shielded.sprout_root() || pools.sprout != shielded.pools().sprout
         || pools.sapling != shielded.pools().sapling {
         return Err(Error::Corrupt);
     }
-    let catalog = read_catalog(path, &cp, index)?;
     let places = Places::decode(read_coins_file(path, cp.coins_gen, &cp.coins_digest)?.as_slice())?;
-    if writable {
-        // What a save left behind that did not get to its end.
-        reclaim_stale_coins(path, cp.coins_gen)?;
-        reclaim_stale_marks(path, cp.marks_gen)?;
-    }
-    let saved = Saved {
-        marks_gen: cp.marks_gen, marks_height: cp.marks_height, marks_tip_digest: cp.marks_tip_digest,
-        marks_tip_seq: cp.receipt.sequence, coins_gen: cp.coins_gen,
-    };
+    // What a save left behind that did not get to its end.
+    if writable { reclaim_stale_files(path, cp.coins_gen, catalog.names_generation()?)?; }
+    let saved = Saved { height: cp.receipt.height, sequence: cp.receipt.sequence, coins_gen: cp.coins_gen, certain: true };
     let resumed = Resumed {
         previous: cp.previous, work: cp.receipt.work, state: cp.receipt.state, nodes, shielded,
     };
