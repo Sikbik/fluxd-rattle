@@ -20,6 +20,7 @@ use crate::pool::{
     MAX_FRAMES_PER_PEER_ROUND, MAX_LINKS, Pool, READ_SLICE_MS, SyncReport,
     chunk_ready, refill_window,
 };
+use crate::parcel::{Arrival, Intake, Parsed, table_room};
 use crate::replacement::Step;
 use crate::runner::{elapsed_ms, epoch};
 use archive::Archive;
@@ -54,6 +55,7 @@ struct OverlapNet<'a> {
     compact: &'a mut compactfetch::CompactFetch,
     bodies: &'a mut BTreeMap<u32, Arc<Ticket>>,
     lanes: &'a Lanes,
+    intake: Intake,
     partial_frames: &'a mut BTreeMap<u64, usize>,
     metadata_bytes: &'a mut usize,
     metadata_limit: usize,
@@ -97,7 +99,7 @@ impl<'a> OverlapNet<'a> {
     }
 
     fn retained_bytes(&self) -> usize {
-        let mut held = 0usize;
+        let mut held = self.intake.bytes();
         for &bytes in self.partial_frames.values() {
             held = held.saturating_add(bytes);
         }
@@ -272,60 +274,87 @@ impl<'a> OverlapNet<'a> {
         Ok(())
     }
 
-    fn deliver(&mut self, id: u64, bytes: Vec<u8>) -> Result<(), Error> {
-        let mut cursor = 0;
-        let h = match header::decode(&bytes, &mut cursor) {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = self.partial_frames.remove(&id);
-                let _ = self.compact.discard_peer(id);
-                let _ = self.queue.remove_peer(id);
-                return Err(err);
-            }
-        };
-        let Some(req) = self.requests.get(&h.id).copied() else {
-            if self.graph.is_committed(&h.id) {
-                return Ok(());
+    /// The request that a body from `sender` answers, or `None` when nobody
+    /// needs that body any more.
+    fn wanted(&self, sender: u64, id: &[u8; 32]) -> Result<Option<Request>, Error> {
+        let Some(req) = self.requests.get(id).copied() else {
+            if self.graph.is_committed(id) {
+                return Ok(None);
             }
             return Err(Error::Stale);
         };
         if req.height <= self.commit_last_height || self.bodies.contains_key(&req.height) {
-            return Ok(());
+            return Ok(None);
         }
         let slot = self.queue.block_snapshot(req.height).ok_or(Error::Corrupt)?;
         let backup = self.queue.hedge_snapshot(req.height);
-        if slot.hash != h.id
-            || (slot.assigned_peer != Some(id)
-                && !matches!(backup, Some(hedge) if hedge.peer == id))
+        if slot.hash != *id
+            || (slot.assigned_peer != Some(sender)
+                && !matches!(backup, Some(hedge) if hedge.peer == sender))
         {
             return Err(Error::Stale);
         }
+        Ok(Some(req))
+    }
+
+    /// Look up which block a body claims to be, and let a helper parse it.
+    #[unconfined]
+    fn receive(&mut self, sender: u64, bytes: Vec<u8>) -> Result<(), Error> {
+        let mut cursor = 0;
+        let h = match header::decode(&bytes, &mut cursor) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = self.partial_frames.remove(&sender);
+                let _ = self.compact.discard_peer(sender);
+                let _ = self.queue.remove_peer(sender);
+                return Err(err);
+            }
+        };
+        let Some(req) = self.wanted(sender, &h.id)? else {
+            return Ok(());
+        };
         if h.prev != req.prev {
             // Do not reset requests while a commit is active; let the main loop
             // handle any stale compact hint mismatch once the batch finishes.
             return Err(Error::Stale);
         }
+        let free = self.metadata_limit.checked_sub(*self.metadata_bytes).ok_or(Error::Corrupt)?
+            .saturating_sub(self.intake.room());
+        let room = table_room(bytes.len());
+        let arrival = Arrival { sender, id: h.id, at: self.now, bytes, room: room.min(free) };
+        if room > free || self.lanes.helpers() == 0 {
+            return self.deliver(arrival.parse());
+        }
+        self.intake.add(self.lanes, arrival)
+    }
+
+    /// Put a parsed body into the queue.
+    #[unconfined]
+    fn deliver(&mut self, item: Parsed) -> Result<(), Error> {
+        let Parsed { sender, id, at, body } = item;
+        let Some(req) = self.wanted(sender, &id)? else {
+            return Ok(());
+        };
         let generation = self.queue.generation();
-        let free = self.metadata_limit.checked_sub(*self.metadata_bytes).ok_or(Error::Corrupt)?;
-        let body = match block::OwnedBlock::decode(bytes, free) {
+        let body = match body {
             Ok(body) => body,
             Err(err) => {
                 if reject_response(err) || err == Error::Incomplete {
-                    self.queue.record_notfound(id, generation, req.height, h.id)?;
+                    self.queue.record_notfound(sender, generation, req.height, id)?;
                 }
                 return Err(err);
             }
         };
         let len = body.raw().len();
         let extra = body.retained_metadata_bytes();
-        if body.id() != h.id || !metadata_charge(self.metadata_limit, *self.metadata_bytes, extra) {
+        if body.id() != id || !metadata_charge(self.metadata_limit, *self.metadata_bytes, extra) {
             return Err(Error::Corrupt);
         }
         let used = (*self.metadata_bytes).checked_add(extra).ok_or(Error::Corrupt)?;
         let ticket = body_ticket(self.graph, req.height, body)?;
         self.bodies.try_put(req.height, ticket.clone()).map_err(|_| Error::Temporary)?;
         *self.metadata_bytes = used;
-        if let Err(err) = self.queue.record_delivery(id, generation, req.height, h.id, len, self.now) {
+        if let Err(err) = self.queue.record_delivery(sender, generation, req.height, id, len, at) {
             let removed = self.bodies.remove(&req.height).ok_or(Error::Corrupt)?;
             *self.metadata_bytes = (*self.metadata_bytes)
                 .checked_sub(removed.body().retained_metadata_bytes())
@@ -337,6 +366,35 @@ impl<'a> OverlapNet<'a> {
             return Err(err);
         }
         self.lanes.offer(&ticket);
+        Ok(())
+    }
+
+    /// Deliver what the helpers have parsed. With `wait`, deliver everything.
+    #[unconfined]
+    fn unpack(&mut self, wait: bool) -> Result<(), Error> {
+        for _ in 0..self.intake.parcels() {
+            let Some(bodies) = self.intake.next(wait)? else {
+                break;
+            };
+            for item in bodies {
+                let sender = item.sender;
+                let Err(err) = self.deliver(item) else {
+                    continue;
+                };
+                if err == Error::Corrupt {
+                    return Err(err);
+                }
+                // A link that is closed already owes nothing.
+                let Some(index) = self.find_peer_index(sender) else {
+                    continue;
+                };
+                let gone = self.peers.get(index).ok_or(Error::Corrupt)?.failed()
+                    || self.queue.peer_snapshot(sender).is_none();
+                if gone || !matches!(err, Error::Stale | Error::Temporary) {
+                    self.remove_peer(index, err)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -440,7 +498,7 @@ impl<'a> OverlapNet<'a> {
                 };
                 match event {
                     SessionEvent::BlockPayload => {
-                        if let Err(err) = self.deliver(id, packet.into_payload()) {
+                        if let Err(err) = self.receive(id, packet.into_payload()) {
                             let gone = self.peers.get(index).ok_or(Error::Corrupt)?.failed()
                                 || self.queue.peer_snapshot(id).is_none();
                             if !gone && matches!(err, Error::Stale | Error::Temporary) {
@@ -490,48 +548,37 @@ impl<'a> OverlapNet<'a> {
                 }
             }
         }
+        self.intake.send(self.lanes)?;
         Ok(true)
     }
 
     #[unconfined]
     fn run(&mut self) {
-        while !self.done.load(Ordering::Acquire) {
-            if self.peers.is_empty() {
-                break;
-            }
+        // The writer needs the bodies next that helpers still have.
+        if let Err(err) = self.serve().and_then(|()| self.unpack(true)) {
+            *self.fatal = Some(err);
+        }
+    }
+
+    /// Read, deliver and ask for more until the writer is done.
+    #[unconfined]
+    fn serve(&mut self) -> Result<(), Error> {
+        while !self.done.load(Ordering::Acquire) && !self.peers.is_empty() {
             let (before, start) = self.since;
-            match elapsed_ms(start) {
-                Ok(ms) => {
-                    *self.served_ms = ms;
-                    self.now = before.saturating_add(ms);
-                }
-                Err(err) => {
-                    *self.fatal = Some(err);
-                    break;
-                }
-            }
-            if let Err(err) = self.schedule() {
-                *self.fatal = Some(err);
-                break;
-            }
+            let ms = elapsed_ms(start)?;
+            *self.served_ms = ms;
+            self.now = before.saturating_add(ms);
+            self.unpack(false)?;
+            self.schedule()?;
             if self.done.load(Ordering::Acquire) {
                 break;
             }
-            match self.poll_once() {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self.done.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // No readable unpaused stream with room; sleep briefly or exit if writer finished.
-                    std::thread::sleep(Duration::from_millis(OVERLAP_POLL_MS as u64));
-                }
-                Err(err) => {
-                    *self.fatal = Some(err);
-                    break;
-                }
+            // Sleep briefly when no stream with room has anything to read.
+            if !self.poll_once()? && !self.done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(OVERLAP_POLL_MS as u64));
             }
         }
+        Ok(())
     }
 }
 
@@ -702,6 +749,7 @@ impl Pool {
                 compact: &mut download.compact,
                 bodies: &mut download.bodies,
                 lanes: &download.lanes,
+                intake: Intake::new(),
                 partial_frames: &mut download.partial_frames,
                 metadata_bytes: &mut download.metadata_bytes,
                 metadata_limit: download.metadata_limit,
@@ -847,20 +895,24 @@ fn overlapped_commit_publishes_replays_deferred_headers_and_rolls_back_bad_batch
 fn a_body_without_room_during_a_commit_does_not_cost_its_peer() {
     // A commit can end before the network thread has read anything. Then the
     // body fits, and the test starts again.
-    for round in 0u32..50 {
-        if body_without_room(round) { return; }
+    for helpers in 0usize..2 {
+        let mut refused = false;
+        for round in 0u32..50 {
+            refused = body_without_room(round, helpers);
+            if refused { break; }
+        }
+        assert!(refused);
     }
-    panic!();
 }
 
 /// A peer sends a large body while two others are being written.
 #[cfg(test)]
 #[unconfined]
-fn body_without_room(round: u32) -> bool {
+fn body_without_room(round: u32, helpers: usize) -> bool {
     use std::path::PathBuf;
 
     let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
-    let path = tmp.as_path().join(format!("overlap-room-{}", round).as_str());
+    let path = tmp.as_path().join(format!("overlap-room-{helpers}-{round}").as_str());
     let (first, second) = (samples::first_block().unwrap(), samples::second_block().unwrap());
     let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
     let second_id = hexcodec::from_display(samples::SECOND_ID).unwrap();
@@ -877,6 +929,9 @@ fn body_without_room(round: u32) -> bool {
     let ready = first.len().saturating_add(second.len());
     limits.gap_reserve_bytes = limits.max_buffered_bytes.saturating_sub(ready).saturating_sub(1_000);
     let mut d = Download::resume(&store, limits).unwrap();
+    // No thread serves these lanes, so the writer and the network thread do
+    // everything that they leave to a helper.
+    d.lanes = Arc::new(Lanes::new(helpers));
     d.target = 4;
     assert_eq!(d.enqueue(1, origin.ancestor().id, first_id), Ok(true));
     assert_eq!(d.queue.enqueue(2, second_id, second.len()), Ok(true));
