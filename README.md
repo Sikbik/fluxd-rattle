@@ -1,6 +1,6 @@
 # fluxd-rattle
 
-A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis and serves the result to explorers over JSON-RPC.
+A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis, follows the network from then on and serves the result to explorers over JSON-RPC.
 
 > [!WARNING]
 > **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
@@ -35,32 +35,33 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 | Works | Missing | Not planned |
 | :--- | :--- | :--- |
-| Full sync from public peers, with resume | Following the tip: a sync stops at the height you give it | Wallet and signing |
-| All mainnet rules, including Proof of Node | Serving blocks to other peers | Mining and block production |
-| Reorganizations and crash recovery | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
-| [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | An independent audit | Address index |
+| Full sync from public peers, with resume | An optional address index with a read-only web API (in work) | Wallet and signing |
+| Staying with the network, block by block | Serving blocks to other peers | Mining and block production |
+| All mainnet rules, including Proof of Node | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
+| Reorganizations and crash recovery | An independent audit | |
+| [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
+| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 7 MB | | |
 
 ## Quick start
 
 You need x86-64 Linux with AVX2, and Bazel. Rattle itself has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain).
 
-Then build the daemon and sync the chain. The files take about 40 GB.
+Then build the daemon and start it. The files take about 40 GB.
 
 ```sh
 bazel build //:fluxd_rattle
-mkdir -p "$HOME/flux"
-bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" \
-  sync-seeds "$HOME/flux/archive" 1.1.1.1:53 3232789
+export FLUXD_RPC_USER=explorer FLUXD_RPC_PASSWORD=choose-a-password
+bazel-bin/daemon/fluxd_rattle run --data "$HOME/flux"
 ```
 
-Ask it something:
+It downloads and checks the chain, stays with the network and answers queries until you stop it with Ctrl+C. Ask it something from another terminal:
 
 ```sh
-echo '{"id":1,"method":"getblockcount"}' |
-  bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" query "$HOME/flux/archive"
+curl -u explorer:choose-a-password -H 'Content-Type: application/json' \
+  --data '{"id":1,"method":"getblockcount"}' http://127.0.0.1:16124/
 ```
 
-The [usage guide](docs/USAGE.md) covers resuming, the HTTP server and the other commands.
+The [usage guide](docs/USAGE.md) covers the settings, the container and the other commands.
 
 ## Find your way around
 
@@ -75,7 +76,7 @@ crates/
   storage/       archive, coins, undo data, checkpoints
   network/       peer protocol, discovery, download, sync
   rpc/           HTTP, JSON-RPC, explorer answers
-tools/           benchmarks, replay checks, test peers
+tools/           container file, benchmarks, replay checks, test peers
 tests/           tests that span several crates
 docs/            the pages below
 ```

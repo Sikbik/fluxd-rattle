@@ -97,7 +97,7 @@ bazel build //:fluxd_rattle //tools/peers/archivepeer:archivepeer_runner
 bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 12
 ```
 
-The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Two more arguments simulate a round trip in milliseconds and a bandwidth in KiB per second on every link. A last one names a height that every link but the last serves with a wrong signature.
+The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Options of the form `NAME=NUMBER` can follow. `rtt_ms` and `kib_per_sec` simulate a round trip and a bandwidth on every link. `forged` names a height that every link but the last serves with a wrong signature.
 
 ```sh
 trial="$(mktemp -d)"
@@ -107,6 +107,13 @@ bazel-bin/daemon/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive
 To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
 
 After each trial compare `records.flx` and `receipts.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
+
+The same peer can play a network whose chain grows. With `tip=11000 block_ms=50` it has the blocks up to 11,000 at first and announces one more every 50 milliseconds, as a node does. The first links, as many as `liars` says, announce only blocks that do not exist. With `quit_ms=3000` the first link ends after three seconds, the second one after six and so on, again and again. `run` has to reach the end of the chain all the same, with the same bytes:
+
+```sh
+bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 4 tip=11000 block_ms=50 liars=1 quit_ms=3000
+bazel-bin/daemon/fluxd_rattle run --data "$trial/node" --rpc off --loopback-peers "$ports" --stop-at 12000
+```
 
 A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
 

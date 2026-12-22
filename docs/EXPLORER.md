@@ -1,6 +1,18 @@
 # Read-only explorer interface
 
-The [usage guide](USAGE.md#answer-an-explorer) shows the common commands. This page has the details. The two commands below open a shared read lock and replay the entire committed history from genesis. Each batch reads one active branch and tip. Finish the offline reader before resuming a writer on the same directory.
+A node that was started with [`run`](USAGE.md#run-a-node) answers JSON-RPC over HTTP while it follows the network. This page lists the methods, the rules for requests and the limits. The commands further down serve tests and offline work.
+
+## Ask a running node
+
+Send `POST /` with HTTP/1.1, one Host, one `Authorization: Basic` header with the login, a decimal `Content-Length` and the content type `application/json`. The body is one JSON-RPC request or a batch of up to 100. The reply comes with `Connection: close`, so each request needs its own connection. Requests from web pages, which carry an Origin or Sec-Fetch header, are refused, and so is transfer encoding. Reading a request may take five seconds and writing the reply ten.
+
+On the loopback address the Host has to be `127.0.0.1`, `localhost` or `[::1]`. A listener for other computers accepts every valid Host, since each container has its own name for this one. The login guards all requests alike.
+
+Up to eight workers answer at once, four by default. A slow or silent client holds one of them until its time is up. No client can end the service. Only a failed archive or a signal does.
+
+## Query an archive offline
+
+The [usage guide](USAGE.md#answer-an-explorer) shows the common commands. The two commands below open a shared read lock and replay the entire committed history from genesis. Each batch reads one active branch and tip. Finish the offline reader before resuming a writer on the same directory.
 
 ```sh
 bazel build //:fluxd_rattle
@@ -13,19 +25,19 @@ Put `--ram-state ABS_DIR` or `--disk ABS_DIR` in front of the command to start f
 
 The file supplies one complete `Basic <token>` authorization value with optional LF or CRLF. Keep it private. The listener accepts 100 connections in this example, including rejections. It handles one `POST /` per connection on `127.0.0.1`, replies with `Connection: close`, and exits after the specified count. Use HTTP/1.1, a single loopback Host, one Authorization header and a decimal Content-Length. Requests with Origin, Sec-Fetch headers or transfer encoding are rejected. Read and write deadlines are five and ten seconds respectively.
 
-By default one worker serves requests in arrival order. For independent clients, prefix any listener command with `--rpc-workers 2` or `--rpc-workers 3`. The same process-wide connection count includes all workers and rejected clients. The last admission closes the listener. Each worker finishes its own request before the command returns. A worker handles one batch at a time and preserves item order within that batch. Replies on separate connections can finish in either order.
+By default one worker serves requests in arrival order. For independent clients, prefix any of these listener commands with `--rpc-workers` and a number up to 8. The same process-wide connection count includes all workers and rejected clients. The last admission closes the listener. Each worker finishes its own request before the command returns. A worker handles one batch at a time and preserves item order within that batch. Replies on separate connections can finish in either order.
 
 ```sh
 bazel-bin/daemon/fluxd_rattle --rpc-workers 3 serve "$archive" 16124 100 < "$protected_header_file"
 ```
 
-Each worker allows up to 64 MiB of response body and 4 KiB of headers. Three workers therefore allow up to 192 MiB and 12 KiB of response bytes in flight. Request decoding, temporary buffers, the archive and the chain state require additional memory. A request using a previous publication can also keep its ranking snapshot alive until it finishes.
+Each worker allows up to 64 MiB of response body and 4 KiB of headers. Eight workers therefore allow up to 512 MiB and 32 KiB of response bytes in flight. Request decoding, temporary buffers, the archive and the chain state require additional memory. A request using a previous publication can also keep its ranking snapshot alive until it finishes.
 
 The server compares the complete authorization value, including the scheme, over 1,024 zero-padded byte positions and checks its length. A mismatch at any position fails authentication. The source uses a fixed iteration count. Machine-level timing has not been measured.
 
 ## Query a running sync
 
-Each command below starts a writer and a loopback HTTP listener in one process. Pick one command. Use a clean absolute directory for a new run or the directory of a previously verified archive to resume. The [network settings](USAGE.md#sync-the-chain) are the same as for the corresponding headless commands.
+Each command below starts a writer and a loopback HTTP listener in one process. Pick one command. Use a clean absolute directory for a new run or the directory of a previously verified archive to resume. The [network settings](USAGE.md#sync-to-a-height) are the same as for the corresponding headless commands.
 
 ```sh
 bazel-bin/daemon/fluxd_rattle sync-serve "$archive" "$ports" "$height" 0 5000 < "$protected_header_file"
@@ -42,7 +54,7 @@ A client can see a newer tip on its next batch. Within a batch every chain answe
 | Method | Parameters and behavior |
 | --- | --- |
 | `getblockcount`, `getbestblockhash` | No arguments. Return connected height and the display hash of that tip. |
-| `getblockchaininfo` | No arguments. Reports active work, height, branch IDs, commitments, pool amounts and supply. During sync, progress is the fraction of requested blocks committed, including genesis. Both modes conservatively report initial download. |
+| `getblockchaininfo` | No arguments. Reports active work, height, branch IDs, commitments, pool amounts and supply. With `run`, `headers` is the height that most peers have, `verificationprogress` the fraction of it that is connected, and `initialblockdownload` ends within ten blocks of it. The other commands measure against their target height and always report initial download. |
 | `getblockhash` | Integer height. Only active heights resolve. |
 | `getblockheader` | Display hash and optional boolean verbosity. False returns the exact raw header in hex. |
 | `getblock` | Height, canonical decimal height string or display hash. A 64-character hex string selects a hash. Verbosity 0 returns raw bytes as hex, 1 returns transaction IDs and 2 returns decoded transactions. False and true also select 0 and 1. |

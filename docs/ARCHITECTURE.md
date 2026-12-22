@@ -27,6 +27,16 @@ One thread receives bodies and asks for more while the writer works. Up to 30 he
 
 The writer verifies each block against its parent before publishing a receipt. Unavailable verification or corrupt committed data stops progress. It is never treated as a verdict on a block.
 
+## Stay with the network
+
+`run` has no last block. Its goal is the height that at least half of its peers have, so a single false claim moves nothing. Within ten blocks of that height it counts as up to date. Then it asks its peers to announce new blocks by their header. A header that extends the tip leads to a request for the body at once, and a block is usually connected within a second of its creation. A peer that only names a block is asked for the headers first.
+
+Peers are not trusted with more than that. News that leads to nothing counts against a peer, and after three times it is only asked in its turn. A block that one peer announces and nobody delivers gives way to the next news. A peer that tells of no block for 30 minutes is replaced. Once every ten seconds one peer is asked for headers anyway, which also finds dead connections. After 15 minutes without a block the node looks for new peers.
+
+When all peers are gone the node waits for one second, looks them up again, and doubles the pause up to a minute as long as that fails. Only a damaged archive or a failed write ends it.
+
+The [loopback peer](BENCHMARKS.md#repeat-any-range-of-a-synced-archive) can play a network that grows, lies and hangs up, to repeat all this offline.
+
 ## Switch branches
 
 For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.
@@ -37,7 +47,7 @@ The rejection limit for reorganizations follows the active tip: 40 blocks, and 5
 
 The archive holds append-only block records, a fixed-width index of receipts and reversible undo data in rotating files. `CURRENT` names the published head and changes last. Recovery replays committed blocks, checks the undo data and restores the active height and hash indexes. A read-only open never shortens the files. See [archive replay](REPLAY.md) for the file format, the negative cases and the remaining limits.
 
-[Disk-backed validation](COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`. During a sync, the RAM-state workspace is saved after 65,536 blocks, but no more than once a minute, and after two minutes in any case. After a crash the blocks since then are validated again. Several threads copy the state of one height while the writer waits for about 50 milliseconds, and another thread writes the copy while the writer goes on.
+[Disk-backed validation](COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`. During a sync, the RAM-state workspace is saved after 65,536 blocks, but no more than once a minute, and after two minutes in any case. A node that is up to date saves once a day, because the blocks of a day take only seconds to check again. After a crash the blocks since then are validated again. Several threads copy the state of one height while the writer waits for about 50 milliseconds, and another thread writes the copy while the writer goes on.
 
 ## Verify shielded transactions
 
