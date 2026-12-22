@@ -9,21 +9,24 @@ use crate::{
     ActiveChain, CURRENT, Catalog, INDEX, NEXT, RECORDS, directory, read_row_checked, stored_error,
     sync, write_error,
 };
-use coinlayers::{DiskSnapshot, LayerLimits, LayerManifest};
+use crate::saving::{Coins, Draft, Pinned, Saved, Source, layer_limits};
+use coinlayers::{DiskSnapshot, LayerManifest};
 use connect::{Chain, DiskChain, Transition};
 use fluxnode::FluxnodeState;
 use manifest::Receipt;
 use outcome::Error;
 use shieldedstate::ShieldedState;
 use statecheckpoint::{
-    CheckpointRelation, STATE_FILE, StateCheckpoint, append_marks_file, check_checkpoint_relation,
-    decode_state, discard_pending_state, encode_state, is_workspace_filename, read_marks_file_verified,
-    read_state_verified, reclaim_stale_marks, write_marks_file_fresh, write_state_atomic,
+    CheckpointRelation, STATE_FILE, check_checkpoint_relation, discard_pending_state,
+    is_workspace_filename, read_marks_file_verified, read_state_verified, reclaim_stale_marks,
 };
 use std::fs::{self, DirBuilder, File};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{PathBuf, RefPath};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Builder, JoinHandle};
 
 // A flush at 16 runs merges a contiguous window selected by stored size.
 // At least two old runs become one before the new delta is added.
@@ -35,25 +38,34 @@ pub(super) enum WorkspaceKind {
     Ram,
 }
 
+/// A draft that another thread stores.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Saving {
+    job: JoinHandle<Result<Saved, Error>>,
+    done: Arc<AtomicBool>,
+}
+
 #[derive(Drop)]
 #[partial]
 #[never_panics]
 pub(super) struct Workspace {
     kind: WorkspaceKind,
-    dir_path: PathBuf,
-    dir_file: File,
-    dir_dev: u64,
-    dir_ino: u64,
-    marks_gen: u64,
-    marks_height: u32,
-    marks_tip_digest: [u8; 32],
-    marks_tip_seq: u64,
-    ram_next_run_id: u64,
+    dir: Pinned,
+    saved: Saved,
+    /// The active chain left a block that the saved marks contain.
     marks_diverged: bool,
     fast_reopened: bool,
+    /// A save that another thread stores.
+    saving: Option<Saving>,
 }
 
 impl Workspace {
+    fn new(kind: WorkspaceKind, dir: Pinned, saved: Saved, fast_reopened: bool) -> Workspace {
+        Workspace { kind, dir, saved, marks_diverged: false, fast_reopened, saving: None }
+    }
+
     pub(super) fn mark_diverged(&mut self) {
         self.marks_diverged = true;
     }
@@ -63,146 +75,116 @@ impl Workspace {
     }
 
     #[unconfined]
-    pub(super) fn verify_dir(&self) -> Result<(), Error> {
-        let open_meta = self.dir_file.metadata().map_err(stored_error)?;
-        if !open_meta.is_dir() || open_meta.dev() != self.dir_dev || open_meta.ino() != self.dir_ino {
-            return Err(Error::Stale);
-        }
-        let cur = directory(self.dir_path.as_path())?;
-        let cur_meta = cur.metadata().map_err(stored_error)?;
-        if !cur_meta.is_dir() || cur_meta.dev() != self.dir_dev || cur_meta.ino() != self.dir_ino {
-            return Err(Error::Stale);
-        }
-        Ok(())
-    }
+    pub(super) fn verify_dir(&self) -> Result<(), Error> { self.dir.verify() }
 
+    /// Save the state at `head` and return once it is durable.
     #[unconfined]
     pub(super) fn save_checkpoint(
-        &mut self,
-        index: &File,
-        head: &Receipt,
-        chain: &mut ActiveChain,
-        catalog: &Catalog,
+        &mut self, index: &File, head: &Receipt, chain: &mut ActiveChain, catalog: &Catalog,
     ) -> Result<(), Error> {
-        self.verify_dir()?;
-        if self.marks_gen > 0
-            && self.marks_tip_seq == head.sequence
-            && self.marks_height == head.height
-            && !self.marks_diverged
-        {
-            return Ok(());
-        }
-
-        let genesis_hash = genesis_id()?;
-        let (_, receipt_checksum) = read_row_checked(index, manifest::row_offset(head.sequence)?)?;
-        let mut layer_limits = LayerLimits::default_bounds();
-        layer_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
-
-        let (coin_manifest_bytes, next_run_id, ram_manifest) = match self.kind {
-            WorkspaceKind::Disk => {
-                let (manifest_ref, next_id) = chain.flush_for_checkpoint()?;
-                let encoded = coinmanifest::encode(manifest_ref, head, layer_limits)?;
-                (encoded, next_id, None)
-            }
-            WorkspaceKind::Ram => {
-                let run_id = self.ram_next_run_id;
-                let manifest = chain.export_ram_manifest(self.dir_path.as_path(), run_id)?;
-                let encoded = coinmanifest::encode(&manifest, head, layer_limits)?;
-                let next_id = if manifest.layers.is_empty() {
-                    run_id
-                } else {
-                    run_id.checked_add(1).ok_or(Error::Limit)?
-                };
-                (encoded, next_id, Some(manifest))
-            }
-        };
-
-        let can_append = self.marks_gen > 0
-            && !self.marks_diverged
-            && head.height >= self.marks_height
-            && matches!(catalog.mark_sequence(self.marks_height), Ok(seq) if seq == self.marks_tip_seq);
-
-        let (next_marks_gen, next_marks_digest, reclaim_old_marks) = if can_append {
-            let delta = if head.height > self.marks_height {
-                let start = self.marks_height.checked_add(1).ok_or(Error::Limit)?;
-                catalog.export_marks_range(index, start, head.height)?
-            } else {
-                Vec::new()
-            };
-            let digest = append_marks_file(
-                self.dir_path.as_path(),
-                self.marks_gen,
-                &genesis_hash,
-                self.marks_height,
-                &self.marks_tip_digest,
-                delta.as_slice(),
-            )?;
-            (self.marks_gen, digest, false)
-        } else {
-            let fresh_gen = self.marks_gen.checked_add(1).ok_or(Error::Limit)?;
-            let all_marks = catalog.export_marks_range(index, 0, head.height)?;
-            let digest = write_marks_file_fresh(
-                self.dir_path.as_path(),
-                fresh_gen,
-                &genesis_hash,
-                all_marks.as_slice(),
-            )?;
-            (fresh_gen, digest, self.marks_gen > 0)
-        };
-
-        let mut previous = Vec::new();
-        previous
-            .try_extend_from_copies(chain.history())
-            .map_err(|_| Error::Temporary)?;
-
-        let mut shielded_bytes = Vec::new();
-        chain.shielded().encode_snapshot(&mut shielded_bytes)?;
-
-        let mut fluxnode_bytes = Vec::new();
-        chain.nodes().encode_snapshot(&mut fluxnode_bytes)?;
-
-        let pool_changes = catalog.export_pool_changes()?;
-
-        let cp = StateCheckpoint {
-            genesis_hash,
-            receipt: *head,
-            receipt_checksum,
-            marks_gen: next_marks_gen,
-            marks_height: head.height,
-            marks_tip_digest: next_marks_digest,
-            next_run_id,
-            previous,
-            coin_manifest_bytes,
-            shielded_bytes,
-            fluxnode_bytes,
-            pool_changes,
-        };
-        let encoded_state = encode_state(&cp)?;
-        write_state_atomic(self.dir_path.as_path(), &self.dir_file, encoded_state.as_slice())?;
-
-        // STATE is now durable on disk. Update in-memory checkpoint cursor and ONLY
-        // NOW reclaim superseded runs and marks files.
-        self.marks_gen = next_marks_gen;
-        self.marks_height = head.height;
-        self.marks_tip_digest = next_marks_digest;
-        self.marks_tip_seq = head.sequence;
+        self.settle()?;
+        let Some(draft) = self.draft(index, head, chain, catalog)? else { return Ok(()); };
+        self.saved = draft.store()?;
         self.marks_diverged = false;
+        chain.reclaim_retired()?;
+        sync(&self.dir.file)
+    }
 
-        match self.kind {
-            WorkspaceKind::Disk => {
-                chain.reclaim_retired()?;
-            }
-            WorkspaceKind::Ram => {
-                self.ram_next_run_id = next_run_id;
-                if let Some(manifest) = ram_manifest.as_ref() {
-                    cleanup_orphan_runs(self.dir_path.as_path(), manifest)?;
-                }
+    /// Start to save the state at `head`. Another thread makes it durable, and
+    /// the next save or `settle` reports how that went. False means that an
+    /// earlier save is still under way and that nothing was done.
+    #[unconfined]
+    pub(super) fn begin_checkpoint(
+        &mut self, index: &File, head: &Receipt, chain: &mut ActiveChain, catalog: &Catalog,
+    ) -> Result<bool, Error> {
+        if matches!(&self.saving, Some(saving) if !saving.done.load(Ordering::Acquire)) { return Ok(false); }
+        if self.kind == WorkspaceKind::Disk {
+            // The backend may remove runs only while no other save is on its way.
+            self.save_checkpoint(index, head, chain, catalog)?;
+            return Ok(true);
+        }
+        self.settle()?;
+        let Some(draft) = self.draft(index, head, chain, catalog)? else { return Ok(true); };
+        let desk = Arc::new(Mutex::new(Some(draft)));
+        let done = Arc::new(AtomicBool::new(false));
+        let (theirs, end) = (desk.clone(), done.clone());
+        let job = Builder::new().spawn(move || {
+            let draft = theirs.lock().take();
+            let result = draft.ok_or(Error::Corrupt).and_then(|draft| draft.store());
+            end.store(true, Ordering::Release);
+            result
+        });
+        self.marks_diverged = false;
+        match job {
+            Ok(job) => self.saving = Some(Saving { job, done }),
+            Err(_) => {
+                let draft = desk.lock().take();
+                self.saved = draft.ok_or(Error::Corrupt)?.store()?;
             }
         }
-        if reclaim_old_marks {
-            reclaim_stale_marks(self.dir_path.as_path(), next_marks_gen)?;
+        Ok(true)
+    }
+
+    /// Wait for the save that is under way, if there is one.
+    #[unconfined]
+    pub(super) fn settle(&mut self) -> Result<(), Error> {
+        let Some(saving) = self.saving.take() else { return Ok(()); };
+        match saving.job.join() {
+            Ok(saved) => {
+                self.saved = saved;
+                Ok(())
+            }
+            Err(err) => {
+                // Nothing is known about the marks file, so the next save starts a new one.
+                self.marks_diverged = true;
+                Err(err)
+            }
         }
-        sync(&self.dir_file)
+    }
+
+    /// Copy the state at `head` out of the chain, unless it is saved already.
+    #[unconfined]
+    fn draft(
+        &self, index: &File, head: &Receipt, chain: &mut ActiveChain, catalog: &Catalog,
+    ) -> Result<Option<Draft>, Error> {
+        self.dir.verify()?;
+        let before = self.saved;
+        if before.marks_gen > 0 && before.marks_tip_seq == head.sequence
+            && before.marks_height == head.height && !self.marks_diverged {
+            return Ok(None);
+        }
+        let (_, receipt_checksum) = read_row_checked(index, manifest::row_offset(head.sequence)?)?;
+        let mut nodes = Vec::new();
+        chain.nodes().encode_snapshot(&mut nodes)?;
+        let mut previous = Vec::new();
+        previous.try_extend_from_copies(chain.history()).map_err(|_| Error::Temporary)?;
+        let append = before.marks_gen > 0 && !self.marks_diverged && head.height >= before.marks_height
+            && matches!(catalog.mark_sequence(before.marks_height), Ok(seq) if seq == before.marks_tip_seq);
+        let first = if append { before.marks_height.checked_add(1).ok_or(Error::Limit)? } else { 0 };
+
+        let (coins, next_run_id, shielded, marks) = match &mut *chain {
+            ActiveChain::Disk(disk) => {
+                let (runs, next_run_id) = disk.flush_for_checkpoint()?;
+                let coins = Coins::Stored(coinmanifest::encode(runs, head, layer_limits())?);
+                let mut bytes = Vec::new();
+                chain.shielded().encode_snapshot(&mut bytes)?;
+                let marks = catalog.export_marks_range(index, first, head.height)?;
+                (coins, next_run_id, vec![bytes], vec![marks])
+            }
+            ActiveChain::Memory(memory) => {
+                let export = memory.plan_export(before.next_run_id)?;
+                let source = Source {
+                    chain: &*memory, export: &export, catalog, index, marks: (first, head.height),
+                };
+                let (pages, shielded, marks) = source.encode()?;
+                (Coins::Pages(export, pages), export.next_run_id()?, shielded, marks)
+            }
+        };
+        Ok(Some(Draft {
+            dir: self.dir.share()?, before, next_run_id, genesis_hash: genesis_id()?, head: *head,
+            receipt_checksum, coins, marks, append, previous, shielded, nodes,
+            pool_changes: catalog.export_pool_changes()?,
+        }))
     }
 }
 
@@ -414,7 +396,7 @@ fn parse_run_file_id(name: &str) -> Option<u64> {
 }
 
 #[unconfined]
-fn cleanup_orphan_runs(dir: RefPath<'_>, manifest: &LayerManifest) -> Result<(), Error> {
+pub(super) fn cleanup_orphan_runs(dir: RefPath<'_>, manifest: &LayerManifest) -> Result<(), Error> {
     let entries = fs::read_dir(dir).map_err(stored_error)?;
     for item in entries {
         let entry = item.map_err(stored_error)?;
@@ -462,20 +444,8 @@ pub(super) fn create_fresh_workspace(
         return Err(Error::Stale);
     }
     dir_file.try_lock().map_err(|_| Error::Temporary)?;
-    Ok(Workspace {
-        kind,
-        dir_path: trimmed.to_path_buf(),
-        dir_file,
-        dir_dev: held.dev(),
-        dir_ino: held.ino(),
-        marks_gen: 0,
-        marks_height: 0,
-        marks_tip_digest: [0u8; 32],
-        marks_tip_seq: 0,
-        ram_next_run_id: 1,
-        marks_diverged: false,
-        fast_reopened: false,
-    })
+    let dir = Pinned { path: trimmed.to_path_buf(), file: dir_file, dev: held.dev(), ino: held.ino() };
+    Ok(Workspace::new(kind, dir, Saved::nothing(), false))
 }
 
 #[derive(Drop)]
@@ -525,20 +495,8 @@ pub(super) fn prepare_workspace_for_open(
         }
         dir_file.try_lock().map_err(|_| Error::Temporary)?;
         clear_workspace_files(trimmed, &dir_file)?;
-        return Ok(PreparedOpen::Rebuild(Workspace {
-            kind,
-            dir_path: trimmed.to_path_buf(),
-            dir_file,
-            dir_dev: held.dev(),
-            dir_ino: held.ino(),
-            marks_gen: 0,
-            marks_height: 0,
-            marks_tip_digest: [0u8; 32],
-            marks_tip_seq: 0,
-            ram_next_run_id: 1,
-            marks_diverged: false,
-            fast_reopened: false,
-        }));
+        let dir = Pinned { path: trimmed.to_path_buf(), file: dir_file, dev: held.dev(), ino: held.ino() };
+        return Ok(PreparedOpen::Rebuild(Workspace::new(kind, dir, Saved::nothing(), false)));
     }
 
     // Reopen existing durable workspace: pin directory and lock (exclusive if writable,
@@ -604,8 +562,7 @@ pub(super) fn prepare_workspace_for_open(
         }
     }
 
-    let mut layer_limits = LayerLimits::default_bounds();
-    layer_limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
+    let layer_limits = layer_limits();
     let layer_manifest = coinmanifest::decode(
         cp.coin_manifest_bytes.as_slice(),
         trimmed,
@@ -712,20 +669,12 @@ pub(super) fn prepare_workspace_for_open(
         }
     };
 
-    let ws = Workspace {
-        kind,
-        dir_path: trimmed.to_path_buf(),
-        dir_file,
-        dir_dev: held.dev(),
-        dir_ino: held.ino(),
-        marks_gen: cp.marks_gen,
-        marks_height: cp.marks_height,
-        marks_tip_digest: cp.marks_tip_digest,
-        marks_tip_seq: cp.receipt.sequence,
-        ram_next_run_id: cp.next_run_id,
-        marks_diverged: false,
-        fast_reopened: true,
+    let dir = Pinned { path: trimmed.to_path_buf(), file: dir_file, dev: held.dev(), ino: held.ino() };
+    let saved = Saved {
+        marks_gen: cp.marks_gen, marks_height: cp.marks_height, marks_tip_digest: cp.marks_tip_digest,
+        marks_tip_seq: cp.receipt.sequence, next_run_id: cp.next_run_id,
     };
+    let ws = Workspace::new(kind, dir, saved, true);
 
     Ok(PreparedOpen::Reopened {
         workspace: ws,

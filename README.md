@@ -124,7 +124,7 @@ printf '%s' '{"id":1,"method":"getblockcount"}' |
   bazel-bin/fluxd_rattle --ram-state "$work/ws" query "$work/archive"
 ```
 
-[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`.
+[Disk-backed validation](docs/COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`. During a sync, the RAM-state workspace is saved about every 65,536 blocks. Several threads copy the state of one height while the writer waits for about 50 milliseconds, and another thread writes the copy while the writer goes on.
 
 ## Compare coin lookups and grouped writes
 
