@@ -1,0 +1,282 @@
+//! The conversation with one client.
+use crate::hub::Hub;
+use crate::places::{Gate, Places};
+use crate::request::{self, MAX_HEAD, Refusal, Request};
+use crate::{Answer, Lasts, Limits, Page, Site};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const CHUNK: usize = 4_096;
+/// A body up to this size goes out in one piece with its head.
+const SMALL: usize = 65_536;
+/// What a client may still send after the last answer, in bytes and time.
+const LEFTOVER: usize = 65_536;
+const LEFTOVER_MS: u64 = 500;
+
+/// The other side is gone, or as good as gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gone;
+
+/// Why the wait for a request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heard {
+    /// The head is there and has this size.
+    Head(usize),
+    /// It is longer than anything that can be answered.
+    TooLong,
+    /// It began but did not end in time.
+    Slow,
+    Nothing,
+}
+
+#[derive(Drop)]
+struct Line<'a> {
+    socket: &'a TcpStream,
+    /// What was read and not yet used.
+    ahead: Vec<u8>,
+}
+
+#[unconfined]
+fn clock() -> Result<Instant, Gone> { Instant::try_now().map_err(|_| Gone) }
+
+#[unconfined]
+fn after(time: Duration) -> Result<Instant, Gone> { clock()?.checked_add(time).ok_or(Gone) }
+
+/// What is left until the deadline, if anything.
+#[unconfined]
+fn left(end: Instant) -> Result<Duration, Gone> {
+    let left = end.saturating_duration_since(clock()?);
+    if left.is_zero() { Err(Gone) } else { Ok(left) }
+}
+
+impl<'a> Line<'a> {
+    /// Read once, and add it to what is there. The result is false at the end of
+    /// what the client sends.
+    #[unconfined]
+    fn read(&mut self, end: Instant) -> Result<bool, Gone> {
+        let mut chunk = [0u8; CHUNK];
+        loop {
+            self.socket.set_read_timeout(Some(left(end)?)).map_err(|_| Gone)?;
+            let mut socket = self.socket;
+            match socket.read(&mut chunk) {
+                Ok(0) => return Ok(false),
+                Ok(count) => {
+                    let data = chunk.as_slice().get(..count).ok_or(Gone)?;
+                    self.ahead.try_extend_from_copies(data).map_err(|_| Gone)?;
+                    return Ok(true);
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(Gone),
+            }
+        }
+    }
+
+    /// Wait for the head of the next request.
+    #[unconfined]
+    fn hear(&mut self, limits: &Limits) -> Result<Heard, Gone> {
+        if self.ahead.is_empty() {
+            let end = after(limits.idle)?;
+            if !matches!(self.read(end), Ok(true)) { return Ok(Heard::Nothing); }
+        }
+        let end = after(limits.head)?;
+        let mut from = 0usize;
+        loop {
+            if let Some(size) = request::find_end(self.ahead.as_slice(), from) {
+                return Ok(if size > MAX_HEAD { Heard::TooLong } else { Heard::Head(size) });
+            }
+            if self.ahead.len() > MAX_HEAD { return Ok(Heard::TooLong); }
+            from = self.ahead.len();
+            match self.read(end) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Heard::Nothing),
+                Err(_) => return Ok(Heard::Slow),
+            }
+        }
+    }
+
+    /// Send all of it. A client has to take it at some speed.
+    #[unconfined]
+    fn send(&self, mut bytes: &[u8], limits: &Limits) -> Result<(), Gone> {
+        let extra = (bytes.len() as u64).saturating_mul(1_000).checked_div(limits.least_rate.max(1)).ok_or(Gone)?;
+        let end = after(limits.send.checked_add(Duration::from_millis(extra)).ok_or(Gone)?)?;
+        while !bytes.is_empty() {
+            self.socket.set_write_timeout(Some(left(end)?)).map_err(|_| Gone)?;
+            let mut socket = self.socket;
+            match socket.write(bytes) {
+                Ok(0) => return Err(Gone),
+                Ok(count) => bytes = bytes.get(count..).ok_or(Gone)?,
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(Gone),
+            }
+        }
+        Ok(())
+    }
+
+    /// End the connection so that the last answer arrives. A socket that is closed with
+    /// something unread in it takes back what it has sent.
+    #[unconfined]
+    fn close(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Write);
+        let Ok(end) = after(Duration::from_millis(LEFTOVER_MS)) else { return; };
+        let mut total = 0usize;
+        while total < LEFTOVER {
+            self.ahead.clear();
+            if !matches!(self.read(end), Ok(true)) { return; }
+            total = total.saturating_add(self.ahead.len());
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Unknown",
+    }
+}
+
+fn field(out: &mut String, name: &str, value: &str) {
+    for part in [name, ": ", value, "\r\n"] { out.push_str(part); }
+}
+
+/// The status line and the fields that any answer has.
+fn head(status: u16, tag: Option<&str>, lasts: Lasts, stays: bool) -> String {
+    let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    if let Some(tag) = tag { field(&mut out, "ETag", &format!("\"{tag}\"")); }
+    match lasts {
+        Lasts::Never => field(&mut out, "Cache-Control", "no-store"),
+        Lasts::Compared => field(&mut out, "Cache-Control", "no-cache"),
+        Lasts::Seconds(count) => field(&mut out, "Cache-Control", &format!("public, max-age={count}")),
+        Lasts::Forever => field(&mut out, "Cache-Control", "public, max-age=31536000, immutable"),
+    }
+    if status == 405 { field(&mut out, "Allow", "GET, HEAD"); }
+    if status == 503 { field(&mut out, "Retry-After", "2"); }
+    field(&mut out, "Connection", if stays { "keep-alive" } else { "close" });
+    out
+}
+
+/// The answer as it is sent, except for a body that is too large to copy.
+fn page_text(page: &Page, bare: bool, stays: bool) -> (Vec<u8>, bool) {
+    let mut out = head(page.status, page.tag.as_deref(), page.lasts, stays);
+    let body = page.body.as_slice();
+    field(&mut out, "Content-Type", page.kind);
+    field(&mut out, "Content-Length", &format!("{}", body.len()));
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    let apart = !bare && body.len() > SMALL;
+    if !bare && !apart { bytes.extend_from_slice(body); }
+    (bytes, apart)
+}
+
+/// Everything that the thread of a connection needs.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Host<'a, S> {
+    pub(crate) site: &'a S,
+    pub(crate) hub: &'a Hub,
+    pub(crate) gate: Gate,
+    pub(crate) places: Places,
+    pub(crate) limits: Limits,
+}
+
+impl<'a, S: Site> Host<'a, S> {
+    #[unconfined]
+    fn send_page(&self, line: &Line<'_>, page: &Page, bare: bool, stays: bool) -> Result<(), Gone> {
+        let (text, apart) = page_text(page, bare, stays);
+        line.send(text.as_slice(), &self.limits)?;
+        if apart { line.send(page.body.as_slice(), &self.limits)?; }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn refuse(&self, line: &Line<'_>, status: u16) -> Result<(), Gone> {
+        self.send_page(line, &self.site.refusal(status), false, false)
+    }
+
+    /// Send the news until the client is gone or the server ends.
+    #[unconfined]
+    fn relay(&self, line: &Line<'_>, mut number: u64) -> Result<(), Gone> {
+        let mut out = head(200, None, Lasts::Never, false);
+        field(&mut out, "Content-Type", "text/event-stream");
+        // Otherwise a proxy may collect the news before it passes them on.
+        field(&mut out, "X-Accel-Buffering", "no");
+        out.push_str("\r\n");
+        line.send(out.as_bytes(), &self.limits)?;
+        while let Some(text) = self.hub.wait(number) {
+            line.send(text.as_slice(), &self.limits)?;
+            number = number.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Answer one request. The result tells whether another one may follow.
+    #[unconfined]
+    fn reply(&self, line: &Line<'_>, request: &Request<'_>) -> Result<bool, Gone> {
+        self.gate.enter();
+        let answer = self.site.answer(request);
+        self.gate.leave();
+        match answer {
+            Answer::Page(page) => self.send_page(line, &page, request.bare, request.stays)?,
+            Answer::Same { tag, lasts } => {
+                let mut out = head(304, Some(tag.as_str()), lasts, request.stays);
+                out.push_str("\r\n");
+                line.send(out.as_bytes(), &self.limits)?;
+            }
+            Answer::News => {
+                let Some(number) = self.hub.join(self.limits.followers) else {
+                    self.refuse(line, 503)?;
+                    return Ok(false);
+                };
+                let result = self.relay(line, number);
+                self.hub.leave();
+                result?;
+                return Ok(false);
+            }
+        }
+        Ok(request.stays)
+    }
+
+    #[unconfined]
+    fn converse(&self, line: &mut Line<'_>, number: u64) -> Result<(), Gone> {
+        loop {
+            self.places.rest(number, Some(clock()?));
+            let heard = line.hear(&self.limits)?;
+            self.places.rest(number, None);
+            let size = match heard {
+                Heard::Head(size) => size,
+                Heard::TooLong => return self.refuse(line, Refusal::TooLong.status()),
+                Heard::Slow => return self.refuse(line, 408),
+                Heard::Nothing => return Ok(()),
+            };
+            let rest = line.ahead.split_off(size);
+            let head = std::mem::replace(&mut line.ahead, rest);
+            let stays = match request::parse(head.as_slice()) {
+                Ok(request) => self.reply(line, &request)?,
+                Err(refusal) => return self.refuse(line, refusal.status()),
+            };
+            if !stays { return Ok(()); }
+        }
+    }
+
+    /// Serve one connection from its first to its last request.
+    #[unconfined]
+    pub(crate) fn attend(&self, socket: Arc<TcpStream>, number: u64) {
+        let _ = socket.set_nodelay(true);
+        let mut line = Line { socket: &socket, ahead: Vec::new() };
+        if self.converse(&mut line, number).is_ok() { line.close(); }
+        self.places.leave(number);
+    }
+}
