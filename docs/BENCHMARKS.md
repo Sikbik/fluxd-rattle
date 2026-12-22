@@ -4,6 +4,40 @@ Measure elapsed time from starting with an empty directory to a durable, fully v
 
 The initial engineering goal is to beat the strict Rust median by at least 20% with no increase in peak memory, CPU time or device writes on the same host. This is a proposed target. Report the actual tradeoffs even if it misses. A language choice or an isolated hash benchmark cannot establish the result.
 
+## Full public syncs
+
+All runs start at genesis, use public Flux peers and end at a fixed height. They ran one at a time on the same type of machine: Intel i7-13700K (24 threads), 32 GB of RAM, NVMe SSD, gigabit Ethernet.
+
+| | fluxd-rattle `35e6975` | `484bd55` | `bcb6e9f` | `90f8aac` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Date | Dec 22, 2026 | Dec 21, 2026 | Dec 21, 2026 | Dec 21, 2026 | historical | historical |
+| Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,575 | 3,198,751 | 3,201,550 |
+| Sync time | 9m 41s | 14m 04s | 59m 41s | 1h 47m 44s | 34m 46s | 22h 20m |
+| Compute (core-hours) | 2.65 | 2.67 | 4.26 | 4.28 | 4.49 | 21.22 |
+| Peak memory (GiB) | 3.54 | 2.96 | 2.07 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
+| Archive and state (GiB) | 34.71 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
+
+Blocks per second in each part of the chain:
+
+| Heights | `35e6975` | `484bd55` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: | ---: |
+| 0 to 500,000 | 5,351 | 4,018 | 1,435 | 85.1 |
+| 500,000 to 1,000,000 | 4,656 | 3,833 | 1,047 | 50.8 |
+| 1,000,000 to 1,500,000 | 3,867 | 2,608 | 1,090 | 20.6 |
+| 1,500,000 to 2,000,000 | 3,789 | 2,759 | 1,150 | 17.7 |
+| 2,000,000 to 2,020,000 | 4,154 | 3,457 | 2,189 | 27.9 |
+| 2,020,000 to 2,500,000 | 12,630 | 6,857 | 3,437 | 99.4 |
+| 2,500,000 to 3,000,000 | 10,178 | 5,779 | 3,293 | 108.9 |
+| 3,000,000 to the end | 9,477 | 4,330 | 3,303 | 103.8 |
+
+Read these numbers with care:
+
+* Every column is a single run. The peers differ from run to run, and two syncs of the same build can differ by some ten percent.
+* The Rust run is no matched test. It skipped eligible historical scripts, Sprout PHGR proofs and older undo writes, and it is older than version 0.5.0.
+* The faster builds keep more blocks in flight and use more memory for it.
+
+The archives of the three newer fluxd-rattle runs are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+
 ## Controls
 
 1. Record source and compiler revisions, build options and proof results. Compare a proved optimized Rattle build to the [pinned Rust release source](https://github.com/Sikbik/fluxd-rust/tree/d8c2e40ca283ad463db83e248f93909326da63ba). Build Rust in release mode with its archive and RPC functionality, no optional explorer indexes, and use `--verify-all-scripts` **from genesis**. Verify effective flags and count executed checks in both builds. Use [C++ v9.1.0](https://github.com/RunOnFlux/fluxd/tree/19eba475e5ae9a28c24105d8d85054bf7da27600) for independent compatibility checks. Track differences in checkpoint, proof and undo behavior.
@@ -18,8 +52,8 @@ The [historical Rust measurements](https://github.com/Sikbik/fluxd-rust/blob/d8c
 Build the proved targets, then start a new fixture peer in a separate terminal for each trial. Set `corpus` to the verified directory described in [the replay procedure](REPLAY.md). This example uses height 5,500, a height with a complete reference row.
 
 ```sh
-bazel build //fixturepeer:fixturepeer_runner //syncbench:syncbench_runner
-bazel-bin/fixturepeer/fixturepeer_runner 0 5500 default < "$corpus/blocks.dat"
+bazel build //tools/peers/fixturepeer:fixturepeer_runner //tools/bench/syncbench:syncbench_runner
+bazel-bin/tools/peers/fixturepeer/fixturepeer_runner 0 5500 default < "$corpus/blocks.dat"
 ```
 
 Set `ports` to the printed port, or a comma-separated list of up to 16 distinct ports for a multi-peer run. The input files are concatenated without a delimiter.
@@ -27,7 +61,7 @@ Set `ports` to the printed port, or a comma-separated list of up to 16 distinct 
 ```sh
 trial="$(mktemp -d)"
 cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  bazel-bin/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
+  bazel-bin/tools/bench/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
 ```
 
 For a disk-backed trial, start a fresh fixture peer and use its new port. Use separate workspaces for the live writer and the independent recovery.
@@ -35,16 +69,16 @@ For a disk-backed trial, start a fresh fixture peer and use its new port. Use se
 ```sh
 trial="$(mktemp -d)"
 cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  bazel-bin/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
+  bazel-bin/tools/bench/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
 ```
 
 The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
 
 Both coin backends report `sync_ledger` and `recover_ledger`. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
 
-Use the byte counters to track headroom against the [shielded state limit](../shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
+Use the byte counters to track headroom against the [shielded state limit](../crates/shielded/shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../crates/fluxnode/fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
 
-At height 5,500 the runner also checks a fixture-specific reference. The pinned `joinsplits.tsv` contains 2,903 JoinSplits at 1,811 distinct heights. Each contributes two nullifiers. Each of these blocks adds one final Sprout anchor. The [accounting rules](../shieldedstate/src/rules.rt) charge `1811 * 1024 + 5806 * 32 = 2040256` bytes. The empty tree root is implicit. Sapling and FluxNode counters must still be zero. This check runs after comparing the receipt and the read-only state against the pinned files.
+At height 5,500 the runner also checks a fixture-specific reference. The pinned `joinsplits.tsv` contains 2,903 JoinSplits at 1,811 distinct heights. Each contributes two nullifiers. Each of these blocks adds one final Sprout anchor. The [accounting rules](../crates/shielded/shieldedstate/src/rules.rt) charge `1811 * 1024 + 5806 * 32 = 2040256` bytes. The empty tree root is implicit. Sapling and FluxNode counters must still be zero. This check runs after comparing the receipt and the read-only state against the pinned files.
 
 The runner refuses an existing output directory. Use a target between 1 and 5,500 and mode `full` or `compact`. To exercise missing-transaction requests, use a peer in mode `compact` or `compact-fallback` with a `compact` client.
 
@@ -56,34 +90,34 @@ These trials compare Rattle revisions or settings under a fixed workload. The pi
 
 ## Repeat any range of a synced archive
 
-[The archival peer](../archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads committed receipts and block records. It never opens derived state, writes or dials.
+[The archival peer](../tools/peers/archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads committed receipts and block records. It never opens derived state, writes or dials.
 
 ```sh
-bazel build //:fluxd_rattle //archivepeer:archivepeer_runner
-bazel-bin/archivepeer/archivepeer_runner "$synced/archive" 0 12000 12
+bazel build //:fluxd_rattle //tools/peers/archivepeer:archivepeer_runner
+bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 12
 ```
 
 The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Two more arguments simulate a round trip in milliseconds and a bandwidth in KiB per second on every link. A last one names a height that every link but the last serves with a wrong signature.
 
 ```sh
 trial="$(mktemp -d)"
-bazel-bin/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
+bazel-bin/daemon/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
 ```
 
 To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
 
 After each trial compare `records.flx` and `receipts.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
 
-A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
+A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
 
 ## Isolate proof verification
 
 Build both proved runners for each revision before timing. Set `rust` to the pinned Rust source tree. This example uses one physical core for Sprout and four distinct physical cores for the two Groth16 schedules. Check the core topology on the measurement host before choosing CPU numbers.
 
 ```sh
-bazel build //phgrbench:phgrbench_runner //proofbench:proofbench_runner
-taskset -c 4 bazel-bin/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
-taskset -c 4,6,8,10 bazel-bin/proofbench/proofbench_runner 12 2 \
+bazel build //tools/bench/phgrbench:phgrbench_runner //tools/bench/proofbench:proofbench_runner
+taskset -c 4 bazel-bin/tools/bench/phgrbench/phgrbench_runner 5500 1 < "$corpus/blocks.dat"
+taskset -c 4,6,8,10 bazel-bin/tools/bench/proofbench/proofbench_runner 12 2 \
   < "$rust/crates/node/tests/vectors/historical_blocks.txt"
 ```
 
@@ -94,7 +128,7 @@ Alternate the two binaries across at least five fresh process pairs. Require the
 Run the same client in `full` mode with one fixture peer. First use `default`, then repeat with `delay:25`. The delay is 25 ms before each header or body request group is served on loopback. This models peer processing time. Public network latency and bandwidth can differ substantially.
 
 ```sh
-bazel-bin/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
+bazel-bin/tools/peers/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
 ```
 
 With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `receipts.flx` and `records.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
