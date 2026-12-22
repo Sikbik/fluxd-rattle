@@ -93,3 +93,7 @@ docs/            the pages below
 ## How far to trust it
 
 Rattle is [experimental](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56#security-considerations). Its proofs hold for the stated contracts and rest on [assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md) about the compiler, the processor and Linux. When a check cannot run, or stored data is damaged, the daemon stops. It never publishes a block that it hasn't verified.
+
+## License
+
+[MIT](LICENSE). The Rattle toolchain is a separate project under the Apache License 2.0.
