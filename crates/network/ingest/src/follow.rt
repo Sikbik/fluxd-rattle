@@ -1,0 +1,460 @@
+//! A session that follows its peers has no last block. It takes each new block
+//! as soon as a peer tells of it, and it outlives its links.
+//!
+//! What peers claim decides when to ask and what to report. A block still
+//! connects by the checks of the archive and by nothing else.
+use crate::{Download, Link, MAX_LINKS, PeerSource, WorkspaceChoice};
+use crate::pool::{Observer, Pool, SyncReport, SyncSession, prepare};
+use crate::roster::Roster;
+use archive::Archive;
+use outcome::Error;
+use std::path::RefPath;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// At the tip one link is asked for headers in this interval. A link that is
+/// gone shows itself by its silence.
+pub(super) const WATCH_MS: u64 = 10_000;
+/// Look for other peers after this long without a block. One is due every 30
+/// seconds.
+const STALE_MS: u64 = 900_000;
+/// Leave a peer that has told of no block for this long.
+const SILENT_MS: u64 = 1_800_000;
+/// Give up a block that one link told of and nobody has, if another link has
+/// news.
+const ABSENT_MS: u64 = 3_000;
+/// Requests for news that led to nothing before a link is not believed.
+const FALSE_NEWS: u8 = 3;
+/// Links that are enough at the tip.
+const TIP_LINKS: usize = 8;
+const FIRST_PAUSE_MS: u64 = 1_000;
+const MAX_PAUSE_MS: u64 = 60_000;
+/// How long the session sleeps at most before it looks at `stop` again.
+const NAP_MS: u64 = 50;
+
+/// Whether an archive at `height` is up to date when its peers have `best`.
+#[total]
+fn near_tip(height: u32, best: u32) -> bool
+    ensures { result ≡ specs.near_tip height best }
+{
+    height >= best.saturating_sub(10)
+}
+
+/// Whether to ask for headers while no block is queued and nobody has news.
+#[total]
+pub(super) fn ask_now(height: u32, best: u32, since: u64) -> bool
+    ensures { result ≡ specs.ask_now height best since }
+{
+    height < best || since >= WATCH_MS
+}
+
+/// How long to wait before the next attempt, after a pause that did not help.
+#[total]
+fn next_pause(pause: u64) -> u64
+    ensures { result ≡ specs.next_pause pause }
+    ensures { result ≤ 60000 }
+{
+    if pause < MAX_PAUSE_MS / 2 { pause * 2 } else { MAX_PAUSE_MS }
+}
+
+/// At least half of the links have this height. One peer with a false claim
+/// cannot move it when there are three or more.
+fn agreed_height(claims: &mut [u32]) -> Option<u32> {
+    claims.sort_unstable();
+    claims.get(claims.len() / 2).copied()
+}
+
+impl Pool {
+    /// Learn from the links how far the chain goes. Without a link the last
+    /// answer remains.
+    pub(super) fn look_ahead(&mut self, download: &Download) {
+        if !self.following { return; }
+        let height = self.report.tip.height;
+        let mut claims = [0u32; MAX_LINKS];
+        let mut count = 0usize;
+        for link in self.peers.as_slice() {
+            let Some(peer) = download.queue.peer_snapshot(link.id()) else { continue; };
+            let Some(slot) = claims.get_mut(count) else { break; };
+            *slot = peer.best_height;
+            count = count.saturating_add(1);
+        }
+        if let Some(best) = claims.get_mut(..count).and_then(agreed_height) {
+            self.horizon = best.max(height);
+            self.current = near_tip(height, self.horizon);
+        }
+        self.horizon = self.horizon.max(height);
+    }
+
+    /// The most links to look for.
+    pub(super) fn wanted_links(&self) -> usize { if self.current { TIP_LINKS } else { MAX_LINKS } }
+
+    /// A peer tells of a block that is not here.
+    pub(super) fn take_news(&mut self, index: usize) {
+        if !self.following { return; }
+        let Some(link) = self.peers.get_mut(index) else { return; };
+        if link.false_news >= FALSE_NEWS { return; }
+        link.header_after = 0;
+        self.news = Some(link.id());
+    }
+
+    /// The link that has news, unless it was asked a moment ago. The news count
+    /// as false until headers come of them.
+    pub(super) fn follow_news(&mut self, now: u64) -> Option<usize> {
+        let Some(index) = self.find_peer_index(self.news?) else {
+            self.news = None;
+            return None;
+        };
+        let link = self.peers.get_mut(index)?;
+        if link.header_after > now { return None; }
+        link.false_news = link.false_news.saturating_add(1);
+        self.news = None;
+        Some(index)
+    }
+
+    /// A peer had nothing that is not here. Believe that it has no more, and
+    /// ask others first.
+    pub(super) fn note_silence(&mut self, download: &mut Download, index: usize, now: u64) -> Result<(), Error> {
+        let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+        link.header_after = now.saturating_add(WATCH_MS);
+        let height = download.connected().header.height;
+        let peer = download.queue.peer_snapshot(link.id()).ok_or(Error::Stale)?;
+        if peer.best_height > height { download.queue.update_peer_height(link.id(), height)?; }
+        Ok(())
+    }
+
+    /// While no block is queued nobody owes anything, so no deadline runs.
+    /// Returns whether that is so.
+    #[unconfined]
+    pub(super) fn rest(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
+        if !self.following || download.stats().tracked_blocks != 0 { return Ok(false); }
+        self.last_progress = now;
+        if now.saturating_sub(self.last_block) >= STALE_MS { return Err(Error::Incomplete); }
+        if self.current { self.tend_announcements(download, now)?; }
+        Ok(true)
+    }
+
+    /// From now on peers announce a new block by its header, which saves a
+    /// round trip. A peer that tells of no block for long is of no use here.
+    #[unconfined]
+    fn tend_announcements(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+        for index in (0..self.peers.len()).rev() {
+            let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+            if now.saturating_sub(link.heard) >= SILENT_MS {
+                self.remove(download, index, Error::Incomplete)?;
+                continue;
+            }
+            if link.sends_headers { continue; }
+            let end = transport::deadline(Duration::from_millis(1_000))?;
+            if let Err(err) = link.prefer_headers(end) { self.remove(download, index, err)?; }
+        }
+        Ok(())
+    }
+
+    /// Set a queued branch aside that only one link vouches for and that nobody
+    /// delivers, when another link has news. That link goes too.
+    #[unconfined]
+    pub(super) fn drop_absent(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
+        let quiet = now.saturating_sub(self.last_progress);
+        if !self.current || quiet < ABSENT_MS || download.queue.staged_blocks() != 0 { return Ok(false); }
+        let (Some(news), Some(gap)) = (self.news, download.queue.earliest_missing_height()) else {
+            return Ok(false);
+        };
+        let mut claimant = None;
+        for link in self.peers.as_slice() {
+            if !vouches(download, link, gap) { continue; }
+            if claimant.is_some() || link.id() == news { return Ok(false); }
+            claimant = Some(link.id());
+        }
+        if self.find_peer_index(news).is_none() || !self.try_alternate(download, now)? { return Ok(false); }
+        self.last_progress = now;
+        if let Some(index) = claimant.and_then(|id| self.find_peer_index(id)) {
+            self.remove(download, index, Error::Incomplete)?;
+        }
+        Ok(true)
+    }
+
+    /// Forget the links and everything that they had promised.
+    #[unconfined]
+    fn disband(&mut self) {
+        self.replacement = None;
+        self.saved_through = None;
+        self.peers.clear();
+        self.dialer = None;
+        self.roster = Roster::new();
+        self.waiting = None;
+        self.news = None;
+        self.asked = None;
+        self.suspect = 0;
+        self.guide = None;
+    }
+}
+
+/// Whether the newest header of a link is on the queued branch at or above the
+/// first missing block.
+fn vouches(download: &Download, link: &Link, gap: u32) -> bool {
+    let Some(id) = link.header_cursor else { return false; };
+    !download.graph.is_committed(&id) && matches!(download.routed_height(&id), Some(height) if height >= gap)
+}
+
+#[unconfined]
+fn nap(ms: u64, stop: &AtomicBool) -> Result<(), Error> {
+    let mut left = ms;
+    while left > 0 && !stop.load(Ordering::Acquire) {
+        let part = left.min(NAP_MS);
+        std::thread::try_sleep(Duration::from_millis(part)).map_err(|_| Error::Temporary)?;
+        left = left.saturating_sub(part);
+    }
+    Ok(())
+}
+
+/// Open the archive of a session that follows the network, or create it from
+/// the genesis block of this program. Nothing here needs a peer. An interrupted
+/// start leaves nothing behind that stops the next one.
+#[unconfined]
+pub fn open_following(path: RefPath<'_>, ws: WorkspaceChoice<'_>) -> Result<SyncSession, Error> {
+    if !Archive::preflight_workspace(path, None, false)? {
+        let raw = genesis::block()?;
+        Archive::create_whole(path, &connect::origin(&raw)?)?;
+    }
+    let store = ws.recover(path)?;
+    let mut session = prepare(path, ws, u32::MAX, Some(store), Vec::new(), None)?;
+    session.pool.following = true;
+    session.pool.horizon = session.pool.report.tip.height;
+    Ok(session)
+}
+
+impl SyncSession {
+    /// Stay with the network until `stop` is set. A failure that leaves the
+    /// archive sound costs the links and nothing else: after a pause the session
+    /// finds new ones. A damaged archive or a failed write ends it.
+    #[unconfined]
+    pub fn follow<O: Observer>(
+        &mut self, source: &PeerSource, observer: &O, stop: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        if !self.pool.following { return Err(Error::Unsupported); }
+        if self.store.head()? != self.pool.report.tip { return Err(Error::Stale); }
+        let mut pause = FIRST_PAUSE_MS;
+        while !stop.load(Ordering::Acquire) {
+            let before = self.pool.report.tip.height;
+            let end = self.visit(source, observer, stop);
+            self.pool.disband();
+            if end == Err(Error::Corrupt) { return end; }
+            // Every other error may come from the network, but not if the archive has one too.
+            self.store.check_snapshot()?;
+            self.pool.report.tip = self.store.head()?;
+            observer.committed(&self.store, self.peers());
+            if stop.load(Ordering::Acquire) { break; }
+            let reason = end.err().unwrap_or(Error::Stale);
+            if self.pool.report.tip.height > before { pause = FIRST_PAUSE_MS; }
+            // Another peer sends the same block, so there is no hurry.
+            if reason == Error::Unsupported { pause = MAX_PAUSE_MS; }
+            observer.interrupted(reason, Duration::from_millis(pause));
+            nap(pause, stop)?;
+            pause = next_pause(pause);
+        }
+        self.pool.save_at_end(&mut self.store)?;
+        Ok(self.pool.report)
+    }
+
+    /// Find peers and stay with them until something fails.
+    #[unconfined]
+    fn visit<O: Observer>(
+        &mut self, source: &PeerSource, observer: &O, stop: &AtomicBool,
+    ) -> Result<SyncReport, Error> {
+        let mut dialer = source.open()?;
+        let peers = dialer.initial_peers(self.pool.report.tip.height, stop)?;
+        self.pool.report.peers = self.pool.report.peers.saturating_add(peers.len());
+        self.pool.peers = peers;
+        self.pool.dialer = Some(dialer);
+        self.drive_with_helpers(observer, stop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Peers;
+    use crate::tests::{greeting_from, pair};
+    use framing::Command;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use transport::Stream;
+
+    #[unconfined]
+    fn end() -> Instant { transport::deadline(Duration::from_millis(10_000)).unwrap() }
+
+    /// The payload of the next message with this command. Others may come first.
+    #[unconfined]
+    fn next(server: &mut Stream, command: Command) -> Vec<u8> {
+        for _ in 0..20 {
+            let packet = server.receive(4_096, end()).unwrap();
+            if packet.command() == command { return packet.into_payload(); }
+        }
+        panic!()
+    }
+
+    #[unconfined]
+    fn asked(server: &mut Stream) -> Vec<[u8; 32]> {
+        peer::decode_getheaders_payload(&next(server, Command::GetHeaders)).unwrap().locator
+    }
+
+    #[unconfined]
+    fn answer(server: &mut Stream, headers: &[Vec<u8>]) {
+        let msg = peer::headers_message(headers).unwrap();
+        server.send(msg.command, &msg.payload, end()).unwrap();
+    }
+
+    #[unconfined]
+    fn deliver(server: &mut Stream, id: [u8; 32], body: &[u8]) {
+        assert_eq!(peer::decode_getdata_blocks(&next(server, Command::GetData)).unwrap(), vec![id]);
+        server.send(Command::Block, body, end()).unwrap();
+    }
+
+    #[derive(Drop)]
+    #[partial]
+    #[never_panics]
+    struct Seen {
+        states: Mutex<Vec<(u32, Peers)>>,
+        reasons: Mutex<Vec<(Error, Duration)>>,
+    }
+
+    impl Observer for Seen {
+        fn committed(&self, store: &Archive, peers: Peers) {
+            self.states.lock().push((store.head().unwrap().height, peers));
+        }
+
+        fn interrupted(&self, reason: Error, pause: Duration) { self.reasons.lock().push((reason, pause)); }
+    }
+
+    #[test]
+    fn a_session_waits_longer_and_asks_less_without_news() {
+        assert!(near_tip(0, 0) && near_tip(90, 100) && near_tip(101, 100));
+        assert!(!near_tip(89, 100));
+        assert!(ask_now(99, 100, 0) && ask_now(100, 100, WATCH_MS));
+        assert!(!ask_now(100, 100, WATCH_MS - 1));
+        let mut pause = FIRST_PAUSE_MS;
+        for _ in 0..5 { pause = next_pause(pause); }
+        assert_eq!(pause, 32_000);
+        assert_eq!(next_pause(pause), MAX_PAUSE_MS);
+        assert_eq!(next_pause(u64::MAX), MAX_PAUSE_MS);
+        assert_eq!(agreed_height(&mut []), None);
+        assert_eq!(agreed_height(&mut [7]), Some(7));
+        assert_eq!(agreed_height(&mut [9, 7]), Some(9));
+        // A single false claim counts for nothing.
+        assert_eq!(agreed_height(&mut [u32::MAX, 6, 7]), Some(7));
+        assert_eq!(agreed_height(&mut [8, u32::MAX, 6, 7]), Some(8));
+    }
+
+    #[test]
+    #[unconfined]
+    fn a_session_takes_announced_blocks_and_outlives_its_link() {
+        let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+        let path = tmp.as_path().join("follow");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = PeerSource::loopback(&[listener.local_addr().unwrap().port()]).unwrap();
+        let mut session = open_following(path.as_path(), WorkspaceChoice::None).unwrap();
+        let origin = session.store.head().unwrap().tip;
+        let (first, second) = (samples::first_block().unwrap(), samples::second_block().unwrap());
+        let one = hexcodec::from_display(samples::FIRST_ID).unwrap();
+        let two = hexcodec::from_display(samples::SECOND_ID).unwrap();
+        let header = |block: &[u8]| block.get(..1_487).unwrap().to_vec();
+        let seen = Seen { states: Mutex::new(Vec::new()), reasons: Mutex::new(Vec::new()) };
+        let stop = AtomicBool::new(false);
+        let (_, report) = std::thread::join(
+            || {
+                let mut server = greeting_from(&listener, 42);
+                assert!(next(&mut server, Command::SendHeaders).is_empty());
+                assert_eq!(asked(&mut server), vec![origin]);
+                answer(&mut server, &[]);
+                // A pushed header is enough to ask for the block.
+                answer(&mut server, &[header(&first)]);
+                deliver(&mut server, one, &first);
+                // A name leads to a request for headers. So does a header without its parent.
+                let msg = peer::inv_blocks_message(&[two]).unwrap();
+                server.send(msg.command, &msg.payload, end()).unwrap();
+                assert_eq!(asked(&mut server), vec![one, origin]);
+                answer(&mut server, &[header(&second)]);
+                deliver(&mut server, two, &second);
+                assert_eq!(asked(&mut server), vec![two, one, origin]);
+                drop(server);
+                // The session comes back and goes on where it was.
+                let mut server = greeting_from(&listener, 42);
+                assert_eq!(asked(&mut server), vec![two, one, origin]);
+                answer(&mut server, &[]);
+                stop.store(true, Ordering::Release);
+            },
+            || session.follow(&source, &seen, &stop),
+        );
+        let report = report.unwrap();
+        assert_eq!((report.tip.height, report.tip.tip), (2, two));
+        assert_eq!((report.publications, report.peers, report.disconnected), (2, 2, 1));
+        assert_eq!(*seen.reasons.lock(), vec![(Error::Incomplete, Duration::from_millis(FIRST_PAUSE_MS))]);
+        let states = seen.states.lock();
+        assert!(states.iter().any(|(height, peers)| *height == 1 && peers.count == 1 && peers.best == 1 && peers.current));
+        assert!(states.iter().any(|(height, peers)| *height == 2 && peers.count == 0 && peers.best == 2));
+        drop(states);
+        drop(session);
+        let again = open_following(path.as_path(), WorkspaceChoice::None).unwrap();
+        assert_eq!(again.store.head().unwrap().tip, two);
+        assert_eq!((again.peers().count, again.peers().best, again.peers().current), (0, 2, false));
+    }
+
+    #[test]
+    #[unconfined]
+    fn a_block_that_only_one_link_vouches_for_gives_way_to_other_news() {
+        let (mut session, mut d, _server) = crate::pool::linear_session("absent", true);
+        let pool = &mut session.pool;
+        let tip = d.best_header().header.id;
+        let (other, _wire) = pair(812);
+        d.attach(&other).unwrap();
+        pool.peers.push(other);
+        for link in pool.peers.iter_mut() { link.header_cursor = Some(tip); }
+        assert_eq!(d.queue.earliest_missing_height(), Some(2));
+        pool.current = true;
+        pool.news = Some(812);
+        // Two links know the block, so it exists.
+        assert_eq!(pool.drop_absent(&mut d, ABSENT_MS), Ok(false));
+        pool.peers.get_mut(1).unwrap().header_cursor = None;
+        assert_eq!(pool.drop_absent(&mut d, ABSENT_MS - 1), Ok(false));
+        assert_eq!((pool.peers.len(), d.stats().tracked_blocks), (2, 2));
+        assert_eq!(pool.drop_absent(&mut d, ABSENT_MS), Ok(true));
+        assert_eq!((pool.find_peer_index(811), pool.news), (None, Some(812)));
+        assert_eq!(d.stats().tracked_blocks, 0);
+        // The branch goes as a whole, from its first block on.
+        assert!(d.graph.admission_deferred(&hexcodec::from_display(samples::FIRST_ID).unwrap()));
+        assert!(d.queue.verify_accounting());
+        // Without other news nothing is given up.
+        assert_eq!(pool.drop_absent(&mut d, u64::MAX), Ok(false));
+    }
+
+    #[test]
+    #[unconfined]
+    fn a_peer_with_false_news_is_asked_only_in_its_turn() {
+        let (mut session, mut d, _server) = crate::pool::linear_session("false-news", false);
+        let pool = &mut session.pool;
+        d.clear_requests().unwrap();
+        pool.following = true;
+        for round in 0..FALSE_NEWS {
+            pool.take_news(0);
+            assert_eq!(pool.follow_news(5), Some(0));
+            pool.waiting = Some((811, 5));
+            pool.settle_headers(&mut d, 0, 0, None, 5).unwrap();
+            // The answer came of the news, so other news may follow at once.
+            assert_eq!(pool.peers.get(0).unwrap().header_after, 5 + WATCH_MS);
+            assert_eq!(pool.peers.get(0).unwrap().false_news, round.saturating_add(1));
+        }
+        assert_eq!(d.queue.peer_snapshot(811).unwrap().best_height, 0);
+        pool.take_news(0);
+        assert_eq!(pool.news, None);
+        // Headers restore the trust.
+        pool.settle_headers(&mut d, 0, 1, None, 6).unwrap();
+        pool.take_news(0);
+        assert_eq!(pool.follow_news(6), Some(0));
+        pool.settle_orphan(0, 7);
+        assert_eq!((pool.news, pool.peers.get(0).unwrap().heard), (Some(811), 7));
+        pool.news = Some(999);
+        assert_eq!((pool.follow_news(7), pool.news), (None, None));
+    }
+}

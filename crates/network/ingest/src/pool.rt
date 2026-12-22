@@ -4,6 +4,7 @@ use crate::{BODY_RESERVE, Download, Link, Progress, archive_config};
 use crate::runner::{PROGRESS_MS, MAX_FRAMES_WITHOUT_COMMIT, active_elapsed, elapsed_ms,
                     epoch, local_link, progress_deadline};
 use crate::outbound::{DIAL_POLL_MS, Dialer, PeerSource};
+use crate::follow::ask_now;
 use crate::replacement::{Replacement, Step, replacement_required};
 use crate::roster::Roster;
 use crate::trail::{Guide, MAX_SCOUTS, Trail};
@@ -21,6 +22,8 @@ const MAX_HELPERS: usize = 30;
 const PUBLICATION_BLOCKS: usize = 32;
 pub(super) const PUBLICATION_BYTES: usize = archive::DOWNLOAD_BYTES;
 const POLL_MS: u32 = 5;
+/// At the tip nothing is due until a peer has news.
+const REST_POLL_MS: u32 = 100;
 pub(super) const READ_SLICE_MS: u64 = 40;
 const HEADER_WAIT_MS: u64 = 5_000;
 /// Another peer backs up one that owes the oldest missing block and has shown
@@ -32,6 +35,8 @@ const HEADER_PIPELINE_TARGET: usize = 1_536;
 pub(super) const MAX_FRAMES_PER_PEER_ROUND: usize = 64;
 const CHECKPOINT_INTERVAL_BLOCKS: u32 = 65_536;
 const CHECKPOINT_INTERVAL_MS: u64 = 120_000;
+/// About a day of blocks. Validating them again takes less time than a save.
+const REPLAY_BLOCKS: u32 = 2_880;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncReport {
@@ -162,12 +167,22 @@ fn isolate(count: usize, next: u32, suspect: u32) -> usize
 /// Whether to save the state again, `blocks` and `ms` after the last time.
 /// After a crash the blocks since then are validated once more, which takes
 /// about as long as their sync did. So the time decides. Counting blocks alone
-/// would keep a fast sync busy with saving.
+/// would keep a fast sync busy with saving. At the tip a day of blocks takes a
+/// moment, and a save each minute would only wear out the disk.
 #[total]
-fn checkpoint_due(blocks: u32, ms: u64) -> bool
-    ensures { result ≡ specs.checkpoint_due blocks ms }
+fn checkpoint_due(blocks: u32, ms: u64, current: bool) -> bool
+    ensures { result ≡ specs.checkpoint_due blocks ms current }
 {
+    if current { return worth_saving(blocks); }
     ms >= 60_000 && (blocks >= CHECKPOINT_INTERVAL_BLOCKS || ms >= CHECKPOINT_INTERVAL_MS)
+}
+
+/// Whether to save the state before the session ends.
+#[total]
+fn worth_saving(blocks: u32) -> bool
+    ensures { result ≡ specs.worth_saving blocks }
+{
+    blocks >= REPLAY_BLOCKS
 }
 
 /// At most one full PoW header reply per publication. Stop waiting
@@ -256,7 +271,7 @@ pub(super) fn chunk_ready(slots: usize, pending: usize, idle: bool, frontier: bo
 pub(super) struct Pool {
     path: PathBuf,
     pub(super) replacement: Option<Replacement>,
-    saved_through: Option<u32>,
+    pub(super) saved_through: Option<u32>,
     pub(super) peers: Vec<Link>,
     pub(super) dialer: Option<Dialer>,
     pub(super) roster: Roster,
@@ -266,12 +281,26 @@ pub(super) struct Pool {
     local_ms: u64,
     /// The part of the current local work during which peers were served.
     pub(super) served_ms: u64,
-    last_progress: u64,
+    pub(super) last_progress: u64,
+    /// When the last block was published.
+    pub(super) last_block: u64,
     /// Where a body was refused last, or 0.
-    suspect: u32,
+    pub(super) suspect: u32,
     pub(super) report: SyncReport,
     pub(super) last_error: Error,
     pub(super) guide: Option<Guide>,
+    /// Stay at the tip instead of ending at a target.
+    pub(super) following: bool,
+    /// The height that the session heads for: its target, or what its peers have.
+    pub(super) horizon: u32,
+    /// A session that follows its peers has caught up with them.
+    pub(super) current: bool,
+    /// The link that last told of a block that is not here.
+    pub(super) news: Option<u64>,
+    /// When the session last asked for headers.
+    pub(super) asked: Option<u64>,
+    /// The height of the last saved state.
+    saved: u32,
 }
 
 impl Pool {
@@ -291,6 +320,7 @@ impl Pool {
     #[unconfined]
     pub(super) fn remove(&mut self, download: &mut Download, index: usize, error: Error) -> Result<(), Error> {
         let link = self.peers.get(index).ok_or(Error::Corrupt)?;
+        if self.news == Some(link.id()) { self.news = None; }
         if matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
             self.waiting = None;
         }
@@ -311,9 +341,11 @@ impl Pool {
     #[unconfined]
     pub(super) fn attach_from(&mut self, download: &mut Download, from: usize) -> Result<(), Error> {
         let discover = self.dialer.as_mut().and_then(|d| d.registry()).is_some();
+        let now = self.ticks()?;
         for index in (from..self.peers.len()).rev() {
             let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
             download.attach(link)?;
+            link.heard = now;
             if discover {
                 let end = transport::deadline(Duration::from_millis(1_000))?;
                 if let Err(err) = link.request_addresses(end) {
@@ -324,10 +356,33 @@ impl Pool {
         Ok(())
     }
 
-    fn connections(&self) -> Connections {
-        let mut all = connections(&self.peers);
-        all.count = all.count.saturating_add(u32::try_from(self.away()).unwrap_or(0));
+    pub(super) fn peers_now(&self) -> Peers {
+        let mut all = Peers {
+            count: u32::try_from(self.away()).unwrap_or(0), ipv4: false, ipv6: false,
+            best: self.horizon, current: self.current,
+        };
+        for link in self.peers.as_slice() {
+            all.count = all.count.saturating_add(1);
+            match link.endpoint {
+                Some(endpoint) if endpoint.ipv4_octets().is_none() => all.ipv6 = true,
+                _ => all.ipv4 = true,
+            }
+        }
+        // Links with the scouts keep their family to themselves.
+        if all.count > 0 && !all.ipv6 { all.ipv4 = true; }
         all
+    }
+
+    /// Wait for a save that is under way, and save once more if that is worth
+    /// the time.
+    #[unconfined]
+    pub(super) fn save_at_end(&mut self, store: &mut Archive) -> Result<(), Error> {
+        store.finish_checkpoint()?;
+        if worth_saving(self.report.tip.height.saturating_sub(self.saved)) {
+            store.checkpoint()?;
+            self.saved = self.report.tip.height;
+        }
+        Ok(())
     }
 
     pub(super) fn count_returns(&mut self, download: &Download, before: usize) {
@@ -351,6 +406,12 @@ impl Pool {
         }
         if self.peers.is_empty() || self.trail_leads(download) { return Ok(()); }
         let mut selected = None;
+        if self.following && download.stats().tracked_blocks == 0 {
+            // Nothing is on its way. Ask the link that has news, or any other now and then.
+            selected = self.follow_news(now);
+            let since = self.asked.map_or(u64::MAX, |when| now.saturating_sub(when));
+            if selected.is_none() && !ask_now(self.report.tip.height, self.horizon, since) { return Ok(()); }
+        }
         if download.stats().tracked_blocks > 0 {
             let frontier = match &download.routing {
                 Some(path) if path.still_current(&download.graph)
@@ -395,6 +456,7 @@ impl Pool {
         match download.request_headers(store, link, end) {
             Ok(()) => {
                 self.waiting = Some((id, now));
+                self.asked = Some(now);
                 self.report.header_requests = self.report.header_requests.saturating_add(1);
             }
             Err(err) => {
@@ -403,6 +465,56 @@ impl Pool {
             }
         }
         Ok(())
+    }
+
+    /// Take headers from a link, of which `n` were not here. They answer the
+    /// request for headers if this link owes an answer, and otherwise announce
+    /// a block. `before` is the cursor that the link had.
+    #[unconfined]
+    pub(super) fn settle_headers(
+        &mut self, download: &mut Download, index: usize, n: usize, before: Option<[u8; 32]>, now: u64,
+    ) -> Result<(), Error> {
+        let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
+        if n != 0 { link.false_news = 0; }
+        if !matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
+            link.heard = now;
+            return Ok(());
+        }
+        self.waiting = None;
+        if n != 0 {
+            link.header_misses = 0;
+            // Another request finds out whether more follow.
+            if self.following { self.news = Some(link.id()); }
+            return Ok(());
+        }
+        self.cursor = self.cursor.wrapping_add(1);
+        let idle = download.stats().tracked_blocks == 0 && link.header_cursor == before;
+        if idle && self.following { return self.note_silence(download, index, now); }
+        link.header_misses = link.header_misses.saturating_add(1);
+        if !idle {
+            // Peer had no new headers while blocks are already queued;
+            // cool it down briefly so another peer advances headers.
+            link.header_after = now.saturating_add(2_000);
+        } else if link.header_misses >= 2 {
+            // Tolerate one delayed overlap. Old replies cannot
+            // alternate cursors indefinitely or monopolize requests.
+            self.remove(download, index, Error::Incomplete)?;
+        }
+        Ok(())
+    }
+
+    /// Take a header whose parent is not here. The link stays, and a request
+    /// from a checked locator finds out what leads to it.
+    pub(super) fn settle_orphan(&mut self, index: usize, now: u64) {
+        self.take_news(index);
+        let Some(link) = self.peers.get_mut(index) else { return; };
+        if matches!(self.waiting, Some((sender, _)) if sender == link.id()) {
+            self.waiting = None;
+            link.header_after = now.saturating_add(250);
+            self.cursor = self.cursor.wrapping_add(1);
+        } else {
+            link.heard = now;
+        }
     }
 
     /// A valid large frame may be waiting for space. Prefer publishing a
@@ -430,7 +542,7 @@ impl Pool {
 
     /// If no supplier can fetch a competing root, temporarily set its
     /// uncommitted subtree aside. Never suppress an active-chain ancestor.
-    fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
+    pub(super) fn try_alternate(&mut self, download: &mut Download, now: u64) -> Result<bool, Error> {
         let gap = download.queue.earliest_missing_height().ok_or(Error::Corrupt)?;
         let hash = download.queue.block_snapshot(gap).ok_or(Error::Corrupt)?.hash;
         if matches!(&download.routing, Some(path) if path.lookup(&hash).is_some())
@@ -483,7 +595,7 @@ impl Pool {
     }
 
     #[unconfined]
-    fn maybe_pipeline_headers(&mut self, download: &mut Download, store: &Archive, target: u32)
+    fn maybe_pipeline_headers(&mut self, download: &mut Download, store: &Archive)
         -> Result<(), Error>
     {
         if self.peers.is_empty() || download.stats().tracked_blocks == 0 {
@@ -496,12 +608,12 @@ impl Pool {
             {
                 (path.tip().height, path.path().len(), true)
             }
-            Some(_) => (target, fork::MAX_CANDIDATES, false),
+            Some(_) => (self.horizon, fork::MAX_CANDIDATES, false),
         };
         if linear_ahead && !download.refill
             && pipeline_headers(
                 download.stats().tracked_blocks, ahead_stored, ahead_height,
-                target, self.waiting.is_some(), self.replacement.is_some(),
+                self.horizon, self.waiting.is_some(), self.replacement.is_some(),
             )
         {
             self.ask_headers(download, store, self.ticks()?)?;
@@ -600,7 +712,8 @@ impl Pool {
             }
             if n == 0 { return Err(Error::Limit); }
             let active = streams.get(..n).ok_or(Error::Corrupt)?;
-            let mask = transport::readable_mask(active, POLL_MS)?;
+            let calm = self.following && download.stats().tracked_blocks == 0 && self.away() == 0;
+            let mask = transport::readable_mask(active, if calm { REST_POLL_MS } else { POLL_MS })?;
             let mut ready = 0u32;
             for slot in 0..n {
                 if mask & transport::poll_slot_bit(slot) != 0 {
@@ -634,37 +747,15 @@ impl Pool {
                 match event {
                     Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
                         stop_peer = true;
-                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                            self.waiting = None;
-                            if n == 0 && download.stats().tracked_blocks == 0
-                                && link.header_cursor == before {
-                                // Tolerate one delayed overlap. Old replies cannot
-                                // alternate cursors indefinitely or monopolize requests.
-                                link.header_misses = link.header_misses.saturating_add(1);
-                                self.cursor = self.cursor.wrapping_add(1);
-                                if link.header_misses >= 2 {
-                                    self.remove(download, index, Error::Incomplete)?;
-                                }
-                            } else if n == 0 {
-                                // Peer had no new headers while blocks are already queued;
-                                // cool it down briefly so another peer advances headers.
-                                link.header_after = now.saturating_add(2_000);
-                                link.header_misses = link.header_misses.saturating_add(1);
-                                self.cursor = self.cursor.wrapping_add(1);
-                            } else {
-                                link.header_misses = 0;
-                            }
-                        }
+                        self.settle_headers(download, index, n, before, now)?;
                     }
                     Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
                         stop_peer = true;
-                        // An unsolicited header can arrive ahead of its parent.
-                        // Ask again from a checked locator, keeping the link.
-                        if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                            self.waiting = None;
-                            link.header_after = now.saturating_add(250);
-                            self.cursor = self.cursor.wrapping_add(1);
-                        }
+                        self.settle_orphan(index, now);
+                    }
+                    Ok(Progress::Announced(n)) => {
+                        link.heard = now;
+                        if n > 0 { self.take_news(index); }
                     }
                     Ok(Progress::Requeued(n)) => {
                         self.report.requeued = self.report.requeued.saturating_add(n as u64);
@@ -745,7 +836,7 @@ impl Pool {
                 };
                 if pipeline_headers(
                     download.stats().tracked_blocks, ahead_stored, ahead_height,
-                    download.target, false, false,
+                    self.horizon, false, false,
                 ) {
                     self.ask_headers(download, store, now)?;
                 }
@@ -755,7 +846,7 @@ impl Pool {
         let best = if let Some(path) = &download.routing {
             if !linear_pon { return Ok(()); }
             let tip = path.tip();
-            if !straight_pon_window(self.report.tip.height, tip.height, download.target,
+            if !straight_pon_window(self.report.tip.height, tip.height, self.horizon,
                     stats.tracked_blocks, path.path().len())
                 || !matches!(download.queue.block_snapshot(tip.height), Some(b) if b.hash == tip.id) {
                 return Ok(());
@@ -763,7 +854,7 @@ impl Pool {
             tip
         } else {
             let best = download.best_header().header;
-            if !straight_window(self.report.tip.height, best.height, download.target,
+            if !straight_window(self.report.tip.height, best.height, self.horizon,
                     stats.tracked_blocks, download.graph.candidates())
                 || !matches!(download.queue.block_snapshot(best.height), Some(b) if b.hash == best.id) {
                 return Ok(());
@@ -771,7 +862,7 @@ impl Pool {
             best
         };
         if !complete_window(ready, stats.tracked_blocks, stats.buffered_bytes,
-                best.height, download.target) {
+                best.height, self.horizon) {
             return Ok(());
         }
         for link in self.peers.as_slice() {
@@ -828,6 +919,7 @@ impl Pool {
                 self.report.publications = self.report.publications.saturating_add(1);
                 self.saved_through = None;
                 self.last_progress = self.ticks()?;
+                self.last_block = self.last_progress;
                 Ok(true)
             }
             Ok(Step::Saved(height)) => {
@@ -875,32 +967,40 @@ impl Pool {
         download.lanes = lanes.clone();
         self.attach_from(&mut download, 0)?;
         let mut frames = 0usize;
-        let steps = (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
-            .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT)
-            .saturating_add(fork::MAX_CANDIDATES.saturating_mul(4));
+        let steps = if self.following {
+            usize::MAX
+        } else {
+            (target.saturating_sub(self.report.tip.height) as usize).saturating_add(1)
+                .saturating_mul(MAX_FRAMES_WITHOUT_COMMIT)
+                .saturating_add(fork::MAX_CANDIDATES.saturating_mul(4))
+        };
         self.last_progress = self.ticks()?;
-        let mut last_checkpoint_height = self.report.tip.height;
+        self.last_block = self.last_progress;
         let mut last_checkpoint_ms = self.last_progress;
         let mut observed = None;
         for _ in 0..steps {
-            // Only a durable change or a different set of peers requires a
-            // fresh snapshot. Exclude local work from peer timeout accounting.
-            let current = (self.report.tip.sequence, self.peers.len(), self.report.disconnected);
+            self.look_ahead(&download);
+            // Only a durable change, a different set of peers or news of them
+            // requires a fresh snapshot. Exclude local work from peer timeout
+            // accounting.
+            let current = (
+                self.report.tip.sequence, self.peers.len(), self.report.disconnected, self.horizon, self.current,
+            );
             if observed != Some(current) {
                 let start = Instant::try_now().map_err(|_| Error::Temporary)?;
-                observer.committed(store, self.connections());
+                observer.committed(store, self.peers_now());
                 self.account_local(start)?;
                 observed = Some(current);
             }
-            if self.report.tip.height > last_checkpoint_height {
+            if self.report.tip.height > self.saved {
                 let tick = self.ticks()?;
-                let blocks = self.report.tip.height.saturating_sub(last_checkpoint_height);
-                if checkpoint_due(blocks, tick.saturating_sub(last_checkpoint_ms)) {
+                let blocks = self.report.tip.height.saturating_sub(self.saved);
+                if checkpoint_due(blocks, tick.saturating_sub(last_checkpoint_ms), self.current) {
                     let start = Instant::try_now().map_err(|_| Error::Temporary)?;
                     let begun = store.begin_checkpoint()?;
                     self.account_local(start)?;
                     if begun {
-                        last_checkpoint_height = self.report.tip.height;
+                        self.saved = self.report.tip.height;
                         last_checkpoint_ms = self.ticks()?;
                     }
                 }
@@ -935,12 +1035,14 @@ impl Pool {
                 frames = 0;
                 // Keep header pipelining active immediately after each commit so
                 // back-to-back overlapped batches never drain the header queue to 0.
-                self.maybe_pipeline_headers(&mut download, store, target)?;
+                self.maybe_pipeline_headers(&mut download, store)?;
                 continue;
             }
+            if self.rest(&mut download, now)? { frames = 0; }
             let quiet = now.saturating_sub(self.last_progress);
             if quiet >= PROGRESS_MS { return Err(Error::Temporary); }
             if quiet >= HINT_WAIT_MS && self.leave_trail(&mut download)? { continue; }
+            if self.following && self.drop_absent(&mut download, now)? { continue; }
             if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
             if pressure { self.relieve(&mut download, now)?; }
             if self.peers.is_empty() {
@@ -951,7 +1053,7 @@ impl Pool {
             if download.stats().tracked_blocks == 0 {
                 self.ask_headers(&mut download, store, self.ticks()?)?;
             } else {
-                self.maybe_pipeline_headers(&mut download, store, target)?;
+                self.maybe_pipeline_headers(&mut download, store)?;
                 self.schedule(&mut download, now, !pressure)?;
                 if download.stats().in_flight_blocks == 0 {
                     if self.flush(&mut download, store, true)? {
@@ -980,33 +1082,30 @@ impl Pool {
 /// A progress sink can inspect only the committed archive. It cannot
 /// authorize a transition or veto a durable publication.
 pub trait Observer {
-    fn committed(&self, store: &Archive, network: Connections);
+    fn committed(&self, store: &Archive, peers: Peers);
+
+    /// A session that follows its peers has lost them. It looks for others
+    /// after this pause.
+    fn interrupted(&self, _reason: Error, _pause: Duration) {}
 }
 
+/// What a session knows of the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Connections {
+pub struct Peers {
     pub count: u32,
     pub ipv4: bool,
     pub ipv6: bool,
-}
-
-fn connections(peers: &[Link]) -> Connections {
-    let mut result = Connections { count: 0, ipv4: false, ipv6: false };
-    for peer in peers {
-        result.count = result.count.saturating_add(1);
-        match peer.endpoint {
-            Some(endpoint) if endpoint.ipv4_octets().is_none() => result.ipv6 = true,
-            _ => result.ipv4 = true,
-        }
-    }
-    result
+    /// The height that the session heads for: its target, or what its peers have.
+    pub best: u32,
+    /// The session follows its peers and has caught up with them.
+    pub current: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Headless;
 
 impl Observer for Headless {
-    fn committed(&self, _store: &Archive, _network: Connections) {}
+    fn committed(&self, _store: &Archive, _peers: Peers) {}
 }
 
 /// Preparing a session completes genesis verification or recovery before
@@ -1022,7 +1121,7 @@ pub struct SyncSession {
 
 impl SyncSession {
     pub fn archive_mut(&mut self) -> &mut Archive { &mut self.store }
-    pub fn connections(&self) -> Connections { self.pool.connections() }
+    pub fn peers(&self) -> Peers { self.pool.peers_now() }
 
     #[unconfined]
     pub fn run_headless(self) -> Result<SyncReport, Error> {
@@ -1038,10 +1137,10 @@ impl SyncSession {
     /// The writer checks every body that no helper has started, so a thread
     /// that cannot start costs time and nothing else.
     #[unconfined]
-    fn drive_with_helpers<O: Observer>(
+    pub(super) fn drive_with_helpers<O: Observer>(
         &mut self, observer: &O, cancelled: &AtomicBool,
     ) -> Result<SyncReport, Error> {
-        let helpers = helper_count(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let helpers = helper_count(machine::processors());
         let lanes = Arc::new(Lanes::new(helpers));
         let checker = self.store.active()?.checker()?;
         let trail = Arc::new(Trail::new());
@@ -1090,7 +1189,7 @@ impl SyncSession {
         };
         self.pool.replacement = None;
         self.pool.peers.clear();
-        observer.committed(&self.store, self.connections());
+        observer.committed(&self.store, self.peers());
         result
     }
 }
@@ -1273,7 +1372,7 @@ pub fn open_mainnet_workspace(
         return prepare(path, ws, target, existing, Vec::new(), None);
     }
     let mut dialer = source.open()?;
-    let peers = dialer.initial_peers(height)?;
+    let peers = dialer.initial_peers(height, &AtomicBool::new(false))?;
     prepare(path, ws, target, existing, peers, Some(dialer))
 }
 
@@ -1295,7 +1394,7 @@ pub(super) fn drive_from(
 }
 
 #[unconfined]
-fn prepare(
+pub(super) fn prepare(
     path: RefPath<'_>, ws: WorkspaceChoice<'_>, target: u32, mut existing: Option<Archive>,
     mut peers: Vec<Link>, mut dialer: Option<Dialer>,
 ) -> Result<SyncSession, Error> {
@@ -1306,7 +1405,7 @@ fn prepare(
         for _ in 0..32 {
             if peers.is_empty() {
                 let Some(source) = dialer.as_mut() else { break; };
-                peers = match source.initial_peers(0) {
+                peers = match source.initial_peers(0, &AtomicBool::new(false)) {
                     Ok(links) => links,
                     Err(_) => break,
                 };
@@ -1330,12 +1429,14 @@ fn prepare(
     }
     let store = existing.ok_or(last_error)?;
     let mut report = SyncReport::new(store.head()?, count);
+    let saved = store.saved_height().unwrap_or(report.tip.height);
     report.disconnected = count.saturating_sub(peers.len());
     let pool = Pool {
         path: path.to_path_buf(), replacement: None, saved_through: None,
         peers, dialer, roster: Roster::new(), waiting: None, cursor: 0, report,
         started: Instant::try_now().map_err(|_| Error::Temporary)?,
-        last_progress: 0, suspect: 0, local_ms: 0, served_ms: 0, last_error: Error::Incomplete, guide: None,
+        last_progress: 0, last_block: 0, suspect: 0, local_ms: 0, served_ms: 0, last_error: Error::Incomplete,
+        guide: None, following: false, horizon: target, current: false, news: None, asked: None, saved,
     };
     Ok(SyncSession { store, pool, target })
 }
@@ -1421,10 +1522,12 @@ fn refill_waits_for_room_except_at_a_gap_or_tail() {
     assert_eq!(isolate(2_048, 2_205_000, 2_205_000), 1);
     assert_eq!(isolate(2_048, 2_205_001, 2_205_000), 2_048);
     assert_eq!(isolate(32, 1, 0), 32);
-    assert!(!checkpoint_due(900_000, 59_999));
-    assert!(checkpoint_due(65_536, 60_000));
-    assert!(!checkpoint_due(65_535, 119_999));
-    assert!(checkpoint_due(1, 120_000));
+    assert!(!checkpoint_due(900_000, 59_999, false));
+    assert!(checkpoint_due(65_536, 60_000, false));
+    assert!(!checkpoint_due(65_535, 119_999, false));
+    assert!(checkpoint_due(1, 120_000, false));
+    assert!(!checkpoint_due(2_879, 86_400_000, true));
+    assert!(checkpoint_due(2_880, 0, true));
 }
 
 #[cfg(test)]
