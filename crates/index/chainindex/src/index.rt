@@ -1,7 +1,7 @@
 //! The index in use. One thread keeps it up to date, and all others ask it.
 use crate::base::{Base, GROUP};
-use crate::build::{SETTLED, Watch, base_name, build, seal};
-use crate::feed::{Feed, Source};
+use crate::build::{NEXT, SETTLED, Watch, base_name, build, remove_all, seal};
+use crate::feed::{Feed, Source, helpers};
 use crate::list::push;
 use crate::merge::Input;
 use crate::nodes::{Card, Nodes};
@@ -41,6 +41,8 @@ pub struct Index<S: Drop> {
     /// There is nothing to ask until the index is complete.
     pub(crate) shown: RwLock<Option<Shown>>,
     height: AtomicU32,
+    /// It has had the last block of the chain, and is not far behind now.
+    current: AtomicBool,
     stop: AtomicBool,
     /// The files are wrong, so that they have to be made again.
     broken: AtomicBool,
@@ -55,7 +57,7 @@ pub struct Index<S: Drop> {
 pub struct Progress {
     /// How many blocks it knows.
     pub blocks: u32,
-    /// Whether it can be asked.
+    /// Whether it can be asked. It is up to date then, but for a few blocks.
     pub ready: bool,
 }
 
@@ -86,6 +88,7 @@ impl<S: Source + Sync + Drop> Index<S> {
     pub fn new(source: S, dir: PathBuf, threads: usize) -> Index<S> {
         Index {
             source, dir, threads: threads.max(1), shown: RwLock::new(None), height: AtomicU32::new(0),
+            current: AtomicBool::new(false),
             stop: AtomicBool::new(false), broken: AtomicBool::new(false), changed: Mutex::new(None),
             news: Mutex::new(false), change: Condvar::new(),
         }
@@ -94,7 +97,7 @@ impl<S: Source + Sync + Drop> Index<S> {
     pub fn progress(&self) -> Progress {
         let shown = self.shown.read();
         match &*shown {
-            Some(shown) => Progress { blocks: shown.tail.height(), ready: true },
+            Some(shown) => Progress { blocks: shown.tail.height(), ready: self.current.load(Ordering::Relaxed) },
             None => Progress { blocks: self.height.load(Ordering::Relaxed), ready: false },
         }
     }
@@ -111,6 +114,10 @@ impl<S: Source + Sync + Drop> Index<S> {
         self.wake();
     }
 
+    /// Whether an earlier run has left something to go on from.
+    #[unconfined]
+    pub fn is_begun(&self) -> bool { self.bases().is_ok_and(|bases| !bases.is_empty()) }
+
     fn is_stopped(&self) -> bool { self.stop.load(Ordering::Relaxed) }
 
     fn wait(&self) {
@@ -126,6 +133,7 @@ impl<S: Source + Sync + Drop> Index<S> {
         let result = if self.is_stopped() { Ok(()) } else { self.keep() };
         if let Err(error) = result {
             *self.shown.write() = None;
+            self.current.store(false, Ordering::Relaxed);
             if self.is_stopped() { return Ok(()); }
             if error != Error::Temporary && error != Error::Incomplete { self.broken.store(true, Ordering::Relaxed); }
             // Whoever calls this again does not have to wait for another block.
@@ -178,6 +186,8 @@ impl<S: Source + Sync + Drop> Index<S> {
     #[unconfined]
     fn open(&self) -> Result<Keeper<'_, S>, Error> {
         fs::create_dir_all(self.dir.as_path()).map_err(|_| Error::Temporary)?;
+        // A merge that was cut short has left its files.
+        remove_all(self.dir.as_path().join(NEXT).as_path())?;
         let (tip, _) = self.source.tip()?;
         let is_broken = self.broken.load(Ordering::Relaxed);
         let mut found = None;
@@ -447,17 +457,32 @@ impl<'a, S: Source + Sync + Drop> Keeper<'a, S> {
                     continue;
                 }
             }
-            if next > tip { return Ok(()); }
+            if next > tip {
+                self.index.current.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             let settled = tip.saturating_add(1).saturating_sub(SETTLED);
-            if settled.saturating_sub(next) >= FAR && self.index.threads > 1 {
+            let is_far = settled.saturating_sub(next) >= FAR;
+            if is_far { self.index.current.store(false, Ordering::Relaxed); }
+            if is_far && self.index.threads > 1 {
                 self.run(next, settled)?;
                 continue;
             }
-            let raw = self.index.source.block(next)?;
+            let raw = match self.index.source.block(next) {
+                Ok(raw) => raw,
+                // The chain has become shorter since then. The next round finds out.
+                Err(Error::Stale) if self.index.source.tip()?.0 < next => continue,
+                Err(error) => return Err(error),
+            };
             let facts = Facts::of(&block::decode(&raw)?, next, &self.desk)?;
             // The chain may have changed since then. The next round finds out.
             if last.is_some_and(|last| last != facts.previous) { continue; }
-            self.add(&facts)?;
+            match self.add(&facts) {
+                Ok(()) => {}
+                // An older block went away while it was read. Nothing is lost.
+                Err(Error::Stale) if self.index.source.id(next)? != Some(facts.id) => continue,
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -465,11 +490,11 @@ impl<'a, S: Source + Sync + Drop> Keeper<'a, S> {
     /// Add many blocks that will not change any more, with the help of other threads.
     #[unconfined]
     fn run(&mut self, first: u32, end: u32) -> Result<(), Error> {
-        let threads = self.index.threads;
-        let feed = Feed::new(&self.index.source, first, end, u32::try_from(threads).unwrap_or(1).saturating_mul(4))?;
+        let helpers = helpers(self.index.threads);
+        let feed = Feed::new(&self.index.source, first, end, helpers)?;
         std::thread::scope(|scope| {
             let mut started = 0usize;
-            for _ in 0..threads {
+            for _ in 0..helpers {
                 if std::thread::Builder::new().spawn_scoped(scope, || feed.work()).is_ok() { started = started.saturating_add(1); }
             }
             let result = if started == 0 { Err(Error::Temporary) } else { self.take(&feed) };
@@ -549,7 +574,8 @@ impl<'a, S: Source + Sync + Drop> Keeper<'a, S> {
         let mut shown = self.index.shown.write();
         let shown = shown.as_mut().ok_or(Error::Incomplete)?;
         shown.base = Some(Arc::new(next));
-        shown.tail.drop_front(height);
+        shown.tail.drop_front(height)?;
+        std::alloc::release_kept();
         Ok(())
     }
 }
