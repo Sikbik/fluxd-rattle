@@ -44,11 +44,12 @@ Every setting is a flag or a variable of the environment. The flag wins.
 | `--rpc-workers 4` | `FLUXD_RPC_WORKERS` | How many queries are answered at once, from 1 to 8. |
 | `--rpc-login-file FILE` | `FLUXD_RPC_LOGIN_FILE` | A file with one line of the form `user:password`, instead of the two variables below. |
 | | `FLUXD_RPC_USER`, `FLUXD_RPC_PASSWORD` | The login for queries. They have no flags, because other users of a computer can read those. Without a login no query is answered. |
+| `--api 127.0.0.1:8124` | `FLUXD_API` | The address and port of the public [web API](API.md), or `off`, which is the default. It has no login. |
 | `--dns 1.1.1.1:53` | `FLUXD_DNS` | The resolver that is asked for the seed names of the network. The default is the one of the computer or the container. `off` starts from a pinned list of addresses. |
 | `--peers IP[:PORT],...` | `FLUXD_PEERS` | Use only these 1 to 16 public peers. |
 | `--stop-at HEIGHT` | `FLUXD_STOP_AT` | End once this block is there. |
 
-A listener on another address than the loopback one is open to other computers. The login travels unencrypted, so keep the port inside a private network.
+A listener on another address than the loopback one is open to other computers. The login for queries travels unencrypted, so keep that port inside a private network. The web API may be seen by anyone, but a website should put its own server in front of it.
 
 ## Run it in a container
 
@@ -61,14 +62,14 @@ docker run -d --name fluxd --restart unless-stopped -v fluxd:/data \
   -e FLUXD_RPC_USER=explorer -e FLUXD_RPC_PASSWORD=choose-a-password fluxd-rattle
 ```
 
-In the image the data folder is `/data` and queries are answered at port 16124 for all containers of the same private network. `docker logs` shows what it does. `docker stop` ends it properly, and it needs less than a second for that. The number of threads follows the processor share of the container, and the choice of `auto` its memory limit.
+In the image the data folder is `/data`. Other containers of the same private network get queries answered at port 16124 and the [web API](API.md) at port 8124. Leave the login out if you need only the API. `docker logs` shows what it does. `docker stop` ends it properly, and it needs less than a second for that. The number of threads follows the processor share of the container, and the choice of `auto` its memory limit.
 
 For a Flux app next to an explorer, give the daemon its own component:
 
 * `containerData` is `/data`, without a prefix. Every instance syncs its own copy, which is quicker and safer than to copy a database that is in use.
 * Plan 45 GB of disk with room to grow. The chain takes about 35 GB and grows by some 15 MB per day.
 * Give it 4 GB of memory and 2 processors or more. Below 4 GB it keeps the coins on disk.
-* Set the login in `environmentParameters`, and don't publish port 16124. The explorer reaches the daemon on the network that the components of an app share.
+* The explorer reaches the web API at port 8124 on the network that the components of an app share. Neither port has to be published. Set a login in `environmentParameters` only if something needs the JSON-RPC interface.
 
 ## Work on the parts
 

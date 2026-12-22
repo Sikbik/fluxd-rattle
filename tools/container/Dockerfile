@@ -7,9 +7,9 @@
 # specification replaces the one here.
 FROM scratch
 COPY fluxd_rattle /fluxd-rattle
-ENV FLUXD_DATA=/data FLUXD_RPC=0.0.0.0:16124
+ENV FLUXD_DATA=/data FLUXD_RPC=0.0.0.0:16124 FLUXD_API=0.0.0.0:8124
 VOLUME /data
-EXPOSE 16124
+EXPOSE 16124 8124
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/fluxd-rattle"]
 CMD ["run"]

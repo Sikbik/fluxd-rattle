@@ -1,6 +1,6 @@
 # fluxd-rattle
 
-A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis, follows the network from then on and serves the result to explorers over JSON-RPC.
+A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis, follows the network from then on and serves the result to explorers through a web API and JSON-RPC.
 
 > [!WARNING]
 > **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
@@ -35,10 +35,11 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 | Works | Missing | Not planned |
 | :--- | :--- | :--- |
-| Full sync from public peers, with resume | An optional address index with a read-only web API (in work) | Wallet and signing |
+| Full sync from public peers, with resume | An optional index for transactions and addresses (in work) | Wallet and signing |
 | Staying with the network, block by block | Serving blocks to other peers | Mining and block production |
 | All mainnet rules, including Proof of Node | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
 | Reorganizations and crash recovery | An independent audit | |
+| [Web API](docs/API.md) for explorers: blocks, nodes, live events | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
 | [Running in a container](docs/USAGE.md#run-it-in-a-container) of 7 MB | | |
 
@@ -76,6 +77,7 @@ crates/
   storage/       archive, coins, undo data, checkpoints
   network/       peer protocol, discovery, download, sync
   rpc/           HTTP, JSON-RPC, explorer answers
+  web/           the public web API and its server
 tools/           container file, benchmarks, replay checks, test peers
 tests/           tests that span several crates
 docs/            the pages below
@@ -85,7 +87,8 @@ docs/            the pages below
 | :--- | :--- |
 | [Usage](docs/USAGE.md) | How do I run it? |
 | [How a sync works](docs/ARCHITECTURE.md) | What happens to a block between the peer and the disk? |
-| [Explorer interface](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
+| [Web API](docs/API.md) | How does an explorer or a website get its data? |
+| [JSON-RPC](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
 | [Build, test and extend](docs/DEVELOPMENT.md) | How do I get the compiler, run the tests and add code? |
 | [Measurements](docs/BENCHMARKS.md) | How fast is it, and how is that measured? |
 | [Coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |

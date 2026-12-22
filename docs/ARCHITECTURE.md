@@ -49,6 +49,12 @@ The archive holds append-only block records, a fixed-width index of receipts and
 
 [Disk-backed validation](COINS.md) bounds pending changes, resident run indexes and page data. The block catalog grows in 1,024-entry chunks. Superseded run and mark files are reclaimed only after the replacement `STATE` checkpoint is durable on disk. Keep the archive directory as the canonical source of truth; the workspace can always be rebuilt cleanly with `--rebuild`. During a sync, the RAM-state workspace is saved after 65,536 blocks, but no more than once a minute, and after two minutes in any case. A node that is up to date saves once a day, because the blocks of a day take only seconds to check again. After a crash the blocks since then are validated again. Several threads copy the state of one height while the writer waits for about 50 milliseconds, and another thread writes the copy while the writer goes on.
 
+## Answer explorers
+
+The writer never waits for a question. After each publication it leaves a copy of what may be asked: the tip, the balances and the list of nodes. Readers take that copy and read blocks from the append-only files, whose bytes never change once they are published.
+
+The [web API](API.md) and the [JSON-RPC interface](EXPLORER.md) have separate listeners. Near the tip, the writer also describes each new block for the web API and sends it to everyone who follows the events. This costs a few milliseconds per block. An older block is described when somebody asks, which takes a fraction of a millisecond. At most half of the processors work on such answers at once, so visitors cannot slow a sync down much.
+
 ## Verify shielded transactions
 
 `shieldedverify::Verifier` checks JoinSplit Ed25519 signatures, Sapling spend and binding signatures, and the proof format for the block height. It prepares the three Groth16 keys and the fixed Sprout pairing inputs once. Each Sprout PHGR proof still has five independent pairing checks. Historical Flux transactions require a separate Sprout PHGR verifier. The public key is 1,449 bytes with SHA-256 `4bd498dae0aacfd8e98dc306338d017d9c08dd0918ead18172bd0aec2fc5df82`, pinned by the [historical Flux parameter manifest](https://github.com/RunOnFlux/fluxd/blob/d49ad6279f1bf5aa5018636795cdf37c49d13756/zcutil/fetch-params.sh#L215).
