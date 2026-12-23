@@ -24,9 +24,9 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 | Compute | 2.77 core-hours | 4.49 core-hours | 21.22 core-hours |
 | Peak memory | **1.19 GiB** | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
 | Memory once synced | **102 MiB** | 214 MiB | 3,777 MiB |
-| Disk | 33.98 GiB | 35.60 GiB | 49.30 GiB |
+| Disk | **25.7 GiB** | 35.60 GiB | 49.30 GiB |
 
-One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from midday on December 22, 2026 and ends at height 3,232,789. The best one is from the night before, with an older version that needed 3.54 GiB of memory. Most of the difference comes from the peers, which answer faster at some times than at others. In tests side by side, the smaller memory cost no speed.
+One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from midday on December 22, 2026 and ends at height 3,232,789. The best one is from the night before, with an older version that needed 3.54 GiB of memory. Most of the difference comes from the peers, which answer faster at some times than at others. In tests side by side, the smaller memory cost no speed. The disk figure is that of today's version, which [packs the blocks](docs/BLOCKS.md). The run itself took 33.98 GiB, as in the picture.
 
 \*Not a matched test. That older Rust version skipped eligible old scripts, Sprout proofs and older undo writes.
 
