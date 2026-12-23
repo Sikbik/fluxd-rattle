@@ -57,11 +57,10 @@ A listener on another address than the loopback one is open to other computers. 
 
 ## Run it in a container
 
-The image holds the daemon and nothing else. It is about 8.5 MB in size.
+The image holds the daemon and the licenses, and nothing else. It is about 9 MB in size.
 
 ```sh
-bazel build //:fluxd_rattle
-docker build -t fluxd-rattle -f tools/container/Dockerfile bazel-bin/daemon
+tools/container/build.sh fluxd-rattle
 docker run -d --name fluxd --restart unless-stopped -v fluxd:/data \
   -e FLUXD_RPC_USER=explorer -e FLUXD_RPC_PASSWORD=choose-a-password fluxd-rattle
 ```
