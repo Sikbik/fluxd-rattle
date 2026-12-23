@@ -1,0 +1,186 @@
+//! The conversation with one node.
+use crate::{Limits, answers};
+use archive::Reader;
+use framing::Command;
+use listening::Places;
+use manifest::Receipt;
+use outcome::Error;
+use peer::{EncodedMessage, NetAddr, VersionPayload};
+use std::net::TcpStream;
+use std::os::linux;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use transport::{Packet, Stream};
+
+/// The longest message that is read. A question for 7,000 blocks fits in.
+const MOST_BYTES: usize = 262_144;
+/// The priority that a thread gets here, the lowest that there is.
+const LOWEST: u32 = 19;
+
+/// What a link has learned about the node at its other end.
+#[derive(Clone, Copy)]
+struct Guest {
+    /// It takes headers without their solutions.
+    short: bool,
+    /// It wants headers as news.
+    by_header: bool,
+    /// The last head that it heard of.
+    told: [u8; 32],
+    /// The newest block of which it has the header for sure.
+    has: Option<Receipt>,
+}
+
+/// Everything that the thread of a link needs.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Host<'a> {
+    pub(crate) chain: &'a Reader,
+    pub(crate) places: Places,
+    pub(crate) limits: Limits,
+    /// Lets this node recognize a link to itself.
+    pub(crate) nonce: u64,
+}
+
+#[unconfined]
+fn clock() -> Result<Instant, Error> { Instant::try_now().map_err(|_| Error::Temporary) }
+
+impl<'a> Host<'a> {
+    /// Send a message. The other node has to take it at some speed.
+    #[unconfined]
+    fn send(&self, wire: &mut Stream, command: Command, payload: &[u8]) -> Result<(), Error> {
+        let extra = (payload.len() as u64).saturating_mul(1_000).checked_div(self.limits.least_rate).ok_or(Error::Limit)?;
+        let time = self.limits.send.checked_add(Duration::from_millis(extra)).ok_or(Error::Limit)?;
+        wire.send(command, payload, transport::deadline(time)?)
+    }
+
+    #[unconfined]
+    fn say(&self, wire: &mut Stream, message: EncodedMessage) -> Result<(), Error> {
+        self.send(wire, message.command, &message.payload)
+    }
+
+    /// Whoever comes has to say so first, and gets the same in return.
+    #[unconfined]
+    fn greet(&self, wire: &mut Stream, far: NetAddr) -> Result<Guest, Error> {
+        let packet = wire.receive(MOST_BYTES, transport::deadline(self.limits.greeting)?)?;
+        if packet.command() != Command::Version { return Err(Error::Malformed); }
+        let guest = peer::decode_version_payload(packet.payload())?;
+        let head = self.chain.summary()?.head;
+        peer::check_peer_protocol(guest.protocol_version, peer::required_peer_protocol(head.height))?;
+        if guest.nonce == self.nonce { return Err(Error::Stale); }
+        let seconds = UNIX_EPOCH.try_elapsed().map_err(|_| Error::Temporary)?.as_secs();
+        let mut user_agent = Vec::new();
+        user_agent.try_extend_from_copies(peer::DEFAULT_USER_AGENT).map_err(|_| Error::Temporary)?;
+        let own = VersionPayload {
+            protocol_version: peer::PROTOCOL_VERSION,
+            services: peer::NODE_NETWORK,
+            timestamp: i64::try_from(seconds).map_err(|_| Error::Limit)?,
+            addr_recv: far,
+            addr_from: NetAddr::unspecified(),
+            nonce: self.nonce,
+            user_agent,
+            start_height: i32::try_from(head.height).map_err(|_| Error::Limit)?,
+            relay: false,
+        };
+        let mut payload = Vec::new();
+        peer::encode_version_payload(&own, &mut payload)?;
+        self.send(wire, Command::Version, &payload)?;
+        self.say(wire, peer::verack_message())?;
+        Ok(Guest { short: guest.supports_cmpheaders(), by_header: false, told: head.tip, has: None })
+    }
+
+    /// Tell of a head that the node has not heard of.
+    #[unconfined]
+    fn tell(&self, wire: &mut Stream, guest: &mut Guest) -> Result<(), Error> {
+        let head = self.chain.summary()?.head;
+        if head.tip == guest.told { return Ok(()); }
+        guest.told = head.tip;
+        if guest.has.is_some_and(|last| last.tip == head.tip) { return Ok(()); }
+        let Some(message) = answers::news(self.chain, guest.has.as_ref(), &head, guest.by_header)? else { return Ok(()); };
+        if message.command == Command::Headers { guest.has = Some(head); }
+        self.say(wire, message)
+    }
+
+    /// Answer one message. Those that this node has no use for get no answer.
+    #[unconfined]
+    fn answer(&self, wire: &mut Stream, guest: &mut Guest, packet: &Packet) -> Result<(), Error> {
+        let payload = packet.payload();
+        match packet.command() {
+            Command::Version => Err(Error::Malformed),
+            Command::Ping => self.say(wire, peer::pong_message(peer::decode_ping_payload(payload)?)),
+            Command::SendHeaders => {
+                guest.by_header = true;
+                Ok(())
+            }
+            Command::GetHeaders => {
+                let asked = peer::decode_getheaders_payload(payload)?;
+                let (message, last) = answers::headers(self.chain, &asked, guest.short)?;
+                if last.is_some() { guest.has = last; }
+                self.say(wire, message)
+            }
+            Command::GetBlocks => {
+                let asked = peer::decode_getheaders_payload(payload)?;
+                match answers::names(self.chain, &asked)? {
+                    Some(message) => self.say(wire, message),
+                    None => Ok(()),
+                }
+            }
+            Command::GetData => {
+                let mut missing = Vec::new();
+                for id in peer::decode_getdata_blocks(payload)?.iter() {
+                    match answers::block(self.chain, id)? {
+                        Some(block) => self.send(wire, Command::Block, block.raw())?,
+                        None => missing.try_push(*id).map_err(|_| Error::Temporary)?,
+                    }
+                }
+                if missing.is_empty() { return Ok(()); }
+                self.say(wire, peer::notfound_blocks_message(&missing)?)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[unconfined]
+    fn converse(&self, wire: &mut Stream, number: u64, far: NetAddr) -> Result<(), Error> {
+        let mut guest = self.greet(wire, far)?;
+        // Since when the other side is silent, and what was done about it.
+        let mut heard = clock()?;
+        let (mut rested, mut asked) = (false, false);
+        self.places.rest(number, Some(heard));
+        loop {
+            self.tell(wire, &mut guest)?;
+            if wire.readable(self.limits.look_ms)? {
+                self.places.rest(number, None);
+                let packet = wire.receive(MOST_BYTES, transport::deadline(self.limits.receive)?)?;
+                self.answer(wire, &mut guest, &packet)?;
+                heard = clock()?;
+                (rested, asked) = (false, false);
+                self.places.rest(number, Some(heard));
+                continue;
+            }
+            let silent = clock()?.saturating_duration_since(heard);
+            if silent >= self.limits.silence { return Ok(()); }
+            if silent >= self.limits.ping && !asked {
+                self.say(wire, peer::ping_message(self.nonce))?;
+                asked = true;
+            }
+            if silent >= self.limits.rest && !rested {
+                std::alloc::release_kept();
+                rested = true;
+            }
+        }
+    }
+
+    /// Serve one node from its first to its last question.
+    #[unconfined]
+    pub(crate) fn attend(&self, number: u64, socket: TcpStream, far: NetAddr) {
+        // This changes only the thread that asks for it.
+        let _ = linux::setpriority(0, 0, LOWEST);
+        let _ = socket.set_nodelay(true);
+        let mut wire = Stream::new(socket);
+        // However it ends, the other node is free to come again.
+        let _ = self.converse(&mut wire, number, far);
+        self.places.leave(number);
+        drop(wire);
+        std::alloc::release_kept();
+    }
+}

@@ -1,0 +1,308 @@
+use crate::{Limits, answers, links_for, serve};
+use archive::{Archive, Reader};
+use framing::Command;
+use outcome::Error;
+use peer::{EncodedMessage, GetHeadersPayload, NetAddr, VersionPayload};
+use std::env;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use transport::{Packet, Stream};
+
+#[unconfined]
+fn folder(name: &str) -> PathBuf { PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name) }
+
+/// An archive with the first blocks of the chain, up to two after genesis.
+#[unconfined]
+fn archive_of(name: &str, blocks: usize) -> Archive {
+    let raw = genesis::block().unwrap();
+    let mut store = Archive::create(folder(name).as_path(), &connect::origin(&raw).unwrap()).unwrap();
+    for raw in bodies().iter().skip(1).take(blocks) { store.append(&block::decode(raw).unwrap()).unwrap(); }
+    store
+}
+
+fn bodies() -> [Vec<u8>; 3] { [genesis::block().unwrap(), samples::first_block().unwrap(), samples::second_block().unwrap()] }
+
+fn ids() -> [[u8; 32]; 3] {
+    let [a, b, c] = bodies();
+    [block::decode(&a).unwrap().header().id, block::decode(&b).unwrap().header().id, block::decode(&c).unwrap().header().id]
+}
+
+fn question(locator: &[[u8; 32]], stop_hash: [u8; 32]) -> GetHeadersPayload {
+    GetHeadersPayload { protocol_version: peer::PROTOCOL_VERSION, locator: locator.to_vec(), stop_hash }
+}
+
+/// The IDs of full headers, in order.
+fn full_ids(message: &EncodedMessage) -> Vec<[u8; 32]> {
+    assert_eq!(message.command, Command::Headers);
+    let batch = peer::decode_headers_payload(&message.payload).unwrap();
+    batch.headers.iter().map(|head| head.id).collect()
+}
+
+fn named_ids(message: &EncodedMessage) -> Vec<[u8; 32]> {
+    assert_eq!(message.command, Command::Inv);
+    peer::decode_inv_blocks(&message.payload).unwrap()
+}
+
+#[test]
+fn links_follow_the_memory() {
+    for (megabytes, links) in [(0u64, 8), (256, 8), (512, 16), (1_000, 31), (2_048, 64), (65_536, 64)] {
+        assert_eq!(links_for(megabytes.saturating_mul(1_048_576)), links);
+    }
+}
+
+#[test]
+#[unconfined]
+fn headers_begin_behind_the_last_common_block() {
+    let mut store = archive_of("headers", 2);
+    let chain = store.reader().unwrap();
+    let [zero, one, two] = ids();
+    let none = [0u8; 32];
+    // The headers that a node gets, and the newest block of which it has the header then.
+    let ask = |locator: &[[u8; 32]], stop: [u8; 32]| {
+        let (message, last) = answers::headers(&chain, &question(locator, stop), false).unwrap();
+        (full_ids(&message), last.map(|last| last.tip))
+    };
+    assert_eq!(ask(&[zero], none), (vec![one, two], Some(two)));
+    assert_eq!(ask(&[zero], one), (vec![one], Some(one)));
+    assert_eq!(ask(&[one, zero], none), (vec![two], Some(two)));
+    // A node that has only blocks of another chain gets this one from its beginning.
+    assert_eq!(ask(&[[7; 32], [8; 32]], none), (vec![one, two], Some(two)));
+    assert_eq!(ask(&[two, one, zero], none), (vec![], Some(two)));
+    // Without known blocks it is a question for one header.
+    assert_eq!(ask(&[], two), (vec![two], Some(two)));
+    assert_eq!(ask(&[], [7; 32]), (vec![], None));
+
+    let (short, last) = answers::headers(&chain, &question(&[zero], none), true).unwrap();
+    assert_eq!((short.command, last.map(|last| last.tip)), (Command::CmpHeaders, Some(two)));
+    assert_eq!(short.payload.len(), 1 + 2 * header::COMPACT_POW_BYTES);
+    let batch = peer::decode_cmpheaders_for_protocol(&short.payload, peer::PROTOCOL_VERSION).unwrap();
+    assert_eq!((batch.first_hint_id(), batch.last_hint_id()), (Some(one), Some(two)));
+    let (nothing, _) = answers::headers(&chain, &question(&[two], none), true).unwrap();
+    assert!(full_ids(&nothing).is_empty());
+}
+
+#[test]
+fn headers_keep_their_solutions_near_the_last_checkpoint_and_after_it() {
+    assert!(answers::are_short(0, true) && !answers::are_short(0, false));
+    assert!(answers::are_short(2_026_999, true) && !answers::are_short(2_027_000, true) && !answers::are_short(u32::MAX, true));
+    assert_eq!((answers::most_headers(true), answers::most_headers(false)), (2_000, 160));
+}
+
+#[test]
+#[unconfined]
+fn blocks_are_named_and_found_and_told_of() {
+    let mut store = archive_of("names", 2);
+    let chain = store.reader().unwrap();
+    let ([zero, one, two], none) = (ids(), [0u8; 32]);
+    let names = |locator: &[[u8; 32]], stop: [u8; 32]| answers::names(&chain, &question(locator, stop)).unwrap().map(|message| named_ids(&message));
+    assert_eq!(names(&[zero], none), Some(vec![one, two]));
+    assert_eq!(names(&[zero], two), Some(vec![one]));
+    assert_eq!(names(&[zero], one), None);
+    assert_eq!(names(&[two], none), None);
+    for (id, raw) in ids().iter().zip(bodies().iter()) {
+        assert_eq!(answers::block(&chain, id).unwrap().unwrap().raw(), raw.as_slice());
+    }
+    assert!(answers::block(&chain, &[7; 32]).unwrap().is_none());
+
+    let rows = chain.receipts(0, 3).unwrap();
+    let (Some(first), Some(second), Some(head)) = (rows.first(), rows.get(1), rows.get(2)) else { panic!() };
+    let news = |has: Option<&manifest::Receipt>, by_header: bool| answers::news(&chain, has, head, by_header).unwrap().unwrap();
+    assert_eq!(full_ids(&news(Some(second), true)), vec![two]);
+    assert_eq!(full_ids(&news(Some(first), true)), vec![one, two]);
+    assert_eq!(named_ids(&news(Some(first), false)), vec![two]);
+    // Nobody knows whether it has the header before these.
+    assert_eq!(named_ids(&news(None, true)), vec![two]);
+    // The last header that it got belongs to a block that has left the chain since.
+    let mut gone = *second;
+    gone.tip = [7; 32];
+    assert_eq!(named_ids(&news(Some(&gone), true)), vec![two]);
+    // It has a long way to go still.
+    let mut far = *head;
+    far.height = 2_000;
+    assert_eq!(named_ids(&answers::news(&chain, Some(first), &far, true).unwrap().unwrap()), vec![two]);
+    far.height = 2_001;
+    assert!(answers::news(&chain, Some(first), &far, true).unwrap().is_none());
+}
+
+/// Another node, as far as a test needs one.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Visitor {
+    wire: Stream,
+}
+
+fn hello(protocol_version: i32, nonce: u64) -> EncodedMessage {
+    let version = VersionPayload {
+        protocol_version, services: 0, timestamp: 1_798_000_000, addr_recv: NetAddr::unspecified(), addr_from: NetAddr::unspecified(),
+        nonce, user_agent: b"/visitor/".to_vec(), start_height: 0, relay: false,
+    };
+    let mut payload = Vec::new();
+    peer::encode_version_payload(&version, &mut payload).unwrap();
+    EncodedMessage { command: Command::Version, payload }
+}
+
+impl Visitor {
+    #[unconfined]
+    fn dial(at: SocketAddr) -> Visitor { Visitor { wire: Stream::new(TcpStream::connect(at).unwrap()) } }
+
+    #[unconfined]
+    fn say(&mut self, message: EncodedMessage) {
+        self.wire.send(message.command, &message.payload, transport::deadline(Duration::from_secs(5)).unwrap()).unwrap();
+    }
+
+    #[unconfined]
+    fn hear(&mut self) -> Result<Packet, Error> { self.wire.receive(4_000_000, transport::deadline(Duration::from_secs(5)).unwrap()) }
+
+    #[unconfined]
+    fn is_sent_away(&mut self) -> bool { matches!(self.hear(), Err(Error::Incomplete)) }
+
+    /// Come in, and get the other side's version.
+    #[unconfined]
+    fn enter(at: SocketAddr) -> (Visitor, VersionPayload) {
+        let mut visitor = Visitor::dial(at);
+        visitor.say(hello(peer::PROTOCOL_VERSION, 5));
+        let version = peer::decode_version_payload(visitor.hear().unwrap().payload()).unwrap();
+        assert_eq!(visitor.hear().unwrap().command(), Command::Verack);
+        visitor.say(peer::verack_message());
+        (visitor, version)
+    }
+}
+
+/// Serve this chain while `visit` runs. The result is how many nodes were let in.
+#[unconfined]
+fn during<F: FnOnce(SocketAddr) -> () + Send + Unconditional + Drop>(chain: &Reader, complete: &AtomicBool, limits: Limits, visit: F) -> u64 {
+    let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let at = listener.local_addr().unwrap();
+    let (failed, stop_at) = (AtomicBool::new(false), RwLock::new(None));
+    let (served, _) = std::thread::join(
+        || serve(chain, complete, listener, limits, &failed, &stop_at),
+        || {
+            visit(at);
+            *stop_at.write() = Some(Instant::try_now().unwrap());
+        },
+    );
+    assert!(TcpStream::connect(at).is_err());
+    served.unwrap()
+}
+
+fn usual() -> Limits { Limits::usual(Some(1_048_576_000)) }
+
+#[test]
+#[unconfined]
+fn a_node_gets_everything_that_it_asks_for() {
+    let mut store = archive_of("asked", 2);
+    let chain = store.reader().unwrap();
+    let ([zero, one, two], [_, first, second]) = (ids(), bodies());
+    let served = during(&chain, &AtomicBool::new(true), usual(), |at| {
+        let (mut visitor, version) = Visitor::enter(at);
+        assert_eq!((version.start_height, version.services, version.relay), (2, peer::NODE_NETWORK, false));
+        assert_eq!(version.addr_recv.ip, NetAddr::ipv4(0, [127, 0, 0, 1], 0).ip);
+        visitor.say(peer::ping_message(77));
+        assert_eq!(peer::decode_pong_payload(visitor.hear().unwrap().payload()), Ok(77));
+        visitor.say(peer::getheaders_message(&[zero], [0; 32]).unwrap());
+        assert_eq!(visitor.hear().unwrap().command(), Command::CmpHeaders);
+        visitor.say(peer::getblocks_message(&[zero], [0; 32]).unwrap());
+        assert_eq!(peer::decode_inv_blocks(visitor.hear().unwrap().payload()), Ok(vec![one, two]));
+        // Nothing follows from these two.
+        visitor.say(peer::getaddr_message());
+        visitor.say(peer::inv_blocks_message(&[[7; 32]]).unwrap());
+        visitor.say(peer::getdata_blocks_message(&[two, [7; 32], one]).unwrap());
+        for want in [second.as_slice(), first.as_slice()] {
+            let packet = visitor.hear().unwrap();
+            assert!(packet.command() == Command::Block && packet.payload() == want);
+        }
+        let missing = visitor.hear().unwrap();
+        assert_eq!(missing.command(), Command::NotFound);
+        assert_eq!(peer::decode_notfound_blocks(missing.payload()), Ok(vec![[7; 32]]));
+    });
+    assert_eq!(served, 1);
+}
+
+#[test]
+#[unconfined]
+fn a_node_hears_of_new_blocks() {
+    let mut store = archive_of("told", 0);
+    let chain = store.reader().unwrap();
+    let ([zero, one, two], [_, first, second]) = (ids(), bodies());
+    let mut limits = usual();
+    limits.look_ms = 5;
+    let _ = during(&chain, &AtomicBool::new(true), limits, |at| {
+        let (mut by_name, _) = Visitor::enter(at);
+        // This one wants headers, but it has not shown that it knows the one before.
+        let (mut stranger, _) = Visitor::enter(at);
+        stranger.say(peer::sendheaders_message());
+        // The answer shows that the message before it has arrived.
+        stranger.say(peer::ping_message(1));
+        assert_eq!(stranger.hear().unwrap().command(), Command::Pong);
+        let (mut by_header, _) = Visitor::enter(at);
+        by_header.say(peer::sendheaders_message());
+        by_header.say(peer::getheaders_message(&[zero], [0; 32]).unwrap());
+        assert_eq!(peer::decode_headers_payload(by_header.hear().unwrap().payload()).unwrap().len(), 0);
+        for (raw, id) in [(first.as_slice(), one), (second.as_slice(), two)] {
+            store.append(&block::decode(raw).unwrap()).unwrap();
+            for visitor in [&mut by_name, &mut stranger] {
+                assert_eq!(peer::decode_inv_blocks(visitor.hear().unwrap().payload()), Ok(vec![id]));
+            }
+            let batch = peer::decode_headers_payload(by_header.hear().unwrap().payload()).unwrap();
+            assert_eq!((batch.len(), batch.first_id()), (1, Some(id)));
+        }
+    });
+}
+
+#[test]
+#[unconfined]
+fn nobody_stays_without_a_reason() {
+    let mut store = archive_of("guests", 1);
+    let chain = store.reader().unwrap();
+    let complete = AtomicBool::new(false);
+    let mut limits = usual();
+    limits.links = 1;
+    limits.look_ms = 5;
+    limits.greeting = Duration::from_millis(200);
+    limits.ping = Duration::from_millis(100);
+    limits.silence = Duration::from_millis(400);
+    let served = during(&chain, &complete, limits, |at| {
+        // The chain is not complete yet.
+        assert!(Visitor::dial(at).is_sent_away());
+        complete.store(true, Ordering::Release);
+        // It says nothing, or not who it is, or is far too old.
+        assert!(Visitor::dial(at).is_sent_away());
+        for message in [peer::verack_message(), hello(170_001, 5)] {
+            let mut visitor = Visitor::dial(at);
+            visitor.say(message);
+            assert!(visitor.is_sent_away());
+        }
+        // Of two that are silent the first one makes room, and the other one is asked for a sign of life.
+        let (mut first, _) = Visitor::enter(at);
+        let (mut second, _) = Visitor::enter(at);
+        assert!(first.is_sent_away());
+        assert_eq!(second.hear().unwrap().command(), Command::Ping);
+        assert!(second.is_sent_away());
+        // Nobody introduces itself twice.
+        let (mut third, _) = Visitor::enter(at);
+        third.say(hello(peer::PROTOCOL_VERSION, 5));
+        assert!(third.is_sent_away());
+    });
+    assert_eq!(served, 6);
+}
+
+/// The client of this program accepts nothing on trust, so the same files show that
+/// headers, blocks and their order are those of any other node.
+#[test]
+#[unconfined]
+fn this_program_syncs_from_itself() {
+    let mut store = archive_of("source", 2);
+    let chain = store.reader().unwrap();
+    let copy = folder("copy");
+    let _ = during(&chain, &AtomicBool::new(true), usual(), |at| {
+        assert_eq!(ingest::sync_peers_loopback(copy.as_path(), &[at.port()], 2).unwrap().tip.height, 2);
+    });
+    for name in ["CURRENT", "chain.flx", "blocks.flx", "nodes.flx"] {
+        let want = std::fs::read(folder("source").as_path().join(name)).unwrap();
+        assert_eq!(std::fs::read(copy.as_path().join(name)).unwrap(), want);
+    }
+}

@@ -49,6 +49,7 @@ Every setting is a flag or a variable of the environment. The flag wins.
 | | `FLUXD_RPC_USER`, `FLUXD_RPC_PASSWORD` | The login for queries. They have no flags, because other users of a computer can read those. Without a login no query is answered. |
 | `--api 127.0.0.1:8124` | `FLUXD_API` | The address and port of the public [web API](API.md), or `off`, which is the default. It has no login. |
 | `--index on` | `FLUXD_INDEX` | Keep the [explorer index](API.md#the-index) for the web API: transactions, addresses, statistics and the history of the nodes. The default is `off`. It takes about 1.2 GB on the disk. |
+| `--listen 0.0.0.0:16125` | `FLUXD_LISTEN` | Give blocks to [other nodes](ARCHITECTURE.md#give-blocks-to-other-nodes) at this address and port. The default is `off`. |
 | `--dns 1.1.1.1:53` | `FLUXD_DNS` | The resolver that is asked for the seed names of the network. The default is the one of the computer or the container. `off` starts from a pinned list of addresses. |
 | `--peers IP[:PORT],...` | `FLUXD_PEERS` | Use only these 1 to 16 public peers. |
 | `--stop-at HEIGHT` | `FLUXD_STOP_AT` | End once this block is there. |

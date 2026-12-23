@@ -36,10 +36,11 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 | Works | Missing | Not planned |
 | :--- | :--- | :--- |
-| Full sync from public peers, with resume | Serving blocks to other peers | Wallet and signing |
-| Staying with the network, block by block | Systems other than x86-64 Linux with AVX2 | Mining and block production |
-| All mainnet rules, including Proof of Node | An independent audit | Mempool and transaction relay |
+| Full sync from public peers, with resume | Systems other than x86-64 Linux with AVX2 | Wallet and signing |
+| Staying with the network, block by block | An independent audit | Mining and block production |
+| All mainnet rules, including Proof of Node | | Mempool and transaction relay |
 | Reorganizations and crash recovery | | |
+| [Giving blocks](docs/ARCHITECTURE.md#give-blocks-to-other-nodes) to other nodes, if you switch it on | | |
 | [Web API](docs/API.md) for explorers, with live events | | |
 | [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes, and of who pays whom, in 1.2 GB | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |

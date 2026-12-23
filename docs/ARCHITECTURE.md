@@ -17,7 +17,7 @@ flowchart LR
 
 With four or more peers, a quarter of the links walks the chain ahead of the download, because a peer names at most 500 blocks per reply. The walks start from known blocks at every 5,000th height, so they cover several parts of the chain at once. The identifiers that they find select bodies to request and nothing else. The walks go as far ahead as the memory allows, one block for each KiB that the daemon may use, so the names take a 32nd part of it at most. With 4 GB that is the whole chain. A walk that makes no progress for a second goes to the next link with room. When all walks fail, the pool goes back to the headers that it has checked. With fewer peers the pool asks for the next headers from its last checked header while bodies are still queued. Buffered blocks stay charged to the same memory budget throughout.
 
-A sync from public peers uses up to 16 links. Each attempt to open one runs on its own thread, so a sync begins with the first four links and the others join while it runs. Block requests go to the nearest links first. When other links have to deliver the blocks that one owes, a new link takes its place. `sync-seeds` and `sync-mainnet` make at most 1,024 connection attempts per invocation and hold at most 20 links and handshakes at a time. The peer protocol (v1) is not encrypted. The daemon accepts no connections from other peers.
+A sync from public peers uses up to 16 links. Each attempt to open one runs on its own thread, so a sync begins with the first four links and the others join while it runs. Block requests go to the nearest links first. When other links have to deliver the blocks that one owes, a new link takes its place. `sync-seeds` and `sync-mainnet` make at most 1,024 connection attempts per invocation and hold at most 20 links and handshakes at a time. The peer protocol (v1) is not encrypted.
 
 The [known blocks](../crates/network/ingest/src/anchors.rt) only say where to look. They are no checkpoints: every block is checked against its real parent from genesis on, and a sync without them would only take longer.
 
@@ -38,6 +38,14 @@ Peers are not trusted with more than that. News that leads to nothing counts aga
 When all peers are gone the node waits for one second, looks them up again, and doubles the pause up to a minute as long as that fails. Only a damaged archive or a failed write ends it.
 
 The [loopback peer](BENCHMARKS.md#repeat-any-range-of-a-synced-archive) can play a network that grows, lies and hangs up, to repeat all this offline.
+
+## Give blocks to other nodes
+
+With `--listen` the daemon also lets other nodes in, as soon as its own chain is complete. They ask for headers, for the names of blocks and for whole blocks, and hear of every new one once they are close to the end of the chain. All of it comes from the published chain, and each block has to pass the checksum of its receipt again before it leaves. There is no mempool, so the daemon takes no transactions and passes none on.
+
+[Each link](../crates/network/peerserve/src/lib.rt) has a thread with the lowest priority, so other nodes get only the processor time that nothing else needs. There is one link for each 32 MB of memory, but at least 8 and at most 64, and one public address can have 8 of them. When no place is free, the link that has been silent for the longest time makes room. A block has to leave at 32 KB per second or more. After two minutes of silence a node is asked for a sign of life, and after ten it is gone.
+
+Up to block 2,027,000 a node that understands them gets 2,000 headers at a time without their Equihash solutions, which its own checkpoints replace. After that it gets 160 complete ones. The C++ node would cut the link if a short header was from block 2,029,000 or later.
 
 ## Switch branches
 
