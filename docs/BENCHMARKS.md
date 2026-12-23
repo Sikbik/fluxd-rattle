@@ -46,15 +46,15 @@ The archives of the older fluxd-rattle runs to height 3,232,789 are the same byt
 
 What each node holds while it follows the network, with the parts that the system has moved to swap:
 
-| | fluxd-rattle `b011b9f` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| | fluxd-rattle `625677f` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
 | :--- | ---: | ---: | ---: |
-| Memory (MiB) | 118 | 214 | 3,777 |
+| Memory (MiB) | 102 | 214 | 3,777 |
 | When | 1h 14m after its start | 1h 14m after its start | over 10 minutes after its sync |
-| What else it did | web API, explorer index, JSON-RPC, no visitors | terminal UI, Tor, Esplora | idle |
+| What else it did | web API, explorer index, JSON-RPC, 1,600 answers | terminal UI, Tor, Esplora | idle |
 
-A minute after its start it had 111 MiB. It levels off after a while: a node of an older version held the same after ten hours as after eight. Version `46e38b2` had 102 MiB at this point. Since then the archive [packs the blocks](BLOCKS.md), which saves 8 GB of disk and takes 9 MiB of memory for the names of the nodes that they leave out.
+It grows a little over the days. The newest ones are in memory until they join the files of the explorer index, and what comes and goes leaves gaps. In a [simulated network](#repeat-any-range-of-a-synced-archive) where eleven days of blocks came in ten minutes, it had 138 MiB at the end. Version `58ed880` had 179 there. It gave memory back only when it saved its state, once a day, and until then each thread that had checked a signature kept some.
 
-On two processors, 16 clients that asked for the largest pages of the web API without a pause took version `d12f0bf` to between 290 and 390 MiB. Five seconds after they stopped it was back at 100.
+2,465 questions of all kinds took a node from 96 to 120 MiB. Ten seconds after the last one it was at 99. On two processors, 16 clients that asked for the largest pages of the web API without a pause took version `d12f0bf` to between 290 and 390 MiB, and five seconds after they stopped it was back at 100.
 
 ### On a small machine
 

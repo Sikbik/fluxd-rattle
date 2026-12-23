@@ -1,6 +1,6 @@
 # Use the daemon
 
-Build the daemon as shown in the [README](../README.md#quick-start), then call it by a short name:
+Build the daemon as shown in the [README](../README.md#build-it-yourself), then call it by a short name:
 
 ```sh
 fluxd=bazel-bin/daemon/fluxd_rattle
@@ -60,13 +60,14 @@ When `--listen` has a public address or all addresses of the computer (`0.0.0.0`
 
 ## Run it in a container
 
-The image holds the daemon and the licenses, and nothing else. It is about 9 MB in size.
+The image `ghcr.io/sikbik/fluxd-rattle` holds the daemon and the licenses, and nothing else. It is about 9 MB in size.
 
 ```sh
-tools/container/build.sh fluxd-rattle
 docker run -d --name fluxd --restart unless-stopped -v fluxd:/data \
-  -e FLUXD_RPC_USER=explorer -e FLUXD_RPC_PASSWORD=choose-a-password fluxd-rattle
+  -e FLUXD_RPC_USER=explorer -e FLUXD_RPC_PASSWORD=choose-a-password ghcr.io/sikbik/fluxd-rattle
 ```
+
+The tag `latest` is the newest one. Each image also has the first seven digits of its commit as a tag, and its label `org.opencontainers.image.revision` has all of them. To make one from the sources, run `tools/container/build.sh NAME`.
 
 In the image the data folder is `/data`. Other containers of the same private network get queries answered at port 16124 and the [web API](API.md) at port 8124. Leave the login out if you need only the API. `docker logs` shows what it does. `docker stop` ends it properly, and it needs less than a second for that. The number of threads follows the processor share of the container.
 

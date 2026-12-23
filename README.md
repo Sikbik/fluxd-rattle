@@ -5,7 +5,7 @@ A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](htt
 > [!WARNING]
 > **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
 
-![Full sync of the Flux chain with fluxd-rattle, fluxd-rust before 0.5.0 and C++ fluxd v9.1.0. Peak memory: 1.06 GiB, 5.71 GiB, 4.00 GiB and 1.9 GiB of swap. Memory once synced: 118, 214 and 3,777 MiB. State database: 0.23, 2.60 and 12.60 GiB. Total disk: 25.68, 35.60 and 49.30 GiB. Compute: 2.71, 4.49 and 21.22 core-hours. Time: 8m 24s, 34m 46s and 22h 20m.](docs/images/full-sync.png)
+![Full sync of the Flux chain with fluxd-rattle, fluxd-rust before 0.5.0 and C++ fluxd v9.1.0. Peak memory: 1.06 GiB, 5.71 GiB, 4.00 GiB and 1.9 GiB of swap. Memory once synced: 102, 214 and 3,777 MiB. State database: 0.23, 2.60 and 12.60 GiB. Total disk: 25.68, 35.60 and 49.30 GiB. Compute: 2.71, 4.49 and 21.22 core-hours. Time: 8m 24s, 34m 46s and 22h 20m.](docs/images/full-sync.png)
 
 ## Why it exists
 
@@ -23,7 +23,7 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 | Full sync | **8m 24s** | 34m 46s | 22h 20m |
 | Compute | **2.71 core-hours** | 4.49 core-hours | 21.22 core-hours |
 | Peak memory | **1.06 GiB** | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
-| Memory once synced | **118 MiB** | 214 MiB | 3,777 MiB |
+| Memory once synced | **102 MiB** | 214 MiB | 3,777 MiB |
 | Disk | **25.7 GiB** | 35.60 GiB | 49.30 GiB |
 
 One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from the night of December 23, 2026 and ends at height 3,232,789. Another one that morning took 8m 41s. For a million blocks in the middle of the chain the line was nearly full, so a much faster sync would need a faster line. Peers answer more slowly at some times of the day: at midday the day before, a sync with an older version took 11m 44s. The disk holds every block, [packed](docs/BLOCKS.md) and without losing a byte.
@@ -48,26 +48,32 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 ## Quick start
 
-You need x86-64 Linux with AVX2, and Bazel. Rattle itself has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain).
+You need x86-64 Linux with AVX2 and 35 GB of free disk. With Docker, this runs a node with the web API and the explorer index:
 
-Then build the daemon and start it. The files take about 30 GB.
+```sh
+docker run -d --name fluxd --restart unless-stopped -v fluxd:/data \
+  -p 127.0.0.1:8124:8124 -e FLUXD_INDEX=on ghcr.io/sikbik/fluxd-rattle
+docker logs -f fluxd
+```
+
+It downloads and checks the chain, and stays with the network until you stop it. Ask it something as soon as it is up to date:
+
+```sh
+curl http://127.0.0.1:8124/api/v1/status
+```
+
+The [web API](docs/API.md) answers questions about every block, transaction, address and node. The [usage guide](docs/USAGE.md) covers the settings, the JSON-RPC interface, the container and the other commands.
+
+### Build it yourself
+
+This needs Bazel, and Rattle has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain). Then build the daemon and start it:
 
 ```sh
 bazel build //:fluxd_rattle
-export FLUXD_RPC_USER=explorer FLUXD_RPC_PASSWORD=choose-a-password
-bazel-bin/daemon/fluxd_rattle run --data "$HOME/flux"
+bazel-bin/daemon/fluxd_rattle run --data "$HOME/flux" --api 127.0.0.1:8124 --index on
 ```
 
-It downloads and checks the chain, stays with the network and answers queries until you stop it with Ctrl+C. Ask it something from another terminal:
-
-```sh
-curl -u explorer:choose-a-password -H 'Content-Type: application/json' \
-  --data '{"id":1,"method":"getblockcount"}' http://127.0.0.1:16124/
-```
-
-For an explorer, add `--api 127.0.0.1:8124 --index on`. The [web API](docs/API.md) then answers questions about every block, transaction, address and node.
-
-The [usage guide](docs/USAGE.md) covers the settings, the container and the other commands.
+`tools/container/build.sh` makes the image.
 
 ## Find your way around
 
