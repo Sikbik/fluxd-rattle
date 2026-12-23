@@ -71,7 +71,7 @@ The [row files](../crates/storage/rowfile/src/lib.rt) are read in pages of 4 KB,
 
 ## Answer explorers
 
-The writer never waits for a question. After each publication it leaves a copy of what may be asked: the tip, the balances and the list of nodes. Readers take that copy and read blocks from the append-only files, whose bytes never change once they are published.
+The writer never waits for a question. After each publication it leaves a copy of what may be asked: the tip, the balances and the list of nodes. The text of `listfluxnodes`, 4 MB, is only made where JSON-RPC is on. Readers take that copy and read blocks from the append-only files, whose bytes never change once they are published.
 
 The [web API](API.md) and the [JSON-RPC interface](EXPLORER.md) have separate listeners. Near the tip, the writer also describes each new block for the web API and sends it to everyone who follows the events. This costs a few milliseconds per block. An older block is described when somebody asks, which takes a fraction of a millisecond. At most half of the processors work on such answers at once, so visitors cannot slow a sync down much. The memory that the answers took goes back to the system every two seconds, from each thread that has nothing to do.
 
