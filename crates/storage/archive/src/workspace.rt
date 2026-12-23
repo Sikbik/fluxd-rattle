@@ -1,0 +1,482 @@
+//! The workspace, a directory that has the derived state of an archive.
+//!
+//! Each workspace directory is pinned by `(dev, ino)` via `O_NOFOLLOW | O_DIRECTORY`,
+//! locked independently (exclusive for writable opens/creates, shared for read-only
+//! reopens), kept strictly disjoint from archive directories, and bound to committed
+//! archive `CURRENT` via `statecheckpoint`.
+use crate::{ActiveChain, Catalog};
+use crate::disk::{MARKERS, create_error, directory, read_row, stored_error, sync, write_error};
+use crate::paths::{check_path, without_slash};
+use crate::saving::{Draft, Pinned, Saved, Stored, copy_out, named};
+use crate::table::Table;
+use crate::wayback::{WayBack, is_deep};
+use coinplaces::{Places, Tape};
+use connect::Resumed;
+use fluxnode::FluxnodeState;
+use manifest::Receipt;
+use notefile::Notes;
+use outcome::Error;
+use shieldedstate::ShieldedState;
+use statecheckpoint::{
+    CheckpointRelation, STATE_FILE, StateCheckpoint, check_checkpoint_relation, discard_pending_state,
+    is_workspace_filename, read_coins_file, read_state_verified, reclaim_stale_files,
+};
+use std::fs::{self, DirBuilder, File};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{PathBuf, RefPath};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{Builder, JoinHandle};
+use tagmap::Seed;
+
+/// A draft that another thread stores.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Saving {
+    job: JoinHandle<Result<Stored, Error>>,
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Workspace {
+    dir: Pinned,
+    saved: Saved,
+    fast_reopened: bool,
+    /// A save that another thread stores.
+    saving: Option<Saving>,
+}
+
+impl Workspace {
+    fn new(dir: Pinned, saved: Saved, fast_reopened: bool) -> Workspace {
+        Workspace { dir, saved, fast_reopened, saving: None }
+    }
+
+    /// The height of the last state that is known to be stored.
+    pub(super) fn saved_height(&self) -> u32 { self.saved.height }
+
+    pub(super) fn fast_reopened(&self) -> bool {
+        self.fast_reopened
+    }
+
+    #[unconfined]
+    pub(super) fn verify_dir(&self) -> Result<(), Error> { self.dir.verify() }
+
+    /// Save the state at `head` and return once it is durable.
+    #[unconfined]
+    pub(super) fn save_checkpoint(
+        &mut self, head: &Receipt, chain: &mut ActiveChain, catalog: &mut Catalog, back: &WayBack,
+    ) -> Result<(), Error> {
+        self.finish(chain, catalog)?;
+        let Some(draft) = self.draft(head, chain, catalog, back)? else { return Ok(()); };
+        let result = draft.store();
+        self.take_over(result, chain, catalog)?;
+        sync(&self.dir.file)
+    }
+
+    /// Start to save the state at `head`. Another thread makes it durable, and
+    /// the next save or `finish` reports how that went. False means that this is
+    /// no good moment, often because an earlier save is still under way.
+    #[unconfined]
+    pub(super) fn begin_checkpoint(
+        &mut self, head: &Receipt, chain: &mut ActiveChain, catalog: &mut Catalog, back: &WayBack,
+    ) -> Result<bool, Error> {
+        // Where up to 5,000 blocks lead back, a save waits until these heights have gone by.
+        if self.collect(chain, catalog)? || is_deep(head.height) { return Ok(false); }
+        let Some(draft) = self.draft(head, chain, catalog, back)? else { return Ok(true); };
+        let desk = Arc::new(Mutex::new(Some(draft)));
+        let done = Arc::new(AtomicBool::new(false));
+        let (theirs, end) = (desk.clone(), done.clone());
+        let job = Builder::new().spawn(move || {
+            let draft = theirs.lock().take();
+            let result = draft.ok_or(Error::Corrupt).and_then(|draft| draft.store());
+            end.store(true, Ordering::Release);
+            result
+        });
+        match job {
+            Ok(job) => self.saving = Some(Saving { job, done }),
+            Err(_) => {
+                let draft = desk.lock().take();
+                let result = draft.ok_or(Error::Corrupt).and_then(|draft| draft.store());
+                self.take_over(result, chain, catalog)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Take over the last save once it has come to its end. True means that it has not.
+    #[unconfined]
+    pub(super) fn collect(&mut self, chain: &mut ActiveChain, catalog: &mut Catalog) -> Result<bool, Error> {
+        match &self.saving {
+            None => Ok(false),
+            Some(saving) if !saving.done.load(Ordering::Acquire) => Ok(true),
+            Some(_) => self.finish(chain, catalog).map(|()| false),
+        }
+    }
+
+    /// Wait for the save that is under way, if there is one.
+    #[unconfined]
+    pub(super) fn finish(&mut self, chain: &mut ActiveChain, catalog: &mut Catalog) -> Result<(), Error> {
+        let Some(saving) = self.saving.take() else { return Ok(()); };
+        let result = saving.job.join();
+        self.take_over(result, chain, catalog)
+    }
+
+    /// Note how a save went. What has moved to files needs no memory any more.
+    fn take_over(&mut self, result: Result<Stored, Error>, chain: &mut ActiveChain, catalog: &mut Catalog) -> Result<(), Error> {
+        match result {
+            Ok(Stored { saved, settled, notes }) => {
+                self.saved = saved;
+                if let Some(settled) = settled { catalog.adopt(settled)?; }
+                if let Some(notes) = notes { chain.settle(notes)?; }
+                Ok(())
+            }
+            Err(err) => {
+                // The state file may name the old files or the new ones. The next save
+                // makes others, so it changes neither.
+                self.saved.certain = false;
+                self.saved.coins_gen = self.saved.coins_gen.saturating_add(1);
+                Err(err)
+            }
+        }
+    }
+
+    /// Copy the state at `head` out of the chain, unless it is saved already.
+    #[unconfined]
+    fn draft(
+        &self, head: &Receipt, chain: &ActiveChain, catalog: &Catalog, back: &WayBack,
+    ) -> Result<Option<Draft>, Error> {
+        self.dir.verify()?;
+        let before = self.saved;
+        if before.certain && before.sequence == head.sequence { return Ok(None); }
+        let table = catalog.copy()?;
+        // Files that a state may name do not change until one is known that does not.
+        let settling = if before.certain { table.settling()? } else { None };
+        let generation = before.coins_gen.checked_add(1).ok_or(Error::Limit)?;
+        let (coins, rest) = copy_out(chain, settling, self.dir.path.as_path(), generation)?;
+        Ok(Some(Draft {
+            dir: self.dir.share()?, before, genesis_hash: genesis_id()?, head: *head, coins, rest, table,
+            undo: back.encode()?,
+        }))
+    }
+}
+
+pub(super) fn genesis_id() -> Result<[u8; 32], Error> {
+    hexcodec::from_display(params::GENESIS_HASH_HEX.as_bytes())
+}
+
+#[unconfined]
+fn reject_archive_ancestors(parent: RefPath<'_>) -> Result<(), Error> {
+    let mut current = parent;
+    for _ in 0usize..512 {
+        for marker in MARKERS {
+            match fs::symlink_metadata(current.join(marker).as_path()) {
+                Ok(_) => return Err(Error::Malformed),
+                Err(err) => {
+                    if err.kind() != ErrorKind::NotFound {
+                        return Err(write_error(err));
+                    }
+                }
+            }
+        }
+        let Some(next) = current.parent() else {
+            return Ok(());
+        };
+        current = next;
+    }
+    Err(Error::Limit)
+}
+
+#[unconfined]
+fn reject_archive_inside(dir: RefPath<'_>) -> Result<(), Error> {
+    for marker in MARKERS {
+        match fs::symlink_metadata(dir.join(marker).as_path()) {
+            Ok(_) => return Err(Error::Malformed),
+            Err(err) => {
+                if err.kind() != ErrorKind::NotFound {
+                    return Err(write_error(err));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates path disjointness and parent hygiene for a workspace path relative to `archive`,
+/// returning the canonicalized target path and whether it currently exists.
+#[unconfined]
+fn check_workspace_path(archive: RefPath<'_>, workspace: RefPath<'_>) -> Result<(PathBuf, bool), Error> {
+    check_path(workspace)?;
+    if !archive.is_absolute() || workspace.starts_with(archive) || archive.starts_with(workspace) {
+        return Err(Error::Malformed);
+    }
+    let parent = workspace.parent().ok_or(Error::Malformed)?;
+    let outer = archive.parent().ok_or(Error::Malformed)?;
+    let base = fs::canonicalize(parent).map_err(write_error)?;
+    let root = fs::canonicalize(outer).map_err(write_error)?;
+    let here = base.as_path().join(RefPath::new(workspace.file_name().ok_or(Error::Malformed)?));
+    let there = root.as_path().join(RefPath::new(archive.file_name().ok_or(Error::Malformed)?));
+    if here.as_path().starts_with(there.as_path()) || there.as_path().starts_with(here.as_path()) {
+        return Err(Error::Malformed);
+    }
+    reject_archive_ancestors(base.as_path())?;
+    match fs::symlink_metadata(here.as_path()) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(Error::Stale);
+            }
+            reject_archive_inside(here.as_path())?;
+            Ok((here, true))
+        }
+        Err(err) => {
+            if err.kind() == ErrorKind::NotFound {
+                Ok((here, false))
+            } else {
+                Err(write_error(err))
+            }
+        }
+    }
+}
+
+/// Refuse existing names, including dangling symlinks. Resolve parent aliases
+/// before checking that the new directory cannot collide with a new archive.
+#[unconfined]
+pub(super) fn check_fresh(archive: RefPath<'_>, scratch: RefPath<'_>) -> Result<PathBuf, Error> {
+    let (here, exists) = check_workspace_path(archive, scratch)?;
+    if exists {
+        return Err(Error::Stale);
+    }
+    Ok(here)
+}
+
+/// Preflight check for `sync` / `serve` before dialing or binding.
+/// When `archive_present == false`, workspace must not exist yet.
+/// When `archive_present == true`, workspace may either not exist yet or be an
+/// existing non-symlink durable workspace directory (containing `STATE` unless `rebuild`).
+#[unconfined]
+pub(super) fn check_preflight(
+    archive: RefPath<'_>,
+    workspace: RefPath<'_>,
+    archive_present: bool,
+    rebuild: bool,
+) -> Result<(), Error> {
+    let (here, exists) = check_workspace_path(archive, workspace)?;
+    if !exists {
+        return Ok(());
+    }
+    if !archive_present {
+        return Err(Error::Stale);
+    }
+    if rebuild {
+        verify_only_workspace_files(here.as_path())?;
+        return Ok(());
+    }
+    match fs::symlink_metadata(here.as_path().join(STATE_FILE).as_path()) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(Error::Corrupt);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if dir_is_empty(here.as_path())? {
+                Err(Error::Stale)
+            } else {
+                Err(Error::Corrupt)
+            }
+        }
+        Err(err) => Err(stored_error(err)),
+    }
+}
+
+#[unconfined]
+fn dir_is_empty(dir: RefPath<'_>) -> Result<bool, Error> {
+    let mut entries = fs::read_dir(dir).map_err(stored_error)?;
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(err)) => Err(stored_error(err)),
+    }
+}
+
+#[unconfined]
+fn verify_only_workspace_files(dir: RefPath<'_>) -> Result<(), Error> {
+    let entries = fs::read_dir(dir).map_err(stored_error)?;
+    for item in entries {
+        let entry = item.map_err(stored_error)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.as_os_str().to_str() else {
+            return Err(Error::Malformed);
+        };
+        if !is_workspace_filename(name) {
+            return Err(Error::Malformed);
+        }
+        let path = dir.join(name);
+        let meta = fs::symlink_metadata(path.as_path()).map_err(stored_error)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn clear_workspace_files(dir: RefPath<'_>, dir_file: &File) -> Result<(), Error> {
+    verify_only_workspace_files(dir)?;
+    let entries = fs::read_dir(dir).map_err(stored_error)?;
+    for item in entries {
+        let entry = item.map_err(stored_error)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.as_os_str().to_str() else {
+            return Err(Error::Malformed);
+        };
+        let path = dir.join(name);
+        fs::remove_file(path.as_path()).map_err(write_error)?;
+    }
+    sync(dir_file)
+}
+
+
+/// Make the directory of a new workspace, and hold it alone.
+#[unconfined]
+pub(super) fn create_fresh_workspace(archive: RefPath<'_>, workspace: RefPath<'_>) -> Result<Workspace, Error> {
+    let here = check_fresh(archive, workspace)?;
+    let path = without_slash(workspace);
+    DirBuilder::new().mode(0o700).create(path).map_err(create_error)?;
+    Ok(Workspace::new(pin(path, here.as_path(), true)?, Saved::nothing(), false))
+}
+
+#[derive(Drop)]
+pub(super) enum PreparedOpen {
+    /// Fresh or explicitly rebuilt empty workspace: caller must run from-genesis replay
+    /// and save the initial `STATE` checkpoint.
+    Rebuild(Workspace),
+    /// The state of an earlier run. Everything after `cp_receipt` has to be replayed, which may
+    /// be nothing.
+    Reopened {
+        workspace: Workspace,
+        chain: ActiveChain,
+        catalog: Catalog,
+        cp_receipt: Receipt,
+        /// The way back from this block.
+        undo_bytes: Vec<u8>,
+    },
+}
+
+/// Hold the directory `path`, whose real name is `here`, alone or with other readers.
+#[unconfined]
+fn pin(path: RefPath<'_>, here: RefPath<'_>, alone: bool) -> Result<Pinned, Error> {
+    let file = directory(path)?;
+    let held = file.metadata().map_err(stored_error)?;
+    let expected = directory(here)?.metadata().map_err(stored_error)?;
+    if held.dev() != expected.dev() || held.ino() != expected.ino() { return Err(Error::Stale); }
+    let locked = if alone { file.try_lock() } else { file.try_lock_shared() };
+    locked.map_err(|_| Error::Temporary)?;
+    Ok(Pinned { path: path.to_path_buf(), file, dev: held.dev(), ino: held.ino() })
+}
+
+/// Remove everything from the workspace, to begin with the first block again.
+#[unconfined]
+fn clear(dir: Pinned) -> Result<PreparedOpen, Error> {
+    clear_workspace_files(dir.path.as_path(), &dir.file)?;
+    Ok(PreparedOpen::Rebuild(Workspace::new(dir, Saved::nothing(), false)))
+}
+
+/// There has to be a state file, unless the workspace is not one.
+#[unconfined]
+fn check_state_file(dir: RefPath<'_>) -> Result<(), Error> {
+    match fs::symlink_metadata(dir.join(STATE_FILE).as_path()) {
+        Ok(meta) => if meta.is_file() && meta.nlink() == 1 { Ok(()) } else { Err(Error::Corrupt) },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(if dir_is_empty(dir)? { Error::Stale } else { Error::Corrupt })
+        }
+        Err(err) => Err(stored_error(err)),
+    }
+}
+
+/// The archive has to go on where the state ends, or to have the very same end.
+#[unconfined]
+fn check_relation(cp: &StateCheckpoint, index: &File, head: &Receipt) -> Result<(), Error> {
+    let relation = check_checkpoint_relation(
+        cp.receipt.sequence, head.sequence, cp.receipt.height, head.height, cp.receipt.end, head.end,
+    )?;
+    let row = match relation {
+        CheckpointRelation::Exact => *head,
+        CheckpointRelation::Behind => read_row(index, cp.receipt.sequence)?,
+    };
+    if row == cp.receipt { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+/// Read what the state has about its blocks, which has to fit to the receipts and to the
+/// last headers.
+#[unconfined]
+fn read_catalog(dir: RefPath<'_>, cp: &StateCheckpoint, index: &File, writable: bool) -> Result<Catalog, Error> {
+    let table = Table::decode(cp.block_bytes.as_slice(), dir, index, writable)?;
+    let tip = cp.receipt.height;
+    if table.len() != (tip as usize).saturating_add(1) || table.sequence(tip)? != cp.receipt.sequence {
+        return Err(Error::Corrupt);
+    }
+    let settled = table.settled();
+    for header in cp.previous.as_slice() {
+        let lead = table.lead(header.height)?;
+        if lead.receipt(index)?.tip != header.id || lead.facts(settled.as_deref())?.time != header.time {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(Catalog::of(table))
+}
+
+/// Open the workspace of an archive that ends at `head`, or make a new one.
+#[unconfined]
+pub(super) fn prepare_workspace_for_open(
+    archive: RefPath<'_>, workspace: RefPath<'_>, writable: bool, rebuild: bool,
+    index: &File, head: &Receipt, tape: &Arc<Tape>,
+) -> Result<PreparedOpen, Error> {
+    let (here, exists) = check_workspace_path(archive, workspace)?;
+    let path = without_slash(workspace);
+    if !exists { return Ok(PreparedOpen::Rebuild(create_fresh_workspace(archive, path)?)); }
+    if rebuild && !writable { return Err(Error::Unsupported); }
+    let dir = pin(path, here.as_path(), writable)?;
+    if rebuild { return clear(dir); }
+    check_state_file(path)?;
+    if writable { discard_pending_state(path)?; }
+    let cp = read_state_verified(path, &genesis_id()?)?;
+    check_relation(&cp, index, head)?;
+
+    let shielded = ShieldedState::decode_snapshot(
+        cp.shielded_bytes.as_slice(), shieldedstate::StateLimits::default_mainnet(),
+    )?;
+    let nodes = FluxnodeState::decode_snapshot(
+        cp.fluxnode_bytes.as_slice(), fluxnode::StateLimits::default_bounds(),
+    )?;
+    let catalog = read_catalog(path, &cp, index, writable)?;
+    let notes = match cp.note_bytes.as_slice() { [] => None, bytes => Some(Arc::new(Notes::open(path, bytes, writable)?)) };
+    let pools = catalog.newest()?.pools;
+    if pools.anchor != shielded.sprout_root() || pools.sprout != shielded.pools().sprout
+        || pools.sapling != shielded.pools().sapling {
+        return Err(Error::Corrupt);
+    }
+    let places = Places::decode(read_coins_file(path, cp.coins_gen, &cp.coins_digest)?.as_slice())?;
+    // What a save left behind that did not get to its end.
+    if writable { reclaim_stale_files(path, named(cp.coins_gen, catalog.settled()?.as_deref(), notes.as_deref()))?; }
+    let saved = Saved { height: cp.receipt.height, sequence: cp.receipt.sequence, coins_gen: cp.coins_gen, certain: true };
+    let resumed = Resumed {
+        previous: cp.previous, work: cp.receipt.work, state: cp.receipt.state, nodes, shielded, notes,
+    };
+    Ok(PreparedOpen::Reopened {
+        workspace: Workspace::new(dir, saved, true),
+        chain: ActiveChain::resume(resumed, places, tape.clone())?,
+        catalog, cp_receipt: cp.receipt, undo_bytes: cp.undo_bytes,
+    })
+}
+
+/// An empty coin table with a new secret.
+#[unconfined]
+pub(super) fn fresh_places() -> Result<Places, Error> {
+    let mut seed = [0u8; 32];
+    if std::os::linux::getrandom(&mut seed, 0) != 32 { return Err(Error::Temporary); }
+    Ok(Places::new(Seed::new(&seed)))
+}

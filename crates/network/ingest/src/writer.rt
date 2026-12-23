@@ -1,0 +1,192 @@
+//! The thread that writes blocks while the session goes on with the network.
+//!
+//! The session lends it the archive with a group of blocks, and gets it back with the result.
+//! It is the same thread as long as the session has links. Most of what it takes memory for
+//! is the state of the chain, which stays, while bodies come and go in the memory of the
+//! session. A new thread for each group would mix the two. Then small pieces of the state
+//! keep the memory of threads that are long gone.
+use crate::activate_tickets;
+use archive::Archive;
+use authbatch::{Lanes, Ticket};
+use block::CheckedPow;
+use manifest::Receipt;
+use outcome::Error;
+use std::marker::Unconditional;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::Thread;
+
+/// Blocks that follow each other.
+#[derive(Drop)]
+pub(super) struct Group {
+    /// The height of the block before the first one.
+    pub(super) base: u32,
+    pub(super) tickets: Vec<Arc<Ticket>>,
+    /// The headers that have passed their checks already.
+    pub(super) pow: Vec<Option<Arc<CheckedPow>>>,
+}
+
+impl Group {
+    /// Write the blocks. The number is how many of them the archive has looked at.
+    #[unconfined]
+    pub(super) fn write(self, archive: &mut Archive, lanes: &Lanes) -> (Result<Receipt, Error>, usize) {
+        let mut pow = Vec::new();
+        if pow.try_reserve_exact(self.pow.len()).is_err() { return (Err(Error::Temporary), 0); }
+        for checked in self.pow.iter() { pow.push(checked.as_deref()); }
+        let mut supplied = 0usize;
+        let result = activate_tickets(archive, lanes, self.base, self.tickets.as_slice(), pow.as_slice(), &mut supplied);
+        (result, supplied)
+    }
+}
+
+#[derive(Drop)]
+struct Tray<'s> {
+    group: Option<(&'s mut Archive, Group)>,
+    done: Option<(&'s mut Archive, Result<Receipt, Error>, usize)>,
+    /// Whether a thread writes.
+    served: bool,
+    rests: bool,
+    closed: bool,
+}
+
+/// Where the session and that thread meet.
+#[derive(Drop)]
+struct Desk<'s> {
+    lanes: Arc<Lanes>,
+    session: Thread,
+    tray: Mutex<Tray<'s>>,
+    changed: Condvar,
+    /// Whether the last group is done. The session hears of it if it is parked.
+    written: AtomicBool,
+}
+
+impl<'s> Desk<'s> {
+    /// Write one group after the other until the session has ended.
+    #[unconfined]
+    fn work(&self) {
+        loop {
+            let mut tray = self.changed.wait_while(self.tray.lock(), |t| !t.closed && !t.rests && t.group.is_none());
+            if let Some((archive, group)) = tray.group.take() {
+                drop(tray);
+                self.write(archive, group);
+            } else if tray.rests {
+                tray.rests = false;
+                drop(tray);
+                std::alloc::release_kept();
+            } else {
+                return;
+            }
+        }
+    }
+
+    #[unconfined]
+    fn write(&self, archive: &'s mut Archive, group: Group) {
+        let (result, supplied) = group.write(archive, &self.lanes);
+        self.tray.lock().done = Some((archive, result, supplied));
+        self.written.store(true, Ordering::Release);
+        self.session.unpark();
+    }
+
+    fn change<F: FnOnce(&mut Tray<'s>) + Unconditional + Drop>(&self, with: F) {
+        with(&mut self.tray.lock());
+        self.changed.notify_all();
+    }
+}
+
+/// The side of the session. It has the archive while nothing is being written.
+#[derive(Drop)]
+pub(super) struct Writer<'d, 's> {
+    desk: &'d Desk<'s>,
+    archive: Option<&'s mut Archive>,
+}
+
+/// Run `session` with a thread that writes for it.
+#[unconfined]
+pub(super) fn with_writer<T: Drop, F: FnOnce(&mut Writer<'_, '_>) -> T + Unconditional + Drop>(
+    archive: &mut Archive, lanes: &Arc<Lanes>, session: F,
+) -> T {
+    let desk = Desk {
+        lanes: lanes.clone(),
+        session: std::thread::current(),
+        tray: Mutex::new(Tray { group: None, done: None, served: false, rests: false, closed: false }),
+        changed: Condvar::new(),
+        written: AtomicBool::new(true),
+    };
+    std::thread::scope(|scope| {
+        if std::thread::Builder::new().spawn_scoped(scope, || desk.work()).is_ok() { desk.change(|t| t.served = true); }
+        let result = session(&mut Writer { desk: &desk, archive: Some(archive) });
+        desk.change(|t| t.closed = true);
+        result
+    })
+}
+
+impl<'d, 's> Writer<'d, 's> {
+    pub(super) fn archive(&mut self) -> Result<&mut Archive, Error> { self.archive.as_deref_mut().ok_or(Error::Corrupt) }
+
+    /// Begin to write a group. If there is no thread for that, it is written when this returns.
+    #[unconfined]
+    pub(super) fn begin(&mut self, group: Group) -> Result<(), Error> {
+        let archive = self.archive.take().ok_or(Error::Corrupt)?;
+        self.desk.written.store(false, Ordering::Release);
+        if self.desk.tray.lock().served {
+            self.desk.change(|t| t.group = Some((archive, group)));
+        } else {
+            self.desk.write(archive, group);
+        }
+        Ok(())
+    }
+
+    /// Whether the last group is done. The session hears of it if it is parked.
+    pub(super) fn written(&self) -> &'d AtomicBool { &self.desk.written }
+
+    /// Wait for the group and take the archive back. The number is how many of its blocks the
+    /// archive has looked at.
+    #[unconfined]
+    pub(super) fn finish(&mut self) -> Result<(Result<Receipt, Error>, usize), Error> {
+        if self.archive.is_some() { return Err(Error::Corrupt); }
+        while !self.desk.written.load(Ordering::Acquire) { std::thread::park(); }
+        let (archive, result, supplied) = self.desk.tray.lock().done.take().ok_or(Error::Corrupt)?;
+        self.archive = Some(archive);
+        Ok((result, supplied))
+    }
+
+    /// Let the thread give back the memory that it does not use.
+    pub(super) fn rest(&self) { self.desk.change(|t| t.rests = true); }
+}
+
+#[test]
+#[unconfined]
+fn the_archive_comes_back_with_what_was_written() {
+    use std::path::PathBuf;
+
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let [first, second] = [samples::first_block().unwrap(), samples::second_block().unwrap()];
+    let group = |base: u32, body: &[u8]| {
+        let mut copy = Vec::new();
+        copy.try_extend_from_copies(body).unwrap();
+        let ticket = Ticket::new(block::OwnedBlock::decode(copy, 1_000_000).unwrap(), base.checked_add(1).unwrap(), true).unwrap();
+        Group { base, tickets: vec![Arc::new(ticket)], pow: vec![None] }
+    };
+    // Without a thread the session has to write itself.
+    for served in [true, false] {
+        let mut store = Archive::create(tmp.as_path().join(format!("writer-{served}").as_str()).as_path(), &origin).unwrap();
+        with_writer(&mut store, &Arc::new(Lanes::new(0)), |writer| {
+            if !served { writer.desk.change(|t| t.served = false); }
+            assert!(writer.finish().is_err());
+            writer.begin(group(0, &first)).unwrap();
+            assert!(writer.archive().is_err() && writer.begin(group(0, &first)).is_err());
+            assert!(served || writer.written().load(Ordering::Acquire));
+            let (result, supplied) = writer.finish().unwrap();
+            assert_eq!((result.unwrap().height, supplied, writer.archive().unwrap().head().unwrap().height), (1, 1, 1));
+            // One that does not fit changes nothing, and the next one is written as before.
+            writer.rest();
+            writer.begin(group(1, &first)).unwrap();
+            assert!(writer.finish().unwrap().0.is_err());
+            writer.begin(group(1, &second)).unwrap();
+            assert_eq!(writer.finish().unwrap().0.unwrap().height, 2);
+        });
+        assert_eq!(store.head().unwrap().height, 2);
+    }
+}

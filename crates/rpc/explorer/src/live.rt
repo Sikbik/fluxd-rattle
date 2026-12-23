@@ -9,6 +9,8 @@ use outcome::Error;
 use rpc::{Batch, BlockTarget, Request};
 use std::sync::{Arc, RwLock};
 
+const RANKING_BLOCKS: u32 = 128;
+
 #[derive(Clone, Copy)]
 struct Network {
     connections: u32,
@@ -16,8 +18,24 @@ struct Network {
     ipv6: bool,
 }
 
+/// The height that the writer heads for.
+#[derive(Clone, Copy)]
+pub(super) enum Goal {
+    Height(u32),
+    /// What the peers have, and whether the writer has caught up with them.
+    Peers { best: u32, current: bool },
+}
+
+impl Goal {
+    /// While more blocks than this are missing, nobody needs a new ranking
+    /// after every publication, and each one takes the writer's time.
+    fn is_far_from(self, height: u32) -> bool {
+        matches!(self, Goal::Peers { best, .. } if best.saturating_sub(height) > RANKING_BLOCKS)
+    }
+}
+
 #[derive(Drop)]
-struct Rankings {
+pub(super) struct Rankings {
     head: Receipt,
     rows: NodeSnapshot,
 }
@@ -25,22 +43,25 @@ struct Rankings {
 #[derive(Clone, Drop)]
 pub(super) struct Status {
     network: Network,
-    rankings: Result<Arc<Rankings>, Error>,
+    goal: Goal,
+    pub(super) rankings: Result<Arc<Rankings>, Error>,
 }
 
 #[derive(Drop)]
 #[partial]
 #[never_panics]
 pub struct Live {
+    /// Whether somebody can ask. If not, there is no list of the nodes. It has four megabytes,
+    /// and the writer would make a new one for every block.
+    serves: bool,
     reader: Reader,
-    target: u32,
-    status: RwLock<Status>,
+    pub(super) status: RwLock<Status>,
 }
 
 #[derive(Drop)]
 pub(super) enum View<'a> {
     Offline(&'a Archive),
-    Online { pin: Pinned<'a>, target: u32, status: Status },
+    Online { pin: Pinned<'a>, status: Status },
 }
 
 #[total]
@@ -50,30 +71,21 @@ fn usable_rankings(height: u32, same_receipt: bool, empty: bool) -> bool
     same_receipt || (empty && height < params::KAMATA_HEIGHT)
 }
 
+/// The coins that the list of nodes needs, read from the block file.
+#[unconfined]
+fn ranked_coins(chain: &ActiveChain, height: u32) -> Result<coinplaces::Fetched, Error> {
+    let keys = blockjson::ranking_utxo_outpoints(chain.nodes(), height, blockjson::MAX_SNAPSHOT_FLUXNODES)?;
+    chain.coins(keys.as_slice())
+}
+
 #[unconfined]
 fn capture(store: &Archive, head: Receipt) -> Result<Arc<Rankings>, Error> {
-    let active = store.active()?;
-    let times = ActiveTimes { store };
-    let (rows, confirmed) = match active {
-        ActiveChain::Memory(chain) => {
-            let rows = NodeSnapshot::capture(
-                chain.nodes(), chain.coins(), &times, head.height, rpc::DEFAULT_MAX_RESPONSE_BYTES,
-            )?;
-            (rows, chain.nodes().confirmed_count())
-        }
-        ActiveChain::Disk(disk) => {
-            let keys = blockjson::ranking_utxo_outpoints(
-                disk.nodes(), head.height, blockjson::MAX_SNAPSHOT_FLUXNODES,
-            )?;
-            let probes = disk.point_probes(&keys)?;
-            let view = disk.point_view(&probes)?;
-            let rows = NodeSnapshot::capture(
-                disk.nodes(), &view, &times, head.height, rpc::DEFAULT_MAX_RESPONSE_BYTES,
-            )?;
-            (rows, disk.nodes().confirmed_count())
-        }
-    };
-    if rows.height() != head.height || rows.len() != confirmed {
+    let chain = store.active()?;
+    let coins = ranked_coins(chain, head.height)?;
+    let rows = NodeSnapshot::capture(
+        chain.nodes(), &coins, &ActiveTimes::of(store, head.height)?, head.height, rpc::DEFAULT_MAX_RESPONSE_BYTES,
+    )?;
+    if rows.height() != head.height || rows.len() != chain.nodes().confirmed_count() {
         return Err(Error::Corrupt);
     }
     Ok(Arc::new(Rankings { head, rows }))
@@ -118,10 +130,10 @@ fn ranking_capacity_failure_is_local_to_the_query() {
 #[cfg(test)]
 #[unconfined]
 fn disk_ranking_error_locality_and_stale_refresh() {
-    use crate::tests::{count, origin_disk, scratch};
+    use crate::tests::{count, origin_with, scratch};
     let dir = scratch("disk-ranking-errors");
     let scratch_dir = scratch("disk-ranking-errors-scratch");
-    let mut writer = origin_disk(&dir, &scratch_dir);
+    let mut writer = origin_with(&dir, &scratch_dir);
     let live = Live::open(&mut writer, 1).unwrap();
     let request = b"[{\"id\":1,\"method\":\"getblock\",\"params\":[0,0]},{\"id\":2,\"method\":\"listfluxnodes\"},{\"id\":3,\"method\":\"getblockcount\"}]";
     for err in [Error::Stale, Error::Limit, Error::Temporary] {
@@ -168,14 +180,29 @@ impl Live {
     /// Called on the writer after successful recovery or genesis connection.
     #[unconfined]
     pub fn open(store: &mut Archive, target: u32) -> Result<Self, Error> {
+        if target < store.head()?.height { return Err(Error::Stale); }
+        Live::view(store, Goal::Height(target), true)
+    }
+
+    /// Like `open` for a writer that stays with its peers. It knows none yet. `serves` tells
+    /// whether there will be any requests.
+    #[unconfined]
+    pub fn open_following(store: &mut Archive, serves: bool) -> Result<Self, Error> {
+        let best = store.head()?.height;
+        Live::view(store, Goal::Peers { best, current: false }, serves)
+    }
+
+    #[unconfined]
+    fn view(store: &mut Archive, goal: Goal, serves: bool) -> Result<Self, Error> {
         let reader = store.reader()?;
         let head = reader.summary()?.head;
-        if target < head.height { return Err(Error::Stale); }
         Ok(Self {
-            reader, target,
+            serves,
+            reader,
             status: RwLock::new(Status {
                 network: Network { connections: 0, ipv4: false, ipv6: false },
-                rankings: checked_capture(capture(store, head))?,
+                goal,
+                rankings: if serves { checked_capture(capture(store, head))? } else { Err(Error::Temporary) },
             }),
         })
     }
@@ -186,36 +213,49 @@ impl Live {
     pub fn refresh(
         &self, store: &Archive, connections: u32, ipv4: bool, ipv6: bool,
     ) -> Result<(), Error> {
-        if !blockjson::sync_connections_allowed(connections) { return Err(Error::Limit); }
-        if !blockjson::sync_network_families_consistent(connections, ipv4, ipv6) {
+        let goal = self.status.read().goal;
+        self.renew(store, Network { connections, ipv4, ipv6 }, goal)
+    }
+
+    /// Like `refresh` for a writer that stays with its peers. `best` is the
+    /// height that they have.
+    #[unconfined]
+    pub fn follow(
+        &self, store: &Archive, connections: u32, ipv4: bool, ipv6: bool, best: u32, current: bool,
+    ) -> Result<(), Error> {
+        self.renew(store, Network { connections, ipv4, ipv6 }, Goal::Peers { best, current })
+    }
+
+    #[unconfined]
+    fn renew(&self, store: &Archive, network: Network, goal: Goal) -> Result<(), Error> {
+        if !blockjson::sync_connections_allowed(network.connections) { return Err(Error::Limit); }
+        if !blockjson::sync_network_families_consistent(network.connections, network.ipv4, network.ipv6) {
             return Err(Error::Malformed);
         }
         let head = store.head()?;
         if head != self.reader.summary()?.head { return Err(Error::Stale); }
-        let network = Network { connections, ipv4, ipv6 };
         let prior = self.status.read().rankings.clone();
         let rankings = match prior {
             Ok(cache) if usable_rankings(head.height, cache.head == head, cache.rows.is_empty()) =>
                 Ok(cache),
+            _ if !self.serves || goal.is_far_from(head.height) => Err(Error::Temporary),
             _ => checked_capture(capture(store, head))?,
         };
         let mut status = self.status.write();
         if head != self.reader.summary()?.head { return Err(Error::Stale); }
-        let retired = std::mem::replace(&mut *status, Status { network, rankings });
+        let retired = std::mem::replace(&mut *status, Status { network, goal, rankings });
         drop(status);
         drop(retired);
         Ok(())
     }
 
+    #[unconfined]
     pub(super) fn pin(&self, batch: &Batch<'_>) -> Result<View<'_>, Error> {
         let targets = request_targets(batch)?;
-        // The update path takes the locks in this same order. An old archive
-        // pin must never inherit peer counts or rankings from a later commit.
-        let status = self.status.read();
+        // In this order, a pin can't get peer counts or rankings from a later commit.
+        let status = self.status.read().clone();
         let pin = self.reader.pin(&targets)?;
-        let frozen = status.clone();
-        drop(status);
-        Ok(View::Online { pin, target: self.target, status: frozen })
+        Ok(View::Online { pin, status })
     }
 
     /// RPC converts a storage error to a JSON error for that request. Let
@@ -232,10 +272,10 @@ impl Live {
 }
 
 impl<'a> View<'a> {
-    pub(super) fn target(&self) -> Option<u32> {
+    pub(super) fn goal(&self) -> Option<Goal> {
         match self {
             View::Offline(_) => None,
-            View::Online { target, .. } => Some(*target),
+            View::Online { status, .. } => Some(status.goal),
         }
     }
 
@@ -253,6 +293,7 @@ impl<'a> View<'a> {
         }
     }
 
+    #[unconfined]
     pub(super) fn height_of(&self, hash: &[u8; 32]) -> Result<Option<u32>, Error> {
         match self {
             View::Offline(store) => store.height_of(hash),
@@ -299,28 +340,15 @@ impl<'a> View<'a> {
         let head = self.head()?;
         match self {
             View::Offline(store) => {
-                let active = store.active()?;
-                let times = ActiveTimes { store };
-                match active {
-                    ActiveChain::Memory(chain) => blockjson::fluxnodes_json(
-                        chain.nodes(), chain.coins(), &times, head.height, filter, limit,
-                    ),
-                    ActiveChain::Disk(disk) => {
-                        if limit < 2 { return Err(Error::Limit); }
-                        if let Some(f) = filter {
-                            if !blockjson::filter_len_allowed(f.len()) { return Err(Error::Limit); }
-                            if std::str::from_utf8(f).is_err() { return Err(Error::Malformed); }
-                        }
-                        let keys = blockjson::ranking_utxo_outpoints(
-                            disk.nodes(), head.height, blockjson::MAX_SNAPSHOT_FLUXNODES,
-                        )?;
-                        let probes = disk.point_probes(&keys)?;
-                        let view = disk.point_view(&probes)?;
-                        blockjson::fluxnodes_json(
-                            disk.nodes(), &view, &times, head.height, filter, limit,
-                        )
-                    }
+                if limit < 2 { return Err(Error::Limit); }
+                if let Some(f) = filter {
+                    if !blockjson::filter_len_allowed(f.len()) { return Err(Error::Limit); }
+                    if std::str::from_utf8(f).is_err() { return Err(Error::Malformed); }
                 }
+                let chain = store.active()?;
+                let coins = ranked_coins(chain, head.height)?;
+                let times = ActiveTimes::of(store, head.height)?;
+                blockjson::fluxnodes_json(chain.nodes(), &coins, &times, head.height, filter, limit)
             }
             View::Online { status, .. } => {
                 let cache = status.rankings.as_ref().map_err(|e| *e)?;

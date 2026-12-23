@@ -76,9 +76,9 @@ The implementation follows the Rust engineering baseline. For consensus disagree
 
 ## Persistence and restart
 
-Use one locked directory with a network, genesis and format identifier. Append checksummed raw blocks and undo records to versioned segments. Store a dense active height map, hash locator and compact state tables. Start with sorted immutable runs plus a byte-limited mutable overlay. Measure read and write amplification before choosing compaction thresholds or a different layout. Index only data needed for validation, reorganization and block reads.
+Use one locked directory with a network, genesis and format identifier. Append [packed blocks](BLOCKS.md) and their receipts with checksums. Keep undo data in memory and save them with the state. Store a dense active height map, hash locator and compact state tables. Start with sorted immutable runs plus a byte-limited mutable overlay. Measure read and write amplification before choosing compaction thresholds or a different layout. Index only data needed for validation, reorganization and block reads.
 
-For each group commit, persist the segments, state deltas and indexes, sync their files, then write and sync a manifest containing the generation, parent, tip, work, roots, extents and checksums. Atomically replace the manifest and sync its directory before making the generation visible. Bound group size by bytes and time. Retain the prior generation and all files pinned by readers until safe to reclaim.
+For each group commit, write the blocks and their receipts, sync their files, then write and sync a head containing the generation, parent, tip, work, extents and checksums of blocks and state. Atomically replace the head and sync its directory before making the generation visible. Bound group size by bytes and time. Retain the prior generation and all files pinned by readers until safe to reclaim.
 
 Recover the last complete committed generation and discard only identified uncommitted tails. Stop on corruption of committed data. Test process death at each write, sync, rename and reclamation step, short reads and writes, exhausted disk, interrupted compaction and network mismatch. Compare recovered state to a clean replay. Retain enough undo **before** the PoN transition to handle its deeper window. Test depth limit minus one, equal and plus one against the [contextual comparison](https://github.com/RunOnFlux/fluxd/blob/19eba475e5ae9a28c24105d8d85054bf7da27600/src/main.cpp#L5484) and separately test activation, disconnect and restart behavior.
 
@@ -96,7 +96,7 @@ Serve authenticated HTTP JSON-RPC over loopback, with bounded requests, batches 
 | Gate | Deliverable | Exit test |
 | --- | --- | --- |
 | 0 | Pinned toolchain, params, proof targets, reference manifest | Bootstrap matches, proved builds and CLI boundary tests pass. |
-| 1 | Wire cursor, hashes, block and transaction views, raw segment reader | Reproduce genesis and all eight header IDs. Round-trip the four historical blocks exactly. Reject truncation and noncanonical counts. |
+| 1 | Wire cursor, hashes, block and transaction views, block file reader | Reproduce genesis and all eight header IDs. Round-trip the four historical blocks exactly. Reject truncation and noncanonical counts. |
 | 2 | Offline full verifier, state transition and undo | Run script, sighash, shielded and node fixtures. Compare valid and invalid outcomes, tree roots, balances and state commitments. Disconnect and reconnect to identical state. |
 | 3 | Peer sync, fork choice and persistent generations | Sync from local archival peers with reordered and missing blocks, restarts and competing branches. Survive the crash matrix with no premature publication. |
 | 4 | Explorer reads during continuous validation | Run the recorded RPC workload, restart and reorg tests against a clean indexer. Check raw and decoded blocks and exact supply. |

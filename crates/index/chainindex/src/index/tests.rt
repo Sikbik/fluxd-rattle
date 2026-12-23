@@ -1,0 +1,1266 @@
+//! The index against a model that does everything in the simplest way, on a chain of
+//! random blocks.
+use super::*;
+use crate::between::{Bookmark, Exchange};
+use crate::graph::{HOPS, Reach, Way};
+use crate::queries::{Cursor, HistoryPage, Which};
+use payments::PayeeScript;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+
+/// About 72 blocks a day, so that a base is due every few hundred blocks.
+const BLOCK_SECONDS: u32 = 1_200;
+
+/// Numbers without a pattern, always the same ones.
+#[derive(Drop)]
+struct Noise {
+    state: u64,
+}
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        usize::try_from(self.next() % (limit.max(1) as u64)).unwrap()
+    }
+}
+
+fn owner(number: usize) -> Owner {
+    let mut hash = [0x5au8; 20];
+    let spread = (number as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for (to, from) in hash.iter_mut().zip(spread.to_le_bytes().iter()) { *to = *from; }
+    let script = if number % 3 == 0 { PayeeScript::p2sh_from_hash(hash) } else { PayeeScript::p2pkh_from_hash(hash) };
+    Owner::of_payee(&script).unwrap()
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    wire::put_compact(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// An output of the test: who gets it, or nobody.
+type Payment = (Option<usize>, i64);
+
+fn transaction(inputs: &[OutPoint], first_script: &[u8], outputs: &[Payment]) -> Vec<u8> {
+    let mut raw = 1u32.to_le_bytes().to_vec();
+    wire::put_compact(&mut raw, inputs.len() as u64);
+    for input in inputs {
+        raw.extend_from_slice(&input.hash);
+        raw.extend_from_slice(&input.index.to_le_bytes());
+        put_bytes(&mut raw, first_script);
+        raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    wire::put_compact(&mut raw, outputs.len() as u64);
+    for (payee, value) in outputs {
+        raw.extend_from_slice(&value.to_le_bytes());
+        match payee {
+            Some(number) => put_bytes(&mut raw, owner(*number).payee().as_slice()),
+            None => put_bytes(&mut raw, &[0x6a, 2, 7, 7]),
+        }
+    }
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw
+}
+
+fn id_of(raw: &[u8]) -> [u8; 32] { digest::sha256d(raw) }
+
+fn block_of(previous: [u8; 32], time: u32, txs: &[Vec<u8>]) -> Vec<u8> {
+    let mut ids = txs.iter().map(|raw| id_of(raw)).collect::<Vec<[u8; 32]>>();
+    let (merkle, _) = digest::merkle(&mut ids).unwrap();
+    let mut raw = header::POW_VERSION.cast_unsigned().to_le_bytes().to_vec();
+    for part in [previous, merkle, [0; 32]] { raw.extend_from_slice(&part); }
+    raw.extend_from_slice(&time.to_le_bytes());
+    raw.extend_from_slice(&0x1d00_ffffu32.to_le_bytes());
+    raw.extend_from_slice(&[0; 32]);
+    raw.push(0);
+    wire::put_compact(&mut raw, txs.len() as u64);
+    for tx in txs { raw.extend_from_slice(tx); }
+    raw
+}
+
+/// What the model knows of an address.
+#[derive(Clone, Drop)]
+struct Purse {
+    received: i64,
+    unspent: BTreeMap<(u32, usize, u32), (OutPoint, i64)>,
+    /// Height, position in the block and what the transaction did, the oldest first.
+    history: Vec<(u32, usize, i64)>,
+}
+
+/// What one address gave to another one: the sum, the number of transactions, and the heights
+/// of the first and of the last one.
+type Flow = (i64, u32, u32, u32);
+
+/// As much of `amount` as `part` is of `whole`.
+fn part_of(amount: i64, part: i64, whole: i64) -> i64 {
+    let product = i128::from(amount).saturating_mul(i128::from(part));
+    i64::try_from(product.checked_div(i128::from(whole)).unwrap_or(0)).unwrap()
+}
+
+#[derive(Clone, Drop)]
+struct Model {
+    purses: BTreeMap<usize, Purse>,
+    /// By who gives and who gets.
+    flows: BTreeMap<(usize, usize), Flow>,
+    /// The height and the position of each of these transactions, and how much it was.
+    trades: BTreeMap<(usize, usize), Vec<(u32, usize, i64)>>,
+    /// Who got an output that is not spent, how much and where.
+    coins: BTreeMap<([u8; 32], u32), (Option<usize>, i64, (u32, usize, u32))>,
+    spenders: BTreeMap<([u8; 32], u32), ([u8; 32], u32)>,
+    supply: i64,
+    ids: Vec<[u8; 32]>,
+    blocks: Vec<Vec<u8>>,
+    time: u32,
+}
+
+impl Model {
+    fn new() -> Model {
+        Model {
+            purses: BTreeMap::new(), flows: BTreeMap::new(), trades: BTreeMap::new(), coins: BTreeMap::new(),
+            spenders: BTreeMap::new(), supply: 0, ids: Vec::new(),
+            blocks: Vec::new(), time: 1_600_000_000,
+        }
+    }
+
+    fn purse(&mut self, number: usize) -> &mut Purse {
+        self.purses.entry(number).or_insert_with(|| Purse { received: 0, unspent: BTreeMap::new(), history: Vec::new() })
+    }
+
+    /// Take a transaction into account.
+    fn add(&mut self, raw: &[u8], inputs: &[OutPoint], outputs: &[Payment], index: usize) {
+        let (id, height) = (id_of(raw), u32::try_from(self.blocks.len()).unwrap());
+        let mut deltas: BTreeMap<usize, i64> = BTreeMap::new();
+        for input in inputs {
+            let (payee, value, place) = self.coins.remove(&(input.hash, input.index)).unwrap();
+            self.spenders.insert((input.hash, input.index), (id, height));
+            self.supply = self.supply.saturating_sub(value);
+            let Some(payee) = payee else { continue; };
+            let delta = deltas.entry(payee).or_insert(0);
+            *delta = delta.saturating_sub(value);
+            self.purse(payee).unspent.remove(&place);
+        }
+        for (vout, (payee, value)) in (0u32..).zip(outputs.iter()) {
+            let Some(payee) = *payee else { continue; };
+            let place = (height, index, vout);
+            self.supply = self.supply.saturating_add(*value);
+            self.coins.insert((id, vout), (Some(payee), *value, place));
+            let delta = deltas.entry(payee).or_insert(0);
+            *delta = delta.saturating_add(*value);
+            let purse = self.purse(payee);
+            purse.received = purse.received.saturating_add(*value);
+            purse.unspent.insert(place, (OutPoint { hash: id, index: vout }, *value));
+        }
+        if !inputs.is_empty() {
+            let sum = |sign: i64| deltas.values().filter(|delta| delta.signum() == sign).sum::<i64>().abs();
+            let whole = sum(1).max(sum(-1));
+            for (giver, loss) in deltas.iter().filter(|(_, delta)| **delta < 0) {
+                for (getter, gain) in deltas.iter().filter(|(_, delta)| **delta > 0) {
+                    let part = part_of(*gain, loss.abs(), whole);
+                    let flow = self.flows.entry((*giver, *getter)).or_insert((0, 0, height, height));
+                    *flow = (flow.0.saturating_add(part), flow.1.saturating_add(1), flow.2, height);
+                    self.trades.entry((*giver, *getter)).or_insert_with(|| Vec::new()).push((height, index, part));
+                }
+            }
+        }
+        for (payee, delta) in deltas { self.purse(payee).history.push((height, index, delta)); }
+    }
+
+    /// Make one more block with random transactions.
+    fn grow(&mut self, noise: &mut Noise) {
+        let height = self.blocks.len();
+        // More and more addresses, some of them much busier than others.
+        let known = 5usize.saturating_add(height / 8);
+        let mut anyone = |noise: &mut Noise| if noise.below(3) == 0 { noise.below(4) } else { noise.below(known) };
+        let mut payments = |noise: &mut Noise, most: usize| {
+            let mut out: Vec<Payment> = Vec::new();
+            for _ in 0..noise.below(most.saturating_add(1)) {
+                // Some amounts are always the same.
+                let value = if noise.below(3) == 0 { 500 } else { i64::try_from(noise.next() % 5_000_000_000).unwrap() };
+                out.push(if noise.below(12) == 0 { (None, 0) } else { (Some(anyone(noise)), value) });
+            }
+            out
+        };
+        let mut txs = Vec::new();
+        let mut paid = payments(noise, 4);
+        paid.push((Some(noise.below(4)), 1_000));
+        let mut script = vec![4u8];
+        script.extend_from_slice(&u32::try_from(height).unwrap().to_le_bytes());
+        let first = transaction(&[OutPoint { hash: [0; 32], index: u32::MAX }], &script, &paid);
+        self.add(&first, &[], &paid, 0);
+        txs.push(first);
+        for index in 1..=noise.below(5) {
+            if self.coins.len() < 20 { break; }
+            let mut names = BTreeSet::new();
+            let wanted = noise.below(6).saturating_add(1);
+            for _ in 0..wanted {
+                // Some spend what the block has just made.
+                let skip = if noise.below(4) == 0 { self.coins.len().saturating_sub(1) } else { noise.below(self.coins.len()) };
+                if let Some((name, _)) = self.coins.iter().nth(skip) { names.insert(*name); }
+            }
+            let inputs = names.iter().map(|(hash, index)| OutPoint { hash: *hash, index: *index }).collect::<Vec<OutPoint>>();
+            let mut paid = payments(noise, 6);
+            if paid.is_empty() { paid.push((Some(anyone(noise)), 7)); }
+            // Some have so many outputs that a piece of slots ends in the middle of them.
+            if noise.below(20) == 0 {
+                let rest = paid.split_off(noise.below(paid.len().saturating_add(1)));
+                for _ in 0..noise.below(3_000) { paid.push((None, 0)); }
+                paid.extend(rest);
+            }
+            let raw = transaction(&inputs, &[1, 1], &paid);
+            self.add(&raw, &inputs, &paid, index);
+            txs.push(raw);
+        }
+        let jitter = u32::try_from(noise.below(400)).unwrap();
+        self.close_block(&txs, BLOCK_SECONDS.saturating_add(jitter).saturating_sub(200));
+    }
+
+    /// A block that only pays an amount from one address to another one.
+    fn pay(&mut self, from: usize, to: usize, value: i64) {
+        let reward: [Payment; 1] = [(Some(from), value)];
+        let first = transaction(&[OutPoint { hash: [0; 32], index: u32::MAX }], &u32::try_from(self.blocks.len()).unwrap().to_le_bytes(), &reward);
+        self.add(&first, &[], &reward, 0);
+        let (coin, paid): (OutPoint, [Payment; 1]) = (OutPoint { hash: id_of(&first), index: 0 }, [(Some(to), value)]);
+        let raw = transaction(&[coin], &[1, 1], &paid);
+        self.add(&raw, &[coin], &paid, 1);
+        self.close_block(&[first, raw], BLOCK_SECONDS);
+    }
+
+    fn close_block(&mut self, txs: &[Vec<u8>], seconds: u32) {
+        self.time = self.time.saturating_add(seconds);
+        let previous = self.ids.last().copied().unwrap_or([0; 32]);
+        let raw = block_of(previous, self.time, txs);
+        self.ids.push(block::decode(&raw).unwrap().header().id);
+        self.blocks.push(raw);
+    }
+}
+
+/// Blocks with their IDs.
+type Rows = Vec<([u8; 32], Vec<u8>)>;
+
+/// What a chain says about outputs that last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hint { Nothing, Truth, Lies }
+
+/// The chain that the index sees. It can be cut and changed, even while it is read.
+#[derive(Clone, Drop)]
+struct Chain {
+    blocks: Arc<RwLock<Rows>>,
+    /// What the chain becomes, the next at the end, and after how many more questions.
+    later: Arc<Mutex<Vec<(usize, Rows)>>>,
+    hint: Arc<RwLock<(Hint, BTreeMap<([u8; 32], u32), ([u8; 32], u32)>)>>,
+    /// How many outputs were said to last.
+    lasts: Arc<AtomicU32>,
+}
+
+fn rows_of(model: &Model, count: usize) -> Rows {
+    model.ids.iter().copied().zip(model.blocks.iter().cloned()).take(count).collect()
+}
+
+impl Chain {
+    fn new() -> Chain {
+        Chain {
+            blocks: Arc::new(RwLock::new(Vec::new())), later: Arc::new(Mutex::new(Vec::new())),
+            hint: Arc::new(RwLock::new((Hint::Nothing, BTreeMap::new()))), lasts: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// Show the first `count` blocks of a model.
+    fn show(&self, model: &Model, count: usize) { *self.blocks.write() = rows_of(model, count); }
+
+    fn turn(&self) {
+        let mut later = self.later.lock();
+        let Some((left, _)) = later.last_mut() else { return; };
+        if *left > 0 {
+            *left -= 1;
+            return;
+        }
+        if let Some((_, rows)) = later.pop() { *self.blocks.write() = rows; }
+    }
+}
+
+impl Source for Chain {
+    #[unconfined]
+    fn block(&self, height: u32) -> Result<Vec<u8>, Error> {
+        self.turn();
+        self.blocks.read().get(height as usize).map(|(_, raw)| raw.clone()).ok_or(Error::Stale)
+    }
+
+    #[unconfined]
+    fn tip(&self) -> Result<(u32, [u8; 32]), Error> {
+        self.turn();
+        let blocks = self.blocks.read();
+        let (id, _) = blocks.last().ok_or(Error::Incomplete)?;
+        Ok((u32::try_from(blocks.len()).map_err(|_| Error::Limit)?.saturating_sub(1), *id))
+    }
+
+    #[unconfined]
+    fn id(&self, height: u32) -> Result<Option<[u8; 32]>, Error> {
+        self.turn();
+        Ok(self.blocks.read().get(height as usize).map(|(id, _)| *id))
+    }
+
+    #[unconfined]
+    fn lasting(&self, height: u32, view: &Block<'_>, end: u32) -> Result<Vec<bool>, Error> {
+        let hint = self.hint.read();
+        let (hint, spenders) = &*hint;
+        let mut out = Vec::new();
+        if *hint == Hint::Nothing { return Ok(out); }
+        for tx in view.transactions().iter() {
+            for (index, _) in (0u32..).zip(tx.outputs.iter()) {
+                let spender = spenders.get(&(tx.id, index)).map(|(_, height)| *height);
+                out.push(*hint == Hint::Lies || spender.is_none_or(|height| height >= end));
+            }
+        }
+        // A source need not know everything.
+        if height % 5 == 0 { out.truncate(3); }
+        let lasts = u32::try_from(out.iter().filter(|lasts| **lasts).count()).unwrap();
+        let _ = self.lasts.fetch_add(lasts, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    #[unconfined]
+    fn forget(&self, below: u32) { if below == u32::MAX { self.hint.write().0 = Hint::Nothing; } }
+}
+
+/// With so much room no tail in these tests has to move before the end.
+fn means(threads: usize) -> Means { Means { threads, room: 1 << 28 } }
+
+#[unconfined]
+fn scratch(name: &str) -> PathBuf {
+    let path = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name);
+    let _ = fs::remove_dir_all(path.as_path());
+    path
+}
+
+/// All pages of a history, each with at most `limit` rows. Some are short, if a request
+/// may only pass over a few postings.
+#[unconfined]
+fn whole_history(index: &Index<Chain>, owner: &Owner, which: Which, limit: usize) -> Vec<(u32, usize, i64)> {
+    let mut out = Vec::new();
+    let mut cursor: Option<Cursor> = None;
+    loop {
+        let HistoryPage { rows, next } = index.history(owner, which, cursor, limit).unwrap().unwrap();
+        for row in rows.iter() { out.push((row.seen.height, row.index, row.delta)); }
+        // A client only has the text.
+        let Some(next) = next else { return out; };
+        cursor = Some(Cursor::parse(&next.text()).unwrap());
+    }
+}
+
+/// Ask everything there is to ask.
+#[unconfined]
+fn compare(index: &Index<Chain>, model: &Model, noise: &mut Noise) {
+    let (blocks, id) = index.state().unwrap();
+    assert_eq!(blocks as usize, model.blocks.len());
+    assert!(id == *model.ids.last().unwrap());
+    let (partners, nobody) = (partners_of_all(model), BTreeMap::new());
+    let mut rich = Vec::new();
+    let mut total = 0i64;
+    for (number, purse) in model.purses.iter() {
+        let name = owner(*number);
+        let address = index.address(&name).unwrap().unwrap();
+        let balance = purse.unspent.values().map(|(_, value)| *value).sum::<i64>();
+        assert_eq!((address.balance, address.received), (balance, purse.received));
+        assert_eq!((address.txs as usize, address.unspent as usize), (purse.history.len(), purse.unspent.len()));
+        assert_eq!(address.first.height, purse.history.first().unwrap().0);
+        assert_eq!(address.last.height, purse.history.last().unwrap().0);
+        total = total.saturating_add(balance);
+        if balance > 0 { rich.push((balance, name, address.rank.unwrap(), purse.history.len())); } else { assert!(address.rank.is_none()); }
+        let mut expected = purse.history.clone();
+        expected.reverse();
+        assert!(whole_history(index, &name, Which::All, noise.below(20).saturating_add(1)) == expected);
+        // The first transaction of a block pays the rewards.
+        let (rewards, others): (Vec<_>, Vec<_>) = expected.iter().copied().partition(|(_, index, _)| *index == 0);
+        assert!(whole_history(index, &name, Which::Rewards, noise.below(20).saturating_add(1)) == rewards);
+        assert!(whole_history(index, &name, Which::Others, noise.below(20).saturating_add(1)) == others);
+        let mut unspent = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = index.unspent(&name, cursor, noise.below(30).saturating_add(1)).unwrap().unwrap();
+            for row in page.rows.iter() { unspent.push((row.output, row.value, row.height)); }
+            cursor = page.next;
+            if cursor.is_none() { break; }
+        }
+        unspent.reverse();
+        let expected = purse.unspent.iter().map(|((height, _, _), (name, value))| (*name, *value, *height)).collect::<Vec<_>>();
+        assert!(unspent == expected);
+        compare_partners(index, model, *number, partners.get(number).unwrap_or(&nobody), noise.below(40).saturating_add(1));
+        compare_levels(index, model, *number, purse.history.len());
+        compare_levels(index, model, *number, noise.below(purse.history.len()).saturating_add(1));
+    }
+    compare_between(index, model, noise);
+    assert_eq!(total, model.supply);
+    assert!(index.address(&owner(1_000_000)).unwrap().is_none());
+    // The rich list, page by page, has everyone in the order of their ranks.
+    rich.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
+    let (mut place, mut after) = (0usize, None);
+    loop {
+        let page = index.rich(after, 17).unwrap();
+        for row in page.rows.iter() {
+            let (balance, _, rank, txs) = rich.get(place).unwrap();
+            assert_eq!((row.balance, row.rank, row.txs as usize), (*balance, *rank, *txs));
+            place = place.saturating_add(1);
+            assert_eq!(row.rank as usize, place);
+        }
+        after = page.next;
+        if after.is_none() { break; }
+    }
+    assert_eq!(place, rich.len());
+    let spread = index.distribution().unwrap();
+    assert_eq!(spread.addresses as usize, rich.len());
+    assert_eq!(spread.buckets.iter().map(|bucket| bucket.count).sum::<u32>(), spread.addresses);
+    assert_eq!(spread.buckets.iter().map(|bucket| bucket.total).sum::<i64>(), model.supply);
+    assert_eq!(spread.top.last().unwrap().total, model.supply);
+    // Some transactions: where they are, what they spend and who spends their outputs.
+    for _ in 0..60 {
+        let height = noise.below(model.blocks.len());
+        let raw = model.blocks.get(height).unwrap();
+        let view = block::decode(raw).unwrap();
+        let at = noise.below(view.transactions().len());
+        let tx = view.transactions().get(at).unwrap();
+        let found = index.find_tx(&tx.id).unwrap().unwrap();
+        assert_eq!((found.height as usize, found.index), (height, at));
+        for (vout, spender) in (0u32..).zip(index.spenders(&found).unwrap().iter()) {
+            let expected = model.spenders.get(&(tx.id, vout)).copied();
+            assert!(spender.map(|spender| (spender.id, spender.height)) == expected);
+        }
+        let inputs = index.inputs(tx).unwrap();
+        assert_eq!(inputs.len(), tx.inputs.len());
+        assert_eq!(inputs.iter().filter(|input| input.is_some()).count(), if at == 0 { 0 } else { inputs.len() });
+    }
+    assert!(index.find_tx(&[9; 32]).unwrap().is_none());
+    // Days are rows of blocks without a gap.
+    let days = index.days(0, u32::MAX).unwrap();
+    let mut next = 0u32;
+    for day in days.iter() {
+        assert_eq!(day.first, next);
+        next = next.saturating_add(day.blocks);
+    }
+    assert_eq!(next as usize, model.blocks.len());
+    assert_eq!(days.last().unwrap().supply, [model.supply, 0, 0]);
+    assert_eq!(days.iter().map(|day| day.fresh as usize).sum::<usize>(), model.purses.len());
+    for day in days.iter() {
+        let end = day.first.saturating_add(day.blocks);
+        let active = model.purses.values().filter(|purse| {
+            let after = purse.history.partition_point(|(height, _, _)| *height < day.first);
+            purse.history.get(after).is_some_and(|(height, _, _)| *height < end)
+        }).count();
+        assert_eq!(day.active as usize, active);
+    }
+}
+
+#[unconfined]
+fn follow(keeper: &mut Keeper<'_, Chain>) { keeper.round().unwrap(); }
+
+#[test]
+#[unconfined]
+fn an_index_made_at_once_knows_the_whole_chain() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 1 });
+    for _ in 0..1_700 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let mut index = Index::new(chain, scratch("at-once"), means(3));
+    index.skips = 25;
+    assert_eq!(index.progress(), Progress { blocks: 0, ready: false });
+    assert!(index.address(&owner(1)).is_err());
+    let mut keeper = index.open().unwrap();
+    assert!(index.base().unwrap().unwrap().head.height > 1_200);
+    follow(&mut keeper);
+    assert_eq!(index.progress(), Progress { blocks: 1_700, ready: true });
+    compare(&index, &model, &mut noise);
+}
+
+#[test]
+#[unconfined]
+fn an_index_that_grows_with_the_chain_knows_the_same() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 2 });
+    for _ in 0..90 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let path = scratch("growing");
+    let index = Index::new(chain.clone(), path.clone(), means(2));
+    let mut keeper = index.open().unwrap();
+    assert!(index.base().unwrap().is_none());
+    follow(&mut keeper);
+    compare(&index, &model, &mut noise);
+    let (mut bases, mut unread) = (BTreeSet::new(), Vec::new());
+    while model.blocks.len() < 2_300 {
+        for _ in 0..noise.below(60) { model.grow(&mut noise); }
+        chain.show(&model, usize::MAX);
+        follow(&mut keeper);
+        if let Some(base) = index.base().unwrap() { bases.insert(base.head.height); }
+        read_on(&index, &model, &mut noise, &mut unread);
+        if noise.below(12) == 0 { compare(&index, &model, &mut noise); }
+    }
+    assert!(bases.len() >= 3);
+    assert_eq!(index.bases().unwrap().len(), 1);
+    compare(&index, &model, &mut noise);
+    drop(keeper);
+    drop(index);
+    // After a restart the last base is still there, and the days after it are read again.
+    let again = Index::new(chain.clone(), path.clone(), means(2));
+    let mut keeper = again.open().unwrap();
+    assert_eq!(again.base().unwrap().unwrap().head.height, *bases.last().unwrap());
+    follow(&mut keeper);
+    compare(&again, &model, &mut noise);
+}
+
+#[test]
+#[unconfined]
+fn blocks_that_leave_the_chain_leave_the_index() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 3 });
+    for _ in 0..700 { model.grow(&mut noise); }
+    let mut other = model.clone();
+    let chain = Chain::new();
+    for _ in 0..100 { model.grow(&mut noise); }
+    chain.show(&model, usize::MAX);
+    let mut index = Index::new(chain.clone(), scratch("branches"), means(2));
+    index.skips = 3;
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    compare(&index, &model, &mut noise);
+    // What was worked out for an answer stays as long as the chain does.
+    follow(&mut keeper);
+    assert!(index.changed.lock().is_some());
+    // Another branch is longer, and then one block less.
+    for _ in 0..120 { other.grow(&mut noise); }
+    chain.show(&other, usize::MAX);
+    follow(&mut keeper);
+    assert!(index.changed.lock().is_none());
+    compare(&index, &other, &mut noise);
+    for _ in 0..3 {
+        let mut third = other.clone();
+        other.grow(&mut noise);
+        chain.show(&other, usize::MAX);
+        follow(&mut keeper);
+        third.grow(&mut noise);
+        third.grow(&mut noise);
+        chain.show(&third, usize::MAX);
+        follow(&mut keeper);
+        other = third;
+    }
+    compare(&index, &other, &mut noise);
+    // More blocks than are kept cannot be taken back. Then the index is made again.
+    let mut last = Model::new();
+    for _ in 0..900 { last.grow(&mut noise); }
+    chain.show(&last, usize::MAX);
+    assert_eq!(keeper.catch_up(), Err(Error::Stale));
+    drop(keeper);
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    compare(&index, &last, &mut noise);
+}
+
+#[test]
+#[unconfined]
+fn the_chain_may_change_while_it_is_read() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 5 });
+    for _ in 0..400 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let index = Index::new(chain.clone(), scratch("restless"), means(1));
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    // Each of these branches begins a few blocks below the end of the one before it.
+    let (mut later, mut last) = (Vec::new(), model.clone());
+    for _ in 0..200 {
+        last = model.clone();
+        for _ in 0..noise.below(8) { last.grow(&mut noise); }
+        later.push((noise.below(12), rows_of(&last, usize::MAX)));
+        if noise.below(3) == 0 { model.grow(&mut noise); }
+    }
+    later.reverse();
+    *chain.later.lock() = later;
+    while !chain.later.lock().is_empty() { follow(&mut keeper); }
+    follow(&mut keeper);
+    assert_eq!(index.state(), Some((u32::try_from(last.ids.len()).unwrap(), *last.ids.last().unwrap())));
+    compare(&index, &last, &mut noise);
+}
+
+#[test]
+#[unconfined]
+fn a_damaged_base_is_made_again() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 4 });
+    for _ in 0..600 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let path = scratch("damaged");
+    let index = Index::new(chain.clone(), path.clone(), means(2));
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    let height = index.base().unwrap().unwrap().head.height;
+    drop(keeper);
+    drop(index);
+    let head = path.as_path().join(base_name(height)).as_path().join("head");
+    let mut bytes = fs::read(head.as_path()).unwrap();
+    if let Some(byte) = bytes.get_mut(40) { *byte ^= 1; }
+    fs::write(head.as_path(), &bytes).unwrap();
+    // The files of a merge that was cut short are in the way.
+    let next = path.as_path().join("next");
+    fs::create_dir(next.as_path()).unwrap();
+    fs::write(next.as_path().join("postings").as_path(), &bytes).unwrap();
+    let index = Index::new(chain, path, means(2));
+    let mut keeper = index.open().unwrap();
+    assert!(!fs::exists(next.as_path()).unwrap());
+    assert!(!index.progress().ready);
+    follow(&mut keeper);
+    assert_eq!(index.progress(), Progress { blocks: 600, ready: true });
+    compare(&index, &model, &mut noise);
+}
+
+/// What went between an address and another one: what it got, and what it gave.
+type Both = (Option<Flow>, Option<Flow>);
+
+/// With whom each address deals.
+fn partners_of_all(model: &Model) -> BTreeMap<usize, BTreeMap<usize, Both>> {
+    let mut out: BTreeMap<usize, BTreeMap<usize, Both>> = BTreeMap::new();
+    for ((giver, getter), flow) in model.flows.iter() {
+        out.entry(*giver).or_insert_with(|| BTreeMap::new()).entry(*getter).or_insert((None, None)).1 = Some(*flow);
+        out.entry(*getter).or_insert_with(|| BTreeMap::new()).entry(*giver).or_insert((None, None)).0 = Some(*flow);
+    }
+    out
+}
+
+fn sum_of(flow: &Option<Flow>) -> (i64, u32) { flow.as_ref().map_or((0, 0), |flow| (flow.0, flow.1)) }
+
+/// The heights of the first and of the last transaction that two addresses share.
+fn span_of(both: &Both) -> (u32, u32) {
+    let flows = || both.0.iter().chain(both.1.iter());
+    (flows().map(|flow| flow.2).min().unwrap(), flows().map(|flow| flow.3).max().unwrap())
+}
+
+/// Compare those with whom an address deals, page by page.
+#[unconfined]
+fn compare_partners(index: &Index<Chain>, model: &Model, number: usize, partners: &BTreeMap<usize, Both>, limit: usize) {
+    let mut found = BTreeMap::new();
+    let (mut after, mut last) = (None, i64::MAX);
+    loop {
+        let page = index.partners(&owner(number), after, limit).unwrap().unwrap();
+        assert_eq!((page.count as usize, page.txs as usize), (partners.len(), model.purses.get(&number).unwrap().history.len()));
+        for row in page.rows.iter() {
+            let volume = row.received.value.saturating_add(row.sent.value);
+            assert!(volume <= last);
+            last = volume;
+            let sums = ((row.received.value, row.received.txs), (row.sent.value, row.sent.txs));
+            assert!(found.insert(row.owner, (sums, (row.first.height, row.last.height))).is_none());
+        }
+        after = page.next;
+        if after.is_none() { break; }
+    }
+    let row = |(other, both): (&usize, &Both)| (owner(*other), ((sum_of(&both.0), sum_of(&both.1)), span_of(both)));
+    assert!(found == partners.iter().map(row).collect::<BTreeMap<_, _>>());
+}
+
+/// Compare what an address had after all blocks, or after some of them.
+#[unconfined]
+fn compare_levels(index: &Index<Chain>, model: &Model, number: usize, points: usize) {
+    let purse = model.purses.get(&number).unwrap();
+    let (mut expected, mut balance): (BTreeMap<u32, i64>, i64) = (BTreeMap::new(), 0);
+    for (height, _, delta) in purse.history.iter() {
+        balance = balance.saturating_add(*delta);
+        expected.insert(*height, balance);
+    }
+    let found = index.balances(&owner(number), u32::try_from(points).unwrap()).unwrap().unwrap();
+    assert_eq!(found.is_all, purse.history.len() <= points);
+    if found.is_all { assert_eq!(found.rows.len(), expected.len()); }
+    assert!(found.rows.len() <= points.max(1));
+    assert_eq!(found.rows.last().unwrap().balance, balance);
+    let mut before = None;
+    for row in found.rows.iter() {
+        assert!(before.is_none_or(|before| before < row.seen.height));
+        before = Some(row.seen.height);
+        assert_eq!(expected.get(&row.seen.height), Some(&row.balance));
+        let raw = model.blocks.get(row.seen.height as usize).unwrap();
+        assert_eq!(block::decode(raw).unwrap().header().time, row.seen.time);
+    }
+}
+
+/// A transaction between two addresses: its height and position, what it did to the first one,
+/// and what that one got from the other one and gave to it.
+type TradeRow = (u32, usize, i64, i64, i64);
+
+/// All transactions between two addresses, the newest first.
+fn trades_of(model: &Model, one: usize, two: usize) -> Vec<TradeRow> {
+    let mut out = Vec::new();
+    let history = model.purses.get(&one).unwrap().history.as_slice();
+    let mut list = |giver: usize, getter: usize, out: &mut Vec<TradeRow>| {
+        let Some(trades) = model.trades.get(&(giver, getter)) else { return; };
+        for (height, index, value) in trades.iter() {
+            let at = history.binary_search_by_key(&(*height, *index), |(height, index, _)| (*height, *index)).unwrap();
+            let delta = history.get(at).unwrap().2;
+            out.push(if giver == one { (*height, *index, delta, 0, *value) } else { (*height, *index, delta, *value, 0) });
+        }
+    };
+    list(one, two, &mut out);
+    list(two, one, &mut out);
+    out.sort_unstable();
+    out.reverse();
+    out
+}
+
+/// One page of what went between two addresses.
+#[unconfined]
+fn page_of(
+    index: &Index<Chain>, (one, two): (usize, usize), from: Option<Bookmark>, limit: usize, out: &mut Vec<TradeRow>,
+) -> Option<Bookmark> {
+    let page = index.between(&owner(one), &owner(two), from, limit).unwrap().unwrap();
+    assert!(page.rows.len() == limit || page.next.is_none());
+    for Exchange { row, received, sent } in page.rows.iter() {
+        assert_eq!(row.block.view().unwrap().header().time, row.seen.time);
+        out.push((row.seen.height, row.index, row.delta, *received, *sent));
+    }
+    // A client only has the text.
+    page.next.map(|next| Bookmark::parse(&next.text()).unwrap())
+}
+
+/// Two addresses, most of which have to do with each other.
+fn any_two(model: &Model, noise: &mut Noise) -> (usize, usize) {
+    let (one, two) = model.trades.keys().nth(noise.below(model.trades.len())).copied().unwrap();
+    match noise.below(4) { 0 => (two, one), 1 => (one, noise.below(4)), _ => (one, two) }
+}
+
+#[unconfined]
+fn compare_between(index: &Index<Chain>, model: &Model, noise: &mut Noise) {
+    for _ in 0..40 {
+        let (one, two) = any_two(model, noise);
+        let expected = trades_of(model, one, two);
+        let Some(all) = index.between(&owner(one), &owner(two), None, 0).unwrap().map(|page| page.all) else {
+            assert!(expected.is_empty());
+            continue;
+        };
+        let sum = |of: fn(&TradeRow) -> i64| expected.iter().map(of).sum::<i64>();
+        assert_eq!((all.received.value, all.sent.value), (sum(|row| row.3), sum(|row| row.4)));
+        assert_eq!(all.received.txs.saturating_add(all.sent.txs) as usize, expected.len());
+        assert_eq!((all.last.height, all.first.height), (expected.first().unwrap().0, expected.last().unwrap().0));
+        assert!(all.owner == owner(two));
+        let (mut found, mut from) = (Vec::new(), None);
+        let limit = noise.below(9).saturating_add(1);
+        loop {
+            from = page_of(index, (one, two), from, limit, &mut found);
+            if from.is_none() { break; }
+        }
+        assert!(found == expected);
+    }
+    assert!(index.between(&owner(1_000_000), &owner(1), None, 1).unwrap().is_none());
+    assert!(index.between(&owner(1), &owner(1), None, 1).unwrap().is_none());
+}
+
+/// A page that somebody has read, and what has to come after it.
+type Unread = ((usize, usize), Bookmark, Vec<TradeRow>);
+
+/// Read on where pages have ended before the chain grew, and read the first page of others.
+#[unconfined]
+fn read_on(index: &Index<Chain>, model: &Model, noise: &mut Noise, unread: &mut Vec<Unread>) {
+    for (pair, from, expected) in unread.drain(..) {
+        let mut found = Vec::new();
+        let _ = page_of(index, pair, Some(from), 1_000_000, &mut found);
+        assert!(found == expected);
+    }
+    for _ in 0..60 {
+        let (pair, limit) = (any_two(model, noise), noise.below(6).saturating_add(1));
+        let mut expected = trades_of(model, pair.0, pair.1);
+        if expected.is_empty() { continue; }
+        let Some(from) = page_of(index, pair, None, limit, &mut Vec::new()) else { continue; };
+        let _ = expected.drain(..limit);
+        unread.push((pair, from, expected));
+    }
+}
+
+#[test]
+#[unconfined]
+fn a_page_goes_on_where_the_one_before_has_ended_in_older_files() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 8 });
+    // Every block pays the same from one address to another one, so that the files only have the
+    // amount of the last payment.
+    for _ in 0..700 { model.pay(1, 2, 500); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let index = Index::new(chain.clone(), scratch("pages"), means(2));
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    let before = index.base().unwrap().unwrap().head.height;
+    let (one, two) = (owner(1), owner(2));
+    let fresh = 700usize.saturating_sub(before as usize);
+    let mut pages = Vec::new();
+    // The first pages end around the first payment in the files.
+    for more in 0usize..4 {
+        let limit = fresh.saturating_add(more);
+        let mark = page_of(&index, (1, 2), None, limit, &mut Vec::new()).unwrap();
+        let cursor = index.history(&two, Which::All, None, limit).unwrap().unwrap().next.unwrap();
+        pages.push((limit, mark, cursor));
+    }
+    for _ in 0..1_000 { model.grow(&mut noise); }
+    chain.show(&model, usize::MAX);
+    follow(&mut keeper);
+    assert!(index.base().unwrap().unwrap().head.height > 1_000);
+    for (limit, mark, cursor) in pages {
+        let mut found = Vec::new();
+        assert!(page_of(&index, (1, 2), Some(mark), 1_000, &mut found).is_none());
+        let expected = (0u32..700).rev().skip(limit).map(|height| (height, 1usize, -500i64, 0i64, 500i64)).collect::<Vec<TradeRow>>();
+        assert!(found == expected);
+        let rows = index.history(&two, Which::All, Some(cursor), 1_000).unwrap().unwrap().rows;
+        assert!(rows.iter().map(|row| (row.seen.height, row.delta)).eq(expected.iter().map(|row| (row.0, 500i64))));
+    }
+    assert!(index.between(&one, &two, None, 0).unwrap().unwrap().all.sent.txs >= 700);
+}
+
+/// What one address gave to another one in each month, by its name.
+type Monthly = BTreeMap<(Owner, Owner, String), (i64, u32)>;
+
+fn month_of(model: &Model, height: u32) -> String {
+    let time = block::decode(model.blocks.get(height as usize).unwrap()).unwrap().header().time;
+    let mut date = calendar::date(u64::from(time / 86_400));
+    date.truncate(7);
+    date
+}
+
+fn months_of(model: &Model, edges: &BTreeSet<EdgeRow>, names: &BTreeMap<Owner, usize>) -> Monthly {
+    let mut out = BTreeMap::new();
+    for (from, to, _, _) in edges.iter() {
+        let pair = (*names.get(from).unwrap(), *names.get(to).unwrap());
+        for (height, _, value) in model.trades.get(&pair).unwrap().iter() {
+            let sum = out.entry((*from, *to, month_of(model, *height))).or_insert((0i64, 0u32));
+            *sum = (sum.0.saturating_add(*value), sum.1.saturating_add(1));
+        }
+    }
+    out
+}
+
+/// An address of a graph and what is told of it, and what one address gave to another one.
+type DotRow = (Owner, usize, i64, u32, usize, bool);
+type EdgeRow = (Owner, Owner, (i64, u32), (u32, u32));
+
+/// The graph around an address, worked out in the simplest way.
+#[unconfined]
+fn graph_of(
+    index: &Index<Chain>, model: &Model, partners: &BTreeMap<usize, BTreeMap<usize, Both>>, root: usize, reach: &Reach,
+) -> (Vec<DotRow>, BTreeSet<EdgeRow>, bool) {
+    let nobody = BTreeMap::new();
+    let is_there = |dots: &Vec<(usize, usize, bool)>, other: usize| dots.iter().any(|(number, _, _)| *number == other);
+    let mut dots: Vec<(usize, usize, bool)> = vec![(root, 0, false)];
+    let (mut is_whole, mut next) = (true, 0usize);
+    while let Some((number, hop, _)) = dots.get(next).copied() {
+        let at = next;
+        next = next.saturating_add(1);
+        if hop >= reach.hops { break; }
+        let mine = partners.get(&number).unwrap_or(&nobody);
+        if at > 0 && mine.len() > reach.busy as usize { continue; }
+        let mut order = Vec::new();
+        for (other, both) in mine.iter() {
+            let ((got, gets), (gave, gives)) = (sum_of(&both.0), sum_of(&both.1));
+            let (weight, count) = match reach.way { Way::In => (got, gets), Way::Out => (gave, gives), Way::Both => (got.saturating_add(gave), 1) };
+            // Of those with the same sum, the oldest comes first.
+            if count > 0 { order.push((weight.saturating_neg(), index.owner_number(&owner(*other)).unwrap().unwrap(), *other)); }
+        }
+        order.sort_unstable();
+        order.truncate(*reach.fanout.get(hop).unwrap());
+        let fresh = order.iter().filter(|(_, _, other)| !is_there(&dots, *other)).count();
+        if dots.len().saturating_add(fresh) > reach.room {
+            is_whole = false;
+            continue;
+        }
+        for (_, _, other) in order {
+            if !is_there(&dots, other) { dots.push((other, hop.saturating_add(1), false)); }
+        }
+        dots.get_mut(at).unwrap().2 = true;
+    }
+    let mut edges = BTreeSet::new();
+    for (number, _, _) in dots.iter() {
+        for (other, both) in partners.get(number).unwrap_or(&nobody).iter() {
+            if !is_there(&dots, *other) { continue; }
+            if both.0.is_some() { edges.insert((owner(*other), owner(*number), sum_of(&both.0), span_of(both))); }
+            if both.1.is_some() { edges.insert((owner(*number), owner(*other), sum_of(&both.1), span_of(both))); }
+        }
+    }
+    let mut rows = Vec::new();
+    for (number, hop, is_expanded) in dots {
+        let purse = model.purses.get(&number).unwrap();
+        let balance = purse.unspent.values().map(|(_, value)| *value).sum::<i64>();
+        let count = partners.get(&number).unwrap_or(&nobody).len();
+        rows.push((owner(number), hop, balance, u32::try_from(purse.history.len()).unwrap(), count, is_expanded));
+    }
+    (rows, edges, is_whole)
+}
+
+#[unconfined]
+fn compare_graphs(index: &Index<Chain>, model: &Model, noise: &mut Noise) {
+    let partners = partners_of_all(model);
+    let names = model.purses.keys().map(|number| (owner(*number), *number)).collect::<BTreeMap<Owner, usize>>();
+    let (mut largest, mut cut, mut most) = (0usize, 0u32, 0usize);
+    for turn in 0..160u32 {
+        let reach = Reach {
+            hops: turn as usize % HOPS + 1, fanout: [(); HOPS].map(|_| noise.below(24).saturating_add(1)), way: [Way::In, Way::Out, Way::Both].get(noise.below(3)).copied().unwrap(),
+            busy: [3, 30, 1_000, 1_000].get(noise.below(4)).copied().unwrap(), room: [1, 6, 50, 1_000].get(noise.below(4)).copied().unwrap(),
+            has_months: noise.below(2) == 0,
+        };
+        let root = noise.below(model.purses.len());
+        let Some(root) = model.purses.keys().nth(root).copied() else { continue; };
+        let graph = index.graph(&owner(root), &reach).unwrap().unwrap();
+        let (dots, edges, is_whole) = graph_of(index, model, &partners, root, &reach);
+        let row = |dot: &crate::graph::Dot| (dot.owner, dot.hop, dot.balance, dot.txs, dot.partners as usize, dot.is_expanded);
+        assert!(graph.dots.iter().map(row).collect::<Vec<DotRow>>() == dots);
+        let name = |at: usize| graph.dots.get(at).unwrap().owner;
+        let row = |edge: &crate::graph::Edge| {
+            (name(edge.from), name(edge.to), (edge.sum.value, edge.sum.txs), (edge.first.height, edge.last.height))
+        };
+        assert_eq!(graph.edges.len(), edges.len());
+        assert!(graph.edges.iter().map(row).collect::<BTreeSet<EdgeRow>>() == edges);
+        assert_eq!(graph.is_whole, is_whole);
+        let mut months: Monthly = BTreeMap::new();
+        for month in graph.months.iter() {
+            let edge = graph.edges.get(month.edge).unwrap();
+            let mut date = calendar::date(u64::from(month.day));
+            assert!(date.ends_with("-01"));
+            date.truncate(7);
+            assert!(months.insert((name(edge.from), name(edge.to), date), (month.sum.value, month.sum.txs)).is_none());
+        }
+        assert!(graph.months.iter().is_sorted_by_key(|month| (month.edge, month.day)));
+        assert!(months == if reach.has_months { months_of(model, &edges, &names) } else { BTreeMap::new() });
+        most = most.max(months.len().saturating_sub(edges.len()));
+        largest = largest.max(dots.len());
+        if !is_whole { cut = cut.saturating_add(1); }
+    }
+    // Many edges have more than one month.
+    assert!(largest > 60 && cut > 20 && most > 100);
+}
+
+#[test]
+#[unconfined]
+fn the_addresses_around_an_address_are_found() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 6 });
+    // Whole weeks are left out here and there, so that there are many months.
+    for _ in 0..900 {
+        model.grow(&mut noise);
+        if noise.below(30) == 0 { model.time = model.time.saturating_add(u32::try_from(noise.below(30)).unwrap().saturating_mul(86_400)); }
+    }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let index = Index::new(chain.clone(), scratch("graph"), means(2));
+    let mut keeper = index.open().unwrap();
+    follow(&mut keeper);
+    let reach = Reach { hops: 1, fanout: [1; HOPS], way: Way::Both, busy: 0, room: 2, has_months: true };
+    assert!(index.graph(&owner(1_000_000), &reach).unwrap().is_none());
+    assert!(index.partners(&owner(1_000_000), None, 1).unwrap().is_none());
+    assert!(index.balances(&owner(1_000_000), 1).unwrap().is_none());
+    compare_graphs(&index, &model, &mut noise);
+    // The same after more blocks, part of which are in the tail.
+    for _ in 0..100 { model.grow(&mut noise); }
+    chain.show(&model, usize::MAX);
+    follow(&mut keeper);
+    compare_graphs(&index, &model, &mut noise);
+}
+
+/// All files of a base.
+#[unconfined]
+fn files_of(dir: &PathBuf, height: u32) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(dir.as_path().join(base_name(height)).as_path()).unwrap() {
+        let entry = entry.unwrap();
+        out.insert(String::from(entry.file_name().to_str().unwrap()), fs::read(entry.path().as_path()).unwrap());
+    }
+    out
+}
+
+#[test]
+#[unconfined]
+fn a_base_does_not_depend_on_how_it_was_made() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 7 });
+    for _ in 0..2_600 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, 400);
+    let step_by_step = scratch("steps");
+    let index = Index::new(chain.clone(), step_by_step.clone(), means(2));
+    let mut keeper = index.open().unwrap();
+    let mut heights = BTreeSet::new();
+    for blocks in [400usize, 1_100, 1_110, 1_700, 2_300] {
+        chain.show(&model, blocks);
+        follow(&mut keeper);
+        heights.insert(index.base().unwrap().unwrap().head.height);
+    }
+    assert!(heights.len() >= 4);
+    let height = *heights.last().unwrap();
+    // A new index ends its base at the last day that begins this far below the last block.
+    chain.show(&model, height.saturating_add(2 * SETTLED) as usize);
+    let at_once = scratch("at-one-go");
+    let other = Index::new(chain, at_once.clone(), means(3));
+    let keeper = other.open().unwrap();
+    assert_eq!(other.base().unwrap().unwrap().head.height, height);
+    drop(keeper);
+    let (one, two) = (files_of(&step_by_step, height), files_of(&at_once, height));
+    assert_eq!(one.len(), 15);
+    for (name, bytes) in one.iter() { assert!(two.get(name) == Some(bytes), "{name}"); }
+    assert_eq!(two.len(), 15);
+}
+
+#[test]
+#[unconfined]
+fn a_new_index_needs_no_help_and_no_room_to_be_right() {
+    let (mut model, mut noise) = (Model::new(), Noise { state: 12 });
+    for _ in 0..1_300 { model.grow(&mut noise); }
+    let chain = Chain::new();
+    chain.show(&model, usize::MAX);
+    let mut expected = None;
+    // With the least room the tail moves on nearly every day.
+    let ways = [(Hint::Nothing, 1usize << 28), (Hint::Truth, 1 << 28), (Hint::Truth, 100_000), (Hint::Nothing, 100_000), (Hint::Lies, 1 << 28), (Hint::Lies, 100_000)];
+    for (number, (hint, room)) in ways.into_iter().enumerate() {
+        *chain.hint.write() = (hint, model.spenders.clone());
+        chain.lasts.store(0, Ordering::Relaxed);
+        let path = scratch(&format!("way-{number}"));
+        let index = Index::new(chain.clone(), path.clone(), Means { threads: 2, room });
+        let mut keeper = index.open().unwrap();
+        // It was asked, and it can forget everything now.
+        assert_eq!(chain.lasts.load(Ordering::Relaxed) > 500, hint != Hint::Nothing);
+        assert!(chain.hint.read().0 == Hint::Nothing);
+        assert_eq!(index.bases().unwrap().len(), 1);
+        let files = files_of(&path, index.base().unwrap().unwrap().head.height);
+        assert_eq!(files.len(), 15);
+        let expected = expected.get_or_insert_with(|| files.clone());
+        for (name, bytes) in expected.iter() { assert!(files.get(name) == Some(bytes), "{name}"); }
+        follow(&mut keeper);
+        assert_eq!(index.progress(), Progress { blocks: 1_300, ready: true });
+        if number == 2 { compare(&index, &model, &mut noise); }
+    }
+}
+
+// ---- Nodes, on a chain that is empty until they exist
+
+/// Payments to nodes begin at height 560,000.
+const NODES_FROM: u32 = 560_000;
+const HOUR: u32 = 3_600;
+
+fn key_of(tag: u8) -> Vec<u8> {
+    let mut key = vec![2u8];
+    key.extend_from_slice(&[tag; 32]);
+    key
+}
+
+fn payee_of(tag: u8) -> Owner { Owner::of_payee(&payments::p2pkh_script_for_pubkey(&key_of(tag)).unwrap()).unwrap() }
+
+/// An output that pays the address of a key.
+fn funding(tags: &[(u8, i64)], height: u32) -> Vec<u8> {
+    let mut raw = 1u32.to_le_bytes().to_vec();
+    raw.push(1);
+    raw.extend_from_slice(&[0; 32]);
+    raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    let mut script = vec![4u8];
+    script.extend_from_slice(&height.to_le_bytes());
+    put_bytes(&mut raw, &script);
+    raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    wire::put_compact(&mut raw, tags.len() as u64);
+    for (tag, value) in tags {
+        raw.extend_from_slice(&value.to_le_bytes());
+        put_bytes(&mut raw, payee_of(*tag).payee().as_slice());
+    }
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw
+}
+
+fn put_name(raw: &mut Vec<u8>, name: &OutPoint) {
+    raw.extend_from_slice(&name.hash);
+    raw.extend_from_slice(&name.index.to_le_bytes());
+}
+
+fn start_of(node: &OutPoint, owner: u8, operator: u8) -> Vec<u8> {
+    let mut raw = 5u32.to_le_bytes().to_vec();
+    raw.push(2);
+    put_name(&mut raw, node);
+    put_bytes(&mut raw, &key_of(owner));
+    put_bytes(&mut raw, &key_of(operator));
+    raw.extend_from_slice(&1_600_000_000u32.to_le_bytes());
+    put_bytes(&mut raw, &[7; 65]);
+    raw
+}
+
+fn confirmation(node: &OutPoint, tier: u8, is_update: bool, ip: &str) -> Vec<u8> {
+    let mut raw = 5u32.to_le_bytes().to_vec();
+    raw.push(4);
+    put_name(&mut raw, node);
+    raw.extend_from_slice(&1_600_000_000u32.to_le_bytes());
+    raw.push(tier);
+    raw.extend_from_slice(&1_600_000_000u32.to_le_bytes());
+    raw.push(u8::from(is_update));
+    put_bytes(&mut raw, ip.as_bytes());
+    put_bytes(&mut raw, &[8; 65]);
+    put_bytes(&mut raw, &[9; 65]);
+    raw
+}
+
+/// A block that a node made.
+fn block_by(previous: [u8; 32], time: u32, producer: &OutPoint, txs: &[Vec<u8>]) -> Vec<u8> {
+    let mut ids = Vec::new();
+    for raw in txs { ids.push(transaction::decode(raw, &mut 0).unwrap().id); }
+    let (merkle, _) = digest::merkle(&mut ids).unwrap();
+    let mut raw = header::PON_VERSION.cast_unsigned().to_le_bytes().to_vec();
+    for part in [previous, merkle, [0; 32]] { raw.extend_from_slice(&part); }
+    raw.extend_from_slice(&time.to_le_bytes());
+    raw.extend_from_slice(&0x1d00_ffffu32.to_le_bytes());
+    put_name(&mut raw, producer);
+    raw.push(0);
+    wire::put_compact(&mut raw, txs.len() as u64);
+    for tx in txs { raw.extend_from_slice(tx); }
+    raw
+}
+
+/// The blocks from `NODES_FROM` on. Those before have nothing in them.
+#[derive(Drop)]
+struct Town {
+    blocks: Arc<RwLock<Vec<Vec<u8>>>>,
+}
+
+impl Source for Town {
+    #[unconfined]
+    fn block(&self, height: u32) -> Result<Vec<u8>, Error> {
+        let at = height.checked_sub(NODES_FROM).ok_or(Error::Incomplete)?;
+        self.blocks.read().get(at as usize).cloned().ok_or(Error::Incomplete)
+    }
+
+    #[unconfined]
+    fn tip(&self) -> Result<(u32, [u8; 32]), Error> {
+        let count = u32::try_from(self.blocks.read().len()).map_err(|_| Error::Limit)?;
+        let last = NODES_FROM.saturating_add(count).saturating_sub(1);
+        Ok((last, self.id(last)?.ok_or(Error::Incomplete)?))
+    }
+
+    #[unconfined]
+    fn id(&self, height: u32) -> Result<Option<[u8; 32]>, Error> {
+        if height < NODES_FROM { return Ok(Some(empty_id(height))); }
+        match self.block(height) { Ok(raw) => Ok(Some(block::decode(&raw)?.header().id)), Err(_) => Ok(None) }
+    }
+}
+
+fn empty_id(height: u32) -> [u8; 32] {
+    let mut id = [1u8; 32];
+    for (to, from) in id.iter_mut().zip(height.to_le_bytes().iter()) { *to = *from; }
+    id
+}
+
+fn empty(height: u32) -> Facts {
+    Facts {
+        height, id: empty_id(height), previous: empty_id(height.wrapping_sub(1)), time: 1_600_000_000, size: 100,
+        producer: None, kinds: [1, 0, 0, 0, 0, 0], coins: Vec::new(), spends: Vec::new(), outputs: Vec::new(), pools: [0; 2],
+        nodes: blockfacts::NodeWork { keys: Vec::new(), renewals: Vec::new(), ops: Vec::new(), is_tangled: false },
+    }
+}
+
+#[test]
+#[unconfined]
+fn the_history_of_the_nodes_is_complete() {
+    let blocks = Arc::new(RwLock::new(Vec::new()));
+    let index = Index::new(Town { blocks: blocks.clone() }, scratch("nodes"), means(2));
+    fs::create_dir_all(index.dir.as_path()).unwrap();
+    *index.shown.write() = Some(Shown { base: None, tail: Tail::new(0, crate::tail::NOTHING, [0; 3], 0, false) });
+    let mut keeper = Keeper {
+        index: &index, nodes: Nodes::new(), undo: VecDeque::new(), midnights: Vec::new(), desk: AppDesk::new().unwrap(),
+    };
+    for height in 0..NODES_FROM { keeper.add(&empty(height)).unwrap(); }
+    // Two of the first tier, one of the second and one that never confirms.
+    let (small, middle) = (fluxnode::V1_COLLATERAL_CUMULUS, fluxnode::V1_COLLATERAL_NIMBUS);
+    let paid = funding(&[(1, small), (2, small), (3, middle), (4, small)], NODES_FROM);
+    let name = |index: u32| OutPoint { hash: id_of(&paid), index };
+    let (one, two, three, four) = (name(0), name(1), name(2), name(3));
+    let mut previous = empty_id(NODES_FROM - 1);
+    let mut time = 1_600_100_000u32;
+    let mut add = |producer: &OutPoint, txs: Vec<Vec<u8>>, previous: &mut [u8; 32]| {
+        let height = NODES_FROM.saturating_add(u32::try_from(blocks.read().len()).unwrap());
+        let mut all = if height == NODES_FROM { vec![paid.clone()] } else { vec![funding(&[(9, 5)], height)] };
+        all.extend(txs);
+        time = time.saturating_add(HOUR);
+        let raw = block_by(*previous, time, producer, &all);
+        *previous = block::decode(&raw).unwrap().header().id;
+        blocks.write().push(raw);
+        height
+    };
+    // The first producers are made up, since there are no nodes yet. The index only names
+    // nodes that have started, so these blocks have to be mined ones.
+    let height = add(&one, vec![], &mut previous);
+    assert_eq!(height, NODES_FROM);
+    assert_eq!(keeper.catch_up(), Err(Error::Corrupt));
+    blocks.write().clear();
+    let first = block_of(empty_id(NODES_FROM - 1), 1_600_100_000, &[paid.clone()]);
+    previous = block::decode(&first).unwrap().header().id;
+    blocks.write().push(first);
+    let starts = vec![start_of(&one, 1, 11), start_of(&two, 2, 12), start_of(&three, 3, 13), start_of(&four, 4, 14)];
+    let mut second = vec![funding(&[(9, 5)], NODES_FROM + 1)];
+    second.extend(starts);
+    let mut ids = second.iter().map(|raw| transaction::decode(raw, &mut 0).unwrap().id).collect::<Vec<[u8; 32]>>();
+    let raw = {
+        let (merkle, _) = digest::merkle(&mut ids).unwrap();
+        let mut raw = block_of(previous, 1_600_103_600, &second);
+        // The IDs of these transactions leave their signatures out.
+        for (to, from) in raw.iter_mut().skip(36).zip(merkle.iter()) { *to = *from; }
+        raw
+    };
+    previous = block::decode(&raw).unwrap().header().id;
+    blocks.write().push(raw);
+    let confirms = [(&one, 1u8, "10.0.0.1"), (&two, 1, "10.0.0.2"), (&three, 2, "10.0.0.3:16137")];
+    let _ = add(&one, confirms.iter().map(|(node, tier, ip)| confirmation(node, *tier, false, ip)).collect(), &mut previous);
+    for turn in 0..40u32 { let _ = add(if turn % 4 == 0 { &two } else { &one }, vec![], &mut previous); }
+    keeper.catch_up().unwrap();
+    let paid_at = |index: &Index<Town>, height: u32| {
+        let nodes = index.nodes_of(height).unwrap();
+        nodes.payees.map(|node| node.map(|node| node.collateral))
+    };
+    // The nodes of a tier take turns.
+    let from = NODES_FROM + 3;
+    for height in from..from + 40 {
+        let turn = if (height - from) % 2 == 0 { one } else { two };
+        let paid = paid_at(&index, height);
+        assert!(paid == [Some(turn), Some(three), None] || paid == [Some(if turn == one { two } else { one }), Some(three), None]);
+        assert!(height + 1 == from + 40 || paid != paid_at(&index, height + 1));
+    }
+    assert_eq!(index.node(&one).unwrap().unwrap().produced.len(), 31);
+    assert_eq!(index.node(&three).unwrap().unwrap().paid.len(), 40);
+    assert!(index.node(&one).unwrap().unwrap().node.card.is_none());
+    assert!(index.producer_key(from).unwrap().unwrap().as_slice() == key_of(12).as_slice());
+    // The second node spends its collateral. Then the chain changes, and it does not.
+    let kept = blocks.read().clone();
+    let last = previous;
+    let spend = transaction(&[two], &[1, 1], &[(Some(5), 77)]);
+    let gone = add(&one, vec![spend], &mut previous);
+    let _ = add(&one, vec![], &mut previous);
+    keeper.catch_up().unwrap();
+    let card = index.node(&two).unwrap().unwrap().node.card.unwrap();
+    assert_eq!((card.left, card.amount, card.payee, card.added), (gone, small, Some(payee_of(2)), NODES_FROM + 1));
+    assert!(card.ip.as_slice() == b"10.0.0.2" && card.pubkey.as_slice() == key_of(12).as_slice());
+    let before = keeper.nodes.save().unwrap();
+    *blocks.write() = kept;
+    previous = last;
+    let _ = add(&two, vec![], &mut previous);
+    keeper.catch_up().unwrap();
+    assert!(index.node(&two).unwrap().unwrap().node.card.is_none());
+    assert!(keeper.nodes.save().unwrap() != before);
+    let height = add(&two, vec![transaction(&[two], &[1, 1], &[(Some(5), 78)])], &mut previous);
+    // The last node is alone with its turns now, and the days go into a base.
+    for turn in 0..500u32 {
+        // They have to confirm again at least every 60 blocks at that time.
+        let again = vec![confirmation(&one, 1, true, "10.0.0.1"), confirmation(&three, 2, true, "10.0.0.33")];
+        let _ = add(&one, if turn % 45 == 0 { again } else { vec![] }, &mut previous);
+    }
+    follow_town(&mut keeper);
+    let base = index.base().unwrap().unwrap();
+    assert!(base.head.height > height);
+    let story = index.node(&two).unwrap().unwrap();
+    assert_eq!(story.node.card.unwrap().left, height);
+    assert_eq!(story.produced.len(), 12);
+    assert_eq!(index.node(&one).unwrap().unwrap().paid.len(), 20 + 1 + 500);
+    assert!(index.producer_key(height).unwrap().unwrap().as_slice() == key_of(12).as_slice());
+    let producers = index.producers(100_000).unwrap();
+    assert!(producers.len() == 2 && producers.first().unwrap().node.collateral == one);
+    // The node that never confirmed left some time after its start.
+    let card = index.node(&four).unwrap().unwrap().node.card;
+    assert!(card.is_none_or(|card| card.confirmed == 0 && card.ip.is_empty()));
+    let days = index.days(0, u32::MAX).unwrap();
+    assert_eq!(days.last().unwrap().nodes, [1, 1, 0]);
+    // The registry of the base goes on like the one in memory.
+    let bytes = base.registry.read(0, usize::try_from(base.registry.size()).unwrap()).unwrap();
+    assert!(Nodes::load(&bytes).unwrap().save().unwrap() == bytes);
+}
+
+#[unconfined]
+fn follow_town(keeper: &mut Keeper<'_, Town>) { keeper.round().unwrap(); }

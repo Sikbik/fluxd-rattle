@@ -1,0 +1,182 @@
+//! Anchors and nullifiers of old blocks, in files of the workspace.
+//!
+//! No reorganization reaches a block that has settled. What it added to the shielded state
+//! never changes again, so it needs no memory:
+//!
+//! - `notes.flx` has rows of 32 bytes and only grows. A nullifier is a row, and so is a
+//!   Sapling anchor. A Sprout anchor is a row too, and the tree that belongs to it follows.
+//! - `notes-N.flx` finds the row by four bytes of a hash. Every save that adds something
+//!   writes a new one.
+//!
+//! Memory only has a checksum of each page of 4 KB, and the first tag of each page of the
+//! second file. A search reads one page if there is nothing to find, and seldom more than
+//! two otherwise.
+#![targets("x86_64-linux")]
+
+mod batch;
+#[cfg(test)]
+mod tests;
+
+pub use batch::Batch;
+
+use outcome::Error;
+use rowfile::{Key, RowFile, Stored, TagFile};
+use shieldedstate::{Answers, Kind, ShieldedState};
+use statecheckpoint::{NOTES_FILE, format_notes_filename, new_path};
+use std::path::RefPath;
+use tagmap::Seed;
+use transaction::Transaction;
+
+const ROW: usize = 32;
+
+/// No more rows than this behind a Sprout anchor belong to its tree.
+const TREE_ROWS: u64 = (sprout::MAX_ENCODED_BYTES / ROW + 1) as u64;
+
+/// These bits of a number in the second file have the kind, the others have the row.
+const KIND_BITS: u32 = 0xc000_0000;
+
+#[total]
+fn kind_bits(kind: Kind) -> u32 {
+    match kind {
+        Kind::SproutAnchor => 0,
+        Kind::SaplingAnchor => 0x4000_0000,
+        Kind::SproutNullifier => 0x8000_0000,
+        Kind::SaplingNullifier => 0xc000_0000,
+    }
+}
+
+/// The files at one time.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Notes {
+    key: Key,
+    seed: Seed,
+    /// They have what blocks below this height have added.
+    end: u32,
+    rows: RowFile,
+    names: TagFile,
+    /// The number in the name of the second file.
+    generation: u64,
+}
+
+/// Files of the workspace never give a verdict about a block, whatever is wrong with them.
+#[total]
+fn damaged(err: Error) -> Error { if err == Error::Temporary { err } else { Error::Corrupt } }
+
+impl Notes {
+    /// Files without anything, and new secrets, so that nobody can make many equal tags.
+    #[unconfined]
+    fn begin(dir: RefPath<'_>) -> Result<Notes, Error> {
+        let (mut key, mut seed) = ([0u8; 16], [0u8; 32]);
+        if std::os::linux::getrandom(&mut key, 0) != 16 || std::os::linux::getrandom(&mut seed, 0) != 32 {
+            return Err(Error::Temporary);
+        }
+        let key = Key(key);
+        let rows = RowFile::create(new_path(dir, NOTES_FILE)?.as_path(), key, ROW)?;
+        let names = TagFile::create(new_path(dir, &format_notes_filename(1)?)?.as_path(), key)?;
+        Ok(Notes { key, seed: Seed::new(&seed), end: 0, rows, names, generation: 1 })
+    }
+
+    /// The files with this batch behind everything that they have, or new files. They count
+    /// once the caller has stored what `encode` gives, and until then the old ones do.
+    #[unconfined]
+    pub fn extended(before: Option<&Notes>, dir: RefPath<'_>, batch: &Batch) -> Result<Notes, Error> {
+        match before { Some(notes) => notes.extend(dir, batch), None => Notes::begin(dir)?.extend(dir, batch) }
+    }
+
+    #[unconfined]
+    fn extend(&self, dir: RefPath<'_>, batch: &Batch) -> Result<Notes, Error> {
+        let (key, seed) = (self.key, self.seed);
+        if batch.end() < self.end { return Err(Error::Corrupt); }
+        let mut rows = self.rows.share();
+        let first = u32::try_from(rows.len()).map_err(|_| Error::Limit)?;
+        let mut names = Vec::new();
+        for (kind, row) in batch.items() {
+            let tag = seed.tag(batch.key(*row)?, kind_bits(*kind));
+            let row = first.checked_add(*row).filter(|row| row & KIND_BITS == 0).ok_or(Error::Limit)?;
+            names.try_push((tag, kind_bits(*kind) | row)).map_err(|_| Error::Temporary)?;
+        }
+        if names.is_empty() {
+            return Ok(Notes { key, seed, end: batch.end(), rows, names: self.names.share(), generation: self.generation });
+        }
+        rows.append(batch.rows())?;
+        let generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
+        let path = new_path(dir, &format_notes_filename(generation)?)?;
+        let names = self.names.merged(path.as_path(), key, &mut names)?;
+        rows.sync()?;
+        names.sync()?;
+        Ok(Notes { key, seed, end: batch.end(), rows, names, generation })
+    }
+
+    /// The files have what blocks below this height have added.
+    pub fn end(&self) -> u32 { self.end }
+
+    pub fn generation(&self) -> u64 { self.generation }
+
+    /// Look everything up that these transactions mention and the state does not have.
+    #[unconfined]
+    pub fn answers(&self, state: &ShieldedState, raw: &[u8], txs: &[Transaction]) -> Result<Answers, Error> {
+        let mut answers = Answers::about(self.end);
+        for (kind, key) in state.unknown(raw, txs)? {
+            let found = self.find(kind, &key).map_err(damaged)?;
+            if kind == Kind::SproutAnchor {
+                let tree = match found { Some(row) => Some(self.tree(row, &key).map_err(damaged)?), None => None };
+                answers.note_tree(key, tree)?;
+            } else {
+                answers.note(kind, key, found.is_some())?;
+            }
+        }
+        Ok(answers)
+    }
+
+    /// The row of this anchor or nullifier.
+    #[unconfined]
+    fn find(&self, kind: Kind, key: &[u8; 32]) -> Result<Option<u64>, Error> {
+        for number in self.names.find(self.seed.tag(key, kind_bits(kind)))? {
+            if number & KIND_BITS != kind_bits(kind) { continue; }
+            let row = u64::from(number & !KIND_BITS);
+            if self.rows.read(row, 1)?.as_slice() == key.as_slice() { return Ok(Some(row)); }
+        }
+        Ok(None)
+    }
+
+    /// The tree of the Sprout anchor in this row.
+    #[unconfined]
+    fn tree(&self, row: u64, anchor: &[u8; 32]) -> Result<sprout::Frontier, Error> {
+        let first = row.checked_add(1).ok_or(Error::Corrupt)?;
+        let count = self.rows.len().checked_sub(first).ok_or(Error::Corrupt)?.min(TREE_ROWS);
+        let bytes = self.rows.read(first, usize::try_from(count).map_err(|_| Error::Corrupt)?)?;
+        let mut at = 0usize;
+        let tree = sprout::Frontier::decode(&bytes, &mut at)?;
+        if tree.root() == *anchor { Ok(tree) } else { Err(Error::Corrupt) }
+    }
+
+    /// What is needed to open the files again.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        for part in [self.key.0.as_slice(), &self.seed.bytes(), &self.end.to_le_bytes(), &self.generation.to_le_bytes()] {
+            out.try_extend_from_copies(part).map_err(|_| Error::Temporary)?;
+        }
+        self.rows.sums().encode(&mut out)?;
+        self.names.encode(&mut out)?;
+        Ok(out)
+    }
+
+    /// Open the files that `encode` has described, and read them once. A state with a damaged
+    /// file can be made again only before it is in use.
+    #[unconfined]
+    pub fn open(dir: RefPath<'_>, bytes: &[u8], writable: bool) -> Result<Notes, Error> {
+        let (key, rest) = bytes.split_first_chunk::<16>().ok_or(Error::Corrupt)?;
+        let (seed, rest) = rest.split_first_chunk::<32>().ok_or(Error::Corrupt)?;
+        let (end, rest) = rest.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
+        let (generation, rest) = rest.split_first_chunk::<8>().ok_or(Error::Corrupt)?;
+        let (key, generation) = (Key(*key), u64::from_le_bytes(*generation));
+        let (rows, rest) = Stored::decode(rest, key, ROW)?;
+        let rows = RowFile::open(dir.join(NOTES_FILE).as_path(), rows, writable)?;
+        let (names, rest) = TagFile::open(dir.join(format_notes_filename(generation)?).as_path(), rest, key)?;
+        if !rest.is_empty() { return Err(Error::Corrupt); }
+        rows.check()?;
+        Ok(Notes { key, seed: Seed::new(seed), end: u32::from_le_bytes(*end), rows, names, generation })
+    }
+}

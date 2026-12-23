@@ -1,35 +1,27 @@
 //! Saves the derived state while the writer goes on with the next blocks.
 //!
-//! A save begins with a draft: every coin, anchor, nullifier and node of one
-//! height, which several threads encode while the writer waits. Another thread
-//! then stores the draft. The state file comes last, and nothing that the previous
-//! one names is removed before the new one is durable. A save that stops half way
-//! therefore leaves the previous state in force.
-use crate::scratch::cleanup_orphan_runs;
-use crate::{Catalog, directory, stored_error, sync};
-use coinlayers::LayerLimits;
-use coinpage::UnsealedPage;
-use connect::{Chain, CoinExport};
+//! A save begins with a draft, a copy of everything that belongs to one height and is not in
+//! files yet. The writer waits while two threads make it. The coin table goes straight to its
+//! new file, and the rest stays in memory for a moment. Another thread then stores the
+//! draft. The state file comes last, and nothing that the previous one names is removed
+//! before the new one is durable. A save that stops half way therefore leaves the previous
+//! state in force.
+use crate::ActiveChain;
+use crate::disk::{directory, stored_error, sync};
+use crate::settled::Settled;
+use crate::table::Table;
+use coinplaces::Places;
 use history::Ancestor;
 use manifest::Receipt;
+use notefile::{Batch, Notes};
 use outcome::Error;
-use shieldedstate::SNAPSHOT_PARTS;
 use statecheckpoint::{
-    MarkEntry, PoolChangeEntry, StateCheckpoint, append_marks_file, encode_state, reclaim_stale_marks,
-    write_marks_file_fresh, write_state_atomic,
+    CoinsFile, Named, StateCheckpoint, encode_state, reclaim_stale_files, write_state_atomic,
 };
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use std::thread::Builder;
-
-/// Parts of the coin table. There are more than threads, because they do not
-/// take equally long.
-const COIN_PARTS: usize = 64;
-const MARK_PARTS: usize = 16;
-const TASKS: usize = COIN_PARTS + SNAPSHOT_PARTS + MARK_PARTS;
-const MAX_THREADS: usize = 16;
+use std::path::{PathBuf, RefPath};
+use std::sync::Arc;
 
 /// The workspace directory, held open and known by its identity. The lock
 /// belongs to every clone, so it lasts until the last one is closed.
@@ -61,33 +53,77 @@ impl Pinned {
     }
 }
 
-/// What the state file covers. Without one the generation of the marks is zero.
+/// Which block the state file belongs to. Without one, all numbers are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Saved {
-    pub(super) marks_gen: u64,
-    pub(super) marks_height: u32,
-    pub(super) marks_tip_digest: [u8; 32],
-    pub(super) marks_tip_seq: u64,
-    pub(super) next_run_id: u64,
+    pub(super) height: u32,
+    pub(super) sequence: u64,
+    pub(super) coins_gen: u64,
+    /// False after a save that failed. The state file may name its files or the older ones.
+    pub(super) certain: bool,
 }
 
 impl Saved {
-    pub(super) fn nothing() -> Saved {
-        Saved { marks_gen: 0, marks_height: 0, marks_tip_digest: [0; 32], marks_tip_seq: 0, next_run_id: 1 }
+    pub(super) fn nothing() -> Saved { Saved { height: 0, sequence: 0, coins_gen: 0, certain: true } }
+}
+
+/// What a save stores of the chain besides its coins.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Copied {
+    previous: Vec<Ancestor>,
+    nodes: Vec<u8>,
+    shielded: Vec<u8>,
+    /// The files with old anchors and nullifiers.
+    notes: Option<Arc<Notes>>,
+    /// What moves to those files. None if nothing settles with this save.
+    batch: Option<Batch>,
+}
+
+impl Copied {
+    fn of(chain: &ActiveChain, settling: Option<u32>) -> Result<Copied, Error> {
+        let (mut previous, mut nodes, mut shielded) = (Vec::new(), Vec::new(), Vec::new());
+        previous.try_extend_from_copies(chain.history()).map_err(|_| Error::Temporary)?;
+        chain.nodes().encode_snapshot(&mut nodes)?;
+        let state = chain.shielded();
+        state.encode_snapshot(settling.unwrap_or(state.first()), &mut shielded)?;
+        let batch = match settling { Some(end) => Some(Batch::of(state, end)?), None => None };
+        Ok(Copied { previous, nodes, shielded, notes: chain.notes().cloned(), batch })
     }
 }
 
-pub(super) fn layer_limits() -> LayerLimits {
-    let mut limits = LayerLimits::default_bounds();
-    limits.max_index_bytes = coinpage::MAX_INDEX_BYTES;
-    limits
+/// The coin table, which is in its file already but may not be durable yet.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Coins {
+    file: CoinsFile,
+    generation: u64,
+    checksum: [u8; 32],
 }
 
-#[derive(Drop)]
-pub(super) enum Coins {
-    /// The disk backend has written its runs itself. This is their manifest.
-    Stored(Vec<u8>),
-    Pages(CoinExport, Vec<Vec<UnsealedPage>>),
+impl Coins {
+    /// This is the largest part of the state. A copy in memory would take as much of it again.
+    #[unconfined]
+    fn of(places: &Places, dir: RefPath<'_>, generation: u64) -> Result<Coins, Error> {
+        let mut file = CoinsFile::create(dir, generation)?;
+        let (mut portions, mut portion) = (places.portions()?, Vec::new());
+        while portions.next(&mut portion)? { file.add(portion.as_slice())?; }
+        Ok(Coins { file, generation, checksum: portions.checksum()? })
+    }
+}
+
+/// Write the coin table to a new file in this folder, and copy the rest out of the chain. If
+/// blocks settle with this save, `settling` is the height below which all of them do.
+#[unconfined]
+pub(super) fn copy_out(
+    chain: &ActiveChain, settling: Option<u32>, dir: RefPath<'_>, generation: u64,
+) -> Result<(Coins, Copied), Error> {
+    let (coins, rest) = std::thread::join(
+        || Coins::of(chain.places(), dir, generation), || Copied::of(chain, settling),
+    );
+    Ok((coins?, rest?))
 }
 
 /// Everything that one save stores, independent of the chain.
@@ -97,173 +133,67 @@ pub(super) enum Coins {
 pub(super) struct Draft {
     pub(super) dir: Pinned,
     pub(super) before: Saved,
-    pub(super) next_run_id: u64,
     pub(super) genesis_hash: [u8; 32],
     pub(super) head: Receipt,
-    pub(super) receipt_checksum: [u8; 32],
     pub(super) coins: Coins,
-    /// The marks above the previous save, or all of them for a new file.
-    pub(super) marks: Vec<Vec<MarkEntry>>,
-    pub(super) append: bool,
-    pub(super) previous: Vec<Ancestor>,
-    pub(super) shielded: Vec<Vec<u8>>,
-    pub(super) nodes: Vec<u8>,
-    pub(super) pool_changes: Vec<PoolChangeEntry>,
+    pub(super) rest: Copied,
+    pub(super) table: Table,
+    /// How to undo the last blocks.
+    pub(super) undo: Vec<u8>,
+}
+
+/// What a save has stored, with the files that have what is known of old blocks now.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Stored {
+    pub(super) saved: Saved,
+    pub(super) settled: Option<Arc<Settled>>,
+    pub(super) notes: Option<Arc<Notes>>,
 }
 
 impl Draft {
     #[unconfined]
-    pub(super) fn store(self) -> Result<Saved, Error> {
-        let Draft {
-            dir, before, next_run_id, genesis_hash, head, receipt_checksum, coins, marks, append, previous,
-            shielded, nodes, pool_changes,
-        } = self;
+    pub(super) fn store(self) -> Result<Stored, Error> {
+        let Draft { dir, before, genesis_hash, head, coins, rest, mut table, undo } = self;
+        let Copied { previous, nodes, shielded, mut notes, batch } = rest;
         dir.verify()?;
         let path = dir.path.as_path();
-        let (coin_manifest_bytes, runs) = match coins {
-            Coins::Stored(manifest) => (manifest, None),
-            Coins::Pages(export, pages) => {
-                let manifest = export.write(path, pages)?;
-                (coinmanifest::encode(&manifest, &head, layer_limits())?, Some(manifest))
-            }
-        };
-        let marks = joined(marks)?;
-        let (marks_gen, marks_tip_digest) = if append {
-            let digest = append_marks_file(
-                path, before.marks_gen, &genesis_hash, before.marks_height, &before.marks_tip_digest,
-                marks.as_slice(),
-            )?;
-            (before.marks_gen, digest)
-        } else {
-            let fresh = before.marks_gen.checked_add(1).ok_or(Error::Limit)?;
-            (fresh, write_marks_file_fresh(path, fresh, &genesis_hash, marks.as_slice())?)
-        };
-        drop(marks);
+        let Coins { file, generation: coins_gen, checksum: coins_digest } = coins;
+        file.finish()?;
+        if let Some(batch) = batch {
+            table.settle(path)?;
+            notes = Some(Arc::new(Notes::extended(notes.as_deref(), path, &batch)?));
+        }
+        let settled = table.settled();
         let state = encode_state(&StateCheckpoint {
             genesis_hash,
             receipt: head,
-            receipt_checksum,
-            marks_gen,
-            marks_height: head.height,
-            marks_tip_digest,
-            next_run_id,
+            coins_gen,
+            coins_digest,
             previous,
-            coin_manifest_bytes,
-            shielded_bytes: joined(shielded)?,
+            shielded_bytes: shielded,
+            note_bytes: match &notes { Some(notes) => notes.encode()?, None => Vec::new() },
             fluxnode_bytes: nodes,
-            pool_changes,
+            block_bytes: table.encode()?,
+            undo_bytes: undo,
         })?;
+        drop(table);
+        // The names of the new files have to last as long as the state that needs them.
+        sync(&dir.file)?;
         write_state_atomic(path, &dir.file, state.as_slice())?;
 
-        // The new state is durable, so nothing names the older files any more.
-        if let Some(manifest) = runs.as_ref() { cleanup_orphan_runs(path, manifest)?; }
-        if !append && before.marks_gen > 0 { reclaim_stale_marks(path, marks_gen)?; }
-        sync(&dir.file)?;
-        Ok(Saved {
-            marks_gen, marks_height: head.height, marks_tip_digest, marks_tip_seq: head.sequence, next_run_id,
-        })
+        // The new state is durable, so nothing names the older files any more. If one of them
+        // can't be removed now, the next save tries again.
+        let _ = reclaim_stale_files(path, named(coins_gen, settled.as_deref(), notes.as_deref()));
+        let _ = sync(&dir.file);
+        Ok(Stored { saved: Saved { height: head.height, sequence: head.sequence, coins_gen, certain: true }, settled, notes })
     }
 }
 
-fn joined<T: Copy>(parts: Vec<Vec<T>>) -> Result<Vec<T>, Error> {
-    let mut len = 0usize;
-    for part in parts.as_slice() { len = len.saturating_add(part.len()); }
-    let mut whole = Vec::new();
-    whole.try_reserve_exact(len).map_err(|_| Error::Temporary)?;
-    for part in parts { whole.try_extend_from_copies(part.as_slice()).map_err(|_| Error::Temporary)?; }
-    Ok(whole)
-}
-
-/// What a draft copies on several threads.
-#[derive(Clone, Copy)]
-pub(super) struct Source<'a> {
-    pub(super) chain: &'a Chain,
-    pub(super) export: &'a CoinExport,
-    pub(super) catalog: &'a Catalog,
-    pub(super) index: &'a File,
-    /// The heights of the marks, from the first to the last.
-    pub(super) marks: (u32, u32),
-}
-
-/// The encoded parts, each with its number.
-#[derive(Drop)]
-struct Pieces {
-    next: usize,
-    coins: Vec<(usize, Vec<UnsealedPage>)>,
-    shielded: Vec<(usize, Vec<u8>)>,
-    marks: Vec<(usize, Vec<MarkEntry>)>,
-    error: Option<Error>,
-}
-
-/// Coins, shielded snapshot and marks, each in the order of its parts.
-pub(super) type Parts = (Vec<Vec<UnsealedPage>>, Vec<Vec<u8>>, Vec<Vec<MarkEntry>>);
-
-fn next_task(pieces: &Mutex<Pieces>) -> Option<usize> {
-    let mut all = pieces.lock();
-    if all.error.is_some() || all.next >= TASKS { return None; }
-    let task = all.next;
-    all.next = task.saturating_add(1);
-    Some(task)
-}
-
-impl Source<'_> {
-    #[unconfined]
-    fn encode_task(&self, task: usize, pieces: &Mutex<Pieces>) -> Result<(), Error> {
-        if task < COIN_PARTS {
-            let pages = self.chain.export_pages(self.export, task, COIN_PARTS)?;
-            return pieces.lock().coins.try_push((task, pages)).map_err(|_| Error::Temporary);
-        }
-        let part = task - COIN_PARTS;
-        if part < SNAPSHOT_PARTS {
-            let mut bytes = Vec::new();
-            self.chain.shielded().encode_snapshot_part(part, &mut bytes)?;
-            return pieces.lock().shielded.try_push((part, bytes)).map_err(|_| Error::Temporary);
-        }
-        let part = part - SNAPSHOT_PARTS;
-        let (first, last) = self.marks;
-        let count = (last as u64).saturating_add(1).saturating_sub(first as u64);
-        let share = count / MARK_PARTS as u64 + 1;
-        let from = (first as u64).saturating_add(share.saturating_mul(part as u64));
-        let to = from.saturating_add(share - 1).min(last as u64);
-        let marks = match (u32::try_from(from), u32::try_from(to)) {
-            (Ok(from), Ok(to)) if from <= to => self.catalog.export_marks_range(self.index, from, to)?,
-            _ => Vec::new(),
-        };
-        pieces.lock().marks.try_push((part, marks)).map_err(|_| Error::Temporary)
+/// The numbers of all files that such a state names.
+pub(super) fn named(coins: u64, settled: Option<&Settled>, notes: Option<&Notes>) -> Named {
+    Named {
+        coins, blocks: settled.map_or(0, |settled| settled.generation()), notes: notes.map_or(0, |notes| notes.generation()),
     }
-
-    #[unconfined]
-    fn encode_tasks(&self, pieces: &Mutex<Pieces>) {
-        while let Some(task) = next_task(pieces) {
-            if let Err(err) = self.encode_task(task, pieces) { pieces.lock().error = Some(err); }
-        }
-    }
-
-    /// Encode everything on several threads. The caller does its share, so no
-    /// other thread is needed.
-    #[unconfined]
-    pub(super) fn encode(&self) -> Result<Parts, Error> {
-        let pieces = Mutex::new(Pieces {
-            next: 0, coins: Vec::new(), shielded: Vec::new(), marks: Vec::new(), error: None,
-        });
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
-        std::thread::scope(|scope| {
-            for _ in 1..threads {
-                let _ = Builder::new().spawn_scoped(scope, || self.encode_tasks(&pieces));
-            }
-            self.encode_tasks(&pieces);
-        });
-        let Pieces { coins, shielded, marks, error, .. } = pieces.into_inner();
-        match error {
-            Some(err) => Err(err),
-            None => Ok((ordered(coins, COIN_PARTS)?, ordered(shielded, SNAPSHOT_PARTS)?, ordered(marks, MARK_PARTS)?)),
-        }
-    }
-}
-
-/// The parts by number. A thread that died took its part with it.
-fn ordered<T: Drop>(mut parts: Vec<(usize, T)>, count: usize) -> Result<Vec<T>, Error> {
-    if parts.len() != count { return Err(Error::Temporary); }
-    parts.sort_unstable_by_key(|part| part.0);
-    Ok(parts.into_iter().map(|part| part.1).collect())
 }

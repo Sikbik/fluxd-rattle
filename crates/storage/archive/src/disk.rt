@@ -1,0 +1,438 @@
+//! The files of an archive.
+//!
+//! - `blocks.flx` has the packed form of every block, one right behind the other.
+//! - `chain.flx` has their receipts, and
+//! - `nodes.flx` the pairs of node and address that packed blocks name by a number.
+//! - `CURRENT` has the last receipt that counts.
+//!
+//! The first three only grow. What they have behind the receipt in `CURRENT` belongs to blocks
+//! that were never published, and the next writer cuts it off. `CURRENT` is replaced as a
+//! whole, once everything that the new one names is safely on the disk.
+use crate::Reader;
+use crate::paths::without_slash;
+use blockpack::{BLOCKS, BlockFile, CHAIN, CURRENT, NODES, name_offset};
+use coinplaces::Tape;
+use manifest::Receipt;
+use outcome::Error;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{PathBuf, RefPath};
+use std::sync::Arc;
+
+pub(crate) const NEXT: &str = "CURRENT.next";
+
+/// Any of these names tells an archive from other directories. The last two are from versions
+/// that did not pack their blocks.
+pub(crate) const MARKERS: [&str; 7] = [CURRENT, NEXT, BLOCKS, CHAIN, NODES, "records.flx", "receipts.flx"];
+
+/// The tail is written once it has this many bytes.
+const FLUSH_BYTES: usize = 4_194_304;
+
+// Linux x86-64 open flags. Refuse final symlinks and avoid waiting on FIFOs.
+const NOFOLLOW: i32 = 0o400000;
+const DIRECTORY: i32 = 0o200000;
+const NONBLOCK: i32 = 0o4000;
+
+pub(crate) fn stored_error(error: io::Error) -> Error {
+    // ELOOP on Linux is also how O_NOFOLLOW reports a final symlink.
+    if error.raw_os_error() == Some(40) { return Error::Corrupt; }
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory => Error::Corrupt,
+        kind => blockseal::classify_io_error(kind, true),
+    }
+}
+
+pub(crate) fn write_error(error: io::Error) -> Error { blockseal::classify_io_error(error.kind(), false) }
+
+pub(crate) fn create_error(err: io::Error) -> Error {
+    if err.kind() == io::ErrorKind::AlreadyExists { Error::Stale } else { write_error(err) }
+}
+
+#[unconfined]
+pub(crate) fn directory(path: RefPath<'_>) -> Result<File, Error> {
+    let path = without_slash(path);
+    if !path.is_absolute() { return Err(Error::Malformed); }
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(NOFOLLOW | DIRECTORY);
+    options.open(path).map_err(stored_error)
+}
+
+/// Hold the directory alone, or together with other readers.
+#[unconfined]
+fn lock(path: RefPath<'_>, alone: bool) -> Result<File, Error> {
+    let handle = directory(path)?;
+    let locked = if alone { handle.try_lock() } else { handle.try_lock_shared() };
+    locked.map_err(|_| Error::Temporary)?;
+    Ok(handle)
+}
+
+#[unconfined]
+pub(crate) fn new_file(path: RefPath<'_>, name: &str) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true).mode(0o600).custom_flags(NOFOLLOW);
+    options.open(path.join(name)).map_err(write_error)
+}
+
+#[unconfined]
+pub(crate) fn existing(path: RefPath<'_>, name: &str, writable: bool) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).custom_flags(NOFOLLOW | NONBLOCK);
+    let file = options.open(path.join(name)).map_err(stored_error)?;
+    let meta = file.metadata().map_err(stored_error)?;
+    if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Corrupt); }
+    Ok(file)
+}
+
+#[unconfined]
+pub(crate) fn file_len(file: &File) -> Result<u64, Error> { Ok(file.metadata().map_err(stored_error)?.len()) }
+
+#[unconfined]
+fn same_object(file: &File, current: &File) -> Result<(), Error> {
+    let first = file.metadata().map_err(stored_error)?;
+    let second = current.metadata().map_err(stored_error)?;
+    if first.dev() != second.dev() || first.ino() != second.ino() { return Err(Error::Stale); }
+    Ok(())
+}
+
+#[unconfined]
+pub(crate) fn sync(file: &File) -> Result<(), Error> { file.sync_all().map_err(write_error) }
+
+/// The receipt with this number.
+#[unconfined]
+pub(crate) fn read_row(index: &File, sequence: u64) -> Result<Receipt, Error> {
+    let mut bytes = [0u8; manifest::ROW_BYTES];
+    index.read_exact_at(&mut bytes, manifest::row_offset(sequence)?).map_err(stored_error)?;
+    manifest::decode(&bytes, sequence)
+}
+
+/// The last receipt that counts. One from another version is `Unsupported`.
+#[unconfined]
+pub(crate) fn read_current(path: RefPath<'_>) -> Result<Receipt, Error> {
+    let file = existing(path, CURRENT, false)?;
+    let len = file_len(&file)?;
+    let mut bytes = [0u8; manifest::HEAD_BYTES];
+    if len < bytes.len() as u64 { return Err(Error::Corrupt); }
+    file.read_exact_at(&mut bytes, 0).map_err(stored_error)?;
+    let (head, _) = manifest::decode_head(&bytes)?;
+    if len == bytes.len() as u64 { Ok(head) } else { Err(Error::Corrupt) }
+}
+
+/// How large all files are together, if they end with this receipt.
+pub(crate) fn published_bytes(row: &Receipt) -> Result<u64, Error> {
+    let Ends { blocks, index, nodes } = Ends::of(row)?;
+    blocks.checked_add(index).and_then(|n| n.checked_add(nodes)).and_then(|n| n.checked_add(manifest::HEAD_BYTES as u64))
+        .ok_or(Error::Corrupt)
+}
+
+/// Where the files end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ends {
+    blocks: u64,
+    index: u64,
+    nodes: u64,
+}
+
+#[total]
+fn covers(blocks: u64, index: u64, nodes: u64, need_blocks: u64, need_index: u64, need_nodes: u64) -> bool
+    ensures { result ≡ specs.covers blocks index nodes need_blocks need_index need_nodes }
+{
+    blocks >= need_blocks && index >= need_index && nodes >= need_nodes
+}
+
+impl Ends {
+    fn of(row: &Receipt) -> Result<Ends, Error> {
+        Ok(Ends { blocks: row.end, index: row.index_end()?, nodes: name_offset(row.names) })
+    }
+
+    /// Whether the files have everything up to this receipt.
+    fn cover(&self, row: &Receipt) -> Result<bool, Error> {
+        let need = Ends::of(row)?;
+        Ok(covers(self.blocks, self.index, self.nodes, need.blocks, need.index, need.nodes))
+    }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Disk {
+    path: PathBuf,
+    /// Its lock lasts as long as any copy of this handle.
+    pub(crate) directory: File,
+    pub(crate) blocks: Arc<BlockFile>,
+    pub(crate) index: File,
+    pub(crate) nodes: File,
+}
+
+impl Disk {
+    /// Make the directory, which must not exist, with empty files.
+    #[unconfined]
+    pub(crate) fn create(path: RefPath<'_>) -> Result<Disk, Error> {
+        DirBuilder::new().mode(0o700).create(path).map_err(create_error)?;
+        let directory = lock(path, true)?;
+        let (blocks, index, nodes) = (new_file(path, BLOCKS)?, new_file(path, CHAIN)?, new_file(path, NODES)?);
+        let blocks = Arc::new(BlockFile::open(blocks, &nodes, 0)?);
+        Ok(Disk { path: path.to_path_buf(), directory, blocks, index, nodes })
+    }
+
+    /// Open an archive, and read which receipt is the last one.
+    #[unconfined]
+    pub(crate) fn open(path: RefPath<'_>, writable: bool) -> Result<(Disk, Receipt), Error> {
+        let directory = lock(path, writable)?;
+        let head = read_current(path)?;
+        let index = existing(path, CHAIN, writable)?;
+        let blocks = existing(path, BLOCKS, writable)?;
+        let nodes = existing(path, NODES, writable)?;
+        let ends = Ends { blocks: file_len(&blocks)?, index: file_len(&index)?, nodes: file_len(&nodes)? };
+        if !ends.cover(&head)? || read_row(&index, head.sequence)? != head { return Err(Error::Corrupt); }
+        let blocks = Arc::new(BlockFile::open(blocks, &nodes, head.names)?);
+        Ok((Disk { path: path.to_path_buf(), directory, blocks, index, nodes }, head))
+    }
+
+    pub(crate) fn path(&self) -> RefPath<'_> { self.path.as_path() }
+
+    /// A reader for the transactions in the block file. It hears later how much of that counts.
+    #[unconfined]
+    pub(crate) fn tape(&self) -> Result<Arc<Tape>, Error> {
+        let file = existing(self.path(), BLOCKS, false)?;
+        same_object(self.blocks.file(), &file)?;
+        Ok(Arc::new(Tape::new(file, 0)?))
+    }
+
+    #[unconfined]
+    fn ends(&self) -> Result<Ends, Error> {
+        Ok(Ends { blocks: file_len(self.blocks.file())?, index: file_len(&self.index)?, nodes: file_len(&self.nodes)? })
+    }
+
+    /// Whether every file ends with this receipt and nothing is behind it.
+    #[unconfined]
+    pub(crate) fn require_end(&self, row: &Receipt) -> Result<(), Error> {
+        if self.ends()? == Ends::of(row)? { Ok(()) } else { Err(Error::Stale) }
+    }
+
+    /// The names in the directory still have to lead to these files, and `head` has to be the
+    /// last receipt.
+    #[unconfined]
+    pub(crate) fn check(&self, head: &Receipt) -> Result<(), Error> {
+        let path = self.path();
+        same_object(&self.directory, &directory(path)?)?;
+        for (file, name) in [(self.blocks.file(), BLOCKS), (&self.index, CHAIN), (&self.nodes, NODES)] {
+            same_object(file, &existing(path, name, false)?)?;
+        }
+        if !self.ends()?.cover(head)? || read_current(path)? != *head || read_row(&self.index, head.sequence)? != *head {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Let every file end with this receipt. It does not matter where this is interrupted,
+    /// because nothing that counts names what goes.
+    #[unconfined]
+    pub(crate) fn cut(&self, row: &Receipt) -> Result<(), Error> {
+        let (have, need) = (self.ends()?, Ends::of(row)?);
+        for (file, have, need) in [
+            (&self.index, have.index, need.index), (self.blocks.file(), have.blocks, need.blocks), (&self.nodes, have.nodes, need.nodes),
+        ] {
+            if have <= need { continue; }
+            file.set_len(need).map_err(write_error)?;
+            sync(file)?;
+        }
+        self.blocks.names().cut(row.names)
+    }
+
+    /// Make everything durable, with the names of new files, and move `CURRENT` to `head`.
+    #[unconfined]
+    pub(crate) fn publish(&self, head: &Receipt, reader: Option<&Reader>) -> Result<(), Error> {
+        for file in [self.blocks.file(), &self.index, &self.nodes, &self.directory] { sync(file)?; }
+        self.prepare_head(head)?;
+        self.replace_head(reader)
+    }
+
+    /// Everything that a scribe wrote, and the next head beside the current one. The order
+    /// among these does not matter. All of them come before the one step that makes any of
+    /// this data count.
+    #[unconfined]
+    pub(crate) fn sync_tail(&self, head: &Receipt, has_pairs: bool) -> Result<(), Error> {
+        let pairs = || if has_pairs { sync(&self.nodes) } else { Ok(()) };
+        let ((blocks, index), (head, pairs)) = std::thread::join(
+            || std::thread::join(|| sync(self.blocks.file()), || sync(&self.index)),
+            || std::thread::join(|| self.prepare_head(head), pairs),
+        );
+        blocks.and(index).and(head).and(pairs)
+    }
+
+    /// Write the next head beside the current one. It names nothing yet, so its barrier may
+    /// run together with those of the data that it will name.
+    #[unconfined]
+    fn prepare_head(&self, head: &Receipt) -> Result<(), Error> {
+        let bytes = head.encode_head()?;
+        let file = new_file(self.path(), NEXT)?;
+        file.write_all_at(&bytes, 0).map_err(write_error)?;
+        sync(&file)?;
+        let _ = file.close().map_err(write_error)?;
+        Ok(())
+    }
+
+    /// Move `CURRENT` to the prepared head. Everything that it names has to be durable.
+    #[unconfined]
+    pub(crate) fn replace_head(&self, reader: Option<&Reader>) -> Result<(), Error> {
+        match reader {
+            Some(active) => active.install_pointer(self.path())?,
+            None => rename_pointer(self.path())?,
+        }
+        sync(&self.directory)
+    }
+
+    /// Remove a head that never came to count. Anything else with its name is an error.
+    #[unconfined]
+    pub(crate) fn discard_prepared(&self) -> Result<(), Error> {
+        let pending = self.path().join(NEXT);
+        match fs::symlink_metadata(pending.as_path()) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.nlink() != 1 || meta.len() > manifest::HEAD_BYTES as u64 { return Err(Error::Corrupt); }
+                fs::remove_file(pending).map_err(write_error)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(stored_error(err)),
+        }
+    }
+}
+
+#[unconfined]
+pub(crate) fn rename_pointer(path: RefPath<'_>) -> Result<(), Error> {
+    fs::rename(path.join(NEXT), path.join(CURRENT)).map_err(write_error)
+}
+
+/// The packed blocks, receipts and pairs that no file has yet.
+#[derive(Drop)]
+pub(crate) struct Tail {
+    pub(crate) blocks: Vec<u8>,
+    blocks_at: u64,
+    index: Vec<u8>,
+    index_at: u64,
+    /// How many pairs there were at first, and how many the file has.
+    first: u32,
+    named: u32,
+}
+
+impl Tail {
+    /// What the files of a new archive begin with.
+    pub(crate) fn empty() -> Tail {
+        Tail { blocks: Vec::new(), blocks_at: 0, index: Vec::new(), index_at: 0, first: 0, named: 0 }
+    }
+
+    pub(crate) fn after(last: &Receipt) -> Result<Tail, Error> {
+        Ok(Tail {
+            blocks: Vec::new(), blocks_at: last.end, index: Vec::new(), index_at: last.index_end()?, first: last.names, named: last.names,
+        })
+    }
+
+    pub(crate) fn add_receipt(&mut self, row: &Receipt) -> Result<(), Error> {
+        self.index.try_extend_from_copies(&row.encode()?).map_err(|_| Error::Temporary)
+    }
+
+    pub(crate) fn is_large(&self) -> bool { self.blocks.len() >= FLUSH_BYTES }
+
+    #[unconfined]
+    pub(crate) fn flush(&mut self, disk: &Disk, tape: &Tape) -> Result<(), Error> {
+        let names = disk.blocks.names();
+        if names.len() != self.named {
+            let rows = names.rows(self.named)?;
+            disk.nodes.write_all_at(&rows, name_offset(self.named)).map_err(write_error)?;
+            self.named = names.len();
+        }
+        write_out(&mut self.blocks, &mut self.blocks_at, disk.blocks.file())?;
+        tape.written(self.blocks_at);
+        write_out(&mut self.index, &mut self.index_at, &disk.index)
+    }
+
+    /// The same for a writer without a scribe, which needs none of the written blocks in
+    /// memory.
+    #[unconfined]
+    pub(crate) fn settle(&mut self, disk: &Disk, tape: &Tape) -> Result<(), Error> {
+        self.flush(disk, tape)?;
+        tape.release();
+        Ok(())
+    }
+
+    /// Whether the file with the pairs has got more of them.
+    pub(crate) fn has_pairs(&self) -> bool { self.named != self.first }
+}
+
+#[unconfined]
+fn write_out(bytes: &mut Vec<u8>, at: &mut u64, file: &File) -> Result<(), Error> {
+    if bytes.is_empty() { return Ok(()); }
+    file.write_all_at(bytes.as_slice(), *at).map_err(write_error)?;
+    *at = at.checked_add(bytes.len() as u64).ok_or(Error::Limit)?;
+    bytes.clear();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockpack::NAME_BYTES;
+    use std::env;
+
+    /// So many pairs of different nodes. The first one has this number.
+    fn pairs(first: u32, count: u32) -> Vec<u8> {
+        let mut rows = Vec::new();
+        for number in first..first.saturating_add(count) {
+            let mut row = [0u8; NAME_BYTES];
+            row.get_mut(..4).unwrap().copy_from_slice(&number.to_le_bytes());
+            rows.extend_from_copies(&row);
+        }
+        rows
+    }
+
+    #[test]
+    #[unconfined]
+    fn pairs_of_blocks_that_never_counted_are_cut_off() {
+        let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join("disk-pairs");
+        let origin = genesis::block().unwrap();
+        let (first, mut tail) = crate::first_block(&connect::origin(&origin).unwrap()).unwrap();
+        let disk = Disk::create(dir.as_path()).unwrap();
+        let tape = disk.tape().unwrap();
+        tail.flush(&disk, &tape).unwrap();
+        disk.publish(&first, None).unwrap();
+        assert_eq!((disk.require_end(&first), tail.has_pairs()), (Ok(()), false));
+
+        // Another block, with three new pairs.
+        disk.blocks.names().load(&pairs(0, 3)).unwrap();
+        let end = first.end.checked_add(500).unwrap();
+        let second = Receipt {
+            height: 1, sequence: 2, parent: 1, start: first.end, end, size: 500, names: 3, tip: [6; 32],
+            previous: first.link().unwrap(), ..first
+        };
+        let mut tail = Tail::after(&first).unwrap();
+        tail.blocks = vec![1; 500];
+        tail.add_receipt(&second).unwrap();
+        tail.flush(&disk, &tape).unwrap();
+        assert!(tail.has_pairs());
+        disk.sync_tail(&second, true).unwrap();
+        disk.replace_head(None).unwrap();
+        assert_eq!((disk.require_end(&second), disk.check(&second)), (Ok(()), Ok(())));
+        assert_eq!(published_bytes(&second), Ok(end.checked_add(2 * 172 + 3 * 42 + 192).unwrap()));
+
+        // Two more pairs, of a block that never counts.
+        disk.blocks.names().load(&pairs(3, 2)).unwrap();
+        Tail::after(&second).unwrap().flush(&disk, &tape).unwrap();
+        assert_eq!((disk.require_end(&second), disk.check(&second)), (Err(Error::Stale), Ok(())));
+        drop(disk);
+        {
+            let (disk, head) = Disk::open(dir.as_path(), false).unwrap();
+            assert_eq!((head, disk.blocks.names().len(), file_len(&disk.nodes)), (second, 3, Ok(210)));
+        }
+        let (disk, _) = Disk::open(dir.as_path(), true).unwrap();
+        disk.cut(&second).unwrap();
+        assert_eq!(disk.require_end(&second), Ok(()));
+        assert!(disk.blocks.names().rows(0).unwrap() == pairs(0, 3));
+        // Going back in the same process also gives up the pairs in memory.
+        disk.blocks.names().load(&pairs(3, 2)).unwrap();
+        disk.cut(&first).unwrap();
+        assert_eq!((disk.require_end(&first), disk.blocks.names().len()), (Ok(()), 0));
+        drop(disk);
+        assert!(matches!(Disk::open(dir.as_path(), true), Err(Error::Corrupt)));
+    }
+}

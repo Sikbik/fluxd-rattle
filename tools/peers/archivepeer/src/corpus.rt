@@ -1,42 +1,45 @@
 //! An in-memory index of one linear run of committed heights. Block bytes stay
-//! on disk and pass the segment checksum again on every read.
+//! on disk and pass the checksum of their receipt again on every read.
+use blockpack::Files;
 use outcome::Error;
-use segment::{Identity, RecordKind};
 use std::collections::HashMap;
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::RefPath;
+use std::time::Instant;
 
 const ROWS_PER_READ: u32 = 4_096;
-/// Segment framing, the longest length prefix and the longest header of either era.
-const HEADER_SPAN: usize = segment::HEADER_FIXED_BYTES + 5 + 1_536;
+/// The longest header of either era.
+const HEADER_SPAN: usize = 1_536;
 
 #[derive(Clone, Copy)]
 struct Row {
     id: [u8; 32],
     start: u64,
-    span: u32,
+    end: u64,
+}
+
+/// A chain that gets one more block in each interval.
+#[derive(Clone, Copy)]
+struct Growth {
+    start: Instant,
+    tip: u32,
+    block_ms: u64,
 }
 
 #[derive(Drop)]
 pub struct Corpus {
     // Held for the shared archive lock. A writer cannot start meanwhile.
     _directory: File,
-    records: File,
+    files: Files,
     first: u32,
     last: u32,
     rows: Vec<Row>,
     heights: HashMap<[u8; 32], u32>,
+    growth: Option<Growth>,
 }
 
-#[unconfined]
-fn read_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Error::Temporary)?;
-    bytes.try_resize(len, 0u8).map_err(|_| Error::Temporary)?;
-    file.read_exact_at(&mut bytes, offset).map_err(|_| Error::Temporary)?;
-    Ok(bytes)
-}
+/// In a linear archive the height of a block says which receipt it has.
+fn sequence_of(height: u32) -> u64 { u64::from(height).saturating_add(1) }
 
 impl Corpus {
     /// Index `first..=last`. The archive must be linear there, with no
@@ -46,8 +49,7 @@ impl Corpus {
         if last < first { return Err(Error::Limit); }
         let directory = File::open(dir).map_err(|_| Error::Temporary)?;
         directory.try_lock_shared().map_err(|_| Error::Temporary)?;
-        let index = File::open(dir.join("receipts.flx")).map_err(|_| Error::Temporary)?;
-        let records = File::open(dir.join("records.flx")).map_err(|_| Error::Temporary)?;
+        let files = Files::open(dir)?;
         let count = (last.saturating_sub(first) as usize).checked_add(1).ok_or(Error::Limit)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(count).map_err(|_| Error::Temporary)?;
@@ -56,27 +58,40 @@ impl Corpus {
         let mut next = first;
         while rows.len() < count {
             let take = (last.saturating_sub(next)).saturating_add(1).min(ROWS_PER_READ);
-            let bytes = (take as usize).checked_mul(manifest::ROW_BYTES).ok_or(Error::Limit)?;
-            let offset = manifest::row_offset(u64::from(next).saturating_add(1))?;
-            let chunk = read_at(&index, offset, bytes)?;
-            for raw in chunk.chunks(manifest::ROW_BYTES) {
-                let row = manifest::decode(raw)?;
-                if row.height != next || row.sequence != u64::from(next).saturating_add(1) {
-                    return Err(Error::Unsupported);
-                }
-                let span = row.split.checked_sub(row.start).ok_or(Error::Corrupt)?;
-                let span = u32::try_from(span).map_err(|_| Error::Corrupt)?;
-                rows.push(Row { id: row.tip, start: row.start, span });
+            for row in files.receipts(sequence_of(next), take as usize)? {
+                if row.height != next { return Err(Error::Unsupported); }
+                rows.push(Row { id: row.tip, start: row.start, end: row.end });
                 let _ = heights.insert(row.tip, next);
                 next = next.checked_add(1).ok_or(Error::Limit)?;
             }
         }
-        Ok(Corpus { _directory: directory, records, first, last, rows, heights })
+        Ok(Corpus { _directory: directory, files, first, last, rows, heights, growth: None })
     }
 
     pub fn first(&self) -> u32 { self.first }
 
     pub fn last(&self) -> u32 { self.last }
+
+    /// From now on clients see the chain grow: first up to `tip`, then one block
+    /// more in each interval.
+    #[unconfined]
+    pub fn grow_from(&mut self, tip: u32, block_ms: u64) -> Result<(), Error> {
+        if tip < self.first || tip > self.last || block_ms == 0 { return Err(Error::Limit); }
+        let start = Instant::try_now().map_err(|_| Error::Temporary)?;
+        self.growth = Some(Growth { start, tip, block_ms });
+        Ok(())
+    }
+
+    /// The last height that a client can see at this moment.
+    #[unconfined]
+    pub fn tip(&self) -> Result<u32, Error> {
+        let Some(growth) = self.growth else { return Ok(self.last); };
+        let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let passed = now.saturating_duration_since(growth.start).as_millis();
+        let blocks = passed.checked_div(u128::from(growth.block_ms)).ok_or(Error::Limit)?;
+        let grown = u32::try_from(blocks).unwrap_or(u32::MAX);
+        Ok(growth.tip.saturating_add(grown).min(self.last))
+    }
 
     pub fn height_of(&self, id: &[u8; 32]) -> Option<u32> { self.heights.get(id).copied() }
 
@@ -87,17 +102,13 @@ impl Corpus {
         self.rows.get(index as usize).copied().ok_or(Error::Incomplete)
     }
 
-    /// Exact serialized block, after its record checksum and identity match.
+    /// Exact serialized block, after its checksum and identity match.
     #[unconfined]
     pub fn block(&self, height: u32) -> Result<Vec<u8>, Error> {
-        let row = self.row(height)?;
-        let record = read_at(&self.records, row.start, row.span as usize)?;
-        let mut pos = 0;
-        let identity = Identity::mainnet(height, row.id);
-        let view = segment::read_expected(&record, &mut pos, RecordKind::Block, &identity)?;
-        let mut out = Vec::new();
-        out.try_extend_from_copies(view.payload).map_err(|_| Error::Temporary)?;
-        Ok(out)
+        let id = self.row(height)?.id;
+        let row = self.files.receipt(sequence_of(height))?;
+        if row.height != height || row.tip != id { return Err(Error::Corrupt); }
+        Ok(self.files.blocks().block(&row)?.0)
     }
 
     /// Wire entry for `headers`, or for `cmpheaders` when `compact` is set. A
@@ -105,10 +116,8 @@ impl Corpus {
     #[unconfined]
     pub fn header(&self, height: u32, compact: bool) -> Result<Vec<u8>, Error> {
         let row = self.row(height)?;
-        let prefix = read_at(&self.records, row.start, (row.span as usize).min(HEADER_SPAN))?;
-        let mut pos = segment::HEADER_FIXED_BYTES;
-        let _ = wire::count(&prefix, &mut pos, params::MAX_BLOCK_BYTES)?;
-        let raw = prefix.get(pos..).ok_or(Error::Corrupt)?;
+        let raw = self.files.blocks().beginning(row.start, row.end, HEADER_SPAN)?;
+        let raw = raw.as_slice();
         let mut end = 0;
         let h = header::decode(raw, &mut end)?;
         if h.id != row.id { return Err(Error::Corrupt); }

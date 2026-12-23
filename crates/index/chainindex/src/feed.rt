@@ -1,0 +1,173 @@
+//! Reads blocks ahead of the one thread that needs them in order.
+use block::Block;
+use blockfacts::{AppDesk, Facts};
+use outcome::Error;
+use std::collections::BTreeMap;
+use std::sync::{Condvar, Mutex};
+
+/// More helpers than these only wait for the one thread that takes the blocks. Each needs
+/// memory of its own, about 20 MB.
+const HELPERS: usize = 6;
+/// How many batches wait for each helper.
+const AHEAD: u32 = 4;
+/// The blocks that one thread takes at a time.
+const BATCH: u32 = 32;
+
+/// How many threads should help to read blocks if there are `threads`.
+pub(crate) fn helpers(threads: usize) -> usize { threads.clamp(1, HELPERS) }
+
+/// Where the blocks come from.
+pub trait Source {
+    /// The bytes of the block at this height. `Stale` means that the chain is shorter now.
+    #[unconfined]
+    fn block(&self, height: u32) -> Result<Vec<u8>, Error>;
+    /// The height and the ID of the last block.
+    #[unconfined]
+    fn tip(&self) -> Result<(u32, [u8; 32]), Error>;
+    /// The ID of the block at this height, if there is one.
+    #[unconfined]
+    fn id(&self, height: u32) -> Result<Option<[u8; 32]>, Error>;
+
+    /// Which outputs of this block are not spent in any block below `end`. There is a value for
+    /// each output of each transaction that can move coins, in their order. Nothing is known of
+    /// those that are missing. A new index asks for this, since it need not remember such outputs.
+    #[unconfined]
+    fn lasting(&self, _height: u32, _view: &Block<'_>, _end: u32) -> Result<Vec<bool>, Error> { Ok(Vec::new()) }
+
+    /// Nobody will ask what lasts of the blocks below this height any more.
+    #[unconfined]
+    fn forget(&self, _below: u32) {}
+}
+
+/// A block as the index reads it.
+#[derive(Drop)]
+pub struct Read {
+    pub facts: Facts,
+    /// What the source knows of its outputs.
+    pub lasting: Vec<bool>,
+}
+
+#[derive(Drop)]
+struct Line {
+    /// Batches that wait to be taken, by their number.
+    ready: BTreeMap<u32, Result<Vec<Read>, Error>>,
+    /// The next batch that nobody works on.
+    open: u32,
+    /// The next batch that will be taken.
+    next: u32,
+    closed: bool,
+    /// How many pauses there were.
+    pauses: u32,
+}
+
+/// The facts of a range of blocks.
+#[derive(Drop)]
+pub struct Feed<'a, S: Drop> {
+    source: &'a S,
+    desk: AppDesk,
+    first: u32,
+    /// The height after the last block.
+    end: u32,
+    /// How many batches may be in memory at once.
+    most: u32,
+    /// Whether the source is asked which outputs last.
+    asks: bool,
+    line: Mutex<Line>,
+    change: Condvar,
+}
+
+impl<'a, S: Source + Drop> Feed<'a, S> {
+    /// `helpers` is the number of threads that will do the work. `asks` tells whether the source is
+    /// asked which outputs last.
+    pub fn new(source: &'a S, first: u32, end: u32, helpers: usize, asks: bool) -> Result<Feed<'a, S>, Error> {
+        let most = u32::try_from(helpers).unwrap_or(1).max(1).saturating_mul(AHEAD);
+        let line = Line { ready: BTreeMap::new(), open: 0, next: 0, closed: false, pauses: 0 };
+        Ok(Feed {
+            source, desk: AppDesk::new()?, first, end: end.max(first), most, asks, line: Mutex::new(line),
+            change: Condvar::new(),
+        })
+    }
+
+    fn batches(&self) -> u32 { self.end.saturating_sub(self.first).saturating_add(BATCH - 1) / BATCH }
+
+    #[unconfined]
+    fn read(&self, batch: u32) -> Result<Vec<Read>, Error> {
+        let first = self.first.saturating_add(batch.saturating_mul(BATCH));
+        let end = first.saturating_add(BATCH).min(self.end);
+        let mut out = Vec::new();
+        for height in first..end {
+            let raw = self.source.block(height)?;
+            let view = block::decode(&raw)?;
+            let facts = Facts::of(&view, height, &self.desk)?;
+            let lasting = if self.asks { self.source.lasting(height, &view, self.end)? } else { Vec::new() };
+            out.try_push(Read { facts, lasting }).map_err(|_| Error::Temporary)?;
+        }
+        Ok(out)
+    }
+
+    /// Help until everything is read or the feed is closed. Any number of threads can.
+    #[unconfined]
+    pub fn work(&self) {
+        let batches = self.batches();
+        // The last pause that this thread knows of.
+        let mut pause = 0u32;
+        loop {
+            let is_full = |line: &Line| line.open >= line.next.saturating_add(self.most);
+            let mut line = self.change.wait_while(self.line.lock(), |line| {
+                !line.closed && line.open < batches && is_full(line) && line.pauses == pause
+            });
+            if line.closed || line.open >= batches { return; }
+            if is_full(&line) {
+                pause = line.pauses;
+                drop(line);
+                std::alloc::release_kept();
+                continue;
+            }
+            let batch = line.open;
+            line.open = batch.saturating_add(1);
+            drop(line);
+            let facts = self.read(batch);
+            let _ = self.line.lock().ready.insert(batch, facts);
+            self.change.notify_all();
+        }
+    }
+
+    /// It will be a while until somebody takes the next blocks. Nobody but a helper itself can give
+    /// back the memory that it does not need until then.
+    pub fn pause(&self) {
+        let mut line = self.line.lock();
+        line.pauses = line.pauses.saturating_add(1);
+        drop(line);
+        self.change.notify_all();
+    }
+
+    /// The next blocks in their order. There are none after the last one or if the feed
+    /// is closed.
+    pub fn next(&self) -> Option<Result<Vec<Read>, Error>> {
+        let batches = self.batches();
+        let mut line = self.change.wait_while(self.line.lock(), |line| {
+            !line.closed && line.next < batches && !line.ready.contains_key(&line.next)
+        });
+        if line.closed || line.next >= batches { return None; }
+        let batch = line.next;
+        let facts = line.ready.remove(&batch);
+        line.next = batch.saturating_add(1);
+        drop(line);
+        self.change.notify_all();
+        facts
+    }
+
+    /// The blocks that came so far are done with.
+    #[unconfined]
+    pub fn forget(&self) {
+        if !self.asks { return; }
+        let next = self.line.lock().next;
+        self.source.forget(self.first.saturating_add(next.saturating_mul(BATCH)));
+    }
+
+    /// Let everyone go.
+    pub fn close(&self) {
+        self.line.lock().closed = true;
+        self.change.notify_all();
+    }
+}

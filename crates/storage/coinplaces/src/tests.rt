@@ -1,0 +1,695 @@
+//! The table against one that has every coin, on a chain of random blocks.
+use super::*;
+use crate::known::Short;
+use block::{Block, OwnedBlock};
+use blockpack::{Names, Shape};
+use outcome::Error;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tagmap::Seed;
+use utxo::{BulkView, Coin, OutPoint, OverlayLimits, UtxoDelta, UtxoOverlay, UtxoTable, UtxoView};
+
+/// Numbers without a pattern, always the same ones.
+#[derive(Drop)]
+struct Noise {
+    state: u64,
+}
+
+impl Noise {
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn below(&mut self, limit: usize) -> usize { usize::try_from(self.next() % (limit.max(1) as u64)).unwrap() }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    wire::put_compact(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// An output with a script of the given length. Without a script nobody can spend it.
+type Payment = (usize, i64);
+
+fn transaction(inputs: &[OutPoint], note: &[u8], outputs: &[Payment]) -> Vec<u8> {
+    let mut raw = 1u32.to_le_bytes().to_vec();
+    wire::put_compact(&mut raw, inputs.len() as u64);
+    for input in inputs {
+        raw.extend_from_slice(&input.txid);
+        raw.extend_from_slice(&input.index.to_le_bytes());
+        put_bytes(&mut raw, note);
+        raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    wire::put_compact(&mut raw, outputs.len() as u64);
+    for (length, value) in outputs {
+        raw.extend_from_slice(&value.to_le_bytes());
+        put_bytes(&mut raw, &if *length == 0 { vec![0x6a, 1, 7] } else { vec![0x51u8; *length] });
+    }
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw
+}
+
+fn block_of(txs: &[Vec<u8>], nonce: u8) -> Vec<u8> {
+    let mut ids = txs.iter().map(|raw| transaction::decode(raw, &mut 0).unwrap().id).collect::<Vec<[u8; 32]>>();
+    let (merkle, _) = digest::merkle(&mut ids).unwrap();
+    let mut raw = header::POW_VERSION.cast_unsigned().to_le_bytes().to_vec();
+    for part in [[0; 32], merkle, [0; 32]] { raw.extend_from_slice(&part); }
+    raw.extend_from_slice(&1_600_000_000u32.to_le_bytes());
+    raw.extend_from_slice(&0x1d00_ffffu32.to_le_bytes());
+    raw.extend_from_slice(&[nonce; 32]);
+    raw.push(0);
+    wire::put_compact(&mut raw, txs.len() as u64);
+    for tx in txs { raw.extend_from_slice(tx); }
+    raw
+}
+
+/// A node confirms that it runs. Such a transaction has no coins, and it is packed.
+fn confirmation(number: u32) -> Vec<u8> {
+    let mut raw = 5u32.to_le_bytes().to_vec();
+    raw.push(4);
+    raw.extend_from_slice(&[number.to_le_bytes()[0]; 32]);
+    raw.extend_from_slice(&number.to_le_bytes());
+    raw.extend_from_slice(&1_599_999_990u32.to_le_bytes());
+    raw.push(1);
+    raw.extend_from_slice(&1_599_999_000u32.to_le_bytes());
+    raw.push(1);
+    put_bytes(&mut raw, format!("10.1.2.{}", number % 200).as_bytes());
+    for _ in 0..2 { put_bytes(&mut raw, &[27; 65]); }
+    raw
+}
+
+/// The same transactions with those of some nodes between them.
+fn among_nodes(txs: Vec<Vec<u8>>, noise: &mut Noise) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for raw in txs {
+        out.push(raw);
+        for _ in 0..noise.below(4) { out.push(confirmation(u32::try_from(out.len()).unwrap())); }
+    }
+    out
+}
+
+fn shape_of(raw: &[u8]) -> Shape { Shape::of(&block::decode(raw).unwrap()).unwrap() }
+
+/// What the block file has of a block.
+#[unconfined]
+fn packed(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    blockpack::pack(&mut out, raw, &shape_of(raw), &Names::new().unwrap()).unwrap();
+    out
+}
+
+/// What the transactions of a block do to the coins of `base`.
+fn delta_of<V: UtxoView>(base: &V, view: &Block<'_>, height: u32) -> Result<UtxoDelta, Error> {
+    let mut overlay = UtxoOverlay::for_block(base, OverlayLimits::default_bounds())?;
+    for tx in view.transactions().iter() {
+        if !tx.outputs.is_empty() && base.next_outpoint_for_txid(&tx.id, 0)?.is_some() { return Err(Error::Invalid); }
+    }
+    for tx in view.transactions().iter() {
+        if !tx.coinbase {
+            for input in tx.inputs.iter() { let _ = overlay.spend(base, OutPoint::new(input.prevout.hash, input.prevout.index))?; }
+        }
+        for (index, output) in (0u32..).zip(tx.outputs.iter()) {
+            let script = output.script_pubkey.slice(view.raw()).unwrap().to_vec();
+            if utxo::is_unspendable_script(&script) { continue; }
+            overlay.create(base, OutPoint::new(tx.id, index), Coin::new(output.value, script, height, tx.coinbase))?;
+        }
+    }
+    overlay.into_delta()
+}
+
+/// A chain in both forms, with everything that is needed to undo it.
+#[derive(Drop)]
+struct Chain {
+    table: UtxoTable,
+    places: Places,
+    tape: Tape,
+    blocks: Vec<(u64, Vec<u8>, UtxoDelta)>,
+    /// Outputs that every block asks for, as if they were those of nodes.
+    watched: Vec<OutPoint>,
+    known: Known,
+    /// Where the next block goes.
+    end: u64,
+}
+
+impl Origins for Chain {
+    #[unconfined]
+    fn origin(&self, height: u32) -> Result<(u64, Shape, Vec<u8>), Error> {
+        let at = height.checked_sub(1).ok_or(Error::Corrupt)? as usize;
+        self.blocks.get(at).map(|(base, raw, _)| (*base, shape_of(raw), raw.clone())).ok_or(Error::Corrupt)
+    }
+}
+
+/// With this seed one of 85 entries has the same tag as all others of its kind, which a
+/// random one would never do. So the tests see transactions that are not meant.
+const SEED: [u8; 32] = [9; 32];
+
+/// Bytes between two blocks. The block file has none, but nothing here depends on that.
+const GAP: u64 = 17;
+
+impl Chain {
+    fn new(tape: Tape) -> Chain {
+        Chain { table: UtxoTable::new(), places: Places::new(Seed::new(&SEED)), tape, blocks: Vec::new(), watched: Vec::new(), known: Known::new(), end: 0 }
+    }
+
+    /// Of the next block. The first one is at height 1, because the genesis block makes no coins.
+    fn height(&self) -> u32 { u32::try_from(self.blocks.len()).unwrap().saturating_add(1) }
+
+    /// Some random transactions that spend coins which exist.
+    fn block(&mut self, noise: &mut Noise) -> Vec<u8> {
+        let mut known = self.table.entries().map(|(key, coin)| (*key, coin.value)).collect::<Vec<(OutPoint, i64)>>();
+        let height = self.height();
+        let mut payments = |noise: &mut Noise, value: i64| {
+            let mut out: Vec<Payment> = Vec::new();
+            let most = if noise.below(9) == 0 { 90 } else { 5 };
+            let count = noise.below(most).saturating_add(1);
+            let share = value / i64::try_from(count).unwrap().max(1);
+            for _ in 0..count { out.push(if noise.below(12) == 0 { (0, 0) } else { (noise.below(70).saturating_add(1), share) }); }
+            out
+        };
+        let mut note = vec![4u8];
+        note.extend_from_slice(&height.to_le_bytes());
+        let mut txs = vec![transaction(&[OutPoint::null()], &note, &payments(noise, 5_000_000_000))];
+        for _ in 0..noise.below(9) {
+            if known.is_empty() { break; }
+            let mut inputs = Vec::new();
+            let mut value = 0i64;
+            for _ in 0..=noise.below(6) {
+                if known.is_empty() { break; }
+                // Old coins and those that this block has just made.
+                let at = if noise.below(3) == 0 { known.len().saturating_sub(1) } else { noise.below(known.len()) };
+                let (key, more) = known.swap_remove(at);
+                inputs.push(key);
+                value = value.saturating_add(more);
+            }
+            let paid = payments(noise, value);
+            let raw = transaction(&inputs, &[1, 1], &paid);
+            let id = digest::sha256d(&raw);
+            for (index, (length, value)) in (0u32..).zip(paid.iter()) { if *length > 0 { known.push((OutPoint::new(id, index), *value)); } }
+            txs.push(raw);
+        }
+        if let Some((key, _)) = known.last() { self.watched.push(*key); }
+        if self.watched.len() > 30 { let _ = self.watched.remove(0); }
+        block_of(&among_nodes(txs, noise), 0)
+    }
+
+    #[unconfined]
+    fn add(&mut self, raw: Vec<u8>) -> Result<(), Error> { self.add_with(raw, &Early::none()) }
+
+    #[unconfined]
+    fn add_with(&mut self, raw: Vec<u8>, early: &Early) -> Result<(), Error> {
+        let height = self.height();
+        let view = block::decode(&raw).unwrap();
+        // Some of the outputs are those of nodes that confirm again.
+        let (extras, nodes) = self.watched.split_at(self.watched.len() / 2);
+        let mut again = nodes.to_vec();
+        again.sort_unstable();
+        again.dedup();
+        let nodes = Nodes { again: &again, others: &[] };
+        let nodes = if height % 3 == 0 { None } else { Some(nodes) };
+        let extras = if nodes.is_none() { self.watched.as_slice() } else { extras };
+        let fetched = self.places.fetch(&self.tape, &view, extras, nodes, early, &mut self.known)?;
+        assert_eq!(fetched.coin_terms(&again), self.table.coin_terms(&again));
+        assert_eq!(fetched.coin_terms(&self.watched), self.table.coin_terms(&self.watched));
+        for key in self.watched.iter() { assert_eq!(fetched.get_coin(key), self.table.get_coin(key)); }
+        assert_eq!((fetched.generation(), fetched.totals()), (self.places.generation(), self.table.totals()));
+        let expected = delta_of(&self.table, &view, height);
+        let delta = delta_of(&fetched, &view, height);
+        assert_eq!(delta, expected);
+        let delta = delta?;
+        let shape = Arc::new(shape_of(&raw));
+        let moves = self.places.plan(&view, height, &fetched, &delta, &shape)?;
+        self.places.prepare(moves, self.end)?.commit();
+        self.tape.add(self.end, Arc::new(OwnedBlock::decode(raw.clone(), usize::MAX)?), shape.clone())?;
+        self.table.apply_delta(&delta).unwrap();
+        let base = self.end;
+        self.end = base.saturating_add(shape.size() as u64).saturating_add(GAP);
+        self.blocks.push((base, raw, delta));
+        Ok(())
+    }
+
+    #[unconfined]
+    fn undo(&mut self) {
+        let height = self.height().checked_sub(1).unwrap();
+        let undo = self.blocks.last().unwrap().2.to_undo(height);
+        let moves = self.places.plan_undo(&self.tape, &undo, self).unwrap();
+        self.places.prepare(moves, 0).unwrap().commit();
+        self.table.disconnect(&undo).unwrap();
+        let _ = self.blocks.pop();
+        self.known.clear();
+    }
+
+    /// Both forms have the same coins, and nothing else.
+    #[unconfined]
+    fn compare(&self, noise: &mut Noise) {
+        assert_eq!(self.places.totals(), self.table.totals());
+        assert_eq!(self.places.generation(), self.table.generation());
+        let mut keys = self.table.entries().map(|(key, _)| *key).collect::<Vec<OutPoint>>();
+        let live = keys.len();
+        for _ in 0usize..50 {
+            if live == 0 { break; }
+            let near = *keys.get(noise.below(live)).unwrap();
+            keys.push(OutPoint::new(near.txid, near.index ^ 1));
+            keys.push(OutPoint::new(near.txid, near.index.saturating_add(32)));
+        }
+        let found = self.places.fetch_coins(&self.tape, &keys).unwrap();
+        for key in keys.iter() { assert_eq!(found.get_coin(key), self.table.get_coin(key)); }
+        assert_eq!(found.coin_terms(&keys), self.table.coin_terms(&keys));
+        assert_eq!(found.get_coin(&OutPoint::new([1; 32], 0)), Err(Error::Corrupt));
+        assert_eq!(found.next_outpoint_for_txid(&[1; 32], 0), Err(Error::Corrupt));
+        let mut bits = 0u64;
+        for (_, entry) in self.places.entries.iter() { bits = bits.saturating_add(u64::from(entry.live.count_ones())); }
+        assert_eq!(bits, self.table.totals().count);
+        let tip = [3u8; 32];
+        let height = self.height();
+        assert_eq!(self.places.commitments(&self.tape, height, &tip).unwrap(), self.table.commitments(height, &tip).unwrap());
+        let bytes = self.places.encode().unwrap();
+        let again = Places::decode(&bytes).unwrap();
+        assert_eq!(again.encode().unwrap(), bytes);
+        assert_eq!((again.generation(), again.totals(), again.len()), (self.places.generation(), self.places.totals(), self.places.len()));
+    }
+}
+
+#[test]
+#[unconfined]
+fn every_coin_is_found_and_spent_like_in_a_full_table() {
+    let (mut chain, mut noise) = (Chain::new(Tape::loose()), Noise { state: 1 });
+    for step in 0usize..700 {
+        let raw = chain.block(&mut noise);
+        chain.add(raw).unwrap();
+        if noise.below(25) == 0 { for _ in 0..=noise.below(12) { if chain.height() > 2 { chain.undo(); } } }
+        if step % 70 == 69 { chain.compare(&mut noise); }
+    }
+    assert!(chain.places.len() > 1_000);
+    while chain.height() > 1 { chain.undo(); }
+    chain.compare(&mut noise);
+    assert!(chain.places.is_empty());
+}
+
+#[unconfined]
+fn scratch(name: &str) -> PathBuf {
+    let path = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).as_path().join(name);
+    let _ = fs::remove_file(path.as_path());
+    path
+}
+
+#[test]
+#[unconfined]
+fn transactions_come_from_the_file_once_it_has_them() {
+    let path = scratch("blocks");
+    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.as_path()).unwrap();
+    let (mut chain, mut noise) = (Chain::new(Tape::new(file.try_clone().unwrap(), 0).unwrap()), Noise { state: 2 });
+    let mut most = 0usize;
+    for step in 0usize..300 {
+        let raw = chain.block(&mut noise);
+        file.write_all_at(&packed(&raw), chain.end).unwrap();
+        chain.add(raw).unwrap();
+        most = most.max(chain.tape.waiting());
+        if noise.below(7) == 0 { chain.tape.written(chain.end); }
+        if noise.below(9) == 0 { chain.tape.release(); }
+        if noise.below(30) == 0 {
+            for _ in 0..=noise.below(9) { if chain.height() > 2 { chain.undo(); } }
+            // New blocks go where the old ones were, or behind them.
+            if noise.below(2) == 0 {
+                let (base, raw, _) = chain.blocks.last().unwrap();
+                chain.end = base.saturating_add(shape_of(raw).size() as u64).saturating_add(GAP);
+                chain.tape.cut(chain.end);
+            }
+        }
+        if step % 50 == 49 { chain.compare(&mut noise); }
+    }
+    assert!(most > 10);
+    chain.tape.written(chain.end);
+    chain.tape.release();
+    assert_eq!(chain.tape.waiting(), 0);
+    chain.compare(&mut noise);
+    // Any other byte in a transaction gives it another ID.
+    let (key, coin) = chain.table.entries().next().unwrap();
+    let key = *key;
+    let spot = chain.places.fetch_coins(&chain.tape, &[key]).unwrap().spot(&key, coin).unwrap();
+    let mut byte = [0u8; 1];
+    for skip in [0u64, 5, 43] {
+        file.read_exact_at(&mut byte, spot.offset.saturating_add(skip)).unwrap();
+        file.write_all_at(&[byte[0] ^ 4], spot.offset.saturating_add(skip)).unwrap();
+        assert!(matches!(chain.places.fetch_coins(&chain.tape, &[key]), Err(Error::Corrupt)));
+        file.write_all_at(&byte, spot.offset.saturating_add(skip)).unwrap();
+        assert!(chain.places.fetch_coins(&chain.tape, &[key]).is_ok());
+    }
+    file.set_len(spot.offset.saturating_add(20)).unwrap();
+    assert!(matches!(chain.places.fetch_coins(&chain.tape, &[key]), Err(Error::Corrupt)));
+}
+
+#[test]
+#[unconfined]
+fn a_transaction_of_any_length_is_read() {
+    let path = scratch("lengths");
+    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.as_path()).unwrap();
+    let mut chain = Chain::new(Tape::new(file.try_clone().unwrap(), 0).unwrap());
+    for (nonce, count) in (0u8..).zip([1usize, 45, 230, 900, 4_000, 15_000, 45_000]) {
+        let paid = (0..count).map(|_| (25usize, 5i64)).collect::<Vec<Payment>>();
+        let raw = block_of(&[transaction(&[OutPoint::null()], &[2, 1, nonce], &paid)], nonce);
+        file.write_all_at(&packed(&raw), chain.end).unwrap();
+        chain.add(raw).unwrap();
+    }
+    chain.tape.written(chain.end);
+    chain.tape.release();
+    let height = chain.height();
+    let tip = [3u8; 32];
+    assert_eq!(chain.places.commitments(&chain.tape, height, &tip).unwrap(), chain.table.commitments(height, &tip).unwrap());
+}
+
+#[test]
+#[unconfined]
+fn coins_that_were_read_in_advance_change_no_answer() {
+    let (mut plain, mut noise) = (Chain::new(Tape::loose()), Noise { state: 5 });
+    for _ in 0usize..600 {
+        let raw = plain.block(&mut noise);
+        plain.add(raw).unwrap();
+    }
+    let path = scratch("early");
+    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.as_path()).unwrap();
+    let mut chain = Chain::new(Tape::new(file.try_clone().unwrap(), 0).unwrap());
+    let mut rest = plain.blocks.as_slice();
+    let (mut used, mut asked) = (0usize, 0usize);
+    while !rest.is_empty() {
+        let count = noise.below(40).saturating_add(1).min(rest.len());
+        let (window, others) = rest.split_at(count);
+        rest = others;
+        let batches = window.chunks(3).map(|group| {
+            let mut asks = Asks::new();
+            for (_, raw, _) in group { chain.places.ask(&needs(&block::decode(raw).unwrap()).unwrap(), &mut asks).unwrap(); }
+            asked = asked.saturating_add(asks.len());
+            Batch::new(asks)
+        }).collect::<Vec<Batch>>();
+        for ((_, raw, _), at) in window.iter().zip(0usize..) {
+            let batch = batches.get(at / 3).unwrap();
+            let early = batch.coins(&chain.tape);
+            // Everything that the block asks for is one of these, or was made in this window.
+            let view = block::decode(raw).unwrap();
+            for tx in view.transactions().iter().skip(1) {
+                for input in tx.inputs.iter() {
+                    let key = OutPoint::new(input.prevout.hash, input.prevout.index);
+                    if early.get(&key).is_some() { used = used.saturating_add(1); }
+                }
+            }
+            file.write_all_at(&packed(raw), chain.end).unwrap();
+            chain.add_with(raw.clone(), early).unwrap();
+        }
+        chain.tape.written(chain.end);
+        chain.tape.release();
+    }
+    assert!(used > 3_000);
+    // Each of them was asked for once, or more often if others have the same tag.
+    assert!(asked >= used);
+    chain.compare(&mut noise);
+    assert_eq!(chain.places.encode().unwrap().len(), plain.places.encode().unwrap().len());
+}
+
+#[test]
+#[unconfined]
+fn a_coin_read_in_advance_counts_only_while_it_exists() {
+    let path = scratch("spent");
+    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.as_path()).unwrap();
+    let mut chain = Chain::new(Tape::new(file.try_clone().unwrap(), 0).unwrap());
+    let first = transaction(&[OutPoint::null()], &[2, 1, 1], &[(3, 50), (4, 60)]);
+    let id = digest::sha256d(&first);
+    let (one, two) = (OutPoint::new(id, 0), OutPoint::new(id, 1));
+    let raw = block_of(&[first], 0);
+    file.write_all_at(&packed(&raw), 0).unwrap();
+    chain.add(raw).unwrap();
+    chain.tape.written(chain.end);
+    chain.tape.release();
+    let base = |nonce: u8| transaction(&[OutPoint::null()], &[2, 2, nonce], &[(3, 5)]);
+    let spender = block_of(&[base(1), transaction(&[one], &[1, 1], &[(3, 50)])], 0);
+    let again = block_of(&[base(2), transaction(&[one, two], &[1, 1], &[(3, 110)])], 0);
+    let mut asks = Asks::new();
+    for raw in [&spender, &again] { chain.places.ask(&needs(&block::decode(raw).unwrap()).unwrap(), &mut asks).unwrap(); }
+    let early = asks.read(&chain.tape);
+    assert_eq!(early.len(), 3);
+    assert_eq!(early.get(&one).unwrap().coin, chain.table.get_coin(&one).unwrap().unwrap());
+    // The file is not needed for these coins any more.
+    let mut byte = [0u8; 1];
+    let at = early.get(&two).unwrap().spot.offset.saturating_add(5);
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+    let view = block::decode(&spender).unwrap();
+    let mut known = Known::new();
+    let fetched = chain.places.fetch(&chain.tape, &view, &[], None, &early, &mut known).unwrap();
+    assert_eq!(fetched.get_coin(&one), chain.table.get_coin(&one));
+    assert!(matches!(chain.places.fetch(&chain.tape, &view, &[], None, &Early::none(), &mut known), Err(Error::Corrupt)));
+    // What can't be read is left out, and then the writer finds the damage.
+    let mut asks = Asks::new();
+    chain.places.ask(&needs(&view).unwrap(), &mut asks).unwrap();
+    assert!(asks.read(&chain.tape).is_empty());
+    chain.add_with(spender, &early).unwrap();
+    let view = block::decode(&again).unwrap();
+    let fetched = chain.places.fetch(&chain.tape, &view, &[], None, &early, &mut known).unwrap();
+    assert_eq!(fetched.get_coin(&one), Ok(None));
+    assert_eq!(fetched.get_coin(&two), chain.table.get_coin(&two));
+}
+
+#[test]
+fn coins_that_were_asked_for_lately_are_still_known() {
+    let mut known = Known::new();
+    let found = |number: u32| Found {
+        coin: Coin::new(i64::from(number), vec![7; (number % 36) as usize], 1, number % 2 == 0),
+        spot: Spot { height: 1, offset: 9 },
+    };
+    let key = |number: u32| OutPoint::new([3; 32], number);
+    let short = |number: u32| Short::new(&key(number), &found(number)).unwrap();
+    // Two coins share each tag.
+    let tag = |number: u32| (number / 2).wrapping_mul(0x9e37_79b1);
+    for number in 0u32..200_000 {
+        let (coin, whole) = (short(number), found(number).coin);
+        assert!(coin.is(&whole) && coin.terms() == whole.terms());
+        assert_eq!(coin.coin(), Ok(whole));
+        known.keep(tag(number), coin).unwrap();
+        // One of them is asked for again and again.
+        assert_eq!(known.get(tag(7), &key(7)).unwrap().is_some(), number >= 7);
+    }
+    for number in [7u32, 199_998, 199_999] { assert_eq!(known.get(tag(number), &key(number)), Ok(Some(short(number)))); }
+    assert_eq!(known.get(tag(100_000), &key(100_000)), Ok(None));
+    // A coin that is found in another place is only there from then on.
+    let moved = Found { spot: Spot { height: 2, offset: 5 }, ..found(7) };
+    known.keep(tag(7), Short::new(&key(7), &moved).unwrap()).unwrap();
+    assert_eq!(known.get(tag(7), &key(7)).unwrap().unwrap().spot, moved.spot);
+    known.clear();
+    assert_eq!(known.get(tag(7), &key(7)), Ok(None));
+    let long = Found { coin: Coin::new(1, vec![7; 36], 1, false), spot: moved.spot };
+    assert!(Short::new(&key(1), &long).is_none());
+    assert!(!short(8).is(&found(10).coin) && !short(8).is(&Coin::new(8, vec![7; 7], 1, true)));
+}
+
+#[test]
+#[unconfined]
+fn a_transaction_that_exists_already_is_refused_until_it_is_spent() {
+    let mut chain = Chain::new(Tape::loose());
+    let same = transaction(&[OutPoint::null()], &[2, 1, 1], &(0..70).map(|_| (3usize, 5i64)).collect::<Vec<Payment>>());
+    let id = digest::sha256d(&same);
+    chain.add(block_of(&[same.clone()], 0)).unwrap();
+    assert_eq!(chain.add(block_of(&[same.clone()], 1)), Err(Error::Invalid));
+    let first = transaction(&[OutPoint::null()], &[2, 1, 2], &[(3, 5)]);
+    // All but the last one, which is in the third entry of the transaction.
+    let inputs = (0u32..69).map(|index| OutPoint::new(id, index)).collect::<Vec<OutPoint>>();
+    chain.add(block_of(&[first, transaction(&inputs, &[1, 1], &[(3, 5)])], 0)).unwrap();
+    let raw = block_of(&[same.clone()], 1);
+    let view = block::decode(&raw).unwrap();
+    let fetched = chain.places.fetch(&chain.tape, &view, &[], None, &Early::none(), &mut Known::new()).unwrap();
+    assert_eq!(fetched.next_outpoint_for_txid(&id, 0), Ok(Some(OutPoint::new(id, 69))));
+    assert_eq!(fetched.next_outpoint_for_txid(&id, 70), Ok(None));
+    assert_eq!(fetched.get_coin(&OutPoint::new(id, 3)), Ok(None));
+    assert_eq!(chain.add(raw.clone()), Err(Error::Invalid));
+    let next = transaction(&[OutPoint::null()], &[2, 1, 3], &[(3, 5)]);
+    chain.add(block_of(&[next, transaction(&[OutPoint::new(id, 69)], &[1, 1], &[(3, 5)])], 0)).unwrap();
+    // The same transaction again, at another height.
+    chain.add(raw).unwrap();
+    chain.compare(&mut Noise { state: 3 });
+    while chain.height() > 1 { chain.undo(); }
+    assert!(chain.places.is_empty());
+}
+
+#[test]
+#[unconfined]
+fn moves_that_do_not_fit_change_nothing() {
+    let (mut chain, mut noise) = (Chain::new(Tape::loose()), Noise { state: 4 });
+    for _ in 0usize..30 {
+        let raw = chain.block(&mut noise);
+        chain.add(raw).unwrap();
+    }
+    let before = chain.places.encode().unwrap();
+    let height = chain.height();
+    let raw = chain.block(&mut noise);
+    let view = block::decode(&raw).unwrap();
+    let fetched = chain.places.fetch(&chain.tape, &view, &[], None, &Early::none(), &mut Known::new()).unwrap();
+    let delta = delta_of(&fetched, &view, height).unwrap();
+    // Dropped before it is committed.
+    let moves = chain.places.plan(&view, height, &fetched, &delta, &shape_of(&raw)).unwrap();
+    drop(chain.places.prepare(moves, chain.end).unwrap());
+    assert_eq!(chain.places.encode().unwrap(), before);
+    // Made for the block before.
+    let moves = chain.places.plan(&view, height, &fetched, &delta, &shape_of(&raw)).unwrap();
+    chain.add(raw.clone()).unwrap();
+    assert!(matches!(chain.places.prepare(moves, chain.end), Err(Error::Stale)));
+    // To undo the wrong block.
+    let wrong = delta.to_undo(height);
+    chain.undo();
+    assert!(matches!(chain.places.plan_undo(&chain.tape, &wrong, &chain), Err(Error::Corrupt)));
+    chain.compare(&mut noise);
+}
+
+#[test]
+fn a_saved_table_with_any_wrong_byte_is_refused() {
+    let places = Places::new(Seed::new(&[1; 32]));
+    let bytes = places.encode().unwrap();
+    assert!(Places::decode(&bytes).unwrap().is_empty());
+    for at in 0..bytes.len() {
+        let mut wrong = bytes.clone();
+        wrong[at] ^= 1;
+        assert!(matches!(Places::decode(&wrong), Err(Error::Corrupt)));
+        assert!(matches!(Places::decode(bytes.get(..at).unwrap()), Err(Error::Corrupt)));
+    }
+    let mut seen: BTreeMap<u32, ()> = BTreeMap::new();
+    for height in [0u32, 1, 3_300_000, 0xff_ffff] {
+        for offset in [0u64, 1, 36_000_000_000, 0xff_ffff_ffff] {
+            let entry = crate::table::Entry::new(&Spot { height, offset }, 7).unwrap();
+            assert_eq!(entry.spot(), Spot { height, offset });
+            let _ = seen.insert(entry.high ^ entry.low, ());
+        }
+    }
+    assert!(seen.len() > 10);
+    assert!(crate::table::Entry::new(&Spot { height: 0x100_0000, offset: 0 }, 1).is_err());
+    assert!(crate::table::Entry::new(&Spot { height: 0, offset: 0x100_0000_0000 }, 1).is_err());
+}
+
+#[test]
+#[unconfined]
+fn all_the_money_can_move_at_once() {
+    let mut chain = Chain::new(Tape::loose());
+    let first = transaction(&[OutPoint::null()], &[2, 1, 1], &[(25, utxo::MAX_MONEY)]);
+    let mut key = OutPoint::new(digest::sha256d(&first), 0);
+    chain.add(block_of(&[first], 0)).unwrap();
+    // The new output can come before the old one in the order of the keys, or behind it.
+    let (mut before, mut behind) = (0usize, 0usize);
+    for nonce in 0u8..16 {
+        let empty = transaction(&[OutPoint::null()], &[2, 2, nonce], &[(0, 0)]);
+        let next = transaction(&[key], &[2, 3, nonce], &[(25, utxo::MAX_MONEY)]);
+        let id = digest::sha256d(&next);
+        if id < key.txid { before = before.saturating_add(1); } else { behind = behind.saturating_add(1); }
+        chain.add(block_of(&[empty, next], nonce)).unwrap();
+        key = OutPoint::new(id, 0);
+    }
+    assert!(before > 2 && behind > 2);
+    chain.compare(&mut Noise { state: 6 });
+    while chain.height() > 1 { chain.undo(); }
+    assert!(chain.places.is_empty());
+}
+
+/// Flip a bit of the file.
+#[unconfined]
+fn damage(file: &fs::File, at: u64) {
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, at).unwrap();
+    file.write_all_at(&[byte[0] ^ 4], at).unwrap();
+}
+
+#[test]
+#[unconfined]
+fn a_long_transaction_is_read_once_and_then_in_parts() {
+    let path = scratch("parts");
+    let file = OpenOptions::new().read(true).write(true).create_new(true).open(path.as_path()).unwrap();
+    let mut chain = Chain::new(Tape::new(file.try_clone().unwrap(), 0).unwrap());
+    let long = |nonce: u8, value: i64| {
+        let paid = (0i64..300).map(|at| (25usize, value.saturating_add(at))).collect::<Vec<Payment>>();
+        block_of(&[transaction(&[OutPoint::null()], &[2, 1, nonce], &paid)], nonce)
+    };
+    let raw = long(1, 500);
+    file.write_all_at(&packed(&raw), 0).unwrap();
+    chain.add(raw).unwrap();
+    chain.tape.written(chain.end);
+    chain.tape.release();
+    let coins = chain.table.entries().map(|(key, coin)| (*key, coin.clone())).collect::<Vec<(OutPoint, Coin)>>();
+    assert_eq!(coins.len(), 300);
+    let (first, _) = coins.first().unwrap();
+    let spot = chain.places.fetch_coins(&chain.tape, &[*first]).unwrap();
+    let spot = spot.spot(first, &chain.table.get_coin(first).unwrap().unwrap()).unwrap();
+    // One look at the transaction was enough for all of its coins.
+    for (key, coin) in coins.iter() { assert_eq!(chain.tape.glance(key, &spot).as_ref(), Some(coin)); }
+    assert_eq!(chain.tape.glance(&OutPoint::new([1; 32], 0), &spot), None);
+    assert_eq!(chain.tape.glance(&OutPoint::new(first.txid, 300), &spot), None);
+    assert_eq!(chain.tape.glance(&OutPoint::new(first.txid, 384), &spot), None);
+    assert_eq!(chain.tape.glance(first, &Spot { height: spot.height, offset: spot.offset.saturating_add(1) }), None);
+    // Each output has 34 bytes, so this is in the second of the three parts.
+    let hurt = spot.offset.saturating_add(34 * 150);
+    damage(&file, hurt);
+    let (inside, outside): (Vec<_>, Vec<_>) = coins.iter().partition(|(key, _)| key.index / 128 == 1);
+    for (key, coin) in outside { assert_eq!(chain.places.fetch_coins(&chain.tape, &[*key]).unwrap().get_coin(key), Ok(Some(coin.clone()))); }
+    for (key, _) in inside {
+        assert_eq!(chain.tape.glance(key, &spot), None);
+        assert!(matches!(chain.places.fetch_coins(&chain.tape, &[*key]), Err(Error::Corrupt)));
+    }
+    damage(&file, hurt);
+    for (key, coin) in coins.iter() { assert_eq!(chain.places.fetch_coins(&chain.tape, &[*key]).unwrap().get_coin(key), Ok(Some(coin.clone()))); }
+    // Another block takes the place of this one.
+    chain.undo();
+    chain.tape.cut(0);
+    chain.end = 0;
+    let raw = long(2, 900);
+    file.write_all_at(&packed(&raw), 0).unwrap();
+    chain.add(raw).unwrap();
+    chain.tape.written(chain.end);
+    chain.tape.release();
+    for (key, coin) in chain.table.entries() {
+        assert_eq!(chain.places.fetch_coins(&chain.tape, &[*key]).unwrap().get_coin(key), Ok(Some(coin.clone())));
+        assert_eq!(chain.tape.glance(key, &spot).as_ref(), Some(coin));
+    }
+    for (key, _) in coins.iter() { assert_eq!(chain.tape.glance(key, &spot), None); }
+}
+
+#[test]
+#[unconfined]
+fn whoever_reads_a_block_later_learns_what_is_left_of_it() {
+    let (mut chain, mut noise) = (Chain::new(Tape::loose()), Noise { state: 11 });
+    let (mut left, mut long) = (0usize, 0usize);
+    for step in 0usize..240 {
+        let raw = chain.block(&mut noise);
+        chain.add(raw).unwrap();
+        if noise.below(30) == 0 { chain.undo(); }
+        if step % 60 != 59 { continue; }
+        let mut unspent = chain.places.unspent().unwrap();
+        for (number, (base, raw, _)) in chain.blocks.iter().enumerate() {
+            // The blocks before are not needed any more, most of the time.
+            if number % 7 == 0 { unspent.forget(*base); }
+            let view = block::decode(raw).unwrap();
+            let mut expected = Vec::new();
+            for tx in view.transactions().iter().filter(|tx| tx.fluxnode.is_none()) {
+                for (index, _) in (0u32..).zip(tx.outputs.iter()) {
+                    let is_left = chain.table.get_coin(&OutPoint::new(tx.id, index)).unwrap().is_some();
+                    expected.push(is_left);
+                    if is_left { left = left.saturating_add(1); }
+                    if is_left && index >= GROUP { long = long.saturating_add(1); }
+                }
+            }
+            let end = base.saturating_add(shape_of(raw).size() as u64);
+            let found = unspent.among(&view, *base, end).unwrap();
+            if expected.contains(&true) { assert_eq!(found, expected); } else { assert!(found.is_empty()); }
+            // Nothing is known of a block that is somewhere else, or not quite there.
+            assert!(unspent.among(&view, chain.end, chain.end.saturating_add(9_999)).unwrap().is_empty());
+            assert!(!unspent.among(&view, base.saturating_sub(1), end).unwrap().contains(&true));
+        }
+        // Everything but the last part is gone.
+        unspent.forget(chain.end);
+        assert!(unspent.rows() < 100 && chain.places.unspent().unwrap().rows() == chain.places.len());
+    }
+    assert!(left > 1_000 && long > 100);
+    // A table without coins is no trouble.
+    let raw = chain.block(&mut noise);
+    let none = Places::new(Seed::new(&SEED)).unspent().unwrap();
+    assert!(none.among(&block::decode(&raw).unwrap(), 0, 5_000).unwrap().is_empty());
+}

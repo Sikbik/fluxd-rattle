@@ -1,8 +1,8 @@
-//! Overlapped P2P receive, block decoding, and getdata refilling while the
-//! single archive writer validates, writes, and fsyncs the ready prefix.
+//! P2P receive, block decoding, and getdata refilling while the thread that has
+//! the archive validates, writes, and fsyncs the ready prefix.
 //!
 //! Safety invariants:
-//! - The network worker has NO access to `Archive` and NO mutable access to
+//! - The session has NO access to `Archive` meanwhile and NO mutable access to
 //!   `fork::Graph` or `Download::requests`.
 //! - Bodies in the committing prefix stay charged against `queue.buffered_bytes`
 //!   and `metadata_bytes` until the writer has published them, so total memory and
@@ -11,7 +11,7 @@
 //!   deferred per peer (pausing further reads from that peer to preserve FIFO
 //!   ordering) and replayed only after the commit advances `Graph` and `routing`.
 use crate::{
-    BODY_RESERVE, Download, Link, Progress, Request, activate_tickets, body_ticket, metadata_charge,
+    Download, Link, Progress, Request, body_ticket, metadata_charge,
     reject_response, returned, stream_budget,
 };
 use crate::batch::group_limits;
@@ -23,6 +23,7 @@ use crate::pool::{
 use crate::parcel::{Arrival, Intake, Parsed, table_room};
 use crate::replacement::Step;
 use crate::runner::{elapsed_ms, epoch};
+use crate::writer::Writer;
 use archive::Archive;
 use authbatch::{Lanes, Ticket};
 use outcome::Error;
@@ -32,7 +33,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const OVERLAP_POLL_MS: u32 = 2;
+/// How long the session waits for more bytes, if the writer is not done before.
+const PAUSE_MS: u64 = 2;
 
 #[derive(Drop)]
 struct DeferredPacket {
@@ -48,6 +50,7 @@ struct OverlapNet<'a> {
     peers: &'a mut Vec<Link>,
     dialer: &'a mut Option<Dialer>,
     waiting: &'a mut Option<(u64, u64)>,
+    news: &'a mut Option<u64>,
     cursor: &'a mut usize,
     report: &'a mut SyncReport,
     last_error: &'a mut Error,
@@ -73,7 +76,6 @@ struct OverlapNet<'a> {
     paused: [u64; MAX_LINKS],
     paused_len: usize,
     done: &'a AtomicBool,
-    fatal: &'a mut Option<Error>,
 }
 
 impl<'a> OverlapNet<'a> {
@@ -218,13 +220,12 @@ impl<'a> OverlapNet<'a> {
             let peer = self.queue.peer_snapshot(id).ok_or(Error::Stale)?;
             let idle = stats.in_flight_blocks == 0;
             let cfg = self.queue.config();
-            let window = peer.window_blocks.min(cfg.max_in_flight_per_peer_bytes / BODY_RESERVE);
+            let window = peer.window_blocks.min(self.queue.usual_blocks(cfg.max_in_flight_per_peer_bytes));
             let hedge = self.queue.frontier_hedge_due(self.now);
             if !hedge && !refill_window(peer.in_flight_blocks, window, idle) {
                 continue;
             }
-            let slots = cfg.max_total_bytes.saturating_sub(stats.total_reserved_bytes)
-                / BODY_RESERVE;
+            let slots = self.queue.usual_blocks(cfg.max_total_bytes.saturating_sub(stats.total_reserved_bytes));
             let frontier = matches!(
                 self.queue.block_snapshot(stats.next_connect_height),
                 Some(ticket) if ticket.state == scheduler::BlockState::Pending
@@ -420,7 +421,7 @@ impl<'a> OverlapNet<'a> {
                 return Ok(false);
             }
             let active = streams.get(..n).ok_or(Error::Corrupt)?;
-            let mask = transport::readable_mask(active, OVERLAP_POLL_MS)?;
+            let mask = transport::readable_mask(active, 0)?;
             let mut ready = 0u32;
             for slot in 0..n {
                 if mask & transport::poll_slot_bit(slot) != 0 {
@@ -525,7 +526,10 @@ impl<'a> OverlapNet<'a> {
                             }
                         }
                     }
-                    SessionEvent::InvBlocks(_) => {}
+                    SessionEvent::InvBlocks(hashes) => {
+                        let known = |id: &[u8; 32]| self.requests.contains_key(id) || self.graph.lookup(id).is_some();
+                        if !hashes.iter().all(known) { *self.news = Some(id); }
+                    }
                     SessionEvent::GetDataBlocks(hashes) => {
                         if !hashes.is_empty() {
                             let link = self.peers.get_mut(index).ok_or(Error::Corrupt)?;
@@ -553,11 +557,10 @@ impl<'a> OverlapNet<'a> {
     }
 
     #[unconfined]
-    fn run(&mut self) {
+    fn run(&mut self) -> Result<(), Error> {
+        self.serve()?;
         // The writer needs the bodies next that helpers still have.
-        if let Err(err) = self.serve().and_then(|()| self.unpack(true)) {
-            *self.fatal = Some(err);
-        }
+        self.unpack(true)
     }
 
     /// Read, deliver and ask for more until the writer is done.
@@ -573,9 +576,9 @@ impl<'a> OverlapNet<'a> {
             if self.done.load(Ordering::Acquire) {
                 break;
             }
-            // Sleep briefly when no stream with room has anything to read.
+            // No stream with room has anything to read.
             if !self.poll_once()? && !self.done.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(OVERLAP_POLL_MS as u64));
+                std::thread::park_timeout(Duration::from_millis(PAUSE_MS));
             }
         }
         Ok(())
@@ -640,32 +643,9 @@ impl Pool {
             };
             match event {
                 Ok(Progress::Hints(n)) | Ok(Progress::Headers(n)) => {
-                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                        self.waiting = None;
-                        if n == 0 && download.stats().tracked_blocks == 0
-                            && link.header_cursor == before
-                        {
-                            link.header_misses = link.header_misses.saturating_add(1);
-                            self.cursor = self.cursor.wrapping_add(1);
-                            if link.header_misses >= 2 {
-                                self.remove(download, index, Error::Incomplete)?;
-                            }
-                        } else if n == 0 {
-                            link.header_after = now.saturating_add(2_000);
-                            link.header_misses = link.header_misses.saturating_add(1);
-                            self.cursor = self.cursor.wrapping_add(1);
-                        } else {
-                            link.header_misses = 0;
-                        }
-                    }
+                    self.settle_headers(download, index, n, before, now)?;
                 }
-                Ok(Progress::UnknownParent | Progress::DeferredHeaders) => {
-                    if matches!(self.waiting, Some((sender, _)) if sender == id) {
-                        self.waiting = None;
-                        link.header_after = now.saturating_add(250);
-                        self.cursor = self.cursor.wrapping_add(1);
-                    }
-                }
+                Ok(Progress::UnknownParent | Progress::DeferredHeaders) => self.settle_orphan(index, now),
                 Ok(Progress::Requeued(n)) => {
                     self.report.requeued = self.report.requeued.saturating_add(n as u64);
                 }
@@ -687,18 +667,19 @@ impl Pool {
     }
 
     /// Keep reading sockets, handing bodies to the helpers and asking for more
-    /// blocks while the writer extends the tip with `activate_tickets`.
+    /// blocks while another thread extends the tip with `activate_tickets`.
     #[unconfined]
     pub(super) fn commit_overlapped(
         &mut self,
         download: &mut Download,
-        store: &mut Archive,
+        writer: &mut Writer<'_, '_>,
         max_blocks: usize,
         max_bytes: usize,
     ) -> Result<Step, Error> {
         if !group_limits(max_blocks, max_bytes) {
             return Err(Error::Limit);
         }
+        let store = writer.archive()?;
         download.require_anchor(store)?;
         let entries = download.queue.ready_prefix(max_blocks, max_bytes)?;
         let Some(first) = entries.first() else {
@@ -719,66 +700,45 @@ impl Pool {
             return download.commit_step(store, max_blocks, max_bytes);
         }
 
-        let mut tickets = Vec::new();
-        tickets.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
-        let mut pow = Vec::new();
-        pow.try_reserve_exact(entries.len()).map_err(|_| Error::Temporary)?;
-        for entry in entries.as_slice() {
-            tickets.push(download.bodies.get(&entry.height).ok_or(Error::Corrupt)?.clone());
-            pow.push(download.graph.checked_pow(entry.height, &entry.hash));
-        }
-
         let commit_now = self.ticks()?;
         let since = (commit_now, Instant::try_now().map_err(|_| Error::Temporary)?);
         let commit_adj = epoch()?;
         let tip_height = self.report.tip.height;
-        let done = AtomicBool::new(false);
         let mut deferred: Vec<DeferredPacket> = Vec::new();
-        let mut net_fatal: Option<Error> = None;
-        let mut supplied = 0usize;
 
-        let result = {
-            let mut net = OverlapNet {
-                peers: &mut self.peers,
-                dialer: &mut self.dialer,
-                waiting: &mut self.waiting,
-                cursor: &mut self.cursor,
-                report: &mut self.report,
-                last_error: &mut self.last_error,
-                queue: &mut download.queue,
-                compact: &mut download.compact,
-                bodies: &mut download.bodies,
-                lanes: &download.lanes,
-                intake: Intake::new(),
-                partial_frames: &mut download.partial_frames,
-                metadata_bytes: &mut download.metadata_bytes,
-                metadata_limit: download.metadata_limit,
-                receive_budget: download.receive_budget,
-                requests: &download.requests,
-                graph: &download.graph,
-                commit_last_height: last.height,
-                tip_height,
-                since,
-                now: commit_now,
-                served_ms: &mut self.served_ms,
-                adjusted_time: commit_adj,
-                deferred: &mut deferred,
-                paused: [0u64; MAX_LINKS],
-                paused_len: 0,
-                done: &done,
-                fatal: &mut net_fatal,
-            };
-            std::thread::scope(|scope| {
-                let _ = std::thread::Builder::new().spawn_scoped(scope, || net.run());
-                let res = activate_tickets(
-                    store, &download.lanes, base, tickets.as_slice(), pow.as_slice(), &mut supplied,
-                );
-                done.store(true, Ordering::Release);
-                res
-            })
-        };
-        drop(pow);
-        drop(tickets);
+        writer.begin(download.group(base, &entries)?)?;
+        let served = OverlapNet {
+            peers: &mut self.peers,
+            dialer: &mut self.dialer,
+            waiting: &mut self.waiting,
+            news: &mut self.news,
+            cursor: &mut self.cursor,
+            report: &mut self.report,
+            last_error: &mut self.last_error,
+            queue: &mut download.queue,
+            compact: &mut download.compact,
+            bodies: &mut download.bodies,
+            lanes: &download.lanes,
+            intake: Intake::new(),
+            partial_frames: &mut download.partial_frames,
+            metadata_bytes: &mut download.metadata_bytes,
+            metadata_limit: download.metadata_limit,
+            receive_budget: download.receive_budget,
+            requests: &download.requests,
+            graph: &download.graph,
+            commit_last_height: last.height,
+            tip_height,
+            since,
+            now: commit_now,
+            served_ms: &mut self.served_ms,
+            adjusted_time: commit_adj,
+            deferred: &mut deferred,
+            paused: [0u64; MAX_LINKS],
+            paused_len: 0,
+            done: writer.written(),
+        }.run();
+        let (result, supplied) = writer.finish()?;
+        let store = writer.archive()?;
 
         let row = match result {
             Ok(row) => row,
@@ -816,9 +776,7 @@ impl Pool {
         if download.refill {
             download.route_pon()?;
         }
-        if let Some(fatal) = net_fatal {
-            return Err(fatal);
-        }
+        served?;
         self.replay_deferred(download, deferred)?;
         Ok(Step::Published(row, entries.len()))
     }
@@ -857,7 +815,7 @@ fn overlapped_commit_publishes_replays_deferred_headers_and_rolls_back_bad_batch
     server.send(hdr_msg.command, &hdr_msg.payload, end).unwrap();
     let mut session = prepare_test_session(path_ok.as_path(), 2, store, vec![link]);
     session.pool.waiting = Some((901, 0));
-    let step = session.pool.commit_overlapped(&mut d, &mut session.store, 32, 16_777_216).unwrap();
+    let step = session.commit(&mut d).unwrap();
     assert!(matches!(step, Step::Published(row, 2) if row.height == 2 && row.tip == second_id));
     assert_eq!(session.store.head().unwrap().height, 2);
     assert_eq!(d.stats().tracked_blocks, 0);
@@ -882,7 +840,7 @@ fn overlapped_commit_publishes_replays_deferred_headers_and_rolls_back_bad_batch
     assert_eq!(d_bad.deliver(902, first, 1), Ok(Progress::Buffered(1)));
     assert_eq!(d_bad.deliver(902, bad_second, 1), Ok(Progress::Buffered(2)));
     let mut sess_bad = prepare_test_session(path_bad.as_path(), 2, store_bad, vec![bad_link]);
-    let res_bad = sess_bad.pool.commit_overlapped(&mut d_bad, &mut sess_bad.store, 32, 16_777_216).unwrap();
+    let res_bad = sess_bad.commit(&mut d_bad).unwrap();
     assert!(matches!(res_bad, Step::Rejected { sender: 902, height: 2, hash, reason: Error::Invalid } if hash == bad_id));
     assert_eq!(sess_bad.store.head().unwrap().height, 0);
     assert!(d_bad.queue.verify_accounting());
@@ -949,7 +907,7 @@ fn body_without_room(round: u32, helpers: usize) -> bool {
     let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
     server.send(framing::Command::Block, &fourth, end).unwrap();
     let mut session = crate::pool::prepare_test_session(path.as_path(), 4, store, vec![link]);
-    let step = session.pool.commit_overlapped(&mut d, &mut session.store, 32, 16_777_216).unwrap();
+    let step = session.commit(&mut d).unwrap();
     assert!(matches!(step, Step::Published(row, 2) if row.tip == second_id));
     assert!(d.queue.verify_accounting());
     if session.pool.report.requeued == 0 { return false; }

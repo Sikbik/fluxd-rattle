@@ -1,0 +1,480 @@
+//! The command `run`: one process that stays with the network and answers
+//! queries until it is told to stop.
+//!
+//! It can be the only program of a container. Its settings come from flags or
+//! from the environment, it writes what happens to its standard output, and it
+//! ends within a moment of a signal. The blocks and the saved state on the disk
+//! are sound at any time, so even a kill costs only work.
+use crate::indexer;
+use crate::settings::{self, Settings, Start};
+use crate::text::{date, grouped, span};
+use archive::Archive;
+use http::{ExpectedAuth, Reach};
+use ingest::{Door, Peers, SyncSession, WorkspaceChoice};
+use outcome::Error;
+use std::env::{self, Args};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::{fd::AsRawFd, linux};
+use std::path::{PathBuf, RefPath};
+use std::signal::{Signal, Signals};
+use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::Builder;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use webapi::{Api, Means};
+use webserve::Limits;
+
+/// Queries that have begun get this long to finish.
+const LAST_REPLIES_MS: u64 = 250;
+/// Docker kills a container ten seconds after it was asked to stop.
+const GRACE_MS: u32 = 8_000;
+/// What the API says this program is.
+const VERSION: &str = "0.1.0";
+/// The time between two lines about progress.
+const REPORT_SECS: u64 = 10;
+
+#[unconfined]
+fn unix_time() -> u64 { UNIX_EPOCH.try_elapsed().map_or(0, |time| time.as_secs()) }
+
+/// Write one line with the time, at once. That nobody reads it is no reason to
+/// stop.
+#[unconfined]
+pub(super) fn say(text: &str) {
+    let line = format!("{} {text}\n", date(unix_time()));
+    let mut out = io::stdout();
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
+/// What the parts of this process tell each other about its end.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(super) struct Control {
+    /// The writer looks at this many times a second.
+    pub(super) stop: AtomicBool,
+    /// The archive failed, or the queries did.
+    failed: AtomicBool,
+    /// No query is answered after this time.
+    closing: RwLock<Option<Instant>>,
+    /// Everything is open, so the end has to be orderly.
+    running: AtomicBool,
+}
+
+impl Control {
+    fn new() -> Control {
+        Control {
+            stop: AtomicBool::new(false), failed: AtomicBool::new(false),
+            closing: RwLock::new(None), running: AtomicBool::new(false),
+        }
+    }
+
+    /// Ask every part to end. Asking again changes nothing.
+    #[unconfined]
+    fn end(&self) {
+        let mut closing = self.closing.write();
+        if closing.is_none() {
+            let now = Instant::try_now().ok();
+            *closing = now.and_then(|now| now.checked_add(Duration::from_millis(LAST_REPLIES_MS)));
+            // Without a clock the queries still end, though not politely.
+            if closing.is_none() { self.failed.store(true, Ordering::Release); }
+        }
+        drop(closing);
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[unconfined]
+fn another_within(signals: &Signals, ms: u32) -> bool {
+    let [a, b, c, d] = signals.as_raw_fd().to_le_bytes();
+    let mut entry = [a, b, c, d, 1, 0, 0, 0];
+    linux::poll(&mut entry, 1, ms) == 1
+}
+
+/// Wait for the signal to stop, and see to it that this process ends. While the
+/// archive opens there is nothing to finish. Later a second signal, or a disk that
+/// needs too long, cuts the orderly end short.
+#[unconfined]
+fn attend(signals: &Signals, control: &Control) {
+    if signals.wait().is_err() { return; }
+    if !control.running.load(Ordering::Acquire) {
+        say("Stopped before everything was open.");
+        linux::exit_group(0);
+    }
+    say("Stopping.");
+    control.end();
+    let _ = another_within(signals, GRACE_MS);
+    say("Stopped without saving the state. The next start checks the last blocks again.");
+    linux::exit_group(0);
+}
+
+#[derive(Clone, Copy)]
+struct Said {
+    at: Instant,
+    height: u32,
+    tip: [u8; 32],
+    current: bool,
+}
+
+/// Shows each published block to the queries and to the reader of the log.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+struct Watch<'a> {
+    live: &'a explorer::Live,
+    api: Option<&'a Api>,
+    control: &'a Control,
+    /// Set for good once all blocks are there.
+    complete: &'a AtomicBool,
+    stop_at: Option<u32>,
+    said: Mutex<Said>,
+}
+
+fn peers_text(count: u32) -> String {
+    if count == 1 { "1 peer".to_string() } else { format!("{count} peers") }
+}
+
+/// A line about blocks that have far to go. `source` is where they come from.
+fn progress(height: u32, best: u32, blocks: u32, seconds: u64, source: &str) -> String {
+    let speed = u64::from(blocks) / seconds.max(1);
+    let line = format!(
+        "Block {} of {}, {} per second, {source}", grouped(u64::from(height)), grouped(u64::from(best)), grouped(speed),
+    );
+    let left = u64::from(best.saturating_sub(height));
+    match left.checked_div(speed) {
+        Some(wait) => format!("{line}, about {} to go.", span(wait)),
+        None => format!("{line}."),
+    }
+}
+
+/// Tells the reader of the log how far the blocks on the disk are checked again.
+#[derive(Drop)]
+struct Again {
+    said: Mutex<Option<(Instant, u32)>>,
+}
+
+impl archive::Progress for Again {
+    #[unconfined]
+    fn reached(&self, height: u32, head: u32) {
+        let Ok(now) = Instant::try_now() else { return; };
+        let mut said = self.said.lock();
+        let (at, before) = said.unwrap_or((now, height));
+        let seconds = now.saturating_duration_since(at).as_secs();
+        if seconds >= REPORT_SECS {
+            say(&progress(height, head, height.saturating_sub(before), seconds, "from the disk"));
+        } else if said.is_some() {
+            return;
+        }
+        *said = Some((now, height));
+    }
+}
+
+impl<'a> Watch<'a> {
+    #[unconfined]
+    fn report(&self, store: &Archive, peers: Peers) -> Result<(), Error> {
+        self.live.follow(store, peers.count, peers.ipv4, peers.ipv6, peers.best, peers.current)?;
+        if let Some(api) = self.api {
+            // For want of memory it may miss a block. What it reads from the disk is checked.
+            match api.follow(store, peers.best, peers.current) {
+                Ok(()) | Err(Error::Temporary | Error::Limit) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if peers.current { self.complete.store(true, Ordering::Release); }
+        let head = store.head()?;
+        if matches!(self.stop_at, Some(height) if head.height >= height) { self.control.end(); }
+        let now = Instant::try_now().map_err(|_| Error::Temporary)?;
+        let mut said = self.said.lock();
+        let seconds = now.saturating_duration_since(said.at).as_secs();
+        if peers.current && !said.current {
+            say(&format!("Up to date at block {}, {}.", grouped(u64::from(head.height)), peers_text(peers.count)));
+        } else if peers.current && head.tip != said.tip {
+            let age = unix_time().saturating_sub(u64::from(store.timestamp(head.height)?));
+            say(&format!(
+                "Block {} {}, {} old, {}.", grouped(u64::from(head.height)), hexcodec::to_display(&head.tip),
+                span(age), peers_text(peers.count),
+            ));
+        } else if !peers.current && seconds >= REPORT_SECS {
+            let blocks = head.height.saturating_sub(said.height);
+            say(&progress(head.height, peers.best, blocks, seconds, &peers_text(peers.count)));
+        } else {
+            return Ok(());
+        }
+        *said = Said { at: now, height: head.height, tip: head.tip, current: peers.current };
+        // The lists that this block has replaced are free now, and the next one may take a while.
+        if peers.current { std::alloc::release_kept(); }
+        Ok(())
+    }
+}
+
+impl<'a> ingest::Observer for Watch<'a> {
+    #[unconfined]
+    fn committed(&self, store: &Archive, peers: Peers) {
+        if self.report(store, peers).is_err() {
+            self.control.failed.store(true, Ordering::Release);
+            self.control.end();
+        }
+    }
+
+    #[unconfined]
+    fn rested(&self, store: &Archive) { if let Some(api) = self.api { api.begin_index(store); } }
+
+    #[unconfined]
+    fn interrupted(&self, reason: Error, pause: Duration) {
+        say(&format!("No peer is left ({reason:?}). Looking for others in {}.", span(pause.as_secs())));
+    }
+}
+
+/// Take hold of the data folder, which is made if it is new. The lock lasts as
+/// long as the file that is returned.
+#[unconfined]
+fn hold(data: RefPath<'_>) -> Result<File, String> {
+    let _ = fs::create_dir(data);
+    let folder = File::open(data).map_err(|err| format!("The data folder cannot be opened: {err}."))?;
+    folder.try_lock().map_err(|_| "Another program uses the data folder.".to_string())?;
+    Ok(folder)
+}
+
+/// Open the blocks and the state that belongs to them. The blocks are the record.
+/// A state that does not fit them, from an interruption or from another version,
+/// is made again from them. If the blocks themselves are from another version, somebody has to
+/// decide what becomes of them.
+#[unconfined]
+fn open(settings: &Settings<'_>) -> Result<SyncSession, String> {
+    let blocks = settings.data.join("archive");
+    let state = settings.data.join("state");
+    let choice = |rebuild: bool| WorkspaceChoice::Dir { dir: state.as_path(), rebuild };
+    if matches!(Archive::preflight(blocks.as_path(), None, false), Err(Error::Unsupported)) {
+        return Err("The data folder has blocks from another version of this program. Remove the folders archive, state \
+            and index in it, or choose another data folder. The blocks are downloaded again.".to_string());
+    }
+    if matches!(fs::exists(blocks.as_path()), Ok(true)) {
+        say("Opening. Blocks that came after the last save are checked again.");
+    }
+    let again = Again { said: Mutex::new(None) };
+    let mut opened = ingest::open_following(blocks.as_path(), choice(false), &again);
+    if let Err(reason) = &opened {
+        if matches!(reason, Error::Corrupt | Error::Stale | Error::Unsupported) {
+            say(&format!("The saved state is of no use ({reason:?}). All blocks are checked again to make a new one."));
+            opened = ingest::open_following(blocks.as_path(), choice(true), &again);
+        }
+    }
+    opened.map_err(|err| match err {
+        Error::Temporary => "The data folder cannot be read or written, or its disk is full.".to_string(),
+        other => format!("The blocks are damaged ({other:?}). Remove the archive folder to download them again."),
+    })
+}
+
+#[unconfined]
+fn listen(address: SocketAddr) -> Result<(TcpListener, Reach), String> {
+    let reach = if rpcserve::is_loopback_addr(address) { Reach::Loopback } else { Reach::Network };
+    let listener = rpcserve::bind(address, reach)
+        .map_err(|_| format!("Queries cannot be answered on {address}. Is the port in use?"))?;
+    let bound = listener.local_addr().unwrap_or(address);
+    say(&format!("Answering queries on {bound}."));
+    Ok((listener, reach))
+}
+
+/// A listener at this address, and where it is in the end. `refusal` begins what is said if there is none.
+#[unconfined]
+fn bind(address: SocketAddr, refusal: &str) -> Result<(TcpListener, SocketAddr), String> {
+    let listener = TcpListener::bind(address).map_err(|_| format!("{refusal} on {address}. Is the port in use?"))?;
+    let bound = listener.local_addr().unwrap_or(address);
+    Ok((listener, bound))
+}
+
+/// The public API with its listener. The explorer index has a folder beside the blocks.
+#[unconfined]
+fn publish(store: &mut Archive, address: SocketAddr, index: Option<PathBuf>) -> Result<(Api, TcpListener), String> {
+    // Blocks come so rarely that a new index may have all processors for its minutes.
+    let means = Means::of(machine::processors(), machine::memory());
+    let api = Api::open(store, VERSION, index.map(|dir| (dir, means))).map_err(failed)?;
+    let (listener, bound) = bind(address, "The API cannot be served")?;
+    say(&format!("Serving the public API on http://{bound}/api/v1/."));
+    Ok((api, listener))
+}
+
+fn failed(err: Error) -> String { format!("The blocks cannot be read or written ({err:?}). Is the disk full?") }
+
+/// Open everything, and stay until the end. The result is the last height.
+#[unconfined]
+fn stay(settings: &Settings<'_>, login: Option<&[u8]>, control: &Arc<Control>) -> Result<u32, String> {
+    let clock = || Instant::try_now().map_err(|_| "This computer has no clock.".to_string());
+    let _held = hold(settings.data)?;
+    let begun = clock()?;
+    let mut session = open(settings)?;
+    // The heap keeps what was freed for the next time, and there is none.
+    std::alloc::release_kept();
+    let head = session.archive_mut().head().map_err(failed)?;
+    let now = clock()?;
+    let waited = now.saturating_duration_since(begun).as_secs();
+    say(&format!("Open at block {} after {}.", grouped(u64::from(head.height)), span(waited)));
+    let door = match (settings.rpc, login) {
+        (None, _) => None,
+        (Some(_), None) => {
+            say("Queries are off, since there is no login. Set FLUXD_RPC_USER and FLUXD_RPC_PASSWORD.");
+            None
+        }
+        (Some(address), Some(value)) => {
+            let auth = ExpectedAuth::new(value).map_err(|_| "The login cannot be used.".to_string())?;
+            let (listener, reach) = listen(address)?;
+            Some((listener, reach, auth))
+        }
+    };
+    let live = explorer::Live::open_following(session.archive_mut(), door.is_some()).map_err(failed)?;
+    let (api, public) = match settings.api {
+        None => (None, None),
+        Some(address) => {
+            let folder = settings.index.then(|| settings.data.join("index"));
+            let (api, listener) = publish(session.archive_mut(), address, folder)?;
+            let api = Arc::new(api);
+            if settings.index { indexer::start(&api, control)?; }
+            (Some(api), Some(listener))
+        }
+    };
+    let complete = AtomicBool::new(false);
+    let nodes = match settings.listen {
+        None => None,
+        Some(address) => {
+            let (listener, bound) = bind(address, "Blocks cannot be given to other nodes")?;
+            say(&format!("Giving blocks to other nodes on {bound}, once all are here."));
+            let own = Door::new(bound).map_err(failed)?;
+            session.open_door(own);
+            Some((session.archive_mut().reader().map_err(failed)?, own.number(), listener))
+        }
+    };
+    let watch = Watch {
+        live: &live, api: api.as_deref(), control, complete: &complete, stop_at: settings.stop_at,
+        said: Mutex::new(Said { at: now, height: head.height, tip: head.tip, current: false }),
+    };
+    control.running.store(true, Ordering::Release);
+    let serve_queries = || {
+        let Some((listener, reach, auth)) = door else { return Ok(0); };
+        let result = rpcpool::serve_endless(
+            &live, listener, &auth, settings.workers, reach, &control.failed, &control.closing,
+        );
+        // Half a service would only look like a whole one.
+        control.end();
+        result
+    };
+    let serve_public = || {
+        let (Some(api), Some(listener)) = (api.as_deref(), public) else { return Ok(0); };
+        // At least half of the processors stay with the blocks.
+        let limits = Limits::usual(machine::processors() / 2);
+        let result = webserve::serve(api, api.hub(), listener, limits, &control.failed, &control.closing);
+        control.end();
+        result
+    };
+    let serve_nodes = || {
+        let Some((chain, number, listener)) = nodes else { return Ok(0); };
+        let limits = peerserve::Limits::usual(machine::memory());
+        let result = peerserve::serve(&chain, number, &complete, listener, limits, &control.failed, &control.closing);
+        control.end();
+        result
+    };
+    let follow = || {
+        let result = session.follow(&settings.source, &watch, &control.stop);
+        control.end();
+        result
+    };
+    let ((answered, served), (given, synced)) = std::thread::join(
+        || std::thread::join(serve_queries, serve_public), || std::thread::join(serve_nodes, follow),
+    );
+    let report = synced.map_err(failed)?;
+    live.check_health().map_err(failed)?;
+    session.archive_mut().check_snapshot().map_err(failed)?;
+    answered.map_err(|err| format!("Queries can no longer be answered ({err:?})."))?;
+    served.map_err(|err| format!("The API can no longer be served ({err:?})."))?;
+    given.map_err(|err| format!("Blocks can no longer be given to other nodes ({err:?})."))?;
+    if control.failed.load(Ordering::Acquire) { return Err("An unexpected failure ended the service.".to_string()); }
+    Ok(report.tip.height)
+}
+
+/// The flags and the environment of this process.
+#[derive(Drop)]
+struct Process<'a>(&'a mut Args);
+
+impl<'a> Start<'static> for Process<'a> {
+    fn next_word(&mut self) -> Option<&'static [u8]> { self.0.next_bytes() }
+
+    #[unconfined]
+    fn variable(&self, name: &str) -> Option<&'static [u8]> { env::var_bytes(name.as_bytes()) }
+}
+
+#[unconfined]
+pub(super) fn run(args: &mut Args) -> u8 {
+    // A signal can only be waited for if no thread was started before.
+    let Ok(signals) = Signals::new(&[Signal::Terminate, Signal::Interrupt]) else {
+        eprintln!("Signals cannot be received.");
+        return 1;
+    };
+    let mut start = Process(args);
+    let read = settings::gather(&mut start)
+        .and_then(|words| Ok((settings::read(&words)?, settings::login(&words, &start)?)));
+    let (settings, mut login) = match read {
+        Ok(all) => all,
+        Err(text) => {
+            eprintln!("{text} Run fluxd-rattle --help for usage.");
+            return 2;
+        }
+    };
+    let control = Arc::new(Control::new());
+    let watched = control.clone();
+    if Builder::new().spawn(move || attend(&signals, &watched)).is_err() {
+        eprintln!("No thread can be started.");
+        return 1;
+    }
+    say(&format!("fluxd-rattle with {} processors.", machine::processors()));
+    let end = stay(&settings, login.as_deref(), &control);
+    if let Some(value) = login.as_mut() { http::wipe(value); }
+    match end {
+        Ok(height) => {
+            say(&format!("Stopped at block {}.", grouped(u64::from(height))));
+            0
+        }
+        Err(text) => {
+            say(&text);
+            1
+        }
+    }
+}
+
+#[test]
+fn progress_names_the_time_left_only_when_it_moves() {
+    assert_eq!(
+        progress(1_234_567, 3_234_567, 50_000, 10, "16 peers").as_str(),
+        "Block 1,234,567 of 3,234,567, 5,000 per second, 16 peers, about 6 min 40 s to go.",
+    );
+    assert_eq!(progress(5, 9, 0, 10, &peers_text(1)).as_str(), "Block 5 of 9, 0 per second, 1 peer.");
+    assert_eq!(progress(9, 5, 20, 0, "from the disk").as_str(), "Block 9 of 5, 20 per second, from the disk, about 0 s to go.");
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn asking_twice_to_end_keeps_the_first_deadline() {
+    let control = Control::new();
+    assert!(control.closing.read().is_none());
+    control.end();
+    let first = *control.closing.read();
+    assert!(first.is_some());
+    assert!(control.stop.load(Ordering::Acquire) && !control.failed.load(Ordering::Acquire));
+    control.end();
+    assert!(*control.closing.read() == first);
+}
+
+#[test]
+#[cfg(test)]
+#[unconfined]
+fn a_data_folder_belongs_to_one_program() {
+    use std::path::PathBuf;
+    let base = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let data = base.as_path().join("held");
+    let first = hold(data.as_path()).unwrap();
+    assert!(hold(data.as_path()).is_err());
+    drop(first);
+    let _again = hold(data.as_path()).unwrap();
+    assert!(hold(base.as_path().join("no").as_path().join("parent").as_path()).is_err());
+}

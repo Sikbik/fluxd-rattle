@@ -8,35 +8,78 @@ The initial engineering goal is to beat the strict Rust median by at least 20% w
 
 All runs start at genesis, use public Flux peers and end at a fixed height. They ran one at a time on the same type of machine: Intel i7-13700K (24 threads), 32 GB of RAM, NVMe SSD, gigabit Ethernet.
 
-| | fluxd-rattle `35e6975` | `484bd55` | `bcb6e9f` | `90f8aac` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| | fluxd-rattle `58ed880` | `646255f` | `49a8016` | `35e6975` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Date | Dec 22, 2026 | Dec 21, 2026 | Dec 21, 2026 | Dec 21, 2026 | historical | historical |
-| Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,575 | 3,198,751 | 3,201,550 |
-| Sync time | 9m 41s | 14m 04s | 59m 41s | 1h 47m 44s | 34m 46s | 22h 20m |
-| Compute (core-hours) | 2.65 | 2.67 | 4.26 | 4.28 | 4.49 | 21.22 |
-| Peak memory (GiB) | 3.54 | 2.96 | 2.07 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
-| Archive and state (GiB) | 34.71 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
+| Date | Dec 23, 2026, morning | Dec 23, 2026, night | Dec 22, 2026, midday | Dec 22, 2026, night | historical | historical |
+| Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,789 | 3,198,751 | 3,201,550 |
+| Sync time | 8m 41s | 8m 24s | 11m 44s | 9m 41s | 34m 46s | 22h 20m |
+| Compute (core-hours) | 2.68 | 2.71 | 2.77 | 2.65 | 4.49 | 21.22 |
+| Peak memory (GiB) | 1.01 | 1.06 | 1.19 | 3.54 | 5.71 | 4.00 and 1.9 of swap |
+| State database alone (GiB) | 0.23 | 0.23 | 0.23 | 0.96 | 2.60 | 12.60 |
+| Archive and state (GiB) | 25.68 | 25.68 | 33.98 | 34.71 | 35.60 | 49.30 |
 
 Blocks per second in each part of the chain:
 
-| Heights | `35e6975` | `484bd55` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
-| :--- | ---: | ---: | ---: | ---: |
-| 0 to 500,000 | 5,351 | 4,018 | 1,435 | 85.1 |
-| 500,000 to 1,000,000 | 4,656 | 3,833 | 1,047 | 50.8 |
-| 1,000,000 to 1,500,000 | 3,867 | 2,608 | 1,090 | 20.6 |
-| 1,500,000 to 2,000,000 | 3,789 | 2,759 | 1,150 | 17.7 |
-| 2,000,000 to 2,020,000 | 4,154 | 3,457 | 2,189 | 27.9 |
-| 2,020,000 to 2,500,000 | 12,630 | 6,857 | 3,437 | 99.4 |
-| 2,500,000 to 3,000,000 | 10,178 | 5,779 | 3,293 | 108.9 |
-| 3,000,000 to the end | 9,477 | 4,330 | 3,303 | 103.8 |
+| Heights | `58ed880` | `646255f` | `49a8016` | `35e6975` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 to 500,000 | 4,924 | 5,443 | 4,620 | 5,351 | 1,435 | 85.1 |
+| 500,000 to 1,000,000 | 4,967 | 4,972 | 4,395 | 4,656 | 1,047 | 50.8 |
+| 1,000,000 to 1,500,000 | 4,375 | 4,424 | 3,108 | 3,867 | 1,090 | 20.6 |
+| 1,500,000 to 2,000,000 | 4,290 | 4,486 | 2,653 | 3,789 | 1,150 | 17.7 |
+| 2,000,000 to 2,020,000 | 4,733 | 4,725 | 2,395 | 4,154 | 2,189 | 27.9 |
+| 2,020,000 to 2,500,000 | 16,973 | 15,618 | 11,031 | 12,630 | 3,437 | 99.4 |
+| 2,500,000 to 3,000,000 | 14,136 | 14,028 | 8,610 | 10,178 | 3,293 | 108.9 |
+| 3,000,000 to the end | 11,439 | 14,566 | 10,042 | 9,477 | 3,303 | 103.8 |
 
 Read these numbers with care:
 
-* Every column is a single run. The peers differ from run to run, and two syncs of the same build can differ by some ten percent.
+* Every column is a single run. The peers differ from run to run, and so does their speed over the day. From block 1,000,000 to 2,000,000 the network is the limit. There 102 MB of blocks per second arrived in the run of `646255f`, close to what a gigabit line can carry, 88 in the one of `35e6975`, also at night, and 65 in the one of `49a8016` at midday. A run of its parent `de18a2c` about an hour earlier got 58 and took 12m 58s.
+* The two runs of December 23 differ by 17 seconds. Nine of them went by before block 500,000, and eight around block 3,000,000, where some blocks have 700 KB of transfers with thousands of inputs.
+* `646255f` had more than 1 GiB of memory in only six of the 504 seconds, and less than 900 MiB in 370 of them.
+* It keeps at most 256 MB of blocks in flight, where `35e6975` kept up to 1 GB. That costs no speed: six syncs of 40 seconds each from block 1,200,000, by turns over public peers, gave 2,606, 1,755 and 2,045 blocks per second with 256 MB and 2,056, 1,854 and 1,965 with 1 GB.
+* Since `c0abcea` the archive [packs the blocks](BLOCKS.md), so the runs before it took more of the disk.
 * The Rust run is no matched test. It skipped eligible historical scripts, Sprout PHGR proofs and older undo writes, and it is older than version 0.5.0.
-* The faster builds keep more blocks in flight and use more memory for it.
 
-The archives of the three newer fluxd-rattle runs are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+The archives of the older fluxd-rattle runs to height 3,232,789 are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. Those of December 23 have the packed form. A tool unpacked every block of both and found the same bytes, and their receipts have the same IDs, the same work and the same hash of the state after each block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+
+### Memory once synced
+
+What each node holds while it follows the network, with the parts that the system has moved to swap:
+
+| | fluxd-rattle `625677f` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: |
+| Memory (MiB) | 102 | 214 | 3,777 |
+| When | 1h 14m after its start | 1h 14m after its start | over 10 minutes after its sync |
+| What else it did | web API, explorer index, JSON-RPC, 1,600 answers | terminal UI, Tor, Esplora | idle |
+
+It grows a little over the days. The newest ones are in memory until they join the files of the explorer index, and what comes and goes leaves gaps. In a [simulated network](#repeat-any-range-of-a-synced-archive) where eleven days of blocks came in ten minutes, it had 138 MiB at the end. Version `58ed880` had 179 there. It gave memory back only when it saved its state, once a day, and until then each thread that had checked a signature kept some.
+
+2,465 questions of all kinds took a node from 96 to 120 MiB. Ten seconds after the last one it was at 99. On two processors, 16 clients that asked for the largest pages of the web API without a pause took version `d12f0bf` to between 290 and 390 MiB, and five seconds after they stopped it was back at 100.
+
+### On a small machine
+
+Three containers on the same computer did the whole first sync over public peers, and then made the explorer index:
+
+| | 2 processors, 2 GB | 1 processor, 1000 MB | 2 processors, 512 MB |
+| :--- | ---: | ---: | ---: |
+| Version | `d12f0bf` | `646255f` | `646255f` |
+| Date | Dec 22, 2026 | Dec 23, 2026 | Dec 23, 2026 |
+| Chain complete | 57m 03s | 2h 01m 02s | 1h 09m 02s |
+| At height | 3,235,811 | 3,237,343 | 3,237,237 |
+| Compute (core-hours) | 1.93 | 1.96 | not measured |
+| Private memory during the sync (MiB) | up to 690 | up to 514 | up to 392 |
+| Read from the disk (GB) | 168, with the index | 112 | 223, with most of an index |
+| Written to the disk (GB) | 103, with the index | 33 | 54, with most of an index |
+| Index ready after another | 2m 00s | 4m 39s | 3m 18s |
+| Private memory while the index is made (MiB) | up to 1,071 | up to 406 | up to 313 |
+
+The indexes of the last two are by `58ed880`. With 512 MB, `646255f` got through its sync but not through its index. The kernel ended it twice, because more than 100 MB of the new files were still on their way to the disk, and it can give none of that memory to others. Now no more than 32 MB are on their way, and an index takes less memory.
+
+The two of December 23 ran at the same time, with other work beside them. The processors are busy all the time, so they set the pace. They are threads of a fast desktop processor. On a server with slower cores it takes longer. From what a rented server needed for a part of the chain, one of its processors would take four to five hours. Some blocks take much longer than others. Those from 2,999,000 to 3,002,000 have transfers with thousands of inputs, and took one processor a minute and a half.
+
+The disk works more than on a machine with much memory, since there is little room to keep files in memory, and the coins that a block spends are read from the blocks that made them.
+
+Once the index was ready, the container with 512 MB took 110 MiB. When the 2 GB container was replaced by one with a newer version, the old one stopped in 0.8 seconds, and the new one was up to date again after 4 seconds.
 
 ## Controls
 
@@ -64,19 +107,9 @@ cat "$corpus"/{blocks.dat,strict-state.tsv} |
   bazel-bin/tools/bench/syncbench/syncbench_runner "$trial/archive" "$ports" 5500 full
 ```
 
-For a disk-backed trial, start a fresh fixture peer and use its new port. Use separate workspaces for the live writer and the independent recovery.
+The lines `sync_ledger` and `recover_ledger` describe the state. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
 
-```sh
-trial="$(mktemp -d)"
-cat "$corpus"/{blocks.dat,strict-state.tsv} |
-  bazel-bin/tools/bench/syncbench/syncbench_runner --disk "$trial/sync" "$trial/recover" "$trial/archive" "$ports" 5500 full
-```
-
-The `sync_disk` and `recover_disk` lines report run counts, pending work, flushes, compactions and encoded file bytes. The independent final comparison reopens the archive with the default memory backend. Record the peak across the whole process separately from the sync phase.
-
-Both coin backends report `sync_ledger` and `recover_ledger`. The runner samples the tables on the same archive used for the target query, reads the counters again on the recovered archive, and rejects any difference before reporting a successful run. Both timed intervals include closing the corresponding archive. The eight counters cover Sprout and Sapling anchors and nullifiers, accounted shielded bytes, FluxNode records, delegate entries and accounted FluxNode bytes.
-
-Use the byte counters to track headroom against the [shielded state limit](../crates/shielded/shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../crates/fluxnode/fluxnode/src/rules.rt) of 32 MiB. These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
+Use the byte counters to track headroom against the [shielded state limit](../crates/shielded/shieldedstate/src/rules.rt) of 512 MiB and the [FluxNode state limit](../crates/fluxnode/fluxnode/src/rules.rt) of 32 MiB. With a workspace they count only what has not [settled](ARCHITECTURE.md#store-and-recover). These are logical charges. Tree nodes, allocator overhead, worker buffers and the archive catalog also contribute to resident memory. A run through height 5,500 exercises Sprout only. Later eras still need separate measurements.
 
 At height 5,500 the runner also checks a fixture-specific reference. The pinned `joinsplits.tsv` contains 2,903 JoinSplits at 1,811 distinct heights. Each contributes two nullifiers. Each of these blocks adds one final Sprout anchor. The [accounting rules](../crates/shielded/shieldedstate/src/rules.rt) charge `1811 * 1024 + 5806 * 32 = 2040256` bytes. The empty tree root is implicit. Sapling and FluxNode counters must still be zero. This check runs after comparing the receipt and the read-only state against the pinned files.
 
@@ -90,25 +123,32 @@ These trials compare Rattle revisions or settings under a fixed workload. The pi
 
 ## Repeat any range of a synced archive
 
-[The archival peer](../tools/peers/archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads committed receipts and block records. It never opens derived state, writes or dials.
+[The archival peer](../tools/peers/archivepeer/src/lib.rt) serves the blocks of an archive that is already synced, so any range of mainnet can be timed again without a network. It reads the receipts that count and [their blocks](BLOCKS.md). It never opens derived state, writes or dials.
 
 ```sh
 bazel build //:fluxd_rattle //tools/peers/archivepeer:archivepeer_runner
 bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 12
 ```
 
-The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Two more arguments simulate a round trip in milliseconds and a bandwidth in KiB per second on every link. A last one names a height that every link but the last serves with a wrong signature.
+The arguments are the archive, the first and last height, and the number of links. The peer prints one loopback port for each link. Options of the form `NAME=NUMBER` can follow. `rtt_ms` and `kib_per_sec` simulate a round trip and a bandwidth on every link. `forged` names a height that every link but the last serves with a wrong signature.
 
 ```sh
 trial="$(mktemp -d)"
-bazel-bin/daemon/fluxd_rattle --ram-state "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
+bazel-bin/daemon/fluxd_rattle --workspace "$trial/ws" sync-peers "$trial/archive" "$ports" 12000
 ```
 
 To start at a later height, stop a sync there once and keep its archive and workspace. Give each trial its own copy, because a sync changes it. A file system with reflinks makes the copy cheap.
 
-After each trial compare `records.flx` and `receipts.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
+After each trial compare `blocks.flx`, `chain.flx` and `nodes.flx` with the same number of bytes from the synced archive. Both hold the same blocks in the same order, so they must match exactly. Repeat a trial with a forged height and check that the client drops the peers that served it and still reaches the same bytes.
 
-A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels, or the coin table when it gets any argument.
+The same peer can play a network whose chain grows. With `tip=11000 block_ms=50` it has the blocks up to 11,000 at first and announces one more every 50 milliseconds, as a node does. The first links, as many as `liars` says, announce only blocks that do not exist. With `quit_ms=3000` the first link ends after three seconds, the second one after six and so on, again and again. `run` has to reach the end of the chain all the same, with the same bytes:
+
+```sh
+bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 4 tip=11000 block_ms=50 liars=1 quit_ms=3000
+bazel-bin/daemon/fluxd_rattle run --data "$trial/node" --rpc off --loopback-peers "$ports" --stop-at 12000
+```
+
+A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels.
 
 ## Isolate proof verification
 
@@ -131,7 +171,7 @@ Run the same client in `full` mode with one fixture peer. First use `default`, t
 bazel-bin/tools/peers/fixturepeer/fixturepeer_runner 0 1000 delay:25 < "$corpus/blocks.dat"
 ```
 
-With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `receipts.flx` and `records.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
+With the printed port, run the fresh archive command above at height 1,000. Alternate the two builds and create a new peer for every run. Check all 1,001 bodies and 125 state rows. Compare `CURRENT`, `chain.flx`, `nodes.flx` and `blocks.flx` byte for byte across each pair. Record header and block request counts, publications, peak reserved bytes and disconnects alongside the timings. A change in how early a request is sent can affect elapsed time even when the number of requests stays the same.
 
 ## Separate workloads
 
@@ -151,7 +191,7 @@ Measure the bottleneck for each era. Adjust one parameter at a time and keep the
 
 * If the writer waits on missing blocks, tune peer selection, reassignment, byte windows and gap priority.
 * If it waits on verification, profile per-algorithm cost, worker balance, duplicate work and buffer reuse. Preserve every required check.
-* If state reads dominate, coalesce unique outpoint lookups and prefetch against the exact parent generation. Preserve same-block spend order.
+* If state reads dominate, look for work that is done twice, and let helpers read [earlier](COINS.md#what-makes-it-fast). Preserve same-block spend order.
 * If writes dominate, measure delta coalescing, group commit delay, immutable run size and compaction amplification. Keep durability identical.
 * If explorer reads dominate, first reduce allocations and duplicate decoding. Measure any new range API separately from RPC compatibility.
 

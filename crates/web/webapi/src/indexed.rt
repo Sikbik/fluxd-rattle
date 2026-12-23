@@ -1,0 +1,702 @@
+//! What only the index can tell: transactions, addresses, statistics, the past of the
+//! nodes, and what a visitor may have meant.
+use crate::{Api, Fault, Moment, SETTLED, limit_of, number, sheet};
+use crate::chain::Blocks;
+use crate::json::Json;
+use crate::nodes::{Names, unknown, write_owner};
+use crate::txs::Traced;
+use archive::Target;
+use blockfacts::{KINDS, Owner, TIERS, tier_name};
+use chainindex::{Bookmark, Cursor, Day, Dot, Graph, HOPS, HistoryRow, Index, Partner, Reach, Seen, Sum, Way, Which};
+use outcome::Error;
+use pon::Network;
+use std::sync::Arc;
+use std::time::Duration;
+use transaction::OutPoint;
+use webserve::{Answer, Body, Lasts, Request};
+
+/// So many addresses on the other side of a transaction are named.
+const OTHERS: usize = 4;
+/// Whoever deals with more others than this brings nobody into a graph, unless the request
+/// names another number. Exchanges and pools would bring everybody.
+const BUSY: u32 = 500;
+/// So many addresses can be asked about at once. Their names still fit into 8 KB.
+const MOST_OWNERS: usize = 200;
+/// The most addresses of a graph.
+const MOST_ADDRESSES: usize = 1_000;
+/// The length of a date without its day, such as 2026-12.
+const MONTH: usize = 7;
+/// About a day of blocks.
+const LAST_BLOCKS: u32 = 2_880;
+const MOST_BLOCKS: u32 = 100_000;
+/// The most things that a search finds.
+const MOST_HITS: usize = 20;
+const CURSOR: &str = "The cursor is what next was on the page before.";
+/// The index is a moment behind the news. A question waits this long for it.
+const PATIENCE: u32 = 50;
+const PAUSE_MS: u64 = 4;
+
+/// What it takes to answer from the index.
+#[derive(Drop)]
+struct Asked<'a> {
+    index: &'a Index<Blocks>,
+    now: Arc<Moment>,
+    /// The tag of what the chain is before the answer is made.
+    tag: String,
+}
+
+impl<'a> Asked<'a> {
+    fn names(&self) -> Names<'_> { Names { registry: self.now.nodes.as_deref(), index: Some(self.index) } }
+
+    fn answer(self, out: Json, lasts: Lasts) -> Result<Answer, Fault> {
+        Ok(Answer::Page(sheet(200, Body::Own(out.finish()?), Some(self.tag), lasts)))
+    }
+
+    /// The answer to a client that has the page as it is now.
+    #[unconfined]
+    fn same(self) -> Result<Answer, Fault> { Ok(Answer::Same { tag: self.tag, lasts: Lasts::Compared }) }
+
+    /// A page of those with whom an address deals.
+    #[unconfined]
+    fn write_partners(&self, out: &mut Json, owner: &Owner, after: Option<(i64, u32)>, limit: u32) -> Result<(), Fault> {
+        let found = self.index.partners(owner, after, limit as usize)?;
+        out.key("txs").number(u64::from(found.as_ref().map_or(0, |found| found.txs)));
+        out.key("complete").flag(true);
+        out.key("total").number(u64::from(found.as_ref().map_or(0, |found| found.count)));
+        out.key("items").list();
+        for row in found.as_ref().map_or([].as_slice(), |found| found.rows.as_slice()) {
+            out.open();
+            write_owner(out.key("address"), Some(&row.owner))?;
+            write_sums(out, Some(row));
+            out.close();
+        }
+        out.end();
+        write_next(out, found.and_then(|found| found.next).map(place_text));
+        Ok(())
+    }
+}
+
+/// The text behind its escaped form, such as a:0 for a%3A0.
+fn plain(text: &str) -> Option<String> {
+    let digit = |byte: Option<u8>| (byte? as char).to_digit(16);
+    let mut out: Vec<u8> = Vec::new();
+    let mut bytes = text.as_bytes().iter().copied();
+    while let Some(byte) = bytes.next() {
+        let byte = match byte {
+            b'%' => u8::try_from(digit(bytes.next())?.checked_mul(16)?.checked_add(digit(bytes.next())?)?).ok()?,
+            b'+' => b' ',
+            other => other,
+        };
+        out.try_push(byte).ok()?;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A hash as people write it, in digits of either case.
+fn id_of(text: &str) -> Option<[u8; 32]> { hexcodec::from_display(text.to_ascii_lowercase().as_bytes()).ok() }
+
+/// The name of an output, such as 5f..:0.
+fn output_of(text: &str) -> Option<OutPoint> {
+    let (hash, index) = text.split_once(':')?;
+    Some(OutPoint { hash: id_of(hash)?, index: number(index)? })
+}
+
+fn owner_of(address: &str) -> Result<Owner, Fault> {
+    let payee = payments::decode_mainnet_address(address.as_bytes())
+        .map_err(|_| Fault::Wrong("This is not an address of Flux."))?;
+    Ok(Owner::of_payee(&payee).ok_or(Error::Corrupt)?)
+}
+
+fn cursor_of(request: &Request<'_>) -> Result<Option<Cursor>, Fault> {
+    match request.field("cursor") {
+        None => Ok(None),
+        Some(text) => Ok(Some(Cursor::parse(text).ok_or(Fault::Wrong(CURSOR))?)),
+    }
+}
+
+/// Where a page begins in a list that is sorted by an amount: behind this amount, and behind
+/// the address with this number.
+fn place_of(request: &Request<'_>) -> Result<Option<(i64, u32)>, Fault> {
+    let Some(text) = request.field("cursor") else { return Ok(None); };
+    let place = text.split_once('-').and_then(|(amount, owner)| Some((amount.parse::<i64>().ok()?, number(owner)?)));
+    Ok(Some(place.ok_or(Fault::Wrong(CURSOR))?))
+}
+
+fn place_text((amount, owner): (i64, u32)) -> String { format!("{amount}-{owner}") }
+
+/// A number from 1 to `most`, or `usual` if the request does not name one.
+fn number_of(request: &Request<'_>, name: &str, (usual, most): (u32, u32), wrong: &'static str) -> Result<u32, Fault> {
+    let Some(text) = request.field(name) else { return Ok(usual); };
+    number(text).filter(|value| *value >= 1 && *value <= most).ok_or(Fault::Wrong(wrong))
+}
+
+/// How many counterparties an address brings into a graph, for each step from the middle. The
+/// last number of the request holds for all steps that follow.
+fn fanout_of(request: &Request<'_>) -> Result<[usize; HOPS], Fault> {
+    let wrong = || Fault::Wrong("The fanout is a number from 1 to 100, or one for each step, such as 36,8,4,3.");
+    let mut out = [10usize; HOPS];
+    let Some(text) = request.field("fanout") else { return Ok(out); };
+    let text = plain(text).ok_or_else(wrong)?;
+    let (mut parts, mut last) = (text.split(','), None);
+    for place in out.iter_mut() {
+        if let Some(part) = parts.next() { last = Some(number(part).filter(|count| (1..=100).contains(count)).ok_or_else(wrong)?); }
+        *place = last.ok_or_else(wrong)? as usize;
+    }
+    if parts.next().is_some() { Err(wrong()) } else { Ok(out) }
+}
+
+/// A cursor that somebody made up leads to a wrong place in a list. Then the files are not
+/// to blame.
+fn read<T: Drop>(result: Result<T, Error>, has_cursor: bool) -> Result<T, Fault> {
+    match result {
+        Err(Error::Corrupt | Error::Limit) if has_cursor => Err(Fault::Wrong("This cursor does not belong to this list.")),
+        other => Ok(other?),
+    }
+}
+
+fn write_next(out: &mut Json, next: Option<String>) {
+    match next { Some(next) => out.key("next").text(&next), None => out.key("next").null() }
+}
+
+fn write_seen(out: &mut Json, seen: Option<&Seen>) {
+    let Some(seen) = seen else { return out.null(); };
+    out.open();
+    out.key("height").number(u64::from(seen.height));
+    out.key("time").number(u64::from(seen.time));
+    out.close();
+}
+
+/// What went back and forth between an address and another one.
+fn write_sums(out: &mut Json, partner: Option<&Partner>) {
+    let sum = |of: fn(&Partner) -> Sum| partner.map_or(Sum { value: 0, txs: 0 }, of);
+    let (received, sent) = (sum(|partner| partner.received), sum(|partner| partner.sent));
+    out.key("received").amount(received.value);
+    out.key("sent").amount(sent.value);
+    out.key("txCount").number(u64::from(received.txs.saturating_add(sent.txs)));
+    write_seen(out.key("firstSeen"), partner.map(|partner| &partner.first));
+    write_seen(out.key("lastSeen"), partner.map(|partner| &partner.last));
+}
+
+fn write_day(out: &mut Json, day: &Day) {
+    out.open();
+    out.key("date").text(&calendar::date(u64::from(day.number)));
+    out.key("blocks").number(u64::from(day.blocks));
+    // Miners had no slots.
+    let last = day.first.saturating_add(day.blocks).saturating_sub(1);
+    if pon::pon_active(last, Network::Mainnet) { out.key("missedSlots").number(u64::from(day.missed)); } else { out.key("missedSlots").null(); }
+    out.key("size").number(day.size);
+    out.key("txs").open();
+    out.key("total").number(day.kinds.iter().fold(0u64, |sum, count| sum.saturating_add(u64::from(*count))));
+    for (count, kind) in day.kinds.iter().zip(KINDS.iter()) { out.key(kind.name()).number(u64::from(*count)); }
+    out.close();
+    out.key("transferred").amount(day.moved);
+    out.key("fees").amount(day.fees);
+    out.key("minted").amount(day.minted);
+    out.key("supply").open();
+    for (value, pool) in day.supply.iter().zip(["transparent", "sprout", "sapling"].iter()) { out.key(pool).amount(*value); }
+    out.close();
+    out.key("activeAddresses").number(u64::from(day.active));
+    out.key("newAddresses").number(u64::from(day.fresh));
+    out.key("nodes").open();
+    for (count, tier) in day.nodes.iter().zip(TIERS.iter()) { out.key(tier_name(*tier)).number(u64::from(*count)); }
+    out.close();
+    out.close();
+}
+
+/// Things that a search finds.
+#[derive(Drop)]
+struct Hits {
+    out: Json,
+    count: usize,
+}
+
+impl Hits {
+    fn add(&mut self, kind: &str) -> &mut Json {
+        self.count = self.count.saturating_add(1);
+        self.out.open();
+        self.out.key("type").text(kind);
+        self.out.key("id")
+    }
+}
+
+impl Api {
+    /// The index, if it can be asked. The news tells of a block before the index has it, so
+    /// a question that comes at once waits a moment.
+    #[unconfined]
+    fn asked(&self) -> Result<Asked<'_>, Fault> {
+        let index = self.index.as_ref().ok_or(Fault::Unindexed)?;
+        let now = self.moment();
+        for _ in 0..PATIENCE {
+            let progress = index.progress();
+            if !progress.ready { return Err(Fault::Building); }
+            let missing = now.tip.head.height.saturating_add(1).saturating_sub(progress.blocks);
+            if missing == 0 || missing > 2 { break; }
+            if std::thread::try_sleep(Duration::from_millis(PAUSE_MS)).is_err() { break; }
+        }
+        let tag = self.tag(&now);
+        Ok(Asked { index, now, tag })
+    }
+
+    #[unconfined]
+    pub(crate) fn transaction(&self, request: &Request<'_>, id: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let id = id_of(id).ok_or(Fault::Wrong("A transaction is named by its ID of 64 digits."))?;
+        if request.has(&asked.tag) { return asked.same(); }
+        let index = asked.index;
+        let found = index.find_tx(&id)?.ok_or(Fault::Missing("There is no such transaction in the chain."))?;
+        let view = found.block.view()?;
+        let tx = view.transactions().get(found.index).ok_or(Error::Corrupt)?;
+        let (inputs, spenders) = (index.inputs(tx)?, index.spenders(&found)?);
+        let blocks = index.progress().blocks;
+        let traced = Traced {
+            view: &view, tx, kind: self.desk.kind_of(tx, view.raw(), found.height), height: found.height,
+            confirmations: blocks.saturating_sub(found.height), inputs: inputs.as_slice(), spenders: spenders.as_slice(),
+            names: asked.names(),
+        };
+        let text = traced.page()?;
+        // Nothing more can happen to it, except that the chain goes on.
+        let is_over = found.height.saturating_add(SETTLED) < blocks && spenders.iter().all(|spender| spender.is_some());
+        let lasts = if is_over { Lasts::Seconds(300) } else { Lasts::Compared };
+        Ok(Answer::Page(sheet(200, Body::Own(text), Some(asked.tag), lasts)))
+    }
+
+    #[unconfined]
+    pub(crate) fn address(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let owner = owner_of(address)?;
+        if request.has(&asked.tag) { return asked.same(); }
+        let known = asked.index.address(&owner)?;
+        let mut out = Json::new();
+        out.open();
+        out.key("address").text(address);
+        let (balance, received) = known.as_ref().map_or((0, 0), |known| (known.balance, known.received));
+        out.key("balance").amount(balance);
+        out.key("received").amount(received);
+        out.key("sent").amount(received.saturating_sub(balance));
+        out.key("txCount").number(u64::from(known.as_ref().map_or(0, |known| known.txs)));
+        out.key("utxoCount").number(u64::from(known.as_ref().map_or(0, |known| known.unspent)));
+        write_seen(out.key("firstSeen"), known.as_ref().map(|known| &known.first));
+        write_seen(out.key("lastSeen"), known.as_ref().map(|known| &known.last));
+        match known.and_then(|known| known.rank) {
+            Some(rank) => out.key("rank").number(u64::from(rank)),
+            None => out.key("rank").null(),
+        }
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn history(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        if request.field("with").is_some() { return self.between(request, address); }
+        let asked = self.asked()?;
+        let (owner, limit, cursor) = (owner_of(address)?, limit_of(request)?, cursor_of(request)?);
+        let which = match request.field("rewards") {
+            None => Which::All,
+            Some("only") => Which::Rewards,
+            Some("none") => Which::Others,
+            Some(_) => return Err(Fault::Wrong("Rewards can be \"only\" or \"none\".")),
+        };
+        if request.has(&asked.tag) { return asked.same(); }
+        let page = read(asked.index.history(&owner, which, cursor, limit as usize), cursor.is_some())?;
+        let mut out = Json::new();
+        out.open();
+        out.key("items").list();
+        for row in page.as_ref().map_or([].as_slice(), |page| page.rows.as_slice()) {
+            out.open();
+            self.write_row(&mut out, asked.index, row, &owner)?;
+            out.close();
+        }
+        out.end();
+        write_next(&mut out, page.and_then(|page| page.next).map(|next| next.text()));
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// What a transaction did to an address.
+    #[unconfined]
+    fn write_row(&self, out: &mut Json, index: &Index<Blocks>, row: &HistoryRow, owner: &Owner) -> Result<(), Fault> {
+        let view = row.block.view()?;
+        let tx = view.transactions().get(row.index).ok_or(Error::Corrupt)?;
+        out.key("txid").id(&tx.id);
+        out.key("height").number(u64::from(row.seen.height));
+        out.key("time").number(u64::from(row.seen.time));
+        out.key("kind").text(self.desk.kind_of(tx, view.raw(), row.seen.height).name());
+        out.key("delta").amount(row.delta);
+        out.key("counterparties").list();
+        for other in index.others(row, owner, OTHERS)?.iter() { write_owner(out, Some(other))?; }
+        out.end();
+        Ok(())
+    }
+
+    /// The transactions in which an address gave something to another one or got it from there.
+    #[unconfined]
+    fn between(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let (owner, other, limit) = (owner_of(address)?, owner_of(request.field("with").unwrap_or(""))?, limit_of(request)?);
+        if request.field("rewards").is_some() { return Err(Fault::Wrong("Rewards come from nobody, so ask for them without \"with\".")); }
+        let from = match request.field("cursor") {
+            None => None,
+            Some(text) => Some(Bookmark::parse(text).ok_or(Fault::Wrong(CURSOR))?),
+        };
+        if request.has(&asked.tag) { return asked.same(); }
+        let page = read(asked.index.between(&owner, &other, from, limit as usize), from.is_some())?;
+        let mut out = Json::new();
+        out.open();
+        write_sums(&mut out, page.as_ref().map(|page| &page.all));
+        out.key("items").list();
+        for exchange in page.as_ref().map_or([].as_slice(), |page| page.rows.as_slice()) {
+            out.open();
+            self.write_row(&mut out, asked.index, &exchange.row, &owner)?;
+            out.key("received").amount(exchange.received);
+            out.key("sent").amount(exchange.sent);
+            out.close();
+        }
+        out.end();
+        write_next(&mut out, page.and_then(|page| page.next).map(|next| next.text()));
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn unspent(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let (owner, limit, cursor) = (owner_of(address)?, limit_of(request)?, cursor_of(request)?);
+        if request.has(&asked.tag) { return asked.same(); }
+        let page = read(asked.index.unspent(&owner, cursor, limit as usize), cursor.is_some())?;
+        let mut out = Json::new();
+        out.open();
+        out.key("items").list();
+        for row in page.as_ref().map_or([].as_slice(), |page| page.rows.as_slice()) {
+            out.open();
+            out.key("txid").id(&row.output.hash);
+            out.key("vout").number(u64::from(row.output.index));
+            out.key("value").amount(row.value);
+            out.key("height").number(u64::from(row.height));
+            out.key("coinbase").flag(row.is_coinbase);
+            out.close();
+        }
+        out.end();
+        write_next(&mut out, page.and_then(|page| page.next).map(|next| next.text()));
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// With whom an address deals, and how much went back and forth.
+    #[unconfined]
+    pub(crate) fn counterparties(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let (owner, limit, after) = (owner_of(address)?, limit_of(request)?, place_of(request)?);
+        if request.has(&asked.tag) { return asked.same(); }
+        let mut out = Json::new();
+        out.open();
+        asked.write_partners(&mut out, &owner, after, limit)?;
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// The first page of that for each of several addresses.
+    #[unconfined]
+    pub(crate) fn counterparties_of(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let limit = limit_of(request)?;
+        let wrong = || Fault::Wrong("Name 1 to 200 addresses with commas between them, such as of=t1...,t3...");
+        let names = plain(request.field("of").ok_or_else(wrong)?).ok_or_else(wrong)?;
+        let mut owners = Vec::new();
+        for name in names.split(',') { owners.try_push(owner_of(name)?).map_err(|_| Error::Temporary)?; }
+        if owners.len() > MOST_OWNERS { return Err(wrong()); }
+        if request.has(&asked.tag) { return asked.same(); }
+        let mut out = Json::new();
+        out.list();
+        for owner in owners.iter() {
+            out.open();
+            write_owner(out.key("address"), Some(owner))?;
+            asked.write_partners(&mut out, owner, None, limit)?;
+            out.close();
+        }
+        out.end();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// The addresses around this one, step by step.
+    #[unconfined]
+    pub(crate) fn graph(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let owner = owner_of(address)?;
+        let reach = Reach {
+            hops: number_of(request, "hops", (2, HOPS as u32), "The number of hops is from 1 to 4.")? as usize,
+            fanout: fanout_of(request)?,
+            way: match request.field("direction") {
+                None | Some("both") => Way::Both,
+                Some("in") => Way::In,
+                Some("out") => Way::Out,
+                Some(_) => return Err(Fault::Wrong("The direction is \"in\", \"out\" or \"both\".")),
+            },
+            busy: number_of(request, "busy", (BUSY, 1_000_000), "The limit for busy addresses is from 1 to 1000000.")?,
+            room: MOST_ADDRESSES,
+            has_months: match request.field("months") {
+                None => false,
+                Some("on") => true,
+                Some(_) => return Err(Fault::Wrong("The months can be \"on\".")),
+            },
+        };
+        if request.has(&asked.tag) { return asked.same(); }
+        // An address that nobody has used yet is alone.
+        let alone = || Graph {
+            dots: vec![Dot { owner, hop: 0, balance: 0, txs: 0, partners: 0, is_expanded: true }], edges: Vec::new(), months: Vec::new(),
+            is_whole: true,
+        };
+        let graph = asked.index.graph(&owner, &reach)?.unwrap_or_else(alone);
+        let mut out = Json::new();
+        out.open();
+        out.key("nodes").list();
+        for dot in graph.dots.iter() {
+            out.open();
+            write_owner(out.key("address"), Some(&dot.owner))?;
+            out.key("hop").number(dot.hop as u64);
+            out.key("balance").amount(dot.balance);
+            out.key("txCount").number(u64::from(dot.txs));
+            out.key("counterparties").number(u64::from(dot.partners));
+            out.key("expanded").flag(dot.is_expanded);
+            out.close();
+        }
+        out.end();
+        out.key("edges").list();
+        let mut months = graph.months.iter().peekable();
+        for (at, edge) in graph.edges.iter().enumerate() {
+            out.open();
+            write_owner(out.key("from"), graph.dots.get(edge.from).map(|dot| &dot.owner))?;
+            write_owner(out.key("to"), graph.dots.get(edge.to).map(|dot| &dot.owner))?;
+            out.key("value").amount(edge.sum.value);
+            out.key("txCount").number(u64::from(edge.sum.txs));
+            write_seen(out.key("firstSeen"), Some(&edge.first));
+            write_seen(out.key("lastSeen"), Some(&edge.last));
+            if reach.has_months {
+                out.key("months").list();
+                while let Some(month) = months.next_if(|month| month.edge == at) {
+                    out.open();
+                    let mut date = calendar::date(u64::from(month.day));
+                    date.truncate(MONTH);
+                    out.key("month").text(&date);
+                    out.key("value").amount(month.sum.value);
+                    out.key("txCount").number(u64::from(month.sum.txs));
+                    out.close();
+                }
+                out.end();
+            }
+            out.close();
+        }
+        out.end();
+        out.key("complete").flag(graph.is_whole);
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// What an address had, from its first transaction to its last one.
+    #[unconfined]
+    pub(crate) fn balance(&self, request: &Request<'_>, address: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let owner = owner_of(address)?;
+        let points = number_of(request, "points", (100, 500), "The number of points is from 1 to 500.")?;
+        if request.has(&asked.tag) { return asked.same(); }
+        let levels = asked.index.balances(&owner, points)?;
+        let mut out = Json::new();
+        out.open();
+        out.key("complete").flag(levels.as_ref().is_none_or(|levels| levels.is_all));
+        out.key("items").list();
+        for level in levels.as_ref().map_or([].as_slice(), |levels| levels.rows.as_slice()) {
+            out.open();
+            out.key("height").number(u64::from(level.seen.height));
+            out.key("time").number(u64::from(level.seen.time));
+            out.key("balance").amount(level.balance);
+            out.close();
+        }
+        out.end();
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn rich_list(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let (limit, after) = (limit_of(request)?, place_of(request)?);
+        if request.has(&asked.tag) { return asked.same(); }
+        let page = asked.index.rich(after, limit as usize)?;
+        let mut out = Json::new();
+        out.open();
+        out.key("items").list();
+        for row in page.rows.iter() {
+            out.open();
+            out.key("rank").number(u64::from(row.rank));
+            write_owner(out.key("address"), Some(&row.owner))?;
+            out.key("balance").amount(row.balance);
+            out.key("txCount").number(u64::from(row.txs));
+            out.close();
+        }
+        out.end();
+        write_next(&mut out, page.next.map(place_text));
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn distribution(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        if request.has(&asked.tag) { return asked.same(); }
+        let spread = asked.index.distribution()?;
+        let mut out = Json::new();
+        out.open();
+        out.key("addresses").number(u64::from(spread.addresses));
+        out.key("buckets").list();
+        for bucket in spread.buckets.iter() {
+            out.open();
+            out.key("min").amount(bucket.min);
+            match bucket.max { Some(max) => out.key("max").amount(max), None => out.key("max").null() }
+            out.key("count").number(u64::from(bucket.count));
+            out.key("total").amount(bucket.total);
+            out.close();
+        }
+        out.end();
+        out.key("top").list();
+        for top in spread.top.iter() {
+            out.open();
+            out.key("n").number(u64::from(top.count));
+            out.key("total").amount(top.total);
+            out.close();
+        }
+        out.end();
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn days(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let mut ends = [0u32, u32::MAX];
+        for (end, name) in ends.iter_mut().zip(["from", "to"].iter()) {
+            let Some(text) = request.field(name) else { continue; };
+            let day = calendar::day(text).ok_or(Fault::Wrong("A day is written like 2026-12-22."))?;
+            *end = u32::try_from(day).unwrap_or(u32::MAX);
+        }
+        if request.has(&asked.tag) { return asked.same(); }
+        let [from, to] = ends;
+        let mut out = Json::new();
+        out.list();
+        for day in asked.index.days(from, to)?.iter() { write_day(&mut out, day); }
+        out.end();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn producers(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let blocks = number_of(request, "blocks", (LAST_BLOCKS, MOST_BLOCKS), "The number of blocks is from 1 to 100000.")?;
+        if request.has(&asked.tag) { return asked.same(); }
+        let mut out = Json::new();
+        out.list();
+        for producer in asked.index.producers(blocks)?.iter() {
+            out.open();
+            asked.names().write_name(&mut out, &unknown(producer.node.collateral), producer.node.card.as_ref())?;
+            out.key("blocks").number(u64::from(producer.blocks));
+            out.close();
+        }
+        out.end();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    #[unconfined]
+    pub(crate) fn node(&self, request: &Request<'_>, name: &str) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let collateral = plain(name).and_then(|name| output_of(&name))
+            .ok_or(Fault::Wrong("A node is named by its collateral, a transaction ID with :0 or the like behind it."))?;
+        // Without the list a node that is there would look like one that is gone.
+        if asked.now.nodes.is_none() { return Err(Fault::Early); }
+        if request.has(&asked.tag) { return asked.same(); }
+        let life = asked.index.node(&collateral)?.ok_or(Fault::Missing("There never was such a node."))?;
+        let mut out = Json::new();
+        out.open();
+        asked.names().write_life(&mut out, &life.node)?;
+        out.key("producedBlocks").list();
+        for height in life.produced.iter() { out.number(u64::from(*height)); }
+        out.end();
+        out.key("payouts").list();
+        for (seen, tier) in life.paid.iter() {
+            out.open();
+            out.key("height").number(u64::from(seen.height));
+            out.key("time").number(u64::from(seen.time));
+            out.key("value").amount(blockfacts::share(seen.height, *tier));
+            out.close();
+        }
+        out.end();
+        out.close();
+        asked.answer(out, Lasts::Compared)
+    }
+
+    /// Find what a text may name: a block by its height or hash, a transaction, an address,
+    /// or a node by its collateral or its IP address.
+    #[unconfined]
+    pub(crate) fn search(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let asked = self.asked()?;
+        let text = plain(request.field("q").unwrap_or("")).ok_or(Fault::Wrong("This text cannot be read."))?;
+        let text = text.trim();
+        if request.has(&asked.tag) { return asked.same(); }
+        let mut hits = Hits { out: Json::new(), count: 0 };
+        hits.out.list();
+        let nodes = asked.now.nodes.as_deref();
+        if let Some(height) = number(text) {
+            if height <= asked.now.tip.head.height {
+                hits.add("block").text(&format!("{height}"));
+                hits.out.close();
+            }
+        } else if let Some(id) = id_of(text) {
+            let pin = self.reader.pin(&[Target::Hash(id)])?;
+            if pin.height_of(&id)?.is_some() {
+                hits.add("block").id(&id);
+                hits.out.close();
+            }
+            if asked.index.find_tx(&id)?.is_some() {
+                hits.add("tx").id(&id);
+                hits.out.close();
+            }
+            if let Some(nodes) = nodes {
+                for node in nodes.from_transaction(&id, MOST_HITS.saturating_sub(hits.count)).iter() {
+                    hits.add("node").output(node);
+                    hits.out.close();
+                }
+            }
+        } else if let Some(node) = output_of(text) {
+            if asked.index.knows_node(&node)? {
+                hits.add("node").output(&node);
+                hits.out.close();
+            }
+        } else if owner_of(text).is_ok() {
+            hits.add("address").text(text);
+            hits.out.close();
+        } else if let Some(nodes) = nodes {
+            for node in nodes.at(text, MOST_HITS).iter() {
+                hits.add("node").output(node);
+                hits.out.close();
+            }
+        }
+        hits.out.end();
+        asked.answer(hits.out, Lasts::Compared)
+    }
+}
+
+#[test]
+fn escaped_text_becomes_plain() {
+    assert_eq!(plain("a%3A0").as_deref(), Some("a:0"));
+    assert_eq!(plain("a%3a0+b").as_deref(), Some("a:0 b"));
+    assert_eq!(plain("").as_deref(), Some(""));
+    assert_eq!(plain("caf%C3%A9").as_deref(), Some("caf\u{e9}"));
+    for text in ["%", "%3", "%zz", "%ff"] { assert!(plain(text).is_none()); }
+}
+
+#[test]
+fn names_of_outputs_have_a_hash_and_a_number() {
+    let hash = "0a".repeat(32);
+    let output = output_of(&format!("{hash}:12")).unwrap();
+    assert!(output.hash == [10; 32] && output.index == 12);
+    assert!(output_of(&format!("{}:0", hash.to_ascii_uppercase())).is_some());
+    for text in ["", ":", ":1", "0a:1"] { assert!(output_of(text).is_none()); }
+    for tail in ["", ":", ":-1", ":x", ":4294967296", ":1:2"] { assert!(output_of(&format!("{hash}{tail}")).is_none()); }
+}

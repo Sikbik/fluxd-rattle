@@ -1,0 +1,212 @@
+//! The changes that a block makes, or that undo a block.
+use crate::fetch::Fetched;
+use crate::table::{Entry, Places, Spot, bit};
+use crate::tape::{Tape, coin_of};
+use block::Block;
+use blockpack::Shape;
+use outcome::Error;
+use utxo::{BlockUndo, Coin, OutPoint, UtxoDelta, UtxoTotals, checked_add_money, checked_sub_money};
+
+/// Some outputs of one transaction that come or go together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Step {
+    tag: u32,
+    spot: Spot,
+    bits: u32,
+}
+
+/// What happens to the table. The offsets of new transactions count from the start of the
+/// packed form of their block until it is known where that goes.
+#[derive(Drop)]
+pub struct Moves {
+    generation: u64,
+    totals: UtxoTotals,
+    gone: Vec<Step>,
+    new: Vec<Step>,
+}
+
+/// Old blocks of the chain, to find a transaction again that has no unspent output.
+pub trait Origins {
+    /// The block at this height, the shape of its packed form, and where that begins in the block
+    /// file.
+    #[unconfined]
+    fn origin(&self, height: u32) -> Result<(u64, Shape, Vec<u8>), Error>;
+}
+
+fn push<T: Drop>(out: &mut Vec<T>, item: T) -> Result<(), Error> { out.try_push(item).map_err(|_| Error::Temporary) }
+
+/// Put an output to the step before if both belong to the same entry.
+fn join(steps: &mut Vec<Step>, step: Step) -> Result<(), Error> {
+    if let Some(last) = steps.last_mut() {
+        if last.tag == step.tag && last.spot == step.spot {
+            if last.bits & step.bits != 0 { return Err(Error::Corrupt); }
+            last.bits |= step.bits;
+            return Ok(());
+        }
+    }
+    push(steps, step)
+}
+
+/// Steps in the order of their tags, and no entry twice.
+fn ordered(steps: &mut Vec<Step>) -> Result<(), Error> {
+    steps.sort_unstable_by_key(|step| (step.tag, step.spot.offset));
+    let mut before: Option<&Step> = None;
+    for step in steps.iter() {
+        if before.is_some_and(|last| last.tag == step.tag && last.spot.offset == step.spot.offset) { return Err(Error::Corrupt); }
+        before = Some(step);
+    }
+    Ok(())
+}
+
+impl Moves {
+    fn new(places: &Places) -> Moves {
+        Moves { generation: places.generation, totals: places.totals, gone: Vec::new(), new: Vec::new() }
+    }
+
+    fn take(&mut self, places: &Places, key: &OutPoint, spot: Spot, coin: &Coin) -> Result<(), Error> {
+        self.totals.count = self.totals.count.checked_sub(1).ok_or(Error::Corrupt)?;
+        self.totals.total_value = checked_sub_money(self.totals.total_value, coin.value).map_err(|_| Error::Corrupt)?;
+        join(&mut self.gone, Step { tag: places.tag(&key.txid, key.index), spot, bits: bit(key.index) })
+    }
+
+    fn give(&mut self, places: &Places, key: &OutPoint, spot: Spot, coin: &Coin) -> Result<(), Error> {
+        self.totals.count = self.totals.count.checked_add(1).ok_or(Error::Limit)?;
+        // The checks of the block are done by now, so this can only be a mistake of the table.
+        self.totals.total_value = checked_add_money(self.totals.total_value, coin.value).map_err(|_| Error::Corrupt)?;
+        join(&mut self.new, Step { tag: places.tag(&key.txid, key.index), spot, bits: bit(key.index) })
+    }
+}
+
+/// The transactions of a block in the order of their IDs.
+fn by_id(view: &Block<'_>) -> Result<Vec<([u8; 32], usize)>, Error> {
+    let mut out = Vec::new();
+    for (index, tx) in view.transactions().iter().enumerate() {
+        if !tx.outputs.is_empty() { push(&mut out, (tx.id, index))?; }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Where a transaction with coins begins in the packed form of its block.
+fn place_of(shape: &Shape, start: usize) -> Result<u64, Error> { shape.place(start).map(|place| place as u64).ok_or(Error::Corrupt) }
+
+fn index_of(ids: &[([u8; 32], usize)], txid: &[u8; 32]) -> Option<usize> {
+    let at = ids.binary_search_by(|(id, _)| id.cmp(txid)).ok()?;
+    ids.get(at).map(|(_, index)| *index)
+}
+
+impl Places {
+    /// The moves of the block at `height`. `delta` is what its transactions do to the coins
+    /// that were fetched for it, and `shape` is that of its packed form.
+    pub fn plan(
+        &self, view: &Block<'_>, height: u32, fetched: &Fetched, delta: &UtxoDelta, shape: &Shape,
+    ) -> Result<Moves, Error> {
+        if delta.base_generation != self.generation { return Err(Error::Stale); }
+        let ids = by_id(view)?;
+        let mut moves = Moves::new(self);
+        // Everything that goes comes first. Otherwise coins that only move would count twice,
+        // and for a large amount that is more money than there may be.
+        for entry in delta.entries.iter() {
+            let Some(coin) = &entry.before else { continue; };
+            moves.take(self, &entry.outpoint, fetched.spot(&entry.outpoint, coin)?, coin)?;
+        }
+        for entry in delta.entries.iter() {
+            let (key, Some(coin)) = (&entry.outpoint, &entry.after) else { continue; };
+            let index = index_of(ids.as_slice(), &key.txid).ok_or(Error::Corrupt)?;
+            let tx = view.transactions().get(index).ok_or(Error::Corrupt)?;
+            let start = place_of(shape, tx.start)?;
+            moves.give(self, key, Spot { height, offset: start }, coin)?;
+        }
+        Ok(moves)
+    }
+
+    /// The moves that undo the last block.
+    #[unconfined]
+    pub fn plan_undo<O: Origins>(&self, tape: &Tape, undo: &BlockUndo, origins: &O) -> Result<Moves, Error> {
+        let mut moves = Moves::new(self);
+        let mut last = None;
+        for entry in undo.entries.iter() {
+            let Some(coin) = &entry.expected else { continue; };
+            let found = self.find(tape, &entry.outpoint, &mut last)?.ok_or(Error::Corrupt)?;
+            if found.coin != *coin { return Err(Error::Corrupt); }
+            moves.take(self, &entry.outpoint, found.spot, coin)?;
+        }
+        // Coins that come back, by the block that made them.
+        let mut back: Vec<(u32, OutPoint, usize)> = Vec::new();
+        for (at, entry) in undo.entries.iter().enumerate() {
+            if let Some(coin) = &entry.restore { push(&mut back, (coin.height, entry.outpoint, at))?; }
+        }
+        back.sort_unstable();
+        let mut rest = back.as_slice();
+        while let Some((height, _, _)) = rest.first() {
+            let height = *height;
+            let count = rest.iter().take_while(|(other, _, _)| *other == height).count();
+            let (base, shape, raw) = origins.origin(height)?;
+            let view = block::decode(raw.as_slice()).map_err(|_| Error::Corrupt)?;
+            let ids = by_id(&view)?;
+            for (_, key, at) in rest.iter().take(count) {
+                let index = index_of(ids.as_slice(), &key.txid).ok_or(Error::Corrupt)?;
+                let tx = view.transactions().get(index).ok_or(Error::Corrupt)?;
+                let coin = undo.entries.get(*at).and_then(|entry| entry.restore.as_ref()).ok_or(Error::Corrupt)?;
+                if coin_of(raw.as_slice(), tx, key.index, height)? != *coin { return Err(Error::Corrupt); }
+                let start = place_of(&shape, tx.start)?;
+                moves.give(self, key, Spot { height, offset: base.checked_add(start).ok_or(Error::Limit)? }, coin)?;
+            }
+            rest = rest.get(count.max(1)..).unwrap_or(&[]);
+        }
+        Ok(moves)
+    }
+
+    /// Check all moves and make room for them. New transactions are in a block whose packed form
+    /// begins at byte `base` of the block file. When a block is undone there are none, and it is 0.
+    pub fn prepare(&mut self, moves: Moves, base: u64) -> Result<Prepared<'_>, Error> {
+        let Moves { generation, totals, mut gone, mut new } = moves;
+        if generation != self.generation { return Err(Error::Stale); }
+        let generation = generation.checked_add(1).ok_or(Error::Limit)?;
+        for step in new.iter_mut() { step.spot.offset = step.spot.offset.checked_add(base).ok_or(Error::Limit)?; }
+        ordered(&mut gone)?;
+        ordered(&mut new)?;
+        let mut changes: Vec<(u32, Entry, Entry)> = Vec::new();
+        for step in gone.iter() {
+            let entry = self.entry_at(step).ok_or(Error::Corrupt)?;
+            if entry.live & step.bits != step.bits { return Err(Error::Corrupt); }
+            push(&mut changes, (step.tag, entry, Entry { live: entry.live & !step.bits, ..entry }))?;
+        }
+        let mut added = Vec::new();
+        for step in new.iter() {
+            match self.entry_at(step) {
+                Some(entry) => {
+                    if entry.live & step.bits != 0 { return Err(Error::Corrupt); }
+                    push(&mut changes, (step.tag, entry, Entry { live: entry.live | step.bits, ..entry }))?;
+                }
+                None => push(&mut added, (step.tag, Entry::new(&step.spot, step.bits)?))?,
+            }
+        }
+        self.entries.reserve(added.len())?;
+        Ok(Prepared { places: self, changes, added, generation, totals })
+    }
+
+    fn entry_at(&self, step: &Step) -> Option<Entry> {
+        self.entries.get(step.tag).iter().map(|(_, entry)| *entry).find(|entry| entry.spot() == step.spot)
+    }
+}
+
+/// Moves that can't fail any more. Nothing has changed until `commit`.
+#[derive(Drop)]
+pub struct Prepared<'a> {
+    places: &'a mut Places,
+    changes: Vec<(u32, Entry, Entry)>,
+    added: Vec<(u32, Entry)>,
+    generation: u64,
+    totals: UtxoTotals,
+}
+
+impl Prepared<'_> {
+    pub fn commit(self) {
+        let Prepared { places, changes, added, generation, totals } = self;
+        for (tag, old, new) in changes.iter() { let _ = places.entries.replace(*tag, old, *new); }
+        for (tag, entry) in added.iter() { places.entries.put(*tag, *entry); }
+        places.generation = generation;
+        places.totals = totals;
+    }
+}

@@ -1,11 +1,11 @@
 # fluxd-rattle
 
-A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis and serves the result to explorers over JSON-RPC.
+A [Flux](https://runonflux.io) archive node written from scratch in [Rattle](https://github.com/anthropics/rattle). It downloads the whole chain from public peers, checks every block from genesis, follows the network from then on and serves the result to explorers through a web API and JSON-RPC.
 
 > [!WARNING]
 > **Work in progress.** This is an experimental daemon in an experimental language, and nobody outside the project has audited it. Don't rely on it for funds, payments or a FluxNode.
 
-![Full sync of the Flux chain: fluxd-rattle 9m 41s, fluxd-rust before 0.5.0 34m 46s, C++ fluxd v9.1.0 22h 20m](docs/images/full-sync.png)
+![Full sync of the Flux chain with fluxd-rattle, fluxd-rust before 0.5.0 and C++ fluxd v9.1.0. Peak memory: 1.06 GiB, 5.71 GiB, 4.00 GiB and 1.9 GiB of swap. Memory once synced: 102, 214 and 3,777 MiB. State database: 0.23, 2.60 and 12.60 GiB. Total disk: 25.68, 35.60 and 49.30 GiB. Compute: 2.71, 4.49 and 21.22 core-hours. Time: 8m 24s, 34m 46s and 22h 20m.](docs/images/full-sync.png)
 
 ## Why it exists
 
@@ -14,18 +14,19 @@ An explorer needs no wallet, miner or mempool. It needs the complete chain, chec
 * **It checks everything.** Every script, signature, shielded proof, Equihash solution and FluxNode rule, from the first block to the last. No checkpoint, snapshot or remote node replaces a check.
 * **It borrows nothing.** No libraries beyond Rattle's own, no database, no C or C++. Hashing, elliptic curves, zero-knowledge proofs, networking and storage are all in this repository.
 * **It is proved where it can be.** The compiler proves that arithmetic doesn't overflow and that every index is in range, and the crates prove further promises of their own. This rules out whole classes of bugs. It doesn't prove that the consensus rules are the right ones. Tests and comparisons with C++ `fluxd` cover that.
-* **It survives a crash.** Blocks go to append-only files and become visible once they are verified and safely on disk. Reopening the full chain takes about five seconds.
+* **It survives a crash.** Blocks go to append-only files and become visible once they are verified and safely on disk. Reopening the full chain takes less than a second.
 
 ## Speed
 
 | | fluxd-rattle | fluxd-rust before 0.5.0\* | C++ fluxd v9.1.0 |
 | :--- | ---: | ---: | ---: |
-| Full sync | **9m 41s** | 34m 46s | 22h 20m |
-| Compute | 2.65 core-hours | 4.49 core-hours | 21.22 core-hours |
-| Peak memory | 3.54 GiB | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
-| Disk | 34.71 GiB | 35.60 GiB | 49.30 GiB |
+| Full sync | **8m 24s** | 34m 46s | 22h 20m |
+| Compute | **2.71 core-hours** | 4.49 core-hours | 21.22 core-hours |
+| Peak memory | **1.06 GiB** | 5.71 GiB | 4.00 GiB and 1.9 GiB of swap |
+| Memory once synced | **102 MiB** | 214 MiB | 3,777 MiB |
+| Disk | **25.7 GiB** | 35.60 GiB | 49.30 GiB |
 
-One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from December 22, 2026 and ends at height 3,232,789. Other peers and other hardware give other times.
+One run each over public peers, on the same type of machine: Intel i7-13700K, 32 GB of RAM, NVMe SSD, gigabit line. The run of fluxd-rattle is from the night of December 23, 2026 and ends at height 3,232,789. Another one that morning took 8m 41s. For a million blocks in the middle of the chain the line was nearly full, so a much faster sync would need a faster line. Peers answer more slowly at some times of the day: at midday the day before, a sync with an older version took 11m 44s. The disk holds every block, [packed](docs/BLOCKS.md) and without losing a byte.
 
 \*Not a matched test. That older Rust version skipped eligible old scripts, Sprout proofs and older undo writes.
 
@@ -35,32 +36,44 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 
 | Works | Missing | Not planned |
 | :--- | :--- | :--- |
-| Full sync from public peers, with resume | Following the tip: a sync stops at the height you give it | Wallet and signing |
-| All mainnet rules, including Proof of Node | Serving blocks to other peers | Mining and block production |
-| Reorganizations and crash recovery | Systems other than x86-64 Linux with AVX2 | Mempool and transaction relay |
-| [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | An independent audit | Address index |
+| Full sync from public peers, with resume | Systems other than x86-64 Linux with AVX2 | Wallet and signing |
+| Staying with the network, block by block | An independent audit | Mining and block production |
+| All mainnet rules, including Proof of Node | | Mempool and transaction relay |
+| Reorganizations and crash recovery | | |
+| [Giving blocks](docs/ARCHITECTURE.md#give-blocks-to-other-nodes) to other nodes, if you switch it on | | |
+| [Web API](docs/API.md) for explorers, with live events | | |
+| [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes, and of who pays whom, in 1.2 GB | | |
+| [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
+| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 9.4 MB | | |
 
 ## Quick start
 
-You need x86-64 Linux with AVX2, and Bazel. Rattle itself has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain).
+You need x86-64 Linux with AVX2 and 35 GB of free disk. With Docker, this runs a node with the web API and the explorer index:
 
-Then build the daemon and sync the chain. The files take about 40 GB.
+```sh
+docker run -d --name fluxd --restart unless-stopped -v fluxd:/data \
+  -p 127.0.0.1:8124:8124 -e FLUXD_INDEX=on ghcr.io/sikbik/fluxd-rattle
+docker logs -f fluxd
+```
+
+It downloads and checks the chain, and stays with the network until you stop it. Ask it something as soon as it is up to date:
+
+```sh
+curl http://127.0.0.1:8124/api/v1/status
+```
+
+The [web API](docs/API.md) answers questions about every block, transaction, address and node. The [usage guide](docs/USAGE.md) covers the settings, the JSON-RPC interface, the container and the other commands.
+
+### Build it yourself
+
+This needs Bazel, and Rattle has to be compiled first. That takes several hours and 32 GiB of RAM, but only once: [get the toolchain](docs/DEVELOPMENT.md#get-the-toolchain). Then build the daemon and start it:
 
 ```sh
 bazel build //:fluxd_rattle
-mkdir -p "$HOME/flux"
-bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" \
-  sync-seeds "$HOME/flux/archive" 1.1.1.1:53 3232789
+bazel-bin/daemon/fluxd_rattle run --data "$HOME/flux" --api 127.0.0.1:8124 --index on
 ```
 
-Ask it something:
-
-```sh
-echo '{"id":1,"method":"getblockcount"}' |
-  bazel-bin/daemon/fluxd_rattle --ram-state "$HOME/flux/state" query "$HOME/flux/archive"
-```
-
-The [usage guide](docs/USAGE.md) covers resuming, the HTTP server and the other commands.
+`tools/container/build.sh` makes the image.
 
 ## Find your way around
 
@@ -72,10 +85,12 @@ crates/
   consensus/     blocks, transactions, scripts, difficulty, payouts
   shielded/      Sprout and Sapling: state, signatures, proofs
   fluxnode/      FluxNode registry and Proof of Node
+  index/         the optional explorer index
   storage/       archive, coins, undo data, checkpoints
   network/       peer protocol, discovery, download, sync
   rpc/           HTTP, JSON-RPC, explorer answers
-tools/           benchmarks, replay checks, test peers
+  web/           the public web API and its server
+tools/           container file, benchmarks, replay checks, test peers
 tests/           tests that span several crates
 docs/            the pages below
 ```
@@ -84,10 +99,11 @@ docs/            the pages below
 | :--- | :--- |
 | [Usage](docs/USAGE.md) | How do I run it? |
 | [How a sync works](docs/ARCHITECTURE.md) | What happens to a block between the peer and the disk? |
-| [Explorer interface](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
+| [Web API](docs/API.md) | How does an explorer or a website get its data? |
+| [JSON-RPC](docs/EXPLORER.md) | Which RPC methods are there, and with which limits? |
 | [Build, test and extend](docs/DEVELOPMENT.md) | How do I get the compiler, run the tests and add code? |
 | [Measurements](docs/BENCHMARKS.md) | How fast is it, and how is that measured? |
-| [Coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |
+| [Block storage](docs/BLOCKS.md), [coin storage](docs/COINS.md), [archive replay](docs/REPLAY.md) | What do the files look like, and how are they checked? |
 | [Plan](docs/PLAN.md), [feature map](docs/FEATURES.md) | What does a release need, and how does this compare to the Rust node? |
 
 ## How far to trust it

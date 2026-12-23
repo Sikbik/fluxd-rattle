@@ -1,0 +1,513 @@
+//! The public API for an explorer: what `docs/API.md` describes, in JSON, for anyone
+//! who asks.
+//!
+//! `Api` is shared by two sides. The thread that writes the blocks calls `follow`
+//! after each publication, which copies the list of nodes, describes the new blocks
+//! and tells those who follow the news. Every other thread answers requests from
+//! that copy and from the published blocks, so a request never waits for the writer
+//! and never makes it wait.
+//!
+//! Nothing here can change a block or a coin, and what it tells is public anyway.
+#![targets("x86_64-linux")]
+
+mod blocks;
+mod chain;
+mod indexed;
+mod json;
+mod nodes;
+mod subject;
+mod txs;
+
+use archive::{Archive, MAX_READ_TARGETS, Pinned, PublishedBlock, Reader, Summary, Target};
+use blockfacts::{AppDesk, TIERS, tier_name};
+use blocks::{Described, Setting};
+use chain::Blocks;
+use chainindex::Index;
+pub use chainindex::{Means, Progress};
+use json::Json;
+use nodes::{Names, Registry, unknown};
+use outcome::Error;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use webserve::{Answer, Body, Hub, Lasts, Page, Request, Site};
+
+const ROOT: &str = "/api/v1/";
+/// The blocks on a page of the list, unless the request names another number.
+const PAGE: u32 = 25;
+/// While more blocks than this are missing, the list of nodes is not copied for each
+/// publication, and no block is news.
+const NEAR: u32 = 128;
+/// The most blocks that are news at once. Who follows sees the gap in the heights.
+const NEWS: u32 = 16;
+/// A block this far below the tip stays where it is.
+const SETTLED: u32 = 100;
+/// Descriptions of the last blocks are kept, about 700 bytes each.
+const KEPT: u32 = 512;
+/// It is part of each tag, so that a copy from an older version is not used again.
+const EDITION: u32 = 4;
+
+/// The state of the chain at one publication.
+#[derive(Drop)]
+struct Moment {
+    tip: Summary,
+    time: u32,
+    /// The height that the peers have.
+    best: u32,
+    /// Whether this node has all blocks that its peers have.
+    current: bool,
+    nodes: Option<Arc<Registry>>,
+}
+
+/// The description of a block.
+#[derive(Drop)]
+struct Sheet {
+    tip: [u8; 32],
+    text: Arc<Vec<u8>>,
+}
+
+/// Why there is no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Wrong(&'static str),
+    Missing(&'static str),
+    /// It needs all blocks.
+    Early,
+    /// The index is not complete.
+    Building,
+    /// It needs the index, and there is none.
+    Unindexed,
+    Failed(Error),
+}
+
+impl From<Error> for Fault {
+    fn from(error: Error) -> Fault { Fault::Failed(error) }
+}
+
+impl Fault {
+    fn page(self) -> Page {
+        match self {
+            Fault::Wrong(text) => trouble(400, "bad_request", text),
+            Fault::Missing(text) => trouble(404, "not_found", text),
+            Fault::Early => trouble(503, "syncing", "This node still downloads blocks. Its status tells how far it is."),
+            Fault::Building => trouble(503, "index_building", "This node still makes its explorer index. Its status tells how far it is."),
+            Fault::Unindexed => trouble(501, "index_disabled", "This needs the explorer index, which this node does not have."),
+            Fault::Failed(Error::Temporary | Error::Stale | Error::Incomplete) =>
+                trouble(503, "unavailable", "This cannot be answered right now. Try again."),
+            Fault::Failed(_) => trouble(500, "internal", "This cannot be answered."),
+        }
+    }
+}
+
+fn trouble(status: u16, code: &str, message: &str) -> Page {
+    let mut out = Json::new();
+    out.open();
+    out.key("error").open();
+    out.key("code").text(code);
+    out.key("message").text(message);
+    out.close();
+    out.close();
+    sheet(status, Body::Own(out.finish().unwrap_or_default()), None, Lasts::Never)
+}
+
+fn sheet(status: u16, body: Body, tag: Option<String>, lasts: Lasts) -> Page {
+    Page { status, kind: "application/json", body, tag, lasts }
+}
+
+/// A whole number without a sign or anything else around it.
+fn number(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.as_bytes().iter().all(|byte| byte.is_ascii_digit()) { return None; }
+    text.parse().ok()
+}
+
+/// How many items the page of a list may have.
+fn limit_of(request: &Request<'_>) -> Result<u32, Fault> {
+    let Some(text) = request.field("limit") else { return Ok(PAGE); };
+    match number(text) {
+        Some(limit) if limit >= 1 && limit <= MAX_READ_TARGETS as u32 => Ok(limit),
+        _ => Err(Fault::Wrong("The limit is a number from 1 to 100.")),
+    }
+}
+
+/// What answers the requests of an explorer.
+#[derive(Drop)]
+pub struct Api {
+    reader: Reader,
+    version: &'static str,
+    desk: AppDesk,
+    now: RwLock<Arc<Moment>>,
+    recent: RwLock<BTreeMap<u32, Sheet>>,
+    /// The list of all nodes, made when it is asked for.
+    list: Mutex<Option<([u8; 32], Arc<Vec<u8>>)>>,
+    /// The last blocks that were told, to notice when one is replaced.
+    told: Mutex<VecDeque<(u32, [u8; 32])>>,
+    hub: Hub,
+    index: Option<Index<Blocks>>,
+    /// The index has nothing to go on from. It waits for `begin_index`.
+    is_new: AtomicBool,
+}
+
+/// Copy the list of nodes. Some coins have to be read for it.
+#[unconfined]
+fn capture(store: &Archive, height: u32) -> Result<Arc<Registry>, Error> {
+    let chain = store.active()?;
+    let keys = blockjson::ranking_utxo_outpoints(chain.nodes(), height, blockjson::MAX_SNAPSHOT_FLUXNODES)?;
+    let coins = chain.coins(keys.as_slice())?;
+    Ok(Arc::new(Registry::capture(chain.nodes(), &coins, height)?))
+}
+
+impl Api {
+    /// Called on the writer once the archive is open. `version` is the one of the
+    /// program. `index` is the folder of the explorer index, if there is to be one, and
+    /// what it may use for its work. `work` does what it needs.
+    #[unconfined]
+    pub fn open(store: &mut Archive, version: &'static str, index: Option<(PathBuf, Means)>) -> Result<Api, Error> {
+        let reader = store.reader()?;
+        let tip = store.summary()?;
+        let time = store.timestamp(tip.head.height)?;
+        let moment = Moment { tip, time, best: tip.head.height, current: false, nodes: None };
+        let index = index.map(|(dir, means)| Index::new(Blocks::new(reader.clone()), dir, means));
+        let is_new = index.as_ref().is_some_and(|index| !index.is_begun());
+        // What was there before can be asked again at once.
+        if let Some(index) = &index { if !is_new { index.wake(); } }
+        Ok(Api {
+            reader, version, desk: AppDesk::new()?, now: RwLock::new(Arc::new(moment)),
+            recent: RwLock::new(BTreeMap::new()), list: Mutex::new(None), told: Mutex::new(VecDeque::new()),
+            hub: Hub::new(), index, is_new: AtomicBool::new(is_new),
+        })
+    }
+
+    /// Where the news is published, for the server.
+    pub fn hub(&self) -> &Hub { &self.hub }
+
+    /// Keep the index up to date, on a thread of its own. This returns after `rest`, or
+    /// with an error after which it can be called again.
+    #[unconfined]
+    pub fn work(&self) -> Result<(), Error> {
+        match &self.index { Some(index) => index.work(), None => Ok(()) }
+    }
+
+    /// Let `work` return soon.
+    #[unconfined]
+    pub fn rest(&self) { if let Some(index) = &self.index { index.stop(); } }
+
+    /// How far the index is, if there is one.
+    #[unconfined]
+    pub fn progress(&self) -> Option<Progress> { self.index.as_ref().map(|index| index.progress()) }
+
+    /// The index as long as it can be asked.
+    #[unconfined]
+    fn ready(&self) -> Option<&Index<Blocks>> { self.index.as_ref().filter(|index| index.progress().ready) }
+
+    /// Called on the writer after each publication and when the peers have more
+    /// blocks. `best` is the height that they have.
+    #[unconfined]
+    pub fn follow(&self, store: &Archive, best: u32, current: bool) -> Result<(), Error> {
+        let before = self.moment();
+        let tip = store.summary()?;
+        let is_new = tip.head != before.tip.head;
+        if !is_new && before.best == best && before.current == current { return Ok(()); }
+        let is_near = best.saturating_sub(tip.head.height) <= NEAR;
+        let nodes = match &before.nodes {
+            Some(nodes) if !is_new => Some(nodes.clone()),
+            _ if is_near => Some(capture(store, tip.head.height)?),
+            _ => None,
+        };
+        let time = store.timestamp(tip.head.height)?;
+        let moment = Arc::new(Moment { tip, time, best, current, nodes });
+        *self.now.write() = moment.clone();
+        // Nobody gets the text for the list before this block any more.
+        if is_new { if let Ok(mut list) = self.list.try_lock() { *list = None; } }
+        if !is_near { return Ok(()); }
+        if let Some(index) = &self.index {
+            if !self.is_new.load(Ordering::Relaxed) { index.wake(); }
+        }
+        self.tell(store, &moment)
+    }
+
+    /// Let a new index begin. Called on the writer as soon as the program has memory to spare
+    /// for that, and as often as it likes.
+    #[unconfined]
+    pub fn begin_index(&self, store: &Archive) {
+        let Some(index) = &self.index else { return; };
+        if !self.is_new.swap(false, Ordering::Relaxed) { return; }
+        // Without that it only takes more memory.
+        let _ = index.source().look_ahead(store);
+        index.wake();
+    }
+
+    fn moment(&self) -> Arc<Moment> { self.now.read().clone() }
+
+    /// Describe the blocks that are new, and tell them to those who follow.
+    #[unconfined]
+    fn tell(&self, store: &Archive, moment: &Moment) -> Result<(), Error> {
+        let head = moment.tip.head;
+        let mut told = self.told.lock();
+        let last = told.back().copied();
+        let mut stays = None;
+        while let Some(&(height, tip)) = told.back() {
+            if height <= head.height && store.at_height(height)?.tip == tip {
+                stays = Some(height);
+                break;
+            }
+            let _ = told.pop_back();
+            if told.is_empty() { stays = height.checked_sub(1); }
+        }
+        if let (Some((from, _)), Some(to)) = (last, stays) {
+            if to < from { self.hub.publish("reorg", format!("{{\"from\":{from},\"to\":{to}}}").as_bytes()); }
+        }
+        let first = stays.map_or(head.height, |height| height.saturating_add(1));
+        let first = first.max(head.height.saturating_add(1).saturating_sub(NEWS));
+        for height in first..head.height.saturating_add(1) {
+            let data = store.published_block(height)?;
+            let view = block::decode(data.raw()).map_err(blockseal::classify_committed_error)?;
+            // The index does not have this block yet, and the list knows all of its nodes.
+            let names = Names { registry: moment.nodes.as_deref(), index: None };
+            let block = Described { view: &view, height, desk: &self.desk, names };
+            let text = Arc::new(block.summary()?);
+            self.remember(height, data.receipt().tip, &text);
+            if self.hub.is_followed() { self.hub.publish("block", &block.news(&text)?); }
+            told.push_back((height, data.receipt().tip));
+            if told.len() > NEAR as usize { let _ = told.pop_front(); }
+        }
+        Ok(())
+    }
+
+    fn remember(&self, height: u32, tip: [u8; 32], text: &Arc<Vec<u8>>) {
+        let mut recent = self.recent.write();
+        if recent.try_put(height, Sheet { tip, text: text.clone() }).is_err() { return; }
+        let highest = recent.last_key_value().map_or(height, |(height, _)| *height);
+        while matches!(recent.first_key_value(), Some((lowest, _)) if lowest.saturating_add(KEPT) <= highest) {
+            let _ = recent.pop_first();
+        }
+    }
+
+    /// The tag of everything that depends on the chain, on the list of nodes or on the index.
+    #[unconfined]
+    fn tag(&self, moment: &Moment) -> String {
+        let id = hexcodec::to_display(&moment.tip.head.tip);
+        let end = id.get(48..).unwrap_or("");
+        let nodes = if moment.nodes.is_some() { "n" } else { "" };
+        match self.ready().and_then(|index| index.state()) {
+            Some((blocks, id)) => {
+                let index = hexcodec::to_display(&id);
+                format!("{EDITION}{nodes}-{end}-{blocks}-{}", index.get(56..).unwrap_or(""))
+            }
+            None => format!("{EDITION}{nodes}-{end}"),
+        }
+    }
+
+    /// Who knows the names of nodes at this moment.
+    #[unconfined]
+    fn names<'a>(&'a self, now: &'a Moment) -> Names<'a> { Names { registry: now.nodes.as_deref(), index: self.ready() } }
+
+    #[unconfined]
+    fn status(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let now = self.moment();
+        let head = now.tip.head;
+        let progress = self.progress();
+        let blocks = progress.as_ref().map_or(0, |progress| progress.blocks);
+        let tag = format!("{}-{}-{}-{blocks}", self.tag(&now), now.best, now.current);
+        if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
+        let mut out = Json::new();
+        out.open();
+        out.key("network").text("main");
+        out.key("height").number(u64::from(head.height));
+        out.key("hash").id(&head.tip);
+        out.key("time").number(u64::from(now.time));
+        out.key("headers").number(u64::from(now.best.max(head.height)));
+        out.key("synced").flag(now.current);
+        out.key("supply").open();
+        out.key("transparent").amount(now.tip.balances.transparent);
+        out.key("sprout").amount(now.tip.balances.sprout);
+        out.key("sapling").amount(now.tip.balances.sapling);
+        out.close();
+        let nodes = now.nodes.as_deref();
+        let names = Names { registry: nodes, index: None };
+        out.key("nodes").open();
+        let counts = nodes.map_or([0; 3], |nodes| nodes.counts());
+        for (tier, count) in TIERS.iter().zip(counts.iter()) { out.key(tier_name(*tier)).number(*count as u64); }
+        out.close();
+        out.key("nextPayees").open();
+        for tier in TIERS.iter() {
+            if let Some(node) = nodes.and_then(|nodes| nodes.next(*tier)) {
+                names.write(out.key(tier_name(*tier)), &unknown(node.collateral))?;
+            }
+        }
+        out.close();
+        out.key("version").text(self.version);
+        if let Some(progress) = &progress {
+            out.key("index").open();
+            out.key("height").number(u64::from(progress.blocks.saturating_sub(1)));
+            out.key("ready").flag(progress.ready);
+            out.close();
+        }
+        out.close();
+        let text = out.finish()?;
+        Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), Lasts::Compared)))
+    }
+
+    /// The description of a pinned block, from memory if it is there.
+    #[unconfined]
+    fn summary(&self, pin: &Pinned<'_>, height: u32, names: Names<'_>) -> Result<Arc<Vec<u8>>, Error> {
+        let tip = pin.at_height(height)?.tip;
+        let known = match self.recent.read().get(&height) {
+            Some(sheet) if sheet.tip == tip => Some(sheet.text.clone()),
+            _ => None,
+        };
+        if let Some(text) = known { return Ok(text); }
+        let data = pin.published_block(height)?;
+        let view = block::decode(data.raw()).map_err(blockseal::classify_committed_error)?;
+        let block = Described { view: &view, height, desk: &self.desk, names };
+        let text = Arc::new(block.summary()?);
+        let is_recent = height.saturating_add(KEPT) > pin.head()?.height;
+        // A description with gaps is not worth keeping.
+        let is_whole = names.registry.is_some() && (names.index.is_some() || self.index.is_none());
+        if is_recent && is_whole { self.remember(height, tip, &text); }
+        Ok(text)
+    }
+
+    #[unconfined]
+    fn blocks(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let limit = limit_of(request)?;
+        let before = match request.field("before") {
+            None => u32::MAX,
+            Some(text) => number(text).ok_or(Fault::Wrong("Blocks are listed before a height, which is a number."))?,
+        };
+        let now = self.moment();
+        let end = before.min(now.tip.head.height.saturating_add(1));
+        let start = end.saturating_sub(limit);
+        let tag = self.tag(&now);
+        if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
+        let mut targets = Vec::new();
+        for height in start..end { targets.push(Target::Height(height)); }
+        let pin = self.reader.pin(&targets)?;
+        let mut out = Json::new();
+        out.open();
+        out.key("items").list();
+        for height in (start..end).rev() {
+            out.raw(&self.summary(&pin, height, self.names(&now))?);
+        }
+        out.end();
+        if start == 0 { out.key("next").null(); } else { out.key("next").text(&format!("{start}")); }
+        out.close();
+        let text = out.finish()?;
+        Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), Lasts::Compared)))
+    }
+
+    /// A block by its height or its hash.
+    #[unconfined]
+    fn block(&self, request: &Request<'_>, id: &str) -> Result<Answer, Fault> {
+        let missing = Fault::Missing("There is no such block in the chain.");
+        let target = if let Some(height) = number(id) {
+            Target::Height(height)
+        } else {
+            match hexcodec::from_display(id.as_bytes()) {
+                Ok(hash) => Target::Hash(hash),
+                Err(_) => return Err(Fault::Wrong("A block is named by its height or by its hash of 64 digits.")),
+            }
+        };
+        let now = self.moment();
+        let tag = self.tag(&now);
+        if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
+        let pin = self.reader.pin(&[target])?;
+        let head = pin.head()?;
+        let height = match target {
+            Target::Height(height) if height <= head.height => height,
+            Target::Height(_) => return Err(missing),
+            Target::Hash(hash) => pin.height_of(&hash)?.ok_or(missing)?,
+        };
+        let data = pin.published_block(height)?;
+        let text = self.write_block(&pin, &data, self.names(&now))?;
+        let lasts = if height.saturating_add(SETTLED) < head.height { Lasts::Seconds(300) } else { Lasts::Compared };
+        Ok(Answer::Page(sheet(200, Body::Own(text), Some(tag), lasts)))
+    }
+
+    #[unconfined]
+    fn write_block(&self, pin: &Pinned<'_>, data: &PublishedBlock, names: Names<'_>) -> Result<Vec<u8>, Error> {
+        let (height, tip) = (data.receipt().height, pin.head()?.height);
+        let view = block::decode(data.raw()).map_err(blockseal::classify_committed_error)?;
+        let next = if height < tip { Some(pin.at_height(height.saturating_add(1))?.tip) } else { None };
+        let confirmations = tip.saturating_sub(height).saturating_add(1);
+        Described { view: &view, height, desk: &self.desk, names }.page(&Setting { next, confirmations })
+    }
+
+    #[unconfined]
+    fn nodes(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let now = self.moment();
+        let Some(nodes) = &now.nodes else { return Err(Fault::Early); };
+        let tag = self.tag(&now);
+        if request.has(&tag) { return Ok(Answer::Same { tag, lasts: Lasts::Compared }); }
+        // Whoever comes second waits for the first instead of making it again.
+        let mut list = self.list.lock();
+        let ready = match &*list {
+            Some((tip, text)) if *tip == now.tip.head.tip => Some(text.clone()),
+            _ => None,
+        };
+        let text = match ready {
+            Some(text) => text,
+            None => {
+                let text = Arc::new(nodes.json()?);
+                *list = Some((now.tip.head.tip, text.clone()));
+                text
+            }
+        };
+        drop(list);
+        Ok(Answer::Page(sheet(200, Body::Shared(text), Some(tag), Lasts::Compared)))
+    }
+
+    #[unconfined]
+    fn find(&self, request: &Request<'_>) -> Result<Answer, Fault> {
+        let nothing = Fault::Missing("There is nothing at this address.");
+        let path = request.path.strip_prefix(ROOT).ok_or(nothing)?;
+        match path.split_once('/') {
+            None => match path {
+                "status" => self.status(request),
+                "blocks" => self.blocks(request),
+                "nodes" => self.nodes(request),
+                "events" => Ok(Answer::News),
+                "counterparties" => self.counterparties_of(request),
+                "richlist" => self.rich_list(request),
+                "distribution" => self.distribution(request),
+                "search" => self.search(request),
+                _ => Err(nothing),
+            },
+            Some(("blocks", id)) => self.block(request, id),
+            Some(("tx", id)) => self.transaction(request, id),
+            Some(("nodes", name)) => self.node(request, name),
+            Some(("stats", "daily")) => self.days(request),
+            Some(("stats", "producers")) => self.producers(request),
+            Some(("address", rest)) => match rest.split_once('/') {
+                None => self.address(request, rest),
+                Some((address, "txs")) => self.history(request, address),
+                Some((address, "utxos")) => self.unspent(request, address),
+                Some((address, "counterparties")) => self.counterparties(request, address),
+                Some((address, "graph")) => self.graph(request, address),
+                Some((address, "balance")) => self.balance(request, address),
+                Some(_) => Err(nothing),
+            },
+            Some(_) => Err(nothing),
+        }
+    }
+}
+
+impl Site for Api {
+    #[unconfined]
+    fn answer(&self, request: &Request<'_>) -> Answer {
+        self.find(request).unwrap_or_else(|fault| Answer::Page(fault.page()))
+    }
+
+    fn refusal(&self, status: u16) -> Page {
+        match status {
+            405 => trouble(405, "method_not_allowed", "This API can only be read, with GET."),
+            408 => trouble(408, "timeout", "The request did not arrive in time."),
+            503 => trouble(503, "busy", "Too many clients follow the news."),
+            400 | 413 | 431 | 505 => trouble(status, "bad_request", "This request cannot be understood."),
+            _ => trouble(status, "internal", "This cannot be answered."),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
