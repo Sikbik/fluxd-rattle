@@ -78,7 +78,9 @@ What makes it small is that nothing is stored that a block can tell:
 * A confirmation of a node is found by the group of 64 blocks that it is in. There are 130 million of them, twenty times as many as all others together, and they make up a quarter of the index.
 * The blocks do not say which node a payment is for. That follows from the queue of the nodes, so the index goes through the whole history of the queue once, with the same code as the node itself.
 
-A new index is made in one pass over the chain, with the unspent outputs and the addresses in memory. Up to six threads read ahead, and one puts everything in its order. Every page of the files has a checksum. If one is wrong, the index is made again.
+A new index is made in one pass over the chain, once the node is up to date. In memory it has the numbers of all addresses, and every output that a later block will spend. The node knows [which outputs nobody has spent](../crates/storage/coinplaces/src/unspent.rt), so the pass can leave those out, and they are most of the old ones. What is not written yet gets the rest of a [fixed room](../crates/index/chainindex/src/means.rt), which is a part of the memory that the node may use. A small computer moves the tail into the base more often, and needs a minute longer. Up to six threads read ahead, and one puts everything in its order.
+
+Every page of the files has a checksum. If one is wrong, the index is made again.
 
 ## Verify shielded transactions
 
