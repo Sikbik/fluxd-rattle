@@ -39,7 +39,7 @@ The API is separate from the [JSON-RPC interface](EXPLORER.md), which needs a lo
 `--index on` makes the daemon keep an index of all addresses, transactions and nodes. It is made from the blocks alone, in the folder `index` beside them, and can be deleted at any time.
 
 * It takes about 1.2 GB on the disk.
-* The daemon makes it once the chain is complete. On a desktop computer that takes 65 seconds with 24 threads and two and a half minutes with 2. For that time the daemon takes up to 700 MB of memory with 24 threads. In a container with 2 processors it was 512 MB of 1 GB, and 394 MB of 512, where it took a minute longer. After that the index needs about 50 MB, and a few milliseconds for each new block.
+* The daemon makes it once the chain is complete. On a desktop computer with 24 threads that takes a minute and up to 472 MiB of memory. A container with two processors and 512 MB took 3m 18s and up to 313 MiB, and one with a single processor and 1000 MB 4m 39s and up to 406 MiB. After that the index needs about 50 MB, and a few milliseconds for each new block.
 * A restart goes on where it was. When blocks are replaced, the index goes back with the chain.
 
 Until it is ready, the endpoints that need it answer with status 503, and the [status](#get-apiv1status) tells how far it is. Without `--index on` they answer with status 501.

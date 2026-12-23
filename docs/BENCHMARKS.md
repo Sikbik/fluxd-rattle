@@ -8,70 +8,78 @@ The initial engineering goal is to beat the strict Rust median by at least 20% w
 
 All runs start at genesis, use public Flux peers and end at a fixed height. They ran one at a time on the same type of machine: Intel i7-13700K (24 threads), 32 GB of RAM, NVMe SSD, gigabit Ethernet.
 
-| | fluxd-rattle `49a8016` | `35e6975` | `484bd55` | `90f8aac` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| | fluxd-rattle `58ed880` | `646255f` | `49a8016` | `35e6975` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Date | Dec 22, 2026, midday | Dec 22, 2026, night | Dec 21, 2026 | Dec 21, 2026 | historical | historical |
-| Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,575 | 3,198,751 | 3,201,550 |
-| Sync time | 11m 44s | 9m 41s | 14m 04s | 1h 47m 44s | 34m 46s | 22h 20m |
-| Compute (core-hours) | 2.77 | 2.65 | 2.67 | 4.28 | 4.49 | 21.22 |
-| Peak memory (GiB) | 1.19 | 3.54 | 2.96 | 2.02 | 5.71 | 4.00 and 1.9 of swap |
-| State database alone (GiB) | 0.23 | 0.96 | 0.96 | 0.96 | 2.60 | 12.60 |
-| Archive and state (GiB) | 33.98 | 34.71 | 34.71 | 82.66 | 35.60 | 49.30 |
+| Date | Dec 23, 2026, morning | Dec 23, 2026, night | Dec 22, 2026, midday | Dec 22, 2026, night | historical | historical |
+| Final height | 3,232,789 | 3,232,789 | 3,232,789 | 3,232,789 | 3,198,751 | 3,201,550 |
+| Sync time | 8m 41s | 8m 24s | 11m 44s | 9m 41s | 34m 46s | 22h 20m |
+| Compute (core-hours) | 2.68 | 2.71 | 2.77 | 2.65 | 4.49 | 21.22 |
+| Peak memory (GiB) | 1.01 | 1.06 | 1.19 | 3.54 | 5.71 | 4.00 and 1.9 of swap |
+| State database alone (GiB) | 0.23 | 0.23 | 0.23 | 0.96 | 2.60 | 12.60 |
+| Archive and state (GiB) | 25.68 | 25.68 | 33.98 | 34.71 | 35.60 | 49.30 |
 
 Blocks per second in each part of the chain:
 
-| Heights | `49a8016` | `35e6975` | `484bd55` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 0 to 500,000 | 4,620 | 5,351 | 4,018 | 1,435 | 85.1 |
-| 500,000 to 1,000,000 | 4,395 | 4,656 | 3,833 | 1,047 | 50.8 |
-| 1,000,000 to 1,500,000 | 3,108 | 3,867 | 2,608 | 1,090 | 20.6 |
-| 1,500,000 to 2,000,000 | 2,653 | 3,789 | 2,759 | 1,150 | 17.7 |
-| 2,000,000 to 2,020,000 | 2,395 | 4,154 | 3,457 | 2,189 | 27.9 |
-| 2,020,000 to 2,500,000 | 11,031 | 12,630 | 6,857 | 3,437 | 99.4 |
-| 2,500,000 to 3,000,000 | 8,610 | 10,178 | 5,779 | 3,293 | 108.9 |
-| 3,000,000 to the end | 10,042 | 9,477 | 4,330 | 3,303 | 103.8 |
+| Heights | `58ed880` | `646255f` | `49a8016` | `35e6975` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 to 500,000 | 4,924 | 5,443 | 4,620 | 5,351 | 1,435 | 85.1 |
+| 500,000 to 1,000,000 | 4,967 | 4,972 | 4,395 | 4,656 | 1,047 | 50.8 |
+| 1,000,000 to 1,500,000 | 4,375 | 4,424 | 3,108 | 3,867 | 1,090 | 20.6 |
+| 1,500,000 to 2,000,000 | 4,290 | 4,486 | 2,653 | 3,789 | 1,150 | 17.7 |
+| 2,000,000 to 2,020,000 | 4,733 | 4,725 | 2,395 | 4,154 | 2,189 | 27.9 |
+| 2,020,000 to 2,500,000 | 16,973 | 15,618 | 11,031 | 12,630 | 3,437 | 99.4 |
+| 2,500,000 to 3,000,000 | 14,136 | 14,028 | 8,610 | 10,178 | 3,293 | 108.9 |
+| 3,000,000 to the end | 11,439 | 14,566 | 10,042 | 9,477 | 3,303 | 103.8 |
 
 Read these numbers with care:
 
-* Every column is a single run. The peers differ from run to run, and so does their speed over the day. From block 1,000,000 to 2,000,000 the network is the limit. In this part 88 MB per second arrived in the run of `35e6975` at night, and 65 in the one of `49a8016` at midday. A run of its parent `de18a2c` about an hour earlier got 58 and took 12m 58s.
-* `49a8016` keeps at most 256 MB of blocks in flight, where `35e6975` kept up to 1 GB. That costs no speed: six syncs of 40 seconds each from block 1,200,000, by turns over public peers, gave 2,606, 1,755 and 2,045 blocks per second with 256 MB and 2,056, 1,854 and 1,965 with 1 GB.
-* The fluxd-rattle runs in this table are from before the archive [packed the blocks](BLOCKS.md). Since `c0abcea` the same chain takes 25.7 GiB with its state.
-* With only 2 processors, parts of the chain from a local peer went at 340 blocks per second from block 1,200,000 on, and at 900 from block 3,000,000 on. They fit into 512 MB of memory, but a whole first sync did not: a container with that limit was killed for lack of memory at block 1,000,000 (`06bced4`). The later `1d2af7e` takes 50 to 100 MB less in the same parts. Its whole sync has not been measured yet.
+* Every column is a single run. The peers differ from run to run, and so does their speed over the day. From block 1,000,000 to 2,000,000 the network is the limit. There 102 MB of blocks per second arrived in the run of `646255f`, close to what a gigabit line can carry, 88 in the one of `35e6975`, also at night, and 65 in the one of `49a8016` at midday. A run of its parent `de18a2c` about an hour earlier got 58 and took 12m 58s.
+* The two runs of December 23 differ by 17 seconds. Nine of them went by before block 500,000, and eight around block 3,000,000, where some blocks have 700 KB of transfers with thousands of inputs.
+* `646255f` had more than 1 GiB of memory in only six of the 504 seconds, and less than 900 MiB in 370 of them.
+* It keeps at most 256 MB of blocks in flight, where `35e6975` kept up to 1 GB. That costs no speed: six syncs of 40 seconds each from block 1,200,000, by turns over public peers, gave 2,606, 1,755 and 2,045 blocks per second with 256 MB and 2,056, 1,854 and 1,965 with 1 GB.
+* Since `c0abcea` the archive [packs the blocks](BLOCKS.md), so the runs before it took more of the disk.
 * The Rust run is no matched test. It skipped eligible historical scripts, Sprout PHGR proofs and older undo writes, and it is older than version 0.5.0.
 
-The archives of the fluxd-rattle runs to height 3,232,789 are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
+The archives of the older fluxd-rattle runs to height 3,232,789 are the same byte for byte, both the block records and the receipts, which hold a hash of the complete state after every block. Those of December 23 have the packed form. A tool unpacked every block of both and found the same bytes, and their receipts have the same IDs, the same work and the same hash of the state after each block. At height 3,201,550 they match C++ `fluxd` v9.1.0 and `fluxd-rust`: block hash `c1f2e140711dc80d751bf5b621bc10bd4466220873dfc07304e5780b5f649952`, 4,986,695 unspent outputs and 43,323,941,408,141,937 zatoshis of transparent supply. The hashes of 15 blocks from all eras matched `explorer.runonflux.io`.
 
 ### Memory once synced
 
 What each node holds while it follows the network, with the parts that the system has moved to swap:
 
-| | fluxd-rattle `46e38b2` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
+| | fluxd-rattle `b011b9f` | `fluxd-rust` before 0.5.0 | C++ `fluxd` v9.1.0 |
 | :--- | ---: | ---: | ---: |
-| Memory (MiB) | 102 | 214 | 3,777 |
+| Memory (MiB) | 118 | 214 | 3,777 |
 | When | 1h 14m after its start | 1h 14m after its start | over 10 minutes after its sync |
 | What else it did | web API, explorer index, JSON-RPC, no visitors | terminal UI, Tor, Esplora | idle |
 
-A second fluxd-rattle node, which answered some 90 requests of the web API every minute, had 101 MiB at the same time. On two processors, 16 clients that asked for the largest pages without a pause took the later build `d12f0bf` to between 290 and 390 MiB. Five seconds after they stopped it was back at 100.
+A minute after its start it had 111 MiB. It levels off after a while: a node of an older version held the same after ten hours as after eight. Version `46e38b2` had 102 MiB at this point. Since then the archive [packs the blocks](BLOCKS.md), which saves 8 GB of disk and takes 9 MiB of memory for the names of the nodes that they leave out.
+
+On two processors, 16 clients that asked for the largest pages of the web API without a pause took version `d12f0bf` to between 290 and 390 MiB. Five seconds after they stopped it was back at 100.
 
 ### On a small machine
 
-A container with `--cpus 2 --memory 2g` on the same computer did the whole first sync over public peers, with the explorer index, on December 22, 2026 (`d12f0bf`):
+Three containers on the same computer did the whole first sync over public peers, and then made the explorer index:
 
-| | |
-| :--- | ---: |
-| Chain complete, at height 3,235,811 | 57m 03s |
-| Explorer index ready | 59m 03s |
-| Compute (core-hours) | 1.93 |
-| Private memory during the sync (MiB) | 400 to 690 |
-| Private memory while the index is made (MiB) | up to 1,071 |
-| Read from the disk (GB) | 168 |
-| Written to the disk (GB) | 103 |
+| | 2 processors, 2 GB | 1 processor, 1000 MB | 2 processors, 512 MB |
+| :--- | ---: | ---: | ---: |
+| Version | `d12f0bf` | `646255f` | `646255f` |
+| Date | Dec 22, 2026 | Dec 23, 2026 | Dec 23, 2026 |
+| Chain complete | 57m 03s | 2h 01m 02s | 1h 09m 02s |
+| At height | 3,235,811 | 3,237,343 | 3,237,237 |
+| Compute (core-hours) | 1.93 | 1.96 | not measured |
+| Private memory during the sync (MiB) | up to 690 | up to 514 | up to 392 |
+| Read from the disk (GB) | 168, with the index | 112 | 223, with most of an index |
+| Written to the disk (GB) | 103, with the index | 33 | 54, with most of an index |
+| Index ready after another | 2m 00s | 4m 39s | 3m 18s |
+| Private memory while the index is made (MiB) | up to 1,071 | up to 406 | up to 313 |
 
-The two processors were busy all the time, so they set the pace, from 500 to 700 blocks per second for most of the chain to 4,000 at its end. They are two threads of a fast desktop processor. On a server with slower cores it takes longer.
+The indexes of the last two are by `58ed880`. With 512 MB, `646255f` got through its sync but not through its index. The kernel ended it twice, because more than 100 MB of the new files were still on their way to the disk, and it can give none of that memory to others. Now no more than 32 MB are on their way, and an index takes less memory.
 
-The disk works more than on a machine with much memory, since only about 1.4 GB are left to keep files in memory, and the coins that a block spends are read from the blocks that made them. More than half of what this version wrote were undo data. The next one keeps them in memory. From block 1,200,000 on it writes 30 KB for each block instead of 71, and on 8 cores it is 6 % faster there.
+The two of December 23 ran at the same time, with other work beside them. The processors are busy all the time, so they set the pace. They are threads of a fast desktop processor. On a server with slower cores it takes longer. From what a rented server needed for a part of the chain, one of its processors would take four to five hours. Some blocks take much longer than others. Those from 2,999,000 to 3,002,000 have transfers with thousands of inputs, and took one processor a minute and a half.
 
-Afterwards the same data folder went to a container of a newer version. The old one stopped in 0.8 seconds. The new one was up to date again after 4 seconds, and made its own index in 2m 23s.
+The disk works more than on a machine with much memory, since there is little room to keep files in memory, and the coins that a block spends are read from the blocks that made them.
+
+Once the index was ready, the container with 512 MB took 110 MiB. When the 2 GB container was replaced by one with a newer version, the old one stopped in 0.8 seconds, and the new one was up to date again after 4 seconds.
 
 ## Controls
 
