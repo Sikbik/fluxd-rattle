@@ -26,4 +26,8 @@ cd "$rattle/rattle/library"
 find . -path '*third_party*' -type f \( -name 'LICENSE*' -o -name 'COPYING*' -o -name 'NOTICE*' -o -name 'AUTHORS*' \) \
   -exec cp --parents {} "$licenses/rattle/library/" \;
 
-docker build -t "$image" -f "$root/tools/container/Dockerfile" "$context"
+# The image names the commit that it was made from.
+revision=$(git -C "$root" describe --always --abbrev=40 --dirty 2>/dev/null || echo unknown)
+# Without attestations it is one plain manifest, which every registry and every host understands.
+BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build -t "$image" --build-arg REVISION="$revision" \
+  -f "$root/tools/container/Dockerfile" "$context"
