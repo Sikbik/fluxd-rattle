@@ -47,6 +47,8 @@ With `--listen` the daemon also lets other nodes in, as soon as its own chain is
 
 Up to block 2,027,000 a node that understands them gets 2,000 headers at a time without their Equihash solutions, which its own checkpoints replace. After that it gets 160 complete ones. The C++ node would cut the link if a short header was from block 2,029,000 or later.
 
+Others find the daemon through its peers. At the end of the chain it tells each of them [where it can be reached](USAGE.md#run-a-node), and again after a day. The address comes from the greeting of the peer, which contains how it sees the other side. In the same way the daemon can hear of its own address and call itself. It notices that by a number in the greeting and hangs up.
+
 ## Switch branches
 
 For a competing branch the pool moves contiguous bodies into an anonymous file under the archive directory. The limit is 8,192 bodies and 16,384,000,000 bytes of scratch space, allocated as bodies arrive. A shorter network window can refill while the previous tip stays readable. An interrupted download leaves the committed tip in place. Unverified hints never add chainwork.

@@ -56,6 +56,8 @@ Every setting is a flag or a variable of the environment. The flag wins.
 
 A listener on another address than the loopback one is open to other computers. The login for queries travels unencrypted, so keep that port inside a private network. The web API may be seen by anyone, but a website should put its own server in front of it.
 
+When `--listen` has a public address or all addresses of the computer (`0.0.0.0` or `[::]`), the node tells its peers once a day where others can reach it. It names the address at which each peer sees it, together with its own port. So publish the port of a container under the same number, and let a router forward it to that number. The other nodes look for port 16125 first and hardly ever try another one.
+
 ## Run it in a container
 
 The image holds the daemon and the licenses, and nothing else. It is about 9 MB in size.
