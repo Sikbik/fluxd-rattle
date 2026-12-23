@@ -95,7 +95,7 @@ $fluxd --workspace "$HOME/flux/state" sync-seeds "$HOME/flux/archive" 1.1.1.1:53
 
 The last argument is the height to reach. The sync publishes verified blocks as it goes and exits at that height. Run the same command with a higher target to continue from there.
 
-You can stop it at any time. The published blocks stay. The state is saved every minute or two, so a restart first verifies the blocks since the last save again and then goes on with the download.
+You can stop it at any time. The published blocks stay. The state is saved every two minutes or more often, so a restart first verifies the blocks since the last save again and then goes on with the download.
 
 Two commands reach public peers. Both use the same checks, and a new archive appears only after the genesis block has been verified. When the target is already reached they exit without contacting anyone.
 
