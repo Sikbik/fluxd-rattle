@@ -43,7 +43,7 @@ At height 3,201,550 the state matches C++ `fluxd`: block hash, 4,986,695 unspent
 | [Web API](docs/API.md) for explorers, with live events | | |
 | [Explorer index](docs/API.md#the-index) of all addresses, transactions and nodes, and of who pays whom, in 1.2 GB | | |
 | [Read-only JSON-RPC](docs/EXPLORER.md) for indexers | | |
-| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 8.5 MB | | |
+| [Running in a container](docs/USAGE.md#run-it-in-a-container) of 9.2 MB | | |
 
 ## Quick start
 

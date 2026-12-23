@@ -75,6 +75,8 @@ For a Flux app next to an explorer, give the daemon its own component:
 * For an explorer set `FLUXD_INDEX` to `on`. The daemon makes the index by itself once the chain is complete, and tells in its log when it is ready.
 * The explorer reaches the web API at port 8124 on the network that the components of an app share. Neither port has to be published. Set a login in `environmentParameters` only if something needs the JSON-RPC interface.
 
+Some Linux updates have a bug that ends a container for lack of memory although most of that memory only holds copies of files. It happens when the data folder is on a volume made from an image file (a loop device), as in Flux apps. It began with 6.12.114, 6.18.51 and, in Ubuntu 26.04, 7.0.0-39, and in December 2026 no later update of these had a fix. Linux 6.17, which nearly all Flux nodes run, doesn't have it, nor does 7.2 or newer. On an affected computer use a normal folder, or let the loop device open its file with direct I/O (`losetup --direct-io=on`).
+
 ## Work on the parts
 
 The other commands work on one part at a time. They serve tests, measurements and repairs, and none of them stays with the network. Stop the node before you use them on its folder.
