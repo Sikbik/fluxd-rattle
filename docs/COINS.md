@@ -30,7 +30,7 @@ All coins that the checks of a block may ask for are [read before the checks beg
 
 ## What makes it fast
 
-* **Helpers read ahead.** While the writer is at one block, [other threads](../crates/storage/archive/src/preview.rt) read the coins of the next 512. The writer takes such a coin only if the table still has it in the same place.
+* **Helpers read ahead.** While the writer is at one block, [other threads](../crates/storage/archive/src/preview.rt) read the coins of the next 512. They first [tell the system](../crates/storage/coinplaces/src/tape.rt) every place they will need, because a disk is much faster when it knows many places at once. The writer takes such a coin only if the table still has it in the same place.
 * **Long transactions are hashed once.** Pools pay hundreds of addresses at a time, and the ID covers the whole transaction. After the first time the node [remembers a secret checksum](../crates/storage/coinplaces/src/pieces.rt) for each part with 128 outputs. The next coin takes only its part. If the checksum differs, the whole transaction is read again and decides.
 * **The coins of the nodes stay in memory.** A FluxNode confirms itself many times a day, and each time its collateral must be unspent. These coins are [kept in a small list](../crates/storage/coinplaces/src/known.rt), and the table is asked only whether they still exist.
 
