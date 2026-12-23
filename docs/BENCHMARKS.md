@@ -148,7 +148,7 @@ bazel-bin/tools/peers/archivepeer/archivepeer_runner "$synced/archive" 0 12000 4
 bazel-bin/daemon/fluxd_rattle run --data "$trial/node" --rpc off --loopback-peers "$ports" --stop-at 12000
 ```
 
-A loopback trial has no loss, no slow peers and at most a fixed delay. Report it separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels.
+A loopback trial has no loss, no slow peers and at most a fixed delay. In a network namespace of its own (`unshare -Urn`), `ip link set lo mtu 1500 up` and `tc qdisc add dev lo root netem delay 150ms loss 1%` add both without root. That shows what a node far from its peers goes through. Report such trials separately from a public sync, and measure both. `//tools/bench/kernelbench:kernelbench_runner` times single cryptographic kernels.
 
 ## Isolate proof verification
 
