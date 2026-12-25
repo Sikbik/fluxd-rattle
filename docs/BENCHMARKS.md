@@ -81,6 +81,23 @@ The disk works more than on a machine with much memory, since there is little ro
 
 Once the index was ready, the container with 512 MB took 110 MiB. When the 2 GB container was replaced by one with a newer version, the old one stopped in 0.8 seconds, and the new one was up to date again after 4 seconds.
 
+### On a slow or distant line
+
+Many Flux servers are far from most of the others, and a long line that loses packets carries little per link. To compare two versions the losses have to be the same each time, so these trials are simulated. The daemon has two processors and a private network with 150 addresses, each with its own distance, loss and speed, as a node in Sydney or Frankfurt could find them. It chooses its peers itself. Each trial begins with a copy of the same archive. Nobody has measured these versions on a real server that far away.
+
+| | `f38e650` | `068aa95` |
+| :--- | ---: | ---: |
+| **Blocks per second from height 1,200,000, 80 to 180 s** | | |
+| Sydney, much loss, two draws of the addresses | 45 and 160 | 196 and 285 |
+| Sydney, little loss, two trials | 528 and 543 | 527 and 553 |
+| Frankfurt, 50 Mbit/s for all links together | 213 | 214 |
+| **Megabytes of blocks from height 3,000,000 in 160 s** | | |
+| Sydney, much loss, first draw | 23 | 138 and 166 |
+| Sydney, much loss, second draw | 167 and 180 | 637 and 681 |
+| Frankfurt, 16 Mbit/s for all links together | 57, 177 and 182 | 220 and 259 |
+
+The first three rows show the search for better links. With little loss the two processors are the limit, and at 50 Mbit/s it is the line. The other rows show the 625 blocks from 3,000,281 on, which have 230 MB together. 160 seconds at 16 Mbit/s are 320 MB, and about 5 percent of what arrived was not needed. Before `f38e650` a node with such a line did not get past these blocks at all.
+
 ## Controls
 
 1. Record source and compiler revisions, build options and proof results. Compare a proved optimized Rattle build to the [pinned Rust release source](https://github.com/Sikbik/fluxd-rust/tree/d8c2e40ca283ad463db83e248f93909326da63ba). Build Rust in release mode with its archive and RPC functionality, no optional explorer indexes, and use `--verify-all-scripts` **from genesis**. Verify effective flags and count executed checks in both builds. Use [C++ v9.1.0](https://github.com/RunOnFlux/fluxd/tree/19eba475e5ae9a28c24105d8d85054bf7da27600) for independent compatibility checks. Track differences in checkpoint, proof and undo behavior.
