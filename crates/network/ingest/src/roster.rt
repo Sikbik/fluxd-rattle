@@ -1,7 +1,12 @@
 //! Which links a discovering session keeps. Public nodes differ a hundredfold
 //! in what they deliver. The scheduler asks a slow one for less, but the blocks
 //! that it does owe still hold the writer up. Another address takes its place.
-use crate::{Download, Link, MAX_LINKS};
+//!
+//! While the writer waits for blocks, that also goes for links that bring much
+//! less than the others. If a line loses packets, a link carries the more the
+//! shorter its way is. So only addresses are tried for them that are nearer
+//! than the links are on average.
+use crate::{Download, Link};
 use crate::outbound::MAX_SPARES;
 use crate::pool::Pool;
 use crate::runner::epoch;
@@ -13,20 +18,105 @@ const DIAL_MS: u64 = 250;
 /// have to deliver for a link in that time.
 const JUDGE_MS: u64 = 4_000;
 const PATIENCE: u64 = 4;
+/// The most links that others may replace until they are judged again.
+const MOST_SLOW: usize = 8;
+
+/// Whether the writer waited for blocks for a quarter of this time or more.
+#[total]
+fn writer_waits(busy_ms: u64, ticks: u64) -> bool
+    ensures { result ≡ specs.writer_waits busy_ms ticks }
+{
+    busy_ms.saturating_mul(4) <= ticks.saturating_mul(3)
+}
+
+/// Whether so many links brought less than a million bytes per second each on
+/// average. Then others could be much better.
+#[total]
+fn links_poor(total: u64, links: usize, ticks: u64) -> bool
+    ensures { result ≡ specs.links_poor total links ticks }
+{
+    total < (links as u64).saturating_mul(ticks).saturating_mul(1_000)
+}
+
+/// Whether so many links delivered a block per second each on average. With
+/// fewer blocks it is a matter of luck what one of them brought, and a new link
+/// needs long until it delivers anything.
+#[total]
+fn links_tell(blocks: u64, links: usize, ticks: u64) -> bool
+    ensures { result ≡ specs.links_tell blocks links ticks }
+{
+    (links as u64).saturating_mul(ticks) <= blocks.saturating_mul(1_000)
+}
+
+/// Whether a link brought less than half of what so many of them brought on
+/// average.
+#[total]
+fn lags(bytes: u64, total: u64, links: usize) -> bool
+    ensures { result ≡ specs.lags bytes total links }
+{
+    bytes.saturating_mul(links as u64).saturating_mul(2) < total
+}
+
+/// What a link had done when it was last judged.
+#[derive(Clone, Copy)]
+struct Mark {
+    id: u64,
+    distance_ms: u64,
+    /// The blocks that others delivered for it.
+    overtaken: u64,
+    /// The blocks that it delivered itself, and the bytes of blocks that came
+    /// from it.
+    blocks: u64,
+    bytes: u64,
+}
+
+/// The links that brought much less than the others since the first of these
+/// marks, the slowest in front, and how far away all of them are on average.
+/// One that is new needs time to get going and does not count yet.
+fn laggards(before: &[Mark], marks: &[Mark], ticks: u64) -> Result<(Vec<u64>, u64), Error> {
+    let mut brought: Vec<(u64, u64)> = Vec::new();
+    let mut blocks = 0u64;
+    let mut total = 0u64;
+    let mut distance_ms = 0u64;
+    for mark in marks {
+        let Some(old) = before.iter().find(|old| old.id == mark.id) else { continue; };
+        let bytes = mark.bytes.saturating_sub(old.bytes);
+        blocks = blocks.saturating_add(mark.blocks.saturating_sub(old.blocks));
+        total = total.saturating_add(bytes);
+        distance_ms = distance_ms.saturating_add(mark.distance_ms);
+        brought.try_push((bytes, mark.id)).map_err(|_| Error::Temporary)?;
+    }
+    brought.sort_unstable_by_key(|entry| entry.0);
+    let links = brought.len();
+    let mut slow = Vec::new();
+    if !links_poor(total, links, ticks) || !links_tell(blocks, links, ticks) { return Ok((slow, u64::MAX)); }
+    for &(bytes, id) in brought.iter() {
+        if !lags(bytes, total, links) { break; }
+        slow.try_push(id).map_err(|_| Error::Temporary)?;
+    }
+    Ok((slow, distance_ms / (links as u64).max(1)))
+}
 
 #[derive(Drop)]
 pub(super) struct Roster {
-    /// The blocks that others delivered for each link until it was last judged.
-    marks: Vec<(u64, u64)>,
+    marks: Vec<Mark>,
     /// Links that others may replace, the slowest first.
     slow: Vec<u64>,
-    dial_after: u64,
+    /// How near an address has to be for that.
+    within_ms: u64,
+    /// How long the writer had work since the links were last judged.
+    pub(super) busy_ms: u64,
+    judged_at: u64,
     judge_after: u64,
+    dial_after: u64,
 }
 
 impl Roster {
     pub(super) fn new() -> Roster {
-        Roster { marks: Vec::new(), slow: Vec::new(), dial_after: 0, judge_after: JUDGE_MS }
+        Roster {
+            marks: Vec::new(), slow: Vec::new(), within_ms: u64::MAX, busy_ms: 0, judged_at: 0,
+            judge_after: JUDGE_MS, dial_after: 0,
+        }
     }
 }
 
@@ -51,10 +141,11 @@ impl Pool {
         self.roster.dial_after = now.saturating_add(DIAL_MS);
         let links = self.peers.len().saturating_add(self.away());
         let slow = self.roster.slow.len();
+        let within_ms = self.roster.within_ms;
         let most = self.wanted_links();
         let height = self.report.tip.height;
         match self.dialer.as_mut() {
-            Some(dialer) => dialer.fill(links, slow, most, height),
+            Some(dialer) => dialer.fill(links, slow, within_ms, most, height),
             None => Ok(()),
         }
     }
@@ -93,27 +184,48 @@ impl Pool {
         false
     }
 
-    /// Find the links that keep the writer waiting. The rate of a link would
-    /// say less, because the scheduler asks the nearest links first.
+    /// Find the links that keep the writer waiting. What a link brought only
+    /// says something while all of them have enough to do, because otherwise
+    /// the scheduler asks the nearest ones first.
+    #[unconfined]
     fn judge_links(&mut self, download: &Download, now: u64) -> Result<(), Error> {
         if now < self.roster.judge_after { return Ok(()); }
         self.roster.judge_after = now.saturating_add(JUDGE_MS);
+        let ticks = now.saturating_sub(std::mem::replace(&mut self.roster.judged_at, now));
+        let busy_ms = std::mem::replace(&mut self.roster.busy_ms, 0);
         let old = std::mem::replace(&mut self.roster.marks, Vec::new());
-        let mut slow: Vec<(u64, u64)> = Vec::new();
+        let mut late: Vec<(u64, u64)> = Vec::new();
         for link in self.peers.as_slice() {
             let id = link.id();
             let Some(peer) = download.queue.peer_snapshot(id) else { continue; };
-            self.roster.marks.try_push((id, peer.overtaken)).map_err(|_| Error::Temporary)?;
-            let before = old.iter().find(|mark| mark.0 == id).map_or(0, |mark| mark.1);
-            let blocks = peer.overtaken.saturating_sub(before);
-            if blocks >= PATIENCE { slow.try_push((blocks, id)).map_err(|_| Error::Temporary)?; }
+            let mark = Mark {
+                id, distance_ms: link.distance_ms, overtaken: peer.overtaken, blocks: peer.delivered_blocks,
+                bytes: link.block_bytes(),
+            };
+            self.roster.marks.try_push(mark).map_err(|_| Error::Temporary)?;
+            let before = old.iter().find(|mark| mark.id == id).map_or(0, |mark| mark.overtaken);
+            let blocks = mark.overtaken.saturating_sub(before);
+            if blocks >= PATIENCE { late.try_push((blocks, id)).map_err(|_| Error::Temporary)?; }
         }
-        slow.sort_unstable_by_key(|entry| u64::MAX - entry.0);
+        late.sort_unstable_by_key(|entry| u64::MAX - entry.0);
         self.roster.slow.clear();
-        for &(_, id) in slow.iter().take(MAX_SPARES) {
-            self.roster.slow.try_push(id).map_err(|_| Error::Temporary)?;
-        }
+        self.roster.within_ms = u64::MAX;
+        for &(_, id) in late.iter().take(MAX_SPARES) { self.count_slow(id)?; }
+        let time = epoch()?;
+        let explore = download.stats().pending_blocks > 0 && !self.pressure(download)
+            && writer_waits(busy_ms, ticks)
+            && matches!(&self.dialer, Some(dialer) if dialer.may_explore(time));
+        if !explore { return Ok(()); }
+        let (slow, distance_ms) = laggards(&old, &self.roster.marks, ticks)?;
+        if !slow.is_empty() { self.roster.within_ms = distance_ms; }
+        for &id in slow.iter() { self.count_slow(id)?; }
         Ok(())
+    }
+
+    fn count_slow(&mut self, id: u64) -> Result<(), Error> {
+        let slow = &mut self.roster.slow;
+        if slow.len() >= MOST_SLOW || slow.contains(&id) { return Ok(()); }
+        slow.try_push(id).map_err(|_| Error::Temporary)
     }
 }
 
@@ -197,6 +309,82 @@ mod tests {
         assert!(d.queue.verify_accounting());
         // Old counts do not matter for ever.
         pool.judge_links(&d, 2 * JUDGE_MS).unwrap();
+        assert!(pool.roster.slow.is_empty());
+    }
+
+    #[test]
+    fn a_link_that_brings_less_than_half_of_the_average_lags() {
+        let mark = |id: u64, distance_ms: u64, bytes: u64| Mark { id, distance_ms, overtaken: 0, blocks: bytes, bytes };
+        let before = [mark(1, 300, 0), mark(2, 100, 5_000), mark(3, 250, 0), mark(4, 50, 70)];
+        // They brought 90, 40, 1,000 and 300 bytes. The fifth one is new.
+        let after = [
+            mark(1, 300, 90), mark(2, 100, 5_040), mark(3, 250, 1_000), mark(4, 50, 370), mark(5, 10, 0),
+        ];
+        assert_eq!(laggards(&before, &after, 4_000), Ok((vec![2, 1], 175)));
+        // Nobody lags if nothing came, or if nobody was here before.
+        assert_eq!(laggards(&after, &after, 4_000), Ok((Vec::new(), u64::MAX)));
+        assert_eq!(laggards(&[], &after, 4_000), Ok((Vec::new(), u64::MAX)));
+        // Four links that bring a million bytes per second each are good enough.
+        let good = [mark(1, 300, 90), mark(2, 100, 5_040), mark(3, 250, 15_999_000), mark(4, 50, 670)];
+        assert_eq!(laggards(&before, &good, 4_000).unwrap().0.len(), 3);
+        assert_eq!(laggards(&before, &good, 3_999), Ok((Vec::new(), u64::MAX)));
+        // With so few blocks it is luck who brought them.
+        let mut few = after;
+        for (mark, old) in few.iter_mut().zip(before.iter()) { mark.blocks = old.blocks.saturating_add(3); }
+        assert_eq!(laggards(&before, &few, 4_000), Ok((Vec::new(), u64::MAX)));
+        assert_eq!(laggards(&before, &few, 3_000), Ok((vec![2, 1], 175)));
+    }
+
+    #[test]
+    #[unconfined]
+    fn links_that_lag_may_be_replaced_while_the_writer_waits() {
+        let (mut session, mut d, _server) = crate::pool::linear_session("laggards", true);
+        let pool = &mut session.pool;
+        d.target = 60;
+        let mut prev = d.best_header().header.id;
+        for i in 3u8..=60 {
+            assert_eq!(d.enqueue(i as u32, prev, [i; 32]), Ok(true));
+            prev = [i; 32];
+        }
+        let (mut link, mut wire) = pair(812);
+        link.distance_ms = 40;
+        d.attach(&link).unwrap();
+        pool.peers.push(link);
+        pool.dialer = Some(local_spare_dialer(&[], 2));
+        let generation = d.stats().generation;
+        // Link 812 delivers eight blocks, as many as two links have to in four seconds.
+        let mut bring = |pool: &mut Pool, d: &mut Download, now: u64| {
+            for item in d.queue.plan_for_peer(812, now, 8).unwrap() {
+                d.queue.record_delivery(812, generation, item.height, item.hash, 1_000, now).unwrap();
+            }
+            let end = transport::deadline(Duration::from_millis(5_000)).unwrap();
+            wire.send(framing::Command::Block, &[7; 1_000], end).unwrap();
+            let link = pool.peers.get_mut(1).unwrap();
+            let goal = link.block_bytes().saturating_add(1_000);
+            for _ in 0..1_000 {
+                if link.block_bytes() >= goal { return; }
+                let _ = link.next_ready(10_000, end);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the block never came");
+        };
+        // Both are new.
+        bring(pool, &mut d, 1);
+        pool.judge_links(&d, JUDGE_MS).unwrap();
+        assert_eq!((pool.roster.slow.len(), pool.roster.within_ms), (0, u64::MAX));
+        // Link 811 brings nothing.
+        bring(pool, &mut d, JUDGE_MS);
+        pool.judge_links(&d, 2 * JUDGE_MS).unwrap();
+        assert_eq!((pool.roster.slow.as_slice(), pool.roster.within_ms), ([811].as_slice(), 20));
+        // The writer had work for more than three quarters of the time.
+        bring(pool, &mut d, 2 * JUDGE_MS);
+        pool.roster.busy_ms = 3_001;
+        pool.judge_links(&d, 3 * JUDGE_MS).unwrap();
+        assert_eq!((pool.roster.slow.len(), pool.roster.within_ms, pool.roster.busy_ms), (0, u64::MAX, 0));
+        // There is nothing to ask for.
+        bring(pool, &mut d, 3 * JUDGE_MS);
+        let idle = Download::resume(&session.store, crate::runner::archive_config()).unwrap();
+        pool.judge_links(&idle, 4 * JUDGE_MS).unwrap();
         assert!(pool.roster.slow.is_empty());
     }
 }

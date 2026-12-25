@@ -67,13 +67,35 @@ pub const LEAST_REQUEST_BYTES: usize = 16_384;
 /// aside for each of them would leave most of a distant peer unused.
 pub const MOST_REQUEST_BYTES: usize = 131_072;
 
+/// What a request for a block that is known to be a heavy one sets aside.
+pub const HEAVY_BYTES: usize = 524_288;
+
+/// The least dynamic window: one block on its way and one that waits.
+pub const LEAST_WINDOW: usize = 2;
+
+/// The longest round trip that counts as distance, in milliseconds. A cable to any place on Earth
+/// takes less.
+pub const FARTHEST_TICKS: u64 = 400;
+
+/// A peer that goes on sending keeps its requests, for so many times the usual time per block. Blocks
+/// differ a thousandfold in size, and on a slow line a large one takes minutes.
+pub const MOST_TIMES: u64 = 24;
+
+/// When everything waits for one block, what its peer sends counts for so many times the usual patience
+/// at most. Then another peer is asked as well.
+pub const SENDING_TIMES: u64 = 8;
+
+/// Over this time the scheduler measures how much all peers together deliver.
+pub const PACE_TICKS: u64 = 2_000;
+
 /// Bounded scheduler configuration.
 ///
 /// Byte budgets are local memory and concurrency controls, independent of
 /// single-message transport frame limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Global cap on `in_flight_bytes + buffered_bytes`.
+    /// Blocks are asked for while what is expected of those on their way and what the others have stays
+    /// below this. Blocks can turn out larger than expected, so only the bytes of the others are certain.
     pub max_total_bytes: usize,
     /// Bytes reserved inside `max_buffered_bytes` (and `max_total_bytes`) for the
     /// earliest missing parent so out-of-order arrivals cannot deadlock the frontier.
@@ -98,9 +120,8 @@ pub struct Config {
     pub max_writer_backlog_bytes: usize,
     /// Timeout duration in caller-supplied ticks before an assignment expires.
     pub request_timeout_ticks: u64,
-    /// How much longer than its own best time a peer may take before its dynamic window
-    /// shrinks. The window grows below half of that.
-    pub slow_delivery_ticks: u64,
+    /// The dynamic window of a peer has room for what it sends in so many ticks and in two round trips.
+    pub spare_ticks: u64,
     /// Cooldown ticks during which a peer that timed out on a block yields to others.
     pub reassign_cooldown_ticks: u64,
     /// Maximum tracked block entries across pending, in-flight, and buffered states.
@@ -112,7 +133,8 @@ pub struct Config {
 /// Separate policy controlling speculative tail hedges and multi-peer adaptive chunking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HedgePolicy {
-    /// Minimum ticks without progress by a primary peer before another peer may hedge its block.
+    /// Minimum ticks without progress by a primary peer before another peer may hedge its block,
+    /// and two round trips more if the distance of that primary is known.
     pub hedge_delay_ticks: u64,
     /// Separate global cap on concurrently active speculative hedges (`0..=max_global_in_flight_blocks / 2`).
     pub max_concurrent_hedges: usize,
@@ -329,6 +351,8 @@ struct HedgeFlight {
     deadline: u64,
     reserved_bytes: usize,
     attempt: u32,
+    /// Blocks that the peer had delivered before the request.
+    arrivals_before: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +363,7 @@ struct FlightSnapshot {
     primary_assigned_at: u64,
     primary_deadline: u64,
     primary_reserved: usize,
+    primary_arrivals_before: u64,
     hedge: Option<HedgeFlight>,
 }
 
@@ -386,6 +411,8 @@ struct BlockEntry {
     deadline: u64,
     attempt: u32,
     primary_attempt: u32,
+    /// Blocks that the assigned peer had delivered before the request.
+    arrivals_before: u64,
     reassignments: u32,
     last_timeout_peer: Option<u64>,
     timeout_avoid_until: u64,
@@ -412,14 +439,28 @@ struct PeerState {
     last_rtt_ticks: u64,
     ewma_rtt_ticks: u64,
     last_progress_at: u64,
-    /// The best delivery times of the current period and of the one before it.
-    best_ticks: (u64, u64),
-    best_since: u64,
-    /// When the window last became smaller because a delivery was slow.
-    shrunk_at: u64,
+    /// When a part of a block last came from this peer.
+    heard_at: u64,
+    /// The bytes of blocks that came from this peer since its last delivery, or since it has work again.
+    sent_bytes: u64,
+    /// The latest request that it has answered: when it was made, and for which height.
+    answered: (u64, u32),
+    /// One round trip to the peer, or zero if nobody has measured it.
+    distance_ticks: u64,
+    /// Blocks that this peer was the first to deliver.
+    arrivals: u64,
+    /// The largest windows that fit the deliveries of this period and of the one before it.
+    fits: (usize, usize),
+    /// The same in bytes.
+    fit_bytes: (usize, usize),
+    /// When this period began.
+    fits_since: u64,
     /// Heights of deliveries and their times. Both rise from front to back.
     marks: VecDeque<(u32, u64)>,
     flight_heights: BTreeSet<u32>,
+    /// Blocks that are still missing although this peer was asked for them, and when it was. Others have
+    /// been asked in its place, but what it brings is as good as theirs.
+    given_up: BTreeMap<u32, u64>,
     excluded_heights: BTreeSet<u32>,
 }
 
@@ -433,15 +474,24 @@ struct VerifiedReleaseBatch {
 }
 
 impl PeerState {
-    /// How much longer a delivery took than the best recent one. A best time
-    /// is forgotten after two periods, because a route can become longer.
-    fn wait_beyond_best(&mut self, rtt_ticks: u64, now: u64, period_ticks: u64) -> u64 {
-        if now.saturating_sub(self.best_since) >= period_ticks {
-            self.best_ticks = (u64::MAX, self.best_ticks.0);
-            self.best_since = now;
+    /// Let the window follow what this peer delivers. A lost packet delays everything after it, so the
+    /// best of the last two periods counts.
+    fn fit_window(&mut self, window: usize, bytes: usize, now: u64, period_ticks: u64) {
+        if now.saturating_sub(self.fits_since) >= period_ticks {
+            self.fits = (0, self.fits.0);
+            self.fit_bytes = (0, self.fit_bytes.0);
+            self.fits_since = now;
         }
-        self.best_ticks.0 = self.best_ticks.0.min(rtt_ticks);
-        rtt_ticks.saturating_sub(self.best_ticks.0.min(self.best_ticks.1))
+        self.fits.0 = self.fits.0.max(window);
+        self.fit_bytes.0 = self.fit_bytes.0.max(bytes);
+        self.window_blocks = self.fits.0.max(self.fits.1);
+    }
+
+    /// Go on from this window, whatever the deliveries before showed.
+    fn reset_window(&mut self, window: usize) {
+        self.window_blocks = window;
+        self.fits = (window, 0);
+        self.fit_bytes = (0, 0);
     }
 
     /// When this peer last delivered a block below `height`, or zero.
@@ -456,6 +506,27 @@ impl PeerState {
             }
         }
         low.checked_sub(1).and_then(|last| self.marks.get(last)).map_or(0, |(_, at)| *at)
+    }
+
+    /// Whether a block that this peer owes is one of the next that it delivers. A window of them takes
+    /// it two round trips and a little more. It can owe more than that if its window has shrunk.
+    fn delivers_soon(&self, height: u32) -> bool {
+        if self.flight_heights.len() <= self.window_blocks { return true; }
+        self.flight_heights.iter().nth(self.window_blocks).map_or(true, |later| height < *later)
+    }
+
+    /// Note a request. A peer that had nothing to do begins with it now.
+    fn owe(&mut self, height: u32, reserved_bytes: usize) {
+        if self.in_flight_blocks == 0 { self.sent_bytes = 0; }
+        self.in_flight_blocks = self.in_flight_blocks.saturating_add(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(reserved_bytes);
+        let _ = self.flight_heights.insert(height);
+        let _ = self.given_up.remove(&height);
+    }
+
+    /// Note that a request which this peer got at `assigned_at` is answered.
+    fn answer(&mut self, assigned_at: u64, height: u32) {
+        if comes_before(self.answered.0, self.answered.1, assigned_at, height) { self.answered = (assigned_at, height); }
     }
 
     /// Note a delivery. It counts for the blocks above it only, so later work
@@ -506,6 +577,14 @@ pub struct Scheduler {
     hedges_promoted: u64,
     /// The mean size of the latest blocks.
     mean_bytes: usize,
+    /// The bytes of all blocks that anybody delivered.
+    delivered_bytes: u64,
+    /// When a whole block last came from anybody.
+    delivery_at: u64,
+    /// When the pace of all peers together was last noted, and `delivered_bytes` then.
+    noted: (u64, u64),
+    /// This pace, and the one that was noted before it.
+    paces: (u64, u64),
 }
 
 // ---- Proved core scheduling rules
@@ -557,30 +636,16 @@ pub fn lookahead_byte_limit(
     max_buffered_bytes.saturating_sub(reserve)
 }
 
-/// Byte admission rule for the earliest missing parent (frontier block).
+/// Whether there is room to keep a block that has arrived, or that is the earliest missing one. What
+/// is only on its way takes no memory yet, so it has no say here.
 #[total]
-pub fn can_admit_frontier_bytes(
-    in_flight_bytes: usize,
-    buffered_bytes: usize,
-    add_bytes: usize,
-    max_total_bytes: usize,
-    max_buffered_bytes: usize,
-) -> bool
-    ensures {
-        result ≡ specs.admit_frontier_bytes
-            in_flight_bytes buffered_bytes add_bytes max_total_bytes max_buffered_bytes
-    }
+pub fn can_keep_bytes(buffered_bytes: usize, add_bytes: usize, max_buffered_bytes: usize) -> bool
+    ensures { result ≡ specs.keep_bytes buffered_bytes add_bytes max_buffered_bytes }
 {
-    if !params::block_length_allowed(add_bytes) {
-        return false;
-    }
-    if !fits_total_budget(in_flight_bytes, buffered_bytes, add_bytes, max_total_bytes) {
-        return false;
-    }
-    fits_budget(buffered_bytes, add_bytes, max_buffered_bytes)
+    params::block_length_allowed(add_bytes) && fits_budget(buffered_bytes, add_bytes, max_buffered_bytes)
 }
 
-/// Byte admission rule for a non-frontier lookahead block, preserving the gap reserve.
+/// Byte admission rule for a request beyond the earliest missing block, preserving the gap reserve.
 #[total]
 pub fn can_admit_lookahead_bytes(
     in_flight_bytes: usize,
@@ -598,13 +663,10 @@ pub fn can_admit_lookahead_bytes(
             max_total_bytes max_buffered_bytes gap_reserve_bytes pending_frontier_bytes
     }
 {
-    if !can_admit_frontier_bytes(
-        in_flight_bytes,
-        buffered_bytes,
-        add_bytes,
-        max_total_bytes,
-        max_buffered_bytes,
-    ) {
+    if !can_keep_bytes(buffered_bytes, add_bytes, max_buffered_bytes) {
+        return false;
+    }
+    if !fits_total_budget(in_flight_bytes, buffered_bytes, add_bytes, max_total_bytes) {
         return false;
     }
     let limit = lookahead_byte_limit(
@@ -687,38 +749,36 @@ pub fn effective_peer_window(
     peer_window
 }
 
-/// Adjusts a peer's dynamic block window after an accepted block delivery.
-/// `wait_ticks` is how much longer it took than the best recent one from this peer,
-/// so it shows how long requests queue there and not how far away the peer is.
+/// How long to wait for a peer that is `distance_ticks` away, if one next door had `base` ticks.
+/// A lost packet costs one round trip, and another one if it gets lost again.
 #[total]
-pub fn adjust_window_on_delivery(
-    window: usize,
-    max_window: usize,
-    wait_ticks: u64,
-    slow_threshold_ticks: u64,
-) -> usize
-    ensures { result ≡ specs.window_on_delivery window max_window wait_ticks slow_threshold_ticks }
+pub fn patience(base: u64, distance_ticks: u64) -> u64
+    ensures { result ≡ specs.patience base distance_ticks }
+    ensures { base ≤ result }
 {
-    if max_window == 0 {
-        return 0;
-    }
-    if wait_ticks <= slow_threshold_ticks / 2 {
-        if window < max_window {
-            return window + 1;
-        }
-        return max_window;
-    }
-    let next = if wait_ticks <= slow_threshold_ticks { window } else { window / 2 };
-    next.max(1).min(max_window)
+    base.saturating_add(distance_ticks.min(FARTHEST_TICKS) * 2)
 }
 
-/// True when a delivery was asked for before the window last became smaller.
-/// Its time still shows the old window, so it must not count again.
+/// How many blocks a peer may owe that delivered `blocks` of them in `ticks`: what it sends at that
+/// speed during two round trips and `spare_ticks`. Half of them are asked for when the other half has
+/// arrived, so it never runs out of work, and the wait there stays short. No delivery is faster than
+/// one round trip. A shorter time only shows that the clock of the caller stood still.
 #[total]
-pub fn precedes_shrink(now: u64, rtt_ticks: u64, shrunk_at: u64) -> bool
-    ensures { result ≡ specs.precedes_shrink now rtt_ticks shrunk_at }
+pub fn fitting_window(
+    blocks: u64,
+    ticks: u64,
+    distance_ticks: u64,
+    spare_ticks: u64,
+    max_window: usize,
+) -> usize
+    ensures { result ≡ specs.fitting_window blocks ticks distance_ticks spare_ticks max_window }
+    ensures { result ≤ max_window }
+    ensures { 0 < max_window → 0 < result }
 {
-    now.saturating_sub(rtt_ticks) < shrunk_at
+    let span = patience(spare_ticks, distance_ticks);
+    let fitting = blocks.saturating_mul(span) / ticks.max(distance_ticks.min(FARTHEST_TICKS)).max(1);
+    if fitting >= max_window as u64 { return max_window; }
+    (fitting as usize).max(LEAST_WINDOW).min(max_window)
 }
 
 /// Halves a peer's dynamic block window (with a floor of 1) after timeout or `notfound`.
@@ -764,12 +824,69 @@ pub fn usual_request(mean: usize) -> usize
     (mean * 2).max(LEAST_REQUEST_BYTES)
 }
 
+/// Whether a peer that owes so many heavy blocks may get one more. Two are always allowed. A fast peer
+/// may owe as many as it delivers during two windows, and `window_bytes` is what it delivers in one.
+#[total]
+pub fn takes_heavy(owed: usize, window_bytes: usize) -> bool
+    ensures { result ≡ specs.takes_heavy owed window_bytes }
+{
+    owed < 2 || owed.saturating_mul(HEAVY_BYTES / 2) < window_bytes
+}
+
 /// Inclusive deadline check: expired when `now >= deadline`.
 #[total]
 pub fn deadline_expired(now: u64, deadline: u64) -> bool
     ensures { result ≡ specs.is_expired now deadline }
 {
     now >= deadline
+}
+
+/// Until when a peer may take that has been busy with a block since `begun_at` and was last heard at
+/// `heard_at`: it may be silent for `usual` ticks, and `MOST_TIMES` as long is the limit.
+#[total]
+pub fn extended_deadline(heard_at: u64, begun_at: u64, usual: u64) -> u64
+    ensures { result ≡ specs.extended_deadline heard_at begun_at usual }
+{
+    heard_at.saturating_add(usual).min(begun_at.saturating_add(usual.saturating_mul(MOST_TIMES)))
+}
+
+/// Peers answer in the order of the requests, and the blocks of one request by height. Whether one
+/// block comes before another one in this order.
+#[total]
+pub fn comes_before(asked_at: u64, height: u32, other_asked_at: u64, other: u32) -> bool
+    ensures { result ≡ specs.comes_before asked_at height other_asked_at other }
+{
+    asked_at < other_asked_at || (asked_at == other_asked_at && height < other)
+}
+
+/// The bytes per tick if so many came in `ticks`. Blocks come in bursts, so a shorter time than
+/// `PACE_TICKS` counts as much.
+#[total]
+pub fn pace(bytes: u64, ticks: u64) -> u64
+    ensures { result ≡ specs.pace bytes ticks }
+{
+    bytes / ticks.max(PACE_TICKS)
+}
+
+/// Whether a peer falls behind that sent `sent` bytes of its next block in `ticks`, while all peers
+/// together deliver `pace` bytes per tick: it sends less than a quarter of what one of them does on
+/// average. If they share a slow line, all of them are slow, and nobody falls behind.
+#[total]
+pub fn falls_behind(sent: u64, ticks: u64, pace: u64, peers: usize) -> bool
+    ensures { result ≡ specs.falls_behind sent ticks pace peers }
+{
+    sent.saturating_mul(peers as u64).saturating_mul(4) < pace.saturating_mul(ticks)
+}
+
+/// Up to when a peer got on with a block that it owes. Whatever it sent since the last delivery before
+/// that block counts while there is other work to do, and otherwise for a limited time.
+#[total]
+pub fn progress_until(delivered_at: u64, heard_at: u64, patience: u64, other_work: bool) -> u64
+    ensures { result ≡ specs.progress_until delivered_at heard_at patience other_work }
+    ensures { delivered_at ≤ result }
+{
+    let limit = delivered_at.saturating_add(patience.saturating_mul(SENDING_TIMES));
+    delivered_at.max(if other_work { heard_at } else { heard_at.min(limit) })
 }
 
 /// Checks `next_connect_height <= height` and `height - next_connect_height <= max_window_span`.
@@ -935,11 +1052,11 @@ pub fn hedge_delay_elapsed(now: u64, last_progress: u64, hedge_delay_ticks: u64)
 
 /// Derives a bounded default progress-stall hedge delay in ticks from `Config` timings.
 #[total]
-pub fn default_hedge_delay_ticks(request_timeout_ticks: u64, slow_delivery_ticks: u64) -> u64
-    ensures { result ≡ specs.default_hedge_delay request_timeout_ticks slow_delivery_ticks }
+pub fn default_hedge_delay_ticks(request_timeout_ticks: u64, spare_ticks: u64) -> u64
+    ensures { result ≡ specs.default_hedge_delay request_timeout_ticks spare_ticks }
 {
-    if slow_delivery_ticks > 0 && slow_delivery_ticks < request_timeout_ticks {
-        return (slow_delivery_ticks / 2).max(1);
+    if spare_ticks > 0 && spare_ticks < request_timeout_ticks {
+        return (spare_ticks / 2).max(1);
     }
     (request_timeout_ticks / 4).max(1)
 }
@@ -1086,40 +1203,30 @@ pub fn can_admit_primary_slots(
 /// Delivery admission rule for the earliest missing parent (frontier block).
 #[total]
 pub fn can_admit_frontier_delivery(
-    remaining_in_flight_bytes: usize,
     buffered_bytes: usize,
     buffered_blocks: usize,
     actual_bytes: usize,
-    max_total_bytes: usize,
     max_buffered_bytes: usize,
     max_buffered_blocks: usize,
 ) -> bool
     ensures {
         result ≡ specs.admit_frontier_delivery
-            remaining_in_flight_bytes buffered_bytes buffered_blocks actual_bytes
-            max_total_bytes max_buffered_bytes max_buffered_blocks
+            buffered_bytes buffered_blocks actual_bytes max_buffered_bytes max_buffered_blocks
     }
 {
-    can_admit_frontier_bytes(
-        remaining_in_flight_bytes,
-        buffered_bytes,
-        actual_bytes,
-        max_total_bytes,
-        max_buffered_bytes,
-    ) && fits_budget(buffered_blocks, 1, max_buffered_blocks)
+    can_keep_bytes(buffered_bytes, actual_bytes, max_buffered_bytes)
+        && fits_budget(buffered_blocks, 1, max_buffered_blocks)
 }
 
-/// Delivery admission rule for a non-frontier lookahead block, preserving both
-/// committed and buffered byte and slot reserves for the missing frontier.
+/// Delivery admission rule for a non-frontier lookahead block, preserving the byte and slot reserves
+/// for the missing frontier. The slots of what is on its way are known, but not its bytes: a link
+/// waits with them until there is room.
 #[total]
 pub fn can_admit_lookahead_delivery(
-    remaining_in_flight_bytes: usize,
-    remaining_non_frontier_bytes: usize,
     buffered_bytes: usize,
     remaining_non_frontier_heights: usize,
     buffered_blocks: usize,
     actual_bytes: usize,
-    max_total_bytes: usize,
     max_buffered_bytes: usize,
     max_buffered_blocks: usize,
     gap_reserve_bytes: usize,
@@ -1127,18 +1234,14 @@ pub fn can_admit_lookahead_delivery(
 ) -> bool
     ensures {
         result ≡ specs.admit_lookahead_delivery
-            remaining_in_flight_bytes remaining_non_frontier_bytes buffered_bytes
-            remaining_non_frontier_heights buffered_blocks actual_bytes
-            max_total_bytes max_buffered_bytes max_buffered_blocks
-            gap_reserve_bytes frontier_reserve_bytes
+            buffered_bytes remaining_non_frontier_heights buffered_blocks actual_bytes
+            max_buffered_bytes max_buffered_blocks gap_reserve_bytes frontier_reserve_bytes
     }
 {
     if !can_admit_frontier_delivery(
-        remaining_in_flight_bytes,
         buffered_bytes,
         buffered_blocks,
         actual_bytes,
-        max_total_bytes,
         max_buffered_bytes,
         max_buffered_blocks,
     ) {
@@ -1149,7 +1252,7 @@ pub fn can_admit_lookahead_delivery(
         gap_reserve_bytes,
         frontier_reserve_bytes,
     );
-    if !fits_total_budget(remaining_non_frontier_bytes, buffered_bytes, actual_bytes, limit) {
+    if !fits_budget(buffered_bytes, actual_bytes, limit) {
         return false;
     }
     can_admit_lookahead_slot(
@@ -1592,7 +1695,7 @@ fn default_hedge_policy(config: &Config) -> HedgePolicy {
     HedgePolicy {
         hedge_delay_ticks: default_hedge_delay_ticks(
             config.request_timeout_ticks,
-            config.slow_delivery_ticks,
+            config.spare_ticks,
         ),
         max_concurrent_hedges: default_max_concurrent_hedges(config.max_global_in_flight_blocks),
         inflight_chunks_per_peer: DEFAULT_INFLIGHT_CHUNKS_PER_PEER,
@@ -1678,6 +1781,7 @@ fn promote_hedge_to_primary(entry: &mut BlockEntry, hedge: HedgeFlight) {
     entry.deadline = hedge.deadline;
     entry.reserved_bytes = hedge.reserved_bytes;
     entry.primary_attempt = hedge.attempt;
+    entry.arrivals_before = hedge.arrivals_before;
     entry.hedge = None;
 }
 
@@ -1729,6 +1833,10 @@ impl Scheduler {
             hedges_won: 0,
             hedges_promoted: 0,
             mean_bytes: MOST_REQUEST_BYTES / 2,
+            delivered_bytes: 0,
+            delivery_at: 0,
+            noted: (0, 0),
+            paces: (0, 0),
         })
     }
 
@@ -1855,14 +1963,78 @@ impl Scheduler {
             last_rtt_ticks: 0,
             ewma_rtt_ticks: 0,
             last_progress_at: 0,
-            best_ticks: (u64::MAX, u64::MAX),
-            best_since: 0,
-            shrunk_at: 0,
+            heard_at: 0,
+            sent_bytes: 0,
+            answered: (0, 0),
+            distance_ticks: 0,
+            arrivals: 0,
+            fits: (self.config.initial_peer_window_blocks, 0),
+            fit_bytes: (0, 0),
+            fits_since: 0,
             marks: VecDeque::new(),
             flight_heights: BTreeSet::new(),
+            given_up: BTreeMap::new(),
             excluded_heights: BTreeSet::new(),
         });
         Ok(())
+    }
+
+    /// Notes how long one round trip to a peer takes.
+    pub fn set_peer_distance(&mut self, peer_id: u64, distance_ticks: u64) -> Result<(), Error> {
+        let idx = self.find_peer_index(peer_id).ok_or(Error::Incomplete)?;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) { peer.distance_ticks = distance_ticks; }
+        Ok(())
+    }
+
+    /// Notes that so many bytes of blocks came from this peer.
+    pub fn hear(&mut self, peer_id: u64, now: u64, bytes: u64) -> Result<(), Error> {
+        let idx = self.find_peer_index(peer_id).ok_or(Error::Incomplete)?;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.heard_at = peer.heard_at.max(now);
+            peer.sent_bytes = peer.sent_bytes.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    /// Notes that this program does not read what the peer sends, for lack of room. That is no fault of
+    /// the peer, so the time does not count.
+    pub fn hold(&mut self, peer_id: u64, now: u64) -> Result<(), Error> {
+        let idx = self.find_peer_index(peer_id).ok_or(Error::Incomplete)?;
+        if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
+            peer.heard_at = peer.heard_at.max(now);
+            peer.last_progress_at = peer.last_progress_at.max(now);
+            peer.sent_bytes = 0;
+            if let Some(first) = peer.flight_heights.first().copied() {
+                peer.mark_progress(first.saturating_sub(1), now);
+            }
+        }
+        Ok(())
+    }
+
+    /// When those who owe the earliest missing block last sent something that leads to it, or zero.
+    pub fn frontier_heard_at(&self) -> u64 {
+        let Some(entry) = self.earliest_missing_height().and_then(|height| self.entries.get(&height)) else {
+            return 0;
+        };
+        let own = entry.assigned_peer.map_or(0, |id| self.heard_about(id, entry.assigned_at, entry.height));
+        let other = entry.hedge.map_or(0, |h| self.heard_about(h.peer, h.assigned_at, entry.height));
+        own.max(other)
+    }
+
+    /// Whether this peer was asked for the block at `height`, which is still missing.
+    pub fn may_bring(&self, peer_id: u64, height: u32) -> bool {
+        let Some(entry) = self.entries.get(&height) else { return false; };
+        if entry.state == BlockState::Buffered { return false; }
+        let asked = self.find_peer_index(peer_id).and_then(|index| self.peers.get(index));
+        matches!(asked, Some(peer) if peer.flight_heights.contains(&height) || peer.given_up.contains_key(&height))
+    }
+
+    /// True for those who may bring the earliest missing block, and for everybody while nobody owes it.
+    pub fn leads(&self, peer_id: u64) -> bool {
+        let Some(entry) = self.earliest_missing_height().and_then(|height| self.entries.get(&height)) else {
+            return true;
+        };
+        entry.assigned_peer.is_none() || self.may_bring(peer_id, entry.height)
     }
 
     /// Updates the best height advertised by an already-registered peer.
@@ -2059,6 +2231,7 @@ impl Scheduler {
                 deadline: 0,
                 attempt: 0,
                 primary_attempt: 0,
+                arrivals_before: 0,
                 reassignments: 0,
                 last_timeout_peer: None,
                 timeout_avoid_until: 0,
@@ -2108,6 +2281,7 @@ impl Scheduler {
                 peer.last_progress_at = 0;
                 peer.marks.clear();
                 peer.flight_heights.clear();
+                peer.given_up.clear();
                 peer.excluded_heights.clear();
             }
         }
@@ -2144,13 +2318,13 @@ impl Scheduler {
         if !frontier_hedge_ready(
             self.peers.len(),
             entry.state == BlockState::InFlight,
-            entry.hedge.is_some(),
+            self.backed_up(entry, now),
             entry.height,
             self.next_connect_height,
             self.config.max_window_span,
             now,
-            self.progress_at(entry),
-            self.hedge_policy.hedge_delay_ticks,
+            self.progress_at(entry, now),
+            self.stall_ticks(entry),
             self.active_hedges,
             self.hedge_policy.max_concurrent_hedges,
             self.in_flight_blocks,
@@ -2171,7 +2345,7 @@ impl Scheduler {
                 self.config.max_writer_backlog_bytes,
             );
             let peer_block_limit = eff_window.min(self.config.max_in_flight_per_peer_blocks);
-            if peer_eligible_for_hedge(
+            if self.may_join(entry, peer) && peer_eligible_for_hedge(
                 peer.id,
                 primary_peer,
                 entry.height,
@@ -2416,6 +2590,7 @@ impl Scheduler {
         }
         let mut expired = Vec::new();
         for height_ref in due_heights.iter() {
+            self.extend_deadlines(*height_ref, now);
             self.expire_height_at(*height_ref, now, &mut expired);
         }
         expired
@@ -2438,7 +2613,16 @@ impl Scheduler {
         let Some(flight) = self.entry_flight_info(height) else {
             return Err(Error::Stale);
         };
-        if flight.hash != hash || flight.state != BlockState::InFlight {
+        if flight.hash != hash {
+            return Err(Error::Stale);
+        }
+        let asked = self.find_peer_index(peer_id).and_then(|index| self.peers.get_mut(index));
+        if matches!(asked, Some(peer) if peer.given_up.remove(&height).is_some()) {
+            // Others have been asked for this block already.
+            self.exclude_peer_for_height(height, peer_id);
+            return Ok(());
+        }
+        if flight.state != BlockState::InFlight {
             return Err(Error::Stale);
         }
 
@@ -2542,6 +2726,9 @@ impl Scheduler {
         if !params::block_length_allowed(actual_bytes) {
             return Err(Error::Limit);
         }
+        if matches!(self.entries.get(&height), Some(entry) if entry.hash == hash) {
+            self.take_back(peer_id, height);
+        }
         let Some(flight) = self.entry_flight_info(height) else {
             return Err(Error::Stale);
         };
@@ -2552,7 +2739,7 @@ impl Scheduler {
             return Err(Error::Stale);
         };
 
-        let (winner_assigned_at, winner_reserved, loser, winner_was_hedge) =
+        let (winner_assigned_at, winner_reserved, winner_before, loser, winner_was_hedge) =
             if primary_peer == peer_id {
                 let loser = match flight.hedge {
                     Some(h) => Some((h.peer, h.reserved_bytes)),
@@ -2561,6 +2748,7 @@ impl Scheduler {
                 (
                     flight.primary_assigned_at,
                     flight.primary_reserved,
+                    flight.primary_arrivals_before,
                     loser,
                     false,
                 )
@@ -2574,6 +2762,7 @@ impl Scheduler {
                 (
                     h.assigned_at,
                     h.reserved_bytes,
+                    h.arrivals_before,
                     Some((primary_peer, flight.primary_reserved)),
                     true,
                 )
@@ -2588,16 +2777,13 @@ impl Scheduler {
         let total_released_bytes = flight.primary_reserved.saturating_add(hedge_reserved);
         let remaining_in_flight = self.in_flight_bytes.saturating_sub(total_released_bytes);
         self.mean_bytes = mean_size(self.mean_bytes, actual_bytes);
+        self.note_pace(now);
+        self.delivered_bytes = self.delivered_bytes.saturating_add(actual_bytes as u64);
+        self.delivery_at = self.delivery_at.max(now);
 
         let metrics = self.frontier_metrics();
         let is_frontier = metrics.frontier_height == Some(height);
-        if !self.delivery_fits_limits(
-            remaining_in_flight,
-            total_released_bytes,
-            actual_bytes,
-            is_frontier,
-            metrics,
-        ) {
+        if !self.delivery_fits_limits(actual_bytes, is_frontier, metrics) {
             self.rollback_oversized_delivery(
                 height,
                 primary_peer,
@@ -2623,8 +2809,9 @@ impl Scheduler {
             });
         }
         let rtt_ticks = now.saturating_sub(winner_assigned_at);
-        let credit =
-            self.record_peer_delivery(peer_id, height, winner_reserved, actual_bytes, rtt_ticks, now);
+        let credit = self.record_peer_delivery(
+            peer_id, height, winner_reserved, actual_bytes, winner_before, rtt_ticks, now,
+        );
         if let Some((loser_peer, loser_reserved)) = loser {
             self.release_peer_flight_only(loser_peer, height, loser_reserved);
             if winner_was_hedge {
@@ -2647,6 +2834,9 @@ impl Scheduler {
         }
         let _ = self.in_flight_heights.remove(&height);
         let _ = self.buffered_heights.insert(height);
+        for index in 0..self.peers.len() {
+            if let Some(peer) = self.peers.get_mut(index) { let _ = peer.given_up.remove(&height); }
+        }
         self.in_flight_blocks = self.in_flight_blocks.saturating_sub(released_slots);
         self.in_flight_bytes = remaining_in_flight;
         if had_hedge {
@@ -3091,11 +3281,6 @@ impl Scheduler {
             && self.in_flight_blocks <= self.config.max_global_in_flight_blocks
             && self.buffered_blocks <= self.config.max_buffered_blocks
             && self.buffered_bytes <= self.config.max_buffered_bytes
-            && fits_budget(
-                self.in_flight_bytes,
-                self.buffered_bytes,
-                self.config.max_total_bytes,
-            )
             && hedge_counts_conserved(
                 self.hedges_scheduled,
                 self.active_hedges,
@@ -3458,6 +3643,14 @@ impl Scheduler {
                     return false;
                 }
             }
+            for (h_ref, _) in peer.given_up.iter() {
+                let Some(entry) = self.entries.get(h_ref) else {
+                    return false;
+                };
+                if entry.state == BlockState::Buffered || peer.flight_heights.contains(h_ref) {
+                    return false;
+                }
+            }
             let (entry_blocks, entry_bytes) = self.sum_entries_for_peer(peer.id);
             if entry_blocks != peer.in_flight_blocks || entry_bytes != peer.in_flight_bytes {
                 return false;
@@ -3556,8 +3749,48 @@ impl Scheduler {
             primary_assigned_at: entry.assigned_at,
             primary_deadline: entry.deadline,
             primary_reserved: entry.reserved_bytes,
+            primary_arrivals_before: entry.arrivals_before,
             hedge: entry.hedge,
         })
+    }
+
+    /// The peer that owes the block at `height` since `assigned_at`, unless it has left that block out.
+    fn supplier(&self, peer_id: u64, assigned_at: u64, height: u32) -> Option<&PeerState> {
+        let peer = self.find_peer_index(peer_id).and_then(|index| self.peers.get(index))?;
+        if comes_before(assigned_at, height, peer.answered.0, peer.answered.1) { None } else { Some(peer) }
+    }
+
+    /// When this peer last sent something that leads to a block that it owes, or zero.
+    fn heard_about(&self, peer_id: u64, assigned_at: u64, height: u32) -> u64 {
+        self.supplier(peer_id, assigned_at, height).map_or(0, |peer| peer.heard_at)
+    }
+
+    /// The new deadline of a request whose time is up, if the peer still sends.
+    fn later_deadline(&self, peer_id: u64, height: u32, assigned_at: u64, deadline: u64, now: u64) -> Option<u64> {
+        let peer = self.supplier(peer_id, assigned_at, height)?;
+        let begun_at = assigned_at.max(peer.last_progress_at);
+        let later = extended_deadline(peer.heard_at, begun_at, self.config.request_timeout_ticks);
+        if deadline_expired(now, deadline) && !deadline_expired(now, later) { Some(later) } else { None }
+    }
+
+    /// Give those who owe this block more time while they still send.
+    fn extend_deadlines(&mut self, height: u32, now: u64) {
+        let Some(entry) = self.entries.get(&height) else { return; };
+        if entry.state != BlockState::InFlight { return; }
+        let own = entry.assigned_peer
+            .and_then(|id| self.later_deadline(id, height, entry.assigned_at, entry.deadline, now));
+        let other = entry.hedge.and_then(|h| self.later_deadline(h.peer, height, h.assigned_at, h.deadline, now));
+        let Some(entry) = self.entries.get_mut(&height) else { return; };
+        if let Some(deadline) = own {
+            let _ = self.deadlines.remove(&DeadlineKey { deadline: entry.deadline, height, slot: 0 });
+            let _ = self.deadlines.insert(DeadlineKey { deadline, height, slot: 0 });
+            entry.deadline = deadline;
+        }
+        if let (Some(deadline), Some(hedge)) = (other, entry.hedge.as_mut()) {
+            let _ = self.deadlines.remove(&DeadlineKey { deadline: hedge.deadline, height, slot: 1 });
+            let _ = self.deadlines.insert(DeadlineKey { deadline, height, slot: 1 });
+            hedge.deadline = deadline;
+        }
     }
 
     fn expire_height_at(&mut self, height: u32, now: u64, expired: &mut Vec<ExpiredAssignment>) {
@@ -3874,7 +4107,7 @@ impl Scheduler {
         }
         let entry = self.entries.get(&height)?;
         let peer = self.peers.as_slice().get(peer_idx)?;
-        if entry.state != BlockState::InFlight || entry.hedge.is_some() {
+        if entry.state != BlockState::InFlight || self.backed_up(entry, now) || !self.may_join(entry, peer) {
             return None;
         }
         let primary_peer = entry.assigned_peer?;
@@ -3886,8 +4119,8 @@ impl Scheduler {
             return None;
         }
 
-        let progress_at = self.progress_at(entry);
-        if !hedge_delay_elapsed(now, progress_at, self.hedge_policy.hedge_delay_ticks) {
+        let progress_at = self.progress_at(entry, now);
+        if !hedge_delay_elapsed(now, progress_at, self.stall_ticks(entry)) {
             return None;
         }
 
@@ -3947,13 +4180,7 @@ impl Scheduler {
     ) -> bool {
         if is_frontier {
             return fits_budget(self.buffered_blocks, 1, self.config.max_buffered_blocks)
-                && can_admit_frontier_bytes(
-                    self.in_flight_bytes,
-                    self.buffered_bytes,
-                    add_bytes,
-                    self.config.max_total_bytes,
-                    self.config.max_buffered_bytes,
-                );
+                && can_keep_bytes(self.buffered_bytes, add_bytes, self.config.max_buffered_bytes);
         }
         let slot_ok = if is_hedge {
             self.config.max_buffered_blocks > 1
@@ -4011,38 +4238,21 @@ impl Scheduler {
         )
     }
 
-    fn delivery_fits_limits(
-        &self,
-        remaining_in_flight: usize,
-        total_released_bytes: usize,
-        actual_bytes: usize,
-        is_frontier: bool,
-        metrics: FrontierMetrics,
-    ) -> bool {
+    fn delivery_fits_limits(&self, actual_bytes: usize, is_frontier: bool, metrics: FrontierMetrics) -> bool {
         if is_frontier {
             return can_admit_frontier_delivery(
-                remaining_in_flight,
                 self.buffered_bytes,
                 self.buffered_blocks,
                 actual_bytes,
-                self.config.max_total_bytes,
                 self.config.max_buffered_bytes,
                 self.config.max_buffered_blocks,
             );
         }
-        let remaining_non_frontier_bytes = metrics
-            .non_frontier_in_flight_bytes
-            .saturating_sub(total_released_bytes);
-        let remaining_non_frontier_heights =
-            metrics.non_frontier_in_flight_heights.saturating_sub(1);
         can_admit_lookahead_delivery(
-            remaining_in_flight,
-            remaining_non_frontier_bytes,
             self.buffered_bytes,
-            remaining_non_frontier_heights,
+            metrics.non_frontier_in_flight_heights.saturating_sub(1),
             self.buffered_blocks,
             actual_bytes,
-            self.config.max_total_bytes,
             self.config.max_buffered_bytes,
             self.config.max_buffered_blocks,
             self.config.gap_reserve_bytes,
@@ -4132,17 +4342,39 @@ impl Scheduler {
         if height_cap < start_height {
             return None;
         }
+        // Nobody knows the sizes of most blocks before they arrive. If one of those does not fit, neither
+        // do the others, and a look at thousands of them each time would cost more than their download.
+        let usual = self.usual_request();
+        let room = fits_budget(peer.in_flight_bytes, usual, self.config.max_in_flight_per_peer_bytes)
+            && self.global_budget_allows(usual, false, false, metrics);
         for height_ref in self.pending_heights.range(start_height..) {
             let height = *height_ref;
             if height > height_cap {
                 break;
             }
+            if !room && metrics.frontier_height != Some(height)
+                && matches!(self.entries.get(&height), Some(entry) if entry.estimated_bytes.is_none())
+            {
+                break;
+            }
+            let heavy = metrics.frontier_height != Some(height)
+                && matches!(self.entries.get(&height), Some(entry) if entry.estimated_bytes.unwrap_or(0) >= HEAVY_BYTES);
+            if heavy && !self.may_owe_heavy(peer) { break; }
             if let Some(is_frontier) = self.can_assign_entry_to_peer(height, peer_idx, now, metrics)
             {
                 return Some((height, is_frontier));
             }
+            // What comes after a heavy block would only take the room that it needs.
+            if heavy { break; }
         }
         None
+    }
+
+    fn may_owe_heavy(&self, peer: &PeerState) -> bool {
+        let heavy = |height: &&u32| {
+            matches!(self.entries.get(*height), Some(entry) if entry.reserved_bytes >= HEAVY_BYTES)
+        };
+        takes_heavy(peer.flight_heights.iter().filter(heavy).count(), peer.fit_bytes.0.max(peer.fit_bytes.1))
     }
 
     fn collect_hedge_candidates(
@@ -4169,6 +4401,16 @@ impl Scheduler {
         if !fits_budget(peer.in_flight_blocks, 1, peer_block_limit)
             || !fits_budget(self.in_flight_blocks, 1, self.config.max_global_in_flight_blocks)
         {
+            return candidates;
+        }
+
+        // Without room for one more block, only the earliest missing one can still be asked for again.
+        if !self.global_budget_allows(self.usual_request(), false, true, metrics) {
+            if let Some(height) = metrics.frontier_height {
+                if let Some((_, progress_at)) = self.can_hedge_entry_to_peer(height, peer_idx, now, metrics) {
+                    let _ = candidates.insert(HedgeCandidate { rank: 0, progress_at, height });
+                }
+            }
             return candidates;
         }
 
@@ -4361,8 +4603,8 @@ impl Scheduler {
         now: u64,
         is_frontier: bool,
     ) -> Option<Assignment> {
-        let peer_id = match self.peers.as_slice().get(peer_idx) {
-            Some(peer) => peer.id,
+        let (peer_id, arrivals_before) = match self.peers.as_slice().get(peer_idx) {
+            Some(peer) => (peer.id, peer.arrivals),
             None => return None,
         };
         let deadline = now.saturating_add(self.config.request_timeout_ticks);
@@ -4389,6 +4631,7 @@ impl Scheduler {
                 entry.reserved_bytes = bytes;
                 entry.attempt = next_attempt;
                 entry.primary_attempt = next_attempt;
+                entry.arrivals_before = arrivals_before;
                 entry.hedge = None;
                 entry.buffered_credit = None;
                 hash = entry.hash;
@@ -4408,9 +4651,7 @@ impl Scheduler {
             slot: 0,
         });
         if let Some(peer) = self.peers.as_mut_slice().get_mut(peer_idx) {
-            peer.in_flight_blocks = peer.in_flight_blocks.saturating_add(1);
-            peer.in_flight_bytes = peer.in_flight_bytes.saturating_add(reserved_bytes);
-            let _ = peer.flight_heights.insert(height);
+            peer.owe(height, reserved_bytes);
         }
         self.in_flight_blocks = self.in_flight_blocks.saturating_add(1);
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(reserved_bytes);
@@ -4435,10 +4676,11 @@ impl Scheduler {
         now: u64,
         is_frontier: bool,
     ) -> Option<Assignment> {
-        let peer_id = match self.peers.as_slice().get(peer_idx) {
-            Some(peer) => peer.id,
+        let (peer_id, arrivals_before) = match self.peers.as_slice().get(peer_idx) {
+            Some(peer) => (peer.id, peer.arrivals),
             None => return None,
         };
+        self.give_up_second(height);
         let deadline = now.saturating_add(self.config.request_timeout_ticks);
         let max_per_peer_bytes = self.config.max_in_flight_per_peer_bytes;
         let usual = self.usual_request();
@@ -4466,6 +4708,7 @@ impl Scheduler {
                     deadline,
                     reserved_bytes: bytes,
                     attempt: next_attempt,
+                    arrivals_before,
                 });
                 hash = entry.hash;
                 reserved_bytes = bytes;
@@ -4482,9 +4725,7 @@ impl Scheduler {
             slot: 1,
         });
         if let Some(peer) = self.peers.as_mut_slice().get_mut(peer_idx) {
-            peer.in_flight_blocks = peer.in_flight_blocks.saturating_add(1);
-            peer.in_flight_bytes = peer.in_flight_bytes.saturating_add(reserved_bytes);
-            let _ = peer.flight_heights.insert(height);
+            peer.owe(height, reserved_bytes);
         }
         self.in_flight_blocks = self.in_flight_blocks.saturating_add(1);
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(reserved_bytes);
@@ -4514,7 +4755,7 @@ impl Scheduler {
             peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
             let _ = peer.flight_heights.remove(&height);
             peer.timeouts = peer.timeouts.saturating_add(1);
-            peer.window_blocks = shrink_window_on_failure(peer.window_blocks, max_win);
+            peer.reset_window(shrink_window_on_failure(peer.window_blocks, max_win));
         }
     }
 
@@ -4528,7 +4769,7 @@ impl Scheduler {
             peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
             let _ = peer.flight_heights.remove(&height);
             peer.notfound_count = peer.notfound_count.saturating_add(1);
-            peer.window_blocks = shrink_window_on_failure(peer.window_blocks, max_win);
+            peer.reset_window(shrink_window_on_failure(peer.window_blocks, max_win));
         }
     }
 
@@ -4543,11 +4784,100 @@ impl Scheduler {
         }
     }
 
-    /// When the peer that owes this block last showed progress towards it.
-    fn progress_at(&self, entry: &BlockEntry) -> u64 {
+    /// The bytes per tick from all peers together. While everything waits for one of them, hardly
+    /// anything comes, so the best of the latest periods counts.
+    fn pace(&self, now: u64) -> u64 {
+        let (at, before) = self.noted;
+        let latest = pace(self.delivered_bytes.saturating_sub(before), now.saturating_sub(at));
+        latest.max(self.paces.0).max(self.paces.1)
+    }
+
+    /// Begin a new period if the present one is over.
+    fn note_pace(&mut self, now: u64) {
+        let (at, before) = self.noted;
+        let ticks = now.saturating_sub(at);
+        if ticks < PACE_TICKS { return; }
+        self.paces = (pace(self.delivered_bytes.saturating_sub(before), ticks), self.paces.0);
+        self.noted = (now, self.delivered_bytes);
+    }
+
+    /// When the peer that owes this block last got on with it. What it sends does not count if it
+    /// falls behind the others. When nothing is left to ask for, the others have time for the blocks
+    /// that do not come soon, and its deliveries before those do not count either.
+    fn progress_at(&self, entry: &BlockEntry, now: u64) -> u64 {
         let owed = entry.assigned_peer.and_then(|id| self.find_peer_index(id));
-        let mark = owed.and_then(|index| self.peers.get(index)).map_or(0, |peer| peer.progress_below(entry.height));
-        entry.assigned_at.max(mark)
+        let Some(peer) = owed.and_then(|index| self.peers.get(index)) else { return entry.assigned_at; };
+        if self.pending_heights.is_empty() && !peer.delivers_soon(entry.height) { return entry.assigned_at; }
+        let ticks = now.saturating_sub(entry.assigned_at.max(peer.last_progress_at));
+        let heard_at = if falls_behind(peer.sent_bytes, ticks, self.pace(now), self.peers.len()) {
+            0
+        } else {
+            self.heard_about(peer.id, entry.assigned_at, entry.height)
+        };
+        progress_until(
+            entry.assigned_at.max(peer.progress_below(entry.height)),
+            heard_at, self.stall_ticks(entry), self.has_other_work(peer, now),
+        )
+    }
+
+    /// Whether this peer has not been asked for the block yet and can take it on.
+    fn may_join(&self, entry: &BlockEntry, peer: &PeerState) -> bool {
+        !peer.flight_heights.contains(&entry.height)
+            && !peer.given_up.contains_key(&entry.height)
+            && (entry.reserved_bytes < HEAVY_BYTES || self.may_owe_heavy(peer))
+    }
+
+    /// Whether a second peer has been asked for this block, and that is enough. When nothing is left to do
+    /// but to wait for it, that peer has as much time as one that sends, and then the next one is asked.
+    fn backed_up(&self, entry: &BlockEntry, now: u64) -> bool {
+        let Some(hedge) = entry.hedge else { return false; };
+        if self.earliest_missing_height() != Some(entry.height) { return true; }
+        let peer = |id: u64| self.find_peer_index(id).and_then(|index| self.peers.get(index));
+        let Some(owner) = entry.assigned_peer.and_then(peer) else { return true; };
+        let distance = peer(hedge.peer).map_or(0, |second| second.distance_ticks);
+        let limit = patience(self.hedge_policy.hedge_delay_ticks, distance).saturating_mul(SENDING_TIMES);
+        self.has_other_work(owner, now) || !hedge_delay_elapsed(now, hedge.assigned_at, limit)
+    }
+
+    /// Make room for the next peer that is asked for this block. What the second one brings still counts.
+    fn give_up_second(&mut self, height: u32) {
+        let Some(hedge) = self.entries.get_mut(&height).and_then(|entry| entry.hedge.take()) else { return; };
+        let _ = self.deadlines.remove(&DeadlineKey { deadline: hedge.deadline, height, slot: 1 });
+        self.active_hedges = self.active_hedges.saturating_sub(1);
+        self.hedges_cancelled = self.hedges_cancelled.saturating_add(1);
+        self.in_flight_blocks = self.in_flight_blocks.saturating_sub(1);
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(hedge.reserved_bytes);
+        self.release_peer_flight_only(hedge.peer, height, hedge.reserved_bytes);
+        if let Some(peer) = self.find_peer_index(hedge.peer).and_then(|index| self.peers.get_mut(index)) {
+            let _ = peer.given_up.insert(height, hedge.assigned_at);
+        }
+    }
+
+    /// A peer brings a block although others have been asked in its place. Then it owes the block again,
+    /// since the time when it was asked.
+    fn take_back(&mut self, peer_id: u64, height: u32) {
+        let Some(index) = self.find_peer_index(peer_id) else { return; };
+        let Some(asked_at) = self.peers.get(index).and_then(|peer| peer.given_up.get(&height)).copied() else { return; };
+        if matches!(self.entries.get(&height), Some(entry) if entry.state == BlockState::Pending) {
+            let _ = self.assign_entry(height, index, asked_at, false);
+        } else {
+            let _ = self.assign_hedge(height, index, asked_at, false);
+        }
+    }
+
+    /// Blocks still arrive, a quarter of the memory is free, and there are blocks to ask for or on their
+    /// way from others. So nothing waits for this peer yet.
+    fn has_other_work(&self, peer: &PeerState, now: u64) -> bool {
+        (!self.pending_heights.is_empty() || self.in_flight_heights.len() > peer.flight_heights.len())
+            && self.buffered_bytes < (self.config.max_total_bytes / 4).saturating_mul(3)
+            && !deadline_expired(now, self.delivery_at.saturating_add(self.config.request_timeout_ticks))
+    }
+
+    /// How long the peer that owes this block may show no progress before another one is asked.
+    fn stall_ticks(&self, entry: &BlockEntry) -> u64 {
+        let owed = entry.assigned_peer.and_then(|id| self.find_peer_index(id));
+        let distance = owed.and_then(|index| self.peers.get(index)).map_or(0, |peer| peer.distance_ticks);
+        patience(self.hedge_policy.hedge_delay_ticks, distance)
     }
 
     fn record_peer_delivery(
@@ -4556,6 +4886,7 @@ impl Scheduler {
         height: u32,
         reserved_bytes: usize,
         actual_bytes: usize,
+        arrivals_before: u64,
         rtt_ticks: u64,
         now: u64,
     ) -> BufferedCredit {
@@ -4572,6 +4903,7 @@ impl Scheduler {
             return credit;
         };
         let max_win = self.config.max_in_flight_per_peer_blocks;
+        let mean = self.mean_bytes;
         if let Some(peer) = self.peers.as_mut_slice().get_mut(idx) {
             credit.prev_delivered_blocks = peer.delivered_blocks;
             credit.prev_last_rtt_ticks = peer.last_rtt_ticks;
@@ -4580,8 +4912,6 @@ impl Scheduler {
             credit.prev_last_progress_at = peer.last_progress_at;
 
             let is_first = peer.delivered_blocks == 0;
-            let wait = peer.wait_beyond_best(rtt_ticks, now, self.config.request_timeout_ticks);
-            let slow = self.config.slow_delivery_ticks;
             peer.in_flight_blocks = peer.in_flight_blocks.saturating_sub(1);
             peer.in_flight_bytes = peer.in_flight_bytes.saturating_sub(reserved_bytes);
             let _ = peer.flight_heights.remove(&height);
@@ -4590,11 +4920,15 @@ impl Scheduler {
             peer.ewma_rtt_ticks = update_ewma_rtt(peer.ewma_rtt_ticks, rtt_ticks, is_first);
             peer.delivered_blocks = peer.delivered_blocks.saturating_add(1);
             peer.last_progress_at = peer.last_progress_at.max(now);
+            peer.heard_at = peer.heard_at.max(now);
+            peer.sent_bytes = 0;
+            peer.answer(now.saturating_sub(rtt_ticks), height);
             peer.mark_progress(height, now);
-            if wait <= slow || !precedes_shrink(now, rtt_ticks, peer.shrunk_at) {
-                if wait > slow { peer.shrunk_at = now; }
-                peer.window_blocks = adjust_window_on_delivery(peer.window_blocks, max_win, wait, slow);
-            }
+            peer.arrivals = peer.arrivals.saturating_add(1);
+            let sent = peer.arrivals.saturating_sub(arrivals_before);
+            let (distance, spare) = (peer.distance_ticks, self.config.spare_ticks);
+            let window = fitting_window(sent, rtt_ticks, distance, spare, max_win);
+            peer.fit_window(window, window.saturating_mul(mean), now, patience(spare, distance));
         }
         credit
     }
@@ -4622,7 +4956,7 @@ impl Scheduler {
             } else {
                 peer.window_blocks
             };
-            peer.window_blocks = shrink_window_on_failure(base_window, max_win);
+            peer.reset_window(shrink_window_on_failure(base_window, max_win));
             peer.rejected_deliveries = peer.rejected_deliveries.saturating_add(1);
         }
     }
