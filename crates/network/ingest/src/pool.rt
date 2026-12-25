@@ -30,8 +30,12 @@ const HEADER_WAIT_MS: u64 = 5_000;
 /// Another peer backs up one that owes the oldest missing block and has shown
 /// no progress for this long and for two round trips to it.
 const STALL_MS: u64 = 250;
+/// Ready blocks are published after this long, even if there are only a few.
+const LATE_MS: u64 = 1_000;
 /// Hints without a publication for this long are given up.
 const HINT_WAIT_MS: u64 = 12_000;
+/// The longest wait for a block that is on its way. On a slow line a large one takes a while.
+const MOST_QUIET_MS: u64 = 240_000;
 const HEADER_PIPELINE_TARGET: usize = 1_536;
 pub(super) const MAX_FRAMES_PER_PEER_ROUND: usize = 64;
 const CHECKPOINT_INTERVAL_BLOCKS: u32 = 65_536;
@@ -332,6 +336,14 @@ impl Pool {
         Ok(())
     }
 
+    /// How long nothing has come closer: no block was published, and those who owe the next one have
+    /// sent nothing. What they send counts for a few minutes only.
+    pub(super) fn quiet_ms(&self, download: &Download, now: u64) -> u64 {
+        let since = now.saturating_sub(self.last_progress);
+        if since >= MOST_QUIET_MS { return since; }
+        since.min(now.saturating_sub(download.queue.frontier_heard_at()))
+    }
+
     /// Only seed mode exchanges addresses. Register ready streams before
     /// the first getaddr so every failing write is detached normally.
     #[unconfined]
@@ -513,24 +525,18 @@ impl Pool {
         }
     }
 
-    /// A valid large frame may be waiting for space. Prefer publishing a
-    /// ready prefix, then return distant lookahead to the request queue.
-    fn pressure(&self, download: &Download, now: u64) -> bool {
-        let stats = download.stats();
-        let free = download.queue.config().max_total_bytes.saturating_sub(stats.total_reserved_bytes);
-        if free < params::MAX_BLOCK_BYTES && download.queue.frontier_hedge_due(now) {
-            return true;
-        }
-        for link in self.peers.as_slice() {
-            if link.retained_bytes() != 0 && !download.frame_fits(link) { return true; }
-        }
-        false
+    /// A link waits for room. Publishing what is ready makes some.
+    fn pressure(&self, download: &Download) -> bool {
+        self.peers.iter().any(|link| link.retained_bytes() != 0 && !download.frame_fits(link))
     }
 
-    fn relieve(&mut self, download: &mut Download, now: u64) -> Result<(), Error> {
+    /// Give distant blocks back to the queue until there is room for what leads to the earliest missing
+    /// one. Everything given back has to come again, so the other links wait instead.
+    fn relieve(&mut self, download: &mut Download) -> Result<(), Error> {
         let count = download.stats().buffered_blocks;
         for _ in 0..count {
-            if !self.pressure(download, now) || !download.release_lookahead()? { break; }
+            let waits = |link: &Link| !download.frame_fits(link) && download.queue.leads(link.id());
+            if !self.peers.iter().any(waits) || !download.release_lookahead()? { break; }
             self.report.requeued = self.report.requeued.saturating_add(1);
         }
         Ok(())
@@ -694,18 +700,27 @@ impl Pool {
     /// removals in descending order so a swapped-in link was already served.
     #[unconfined]
     fn read_round(&mut self, download: &mut Download) -> Result<usize, Error> {
+        let now = self.ticks()?;
         let ready = {
             let first = self.peers.first().ok_or(self.last_error)?;
             let mut streams = [first.stream(); MAX_LINKS];
             let mut indices = [0usize; MAX_LINKS];
             let mut n = 0usize;
             for (i, link) in self.peers.iter().enumerate() {
-                if !download.frame_fits(link) { continue; }
+                if !download.frame_fits(link) {
+                    // The peer waits for this program, not the other way round.
+                    let _ = download.queue.hold(link.id(), now);
+                    continue;
+                }
                 *streams.get_mut(n).ok_or(Error::Corrupt)? = link.stream();
                 *indices.get_mut(n).ok_or(Error::Corrupt)? = i;
                 n = n.checked_add(1).ok_or(Error::Corrupt)?;
             }
-            if n == 0 { return Err(Error::Limit); }
+            if n == 0 {
+                // Publishing or giving back distant blocks makes room soon.
+                std::thread::sleep(Duration::from_millis(u64::from(POLL_MS)));
+                return Ok(0);
+            }
             let active = streams.get(..n).ok_or(Error::Corrupt)?;
             let calm = self.following && download.stats().tracked_blocks == 0 && self.away() == 0;
             let mask = transport::readable_mask(active, if calm { REST_POLL_MS } else { POLL_MS })?;
@@ -818,7 +833,6 @@ impl Pool {
             if link.compact_ready() { return Ok(()); }
         }
         let now = self.ticks()?;
-        if self.pressure(download, now) { return Ok(()); }
         if stats.pending_blocks != 0 {
             // Works for full headers, cmpheaders hints, and straight PoN routes:
             // top up peer getdata pipelines before the writer starts verifying/fsyncing.
@@ -1034,8 +1048,10 @@ impl Pool {
             self.tend_trail(&mut download)?;
             let stats = download.stats();
             let idle = stats.in_flight_blocks == 0 && stats.pending_blocks == 0;
-            let pressure = self.pressure(&download, now);
-            if self.flush(&mut download, writer, idle || pressure || self.peers.is_empty())? {
+            let pressure = self.pressure(&download);
+            // Nobody knows how long the next block takes, so do not let those before it wait.
+            let late = now.saturating_sub(self.last_progress) >= LATE_MS;
+            if self.flush(&mut download, writer, idle || pressure || late || self.peers.is_empty())? {
                 frames = 0;
                 // Keep header pipelining active immediately after each commit so
                 // back-to-back overlapped batches never drain the header queue to 0.
@@ -1043,12 +1059,11 @@ impl Pool {
                 continue;
             }
             if self.rest(&mut download, now)? { frames = 0; }
-            let quiet = now.saturating_sub(self.last_progress);
+            let quiet = self.quiet_ms(&download, now);
             if quiet >= PROGRESS_MS { return Err(Error::Temporary); }
             if quiet >= HINT_WAIT_MS && self.leave_trail(&mut download)? { continue; }
             if self.following && self.drop_absent(&mut download, now)? { continue; }
             if frames >= MAX_FRAMES_WITHOUT_COMMIT { return Err(Error::Limit); }
-            if pressure { self.relieve(&mut download, now)?; }
             if self.peers.is_empty() {
                 if !self.awaits_links() { return Err(self.last_error); }
                 std::thread::sleep(Duration::from_millis(DIAL_POLL_MS));
@@ -1076,6 +1091,7 @@ impl Pool {
                 }
             }
             if !self.peers.is_empty() {
+                self.relieve(&mut download)?;
                 frames = frames.saturating_add(self.read_round(&mut download)?);
             }
         }
@@ -1543,6 +1559,84 @@ pub(super) fn linear_session(name: &str, both: bool) -> (SyncSession, Download, 
     assert_eq!(d.queue.peer_snapshot(811).unwrap().window_blocks, 16);
     let session = prepare(path.as_path(), WorkspaceChoice::None, 2, Some(store), vec![link], None).unwrap();
     (session, d, server)
+}
+
+#[test]
+#[unconfined]
+fn links_wait_for_room_unless_they_lead_to_the_earliest_missing_block() {
+    use std::io::Write;
+
+    let tmp = PathBuf::from(std::env::var("TEST_TMPDIR").unwrap());
+    let path = tmp.as_path().join("waiting-links");
+    let raw = genesis::block().unwrap();
+    let origin = connect::origin(&raw).unwrap();
+    let store = Archive::create(path.as_path(), &origin).unwrap();
+    // One block of the largest size fits if nothing else is here.
+    let mut limits = archive_config();
+    limits.max_total_bytes = params::MAX_BLOCK_BYTES;
+    limits.max_buffered_bytes = params::MAX_BLOCK_BYTES;
+    limits.max_in_flight_per_peer_bytes = params::MAX_BLOCK_BYTES;
+    limits.gap_reserve_bytes = params::MAX_BLOCK_BYTES.saturating_sub(500_000);
+    let mut d = Download::resume(&store, limits).unwrap();
+    d.target = 3;
+    let second = samples::second_block().unwrap();
+    let first_id = hexcodec::from_display(samples::FIRST_ID).unwrap();
+    let second_id = hexcodec::from_display(samples::SECOND_ID).unwrap();
+    assert_eq!(d.enqueue(1, origin.ancestor().id, first_id), Ok(true));
+    assert_eq!(d.enqueue(2, first_id, second_id), Ok(true));
+    assert_eq!(d.enqueue(3, second_id, [3; 32]), Ok(true));
+    let (front, mut near) = crate::tests::raw_pair(951);
+    let (back, mut far) = crate::tests::raw_pair(952);
+    d.attach(&front).unwrap();
+    d.attach(&back).unwrap();
+    assert_eq!(d.queue.plan_for_peer(951, 0, 1).unwrap().len(), 1);
+    assert_eq!(d.queue.plan_for_peer(952, 0, 2).unwrap().len(), 2);
+    assert_eq!(d.deliver(952, second, 1), Ok(Progress::Buffered(2)));
+    let mut session = prepare_test_session(path.as_path(), 3, store, vec![front, back]);
+    let pool = &mut session.pool;
+    let held = |pool: &Pool| pool.peers.iter().map(|link| link.retained_bytes()).collect::<Vec<usize>>();
+    let frame = framing::frame_bytes(framing::Command::Block, &vec![7; params::MAX_BLOCK_BYTES]).unwrap();
+    let part = frame.get(..5_000).unwrap();
+
+    // The third block has to wait, and the second one stays where it is.
+    far.write_all(part).unwrap();
+    for _ in 0..20 {
+        pool.relieve(&mut d).unwrap();
+        assert_eq!(pool.read_round(&mut d), Ok(0));
+    }
+    assert_eq!(held(pool), vec![0, 0]);
+    assert_eq!((pool.report.requeued, d.stats().buffered_blocks), (0, 1));
+
+    // The first block needs the room of the second one.
+    near.write_all(part).unwrap();
+    for _ in 0..20 { assert_eq!(pool.read_round(&mut d), Ok(0)); }
+    assert_eq!(held(pool), vec![24, 0]);
+    pool.relieve(&mut d).unwrap();
+    assert_eq!((pool.report.requeued, d.stats().buffered_blocks), (1, 0));
+    assert_eq!(d.queue.block_snapshot(2).unwrap().state, scheduler::BlockState::Pending);
+    for _ in 0..20 { assert_eq!(pool.read_round(&mut d), Ok(0)); }
+    assert_eq!(held(pool), vec![24 + 65_536, 24]);
+    // Neither of them is late: one sends, and the other one waits for this program.
+    assert_eq!(d.expire(8_000), 0);
+    assert_eq!((pool.report.requeued, pool.report.disconnected), (1, 0));
+    assert!(d.queue.verify_accounting());
+}
+
+#[test]
+#[unconfined]
+fn a_block_on_its_way_keeps_a_session_going_for_a_while() {
+    let (mut session, mut d, _server) = linear_session("quiet", true);
+    assert_eq!(d.queue.plan_for_peer(811, 10, 1).unwrap().len(), 1);
+    let pool = &mut session.pool;
+    assert_eq!(pool.last_progress, 0);
+    assert_eq!(pool.quiet_ms(&d, 20_000), 19_990);
+    d.queue.hear(811, 19_000, 1_000).unwrap();
+    assert_eq!(pool.quiet_ms(&d, 20_000), 1_000);
+    d.queue.hear(811, 239_998, 1_000).unwrap();
+    assert_eq!(pool.quiet_ms(&d, 239_999), 1);
+    assert_eq!(pool.quiet_ms(&d, 240_000), 240_000);
+    pool.last_progress = 239_000;
+    assert_eq!(pool.quiet_ms(&d, 240_000), 2);
 }
 
 #[test]
